@@ -212,11 +212,21 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
     const viewCode = stripComments(readRepoFile('src/app/api/media/view/route.ts'));
     assert.ok(viewCode.includes("Vary: 'Cookie'") || viewCode.includes("Vary', 'Cookie'"));
     assert.ok(viewCode.includes("'X-Content-Type-Options': 'nosniff'"));
+    assert.ok(viewCode.includes("'Cross-Origin-Resource-Policy': 'same-origin'"));
     assert.ok(viewCode.includes("'Cache-Control': 'private, max-age=31536000, immutable'"));
 
     const mediaCode = stripComments(readRepoFile('src/lib/mediaServer.ts'));
     assert.ok(mediaCode.includes('detectSafeImageMimeFromBuffer('));
     assert.ok(mediaCode.includes("kind === 'custom_food' || kind === 'tool'"));
+    assert.ok(mediaCode.includes('MAX_MEAL_MEDIA_BYTES = 3_500_000'));
+    assert.ok(mediaCode.includes('getR2ObjectWithLimit('));
+
+    const uploadClientCode = stripComments(readRepoFile('src/lib/mediaUploadClient.ts'));
+    assert.ok(uploadClientCode.includes("uploadMode === 'r2-raw'"));
+    assert.ok(uploadClientCode.includes("xhr.send(blob)"));
+
+    const storeCode = stripComments(readRepoFile('src/lib/scrapers/scraperStore.ts'));
+    assert.equal(/\bMAX_CATALOG_ITEMS\b/.test(storeCode), false);
 
     const customFoodCode = stripComments(readRepoFile('src/app/api/food/custom/route.ts'));
     assert.ok(customFoodCode.includes('extractMediaPathFromUrl('));

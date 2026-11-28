@@ -1,8 +1,9 @@
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { AuthSessionUser } from '@/types/nutrition';
+import { deleteR2Object, getR2Config, getR2ObjectWithLimit } from '@/lib/r2Storage';
 
 export const MEAL_MEDIA_BUCKET = 'meal-media';
-export const MAX_MEAL_MEDIA_BYTES = 5 * 1024 * 1024; // 5 MB
+export const MAX_MEAL_MEDIA_BYTES = 3_500_000; // 3.5 MB (תואם לתקרת 4.5MB ב-Vercel ולקלט AI Vision)
 
 export const SAFE_MEDIA_PATH_RE =
   /^(trainees|coaches)\/[a-zA-Z0-9_-]{3,80}\/[a-z_]{3,24}\/[a-zA-Z0-9_-]{4,80}(?:\/[a-zA-Z0-9._-]{4,80})?\.(jpg|jpeg|webp|png|heic|heif)$/i;
@@ -217,10 +218,66 @@ export async function downloadMealMediaFromStorage(objectPath: string): Promise<
   buffer?: Buffer;
   mimeType?: string;
   notFound?: boolean;
+  oversized?: boolean;
+  invalidMime?: boolean;
+  storageBackend?: 'r2' | 'minio';
   error?: string;
 }> {
-  if (!isSupabaseConfigured || !supabase || !isValidMediaObjectPath(objectPath)) {
-    return { ok: false, error: 'קובץ או אחסון אינם זמינים' };
+  if (!isValidMediaObjectPath(objectPath)) {
+    return { ok: false, error: 'נתיב קובץ אינו תקין' };
+  }
+
+  const cfg = getR2Config();
+  const driver = cfg.privateDriver;
+
+  // 1) קריאה ראשונית מ-Cloudflare R2 Private Bucket (עם מגבלת גודל בזרם ואימות Magic Bytes)
+  if ((driver === 'r2' || driver === 'dual') && cfg.privateConfigured) {
+    const r2Res = await getR2ObjectWithLimit(cfg.privateBucket, objectPath, {
+      maxBytes: MAX_MEAL_MEDIA_BYTES,
+      timeoutMs: 12_000,
+    });
+
+    if (r2Res.oversized) {
+      void deleteR2Object(cfg.privateBucket, objectPath).catch(() => {});
+      return {
+        ok: false,
+        oversized: true,
+        error: r2Res.error || 'קובץ התמונה חורג ממגבלת 3.5MB',
+      };
+    }
+
+    if (r2Res.ok && r2Res.buffer) {
+      const sniffedMime = detectSafeImageMimeFromBuffer(r2Res.buffer);
+      if (!sniffedMime) {
+        void deleteR2Object(cfg.privateBucket, objectPath).catch(() => {});
+        return {
+          ok: false,
+          invalidMime: true,
+          error: 'קובץ התמונה פגום או מסוג לא נתמך',
+        };
+      }
+      return {
+        ok: true,
+        buffer: r2Res.buffer,
+        mimeType: sniffedMime || mimeTypeFromMediaPath(objectPath),
+        storageBackend: 'r2',
+      };
+    }
+
+    if (driver === 'r2' || !r2Res.notFound) {
+      if (driver === 'r2') {
+        return {
+          ok: false,
+          notFound: r2Res.notFound,
+          error: r2Res.error || 'Download failed from R2',
+        };
+      }
+    }
+  }
+
+  // 2) נתיב MinIO / Supabase Storage (Dual-Read fallback לתמונות ישנות או כשאין R2)
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, notFound: true, error: 'קובץ או אחסון אינם זמינים' };
   }
   const { data, error } = await supabase.storage
     .from(MEAL_MEDIA_BUCKET)
@@ -231,14 +288,18 @@ export async function downloadMealMediaFromStorage(objectPath: string): Promise<
     return { ok: false, notFound: isNotFound, error: msg || 'Download failed' };
   }
   const arrayBuf = await data.arrayBuffer();
+  if (arrayBuf.byteLength > MAX_MEAL_MEDIA_BYTES) {
+    return { ok: false, oversized: true, error: 'קובץ התמונה חורג ממגבלת 3.5MB' };
+  }
   const buffer = Buffer.from(arrayBuf);
   const sniffedMime = detectSafeImageMimeFromBuffer(buffer);
   if (!sniffedMime) {
-    return { ok: false, error: 'קובץ התמונה פגום או מסוג לא נתמך' };
+    return { ok: false, invalidMime: true, error: 'קובץ התמונה פגום או מסוג לא נתמך' };
   }
   return {
     ok: true,
     buffer,
     mimeType: sniffedMime || mimeTypeFromMediaPath(objectPath),
+    storageBackend: 'minio',
   };
 }

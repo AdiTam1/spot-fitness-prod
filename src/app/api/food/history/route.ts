@@ -128,6 +128,17 @@ export const POST = withTelemetryHandler('/api/food/history', async (request: Ne
           }
         }
 
+        let safeImageUrl: string | undefined;
+        if (typeof it.imageDataUrl === 'string') {
+          const trimmedImg = it.imageDataUrl.trim();
+          if (
+            (/^https:\/\//i.test(trimmedImg) || trimmedImg.startsWith('/api/media/view?path=')) &&
+            trimmedImg.length <= 500
+          ) {
+            safeImageUrl = trimmedImg;
+          }
+        }
+
         return {
           foodKey,
           catalogId,
@@ -146,6 +157,7 @@ export const POST = withTelemetryHandler('/api/food/history', async (request: Ne
           sourceSiteId: it.sourceSiteId,
           sourceSiteName: it.sourceSiteName ? sanitizeText(it.sourceSiteName, 80) : undefined,
           sourceUrl: safeSourceUrl,
+          imageUrl: safeImageUrl,
           actionKind:
             entry.actionKind === 'barcode' || entry.actionKind === 'logged'
               ? entry.actionKind

@@ -1,0 +1,20 @@
+# SPOT FITNESS — Dedicated Off-Vercel Catalog & R2 Image Worker
+# Tuned for Hetzner CX23 (4 GB RAM): prevents glibc native malloc bloat with sharp/libvips.
+FROM node:22-slim
+
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV MALLOC_ARENA_MAX=2
+ENV NODE_OPTIONS="--max-old-space-size=256"
+
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY tsconfig.json tsconfig.worker.json ./
+COPY src ./src
+COPY scripts/catalog-sync-worker.mjs ./scripts/catalog-sync-worker.mjs
+
+RUN npx tsc -p tsconfig.worker.json
+
+CMD ["node", "scripts/catalog-sync-worker.mjs", "--direct"]

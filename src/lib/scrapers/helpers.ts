@@ -6,7 +6,7 @@ export const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 export const SPOT_OFF_USER_AGENT =
-  'SpotFitnessIsrael - Web - v1.0 - https://spot-fitness.app (support@spot-fitness.app)';
+  'SpotFitnessIsrael - Web - v1.0 - https://fitness.spot-base.com';
 
 export const ALLOWED_SCRAPER_HOSTS: Record<string, readonly string[]> = {
   foodsdictionary: ['foodsdictionary.co.il'],
@@ -98,7 +98,14 @@ export interface FetchResponse {
   finalUrl: string;
   text: string;
   latencyMs: number;
+  etag?: string;
+  lastModified?: string;
+  notModified?: boolean;
   error?: string;
+}
+
+export function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
 }
 
 function decodeHttpBodyBuffer(
@@ -321,45 +328,149 @@ export async function fetchWithTimeout(
   };
 
   const maxAttempts = 1 + Math.max(0, retries);
+  const maxResponseBytes = 12 * 1024 * 1024;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (attempt > 0) {
       await new Promise((r) => setTimeout(r, 350 * attempt));
     }
 
     const startedAt = Date.now();
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let currentUrl = url;
+    let followLoopDone = false;
 
-    try {
-      const res = await fetch(url, {
-        ...rest,
-        signal: controller.signal,
-        cache: 'no-store',
-        headers: normalizedHeaders,
-      });
-      const buf = Buffer.from(await res.arrayBuffer());
-      const text = new TextDecoder(encoding).decode(buf);
-      lastRes = {
-        ok: res.ok,
-        status: res.status,
-        finalUrl: res.url || url,
-        text,
-        latencyMs: Date.now() - startedAt,
-      };
-      if (lastRes.ok || (lastRes.status >= 400 && lastRes.status < 500 && lastRes.status !== 429)) {
-        return lastRes;
+    for (let hop = 0; hop < 4 && !followLoopDone; hop++) {
+      let hopUrl: URL;
+      try {
+        hopUrl = new URL(currentUrl);
+      } catch {
+        lastRes = {
+          ok: false,
+          status: 0,
+          finalUrl: currentUrl,
+          text: '',
+          latencyMs: Date.now() - startedAt,
+          error: 'Invalid URL',
+        };
+        followLoopDone = true;
+        break;
       }
-    } catch (err) {
-      lastRes = {
-        ok: false,
-        status: 0,
-        finalUrl: url,
-        text: '',
-        latencyMs: Date.now() - startedAt,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    } finally {
-      clearTimeout(timer);
+
+      if (hopUrl.protocol !== 'https:' || isPrivateOrReservedHostname(hopUrl.hostname)) {
+        lastRes = {
+          ok: false,
+          status: 0,
+          finalUrl: currentUrl,
+          text: '',
+          latencyMs: Date.now() - startedAt,
+          error: 'Blocked unsafe host or protocol',
+        };
+        followLoopDone = true;
+        break;
+      }
+
+      const controller = new AbortController();
+      const remainingMs = Math.max(1500, timeoutMs - (Date.now() - startedAt));
+      const timer = setTimeout(() => controller.abort(), remainingMs);
+
+      try {
+        const allowRedirect = rest.redirect !== 'manual';
+        const res = await fetch(currentUrl, {
+          ...rest,
+          redirect: 'manual',
+          signal: controller.signal,
+          cache: 'no-store',
+          headers: normalizedHeaders,
+        });
+
+        if (allowRedirect && res.status >= 300 && res.status < 400) {
+          const loc = res.headers.get('location');
+          await res.body?.cancel().catch(() => {});
+          if (loc && hop < 3) {
+            currentUrl = new URL(loc, hopUrl).toString();
+            continue;
+          }
+          lastRes = {
+            ok: false,
+            status: res.status,
+            finalUrl: currentUrl,
+            text: '',
+            latencyMs: Date.now() - startedAt,
+            error: 'Redirect limit exceeded',
+          };
+          followLoopDone = true;
+          break;
+        }
+
+        if (res.status === 304) {
+          await res.body?.cancel().catch(() => {});
+          return {
+            ok: true,
+            status: 304,
+            finalUrl: currentUrl,
+            text: '',
+            latencyMs: Date.now() - startedAt,
+            etag: res.headers.get('etag') || undefined,
+            lastModified: res.headers.get('last-modified') || undefined,
+            notModified: true,
+          };
+        }
+
+        const lenHeader = res.headers.get('content-length');
+        if (lenHeader !== null && /^\d+$/.test(lenHeader) && Number(lenHeader) > maxResponseBytes) {
+          await res.body?.cancel().catch(() => {});
+          lastRes = {
+            ok: false,
+            status: res.status,
+            finalUrl: currentUrl,
+            text: '',
+            latencyMs: Date.now() - startedAt,
+            error: 'Response too large',
+          };
+          followLoopDone = true;
+          break;
+        }
+
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.byteLength > maxResponseBytes) {
+          lastRes = {
+            ok: false,
+            status: res.status,
+            finalUrl: currentUrl,
+            text: '',
+            latencyMs: Date.now() - startedAt,
+            error: 'Response body exceeded size limit',
+          };
+          followLoopDone = true;
+          break;
+        }
+
+        const text = new TextDecoder(encoding).decode(buf);
+        lastRes = {
+          ok: res.ok,
+          status: res.status,
+          finalUrl: res.url || currentUrl,
+          text,
+          latencyMs: Date.now() - startedAt,
+          etag: res.headers.get('etag') || undefined,
+          lastModified: res.headers.get('last-modified') || undefined,
+        };
+        followLoopDone = true;
+        if (lastRes.ok || (lastRes.status >= 400 && lastRes.status < 500 && lastRes.status !== 429)) {
+          return lastRes;
+        }
+      } catch (err) {
+        lastRes = {
+          ok: false,
+          status: 0,
+          finalUrl: currentUrl,
+          text: '',
+          latencyMs: Date.now() - startedAt,
+          error: err instanceof Error ? err.message : String(err),
+        };
+        followLoopDone = true;
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
     if (

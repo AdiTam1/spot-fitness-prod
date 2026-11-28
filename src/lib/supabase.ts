@@ -18,6 +18,7 @@ import {
   PendingAiMealJob,
   QuickContextChip,
   SavedMealPreset,
+  ScraperCheckpointSummary,
   ScraperSuiteReport,
   SqlFoodCatalogStats,
   TraineeActivityTargets,
@@ -38,6 +39,12 @@ import {
   normalizeFoodSearchQuery,
   roundMacros,
 } from '@/lib/scrapers/helpers';
+import {
+  computeFoodCatalogContentHash,
+  computeSourceImageHashClient,
+  ExistingCatalogCompareEntry,
+  normalizeHttpImageUrl,
+} from '@/lib/scrapers/catalogHash';
 import {
   canonicalizeBrandName,
   extractRealBrandFromProduct,
@@ -2601,8 +2608,17 @@ export async function saveScraperSuiteCatalogToSupabase(
 // טבלת קטלוג המזון המנורמלת והמאונדקסת: public.food_catalog_items
 // =====================================================================
 
-const FOOD_CATALOG_SELECT_COLS =
+const FOOD_CATALOG_SELECT_COLS_LEGACY =
   'id, name, brand, category, barcode, calories, protein, carbs, fat, units, source, source_site_id, source_site_name, source_url, pick_count, updated_at';
+
+const FOOD_CATALOG_SELECT_COLS = `${FOOD_CATALOG_SELECT_COLS_LEGACY}, image_url`;
+
+function isMissingColumnError(err: SbErrorLike): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return code === '42703' || /column .* does not exist/i.test(msg);
+}
 
 function isMissingFoodTableError(err: SbErrorLike): boolean {
   if (!err) return false;
@@ -2640,12 +2656,20 @@ function mapSqlRowToFoodCatalogItem(row: Record<string, unknown>): FoodCatalogIt
     sourceSiteId,
   });
 
+  const rawImage = typeof row.image_url === 'string' ? row.image_url.trim() : '';
+  const safeImageUrl =
+    rawImage &&
+    (/^https:\/\//i.test(rawImage) || rawImage.startsWith('/api/media/view?path='))
+      ? rawImage
+      : undefined;
+
   return {
     id: String(row.id),
     name,
     ...(resolvedBrand ? { brand: resolvedBrand } : {}),
     category: String(row.category || 'מאגר סופרים'),
     barcode: row.barcode ? String(row.barcode) : undefined,
+    ...(safeImageUrl ? { imageDataUrl: safeImageUrl } : {}),
     per100g,
     units,
     source: (row.source as FoodCatalogItem['source']) || 'scraper',
@@ -2658,13 +2682,31 @@ function mapSqlRowToFoodCatalogItem(row: Record<string, unknown>): FoodCatalogIt
 }
 
 /**
- * שומר אצוות מוצרי מזון מאומתים לטבלת food_catalog_items ב-Supabase (Upsert בבאצ'ים של 250).
+ * שומר אצוות מוצרי מזון מאומתים לטבלת food_catalog_items באמצעות upsert_food_catalog_batch (אצוות 200):
+ * מדלג על שורות זהות לחלוטין (content_hash), משמר image_url מסונכרן, ולא דורס embedding או pick_count.
  */
 export async function upsertFoodCatalogItemsToSupabase(
   items: FoodCatalogItem[]
-): Promise<{ ok: boolean; tableReady: boolean; savedCount: number; error?: string }> {
+): Promise<{
+  ok: boolean;
+  tableReady: boolean;
+  savedCount: number;
+  insertedCount?: number;
+  updatedCount?: number;
+  skippedUnchangedCount?: number;
+  queuedImagesCount?: number;
+  error?: string;
+}> {
   if (!supabase || items.length === 0) {
-    return { ok: Boolean(supabase), tableReady: true, savedCount: 0 };
+    return {
+      ok: Boolean(supabase),
+      tableReady: true,
+      savedCount: 0,
+      insertedCount: 0,
+      updatedCount: 0,
+      skippedUnchangedCount: 0,
+      queuedImagesCount: 0,
+    };
   }
 
   const dedupedById = new Map<string, Record<string, unknown>>();
@@ -2682,6 +2724,25 @@ export async function upsertFoodCatalogItemsToSupabase(
       sourceSiteId: item.sourceSiteId,
     });
     const cleanBrand = (extractedBrand || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+    const cleanCat = (item.category || '').slice(0, 100);
+    const cleanBarcode = item.barcode
+      ? item.barcode.replace(/[^0-9]/g, '').slice(0, 20) || null
+      : null;
+    const cleanUnits = Array.isArray(item.units)
+      ? item.units.slice(0, 8)
+      : [{ label: '100 גרם', grams: 100 }];
+    const cleanSourceUrl = item.sourceUrl ? String(item.sourceUrl).slice(0, 500) : null;
+    const cleanSourceImg = normalizeHttpImageUrl(item.sourceImageUrl, cleanSourceUrl || undefined) || null;
+    const imgHash = computeSourceImageHashClient(cleanSourceImg);
+    const contentHash = computeFoodCatalogContentHash({
+      name: cleanName,
+      brand: cleanBrand,
+      category: cleanCat,
+      barcode: cleanBarcode,
+      per100g: rounded,
+      units: cleanUnits,
+      sourceUrl: cleanSourceUrl,
+    });
     const nameNorm = [normalizeFoodKey(cleanName), normalizeFoodKey(cleanBrand)]
       .filter(Boolean)
       .join(' ')
@@ -2692,64 +2753,141 @@ export async function upsertFoodCatalogItemsToSupabase(
       name: cleanName,
       name_norm: nameNorm || normalizeFoodKey(cleanName),
       brand: cleanBrand,
-      category: (item.category || '').slice(0, 100),
-      barcode: item.barcode ? item.barcode.replace(/[^0-9]/g, '').slice(0, 20) || null : null,
+      category: cleanCat,
+      barcode: cleanBarcode,
       calories: rounded.calories,
       protein: rounded.protein,
       carbs: rounded.carbs,
       fat: rounded.fat,
-      units: Array.isArray(item.units) ? item.units.slice(0, 8) : [{ label: '100 גרם', grams: 100 }],
+      units: cleanUnits,
       source: item.source || 'scraper',
       source_site_id: item.sourceSiteId || null,
       source_site_name: item.sourceSiteName || null,
-      source_url: item.sourceUrl || null,
+      source_url: cleanSourceUrl,
+      source_lastmod: item.sourceLastmod ? String(item.sourceLastmod).slice(0, 80) : null,
+      content_hash: contentHash,
+      source_image_url: cleanSourceImg,
+      source_image_hash: imgHash,
       updated_at: item.updatedAt || nowIso,
     });
   }
 
   const rows = Array.from(dedupedById.values());
   if (rows.length === 0) {
-    return { ok: true, tableReady: true, savedCount: 0 };
+    return {
+      ok: true,
+      tableReady: true,
+      savedCount: 0,
+      insertedCount: 0,
+      updatedCount: 0,
+      skippedUnchangedCount: 0,
+      queuedImagesCount: 0,
+    };
   }
 
+  // אצוות של 200 פריטים לקריאת RPC אטומית (בטוח למסגרת Statement Timeout)
   const chunks: Record<string, unknown>[][] = [];
-  for (let i = 0; i < rows.length; i += 400) {
-    chunks.push(rows.slice(i, i + 400));
+  for (let i = 0; i < rows.length; i += 200) {
+    chunks.push(rows.slice(i, i + 200));
   }
 
-  let savedCount = 0;
-  for (let i = 0; i < chunks.length; i += 3) {
-    const wave = chunks.slice(i, i + 3);
+  let insertedCount = 0;
+  let updatedCount = 0;
+  let skippedUnchangedCount = 0;
+  let queuedImagesCount = 0;
+  let rpcMissing = false;
+
+  for (let i = 0; i < chunks.length; i += 2) {
+    const wave = chunks.slice(i, i + 2);
     const waveRes = await Promise.all(
-      wave.map((chunk) =>
-        supabase!
-          .from('food_catalog_items')
-          .upsert(chunk, { onConflict: 'id' })
-          .then(({ error }) => ({ error, len: chunk.length }))
-      )
+      wave.map(async (chunk) => {
+        const { data, error } = await supabase!.rpc('upsert_food_catalog_batch', {
+          p_items: chunk,
+        });
+        return { data, error, len: chunk.length };
+      })
     );
+
     for (const r of waveRes) {
       if (r.error) {
+        if (isMissingRpcOrTableError(r.error)) {
+          rpcMissing = true;
+          break;
+        }
         if (isMissingFoodTableError(r.error)) {
           return {
             ok: false,
             tableReady: false,
-            savedCount,
+            savedCount: insertedCount + updatedCount,
             error: 'טבלת food_catalog_items טרם נוצרה ב-Supabase',
           };
         }
         return {
           ok: false,
           tableReady: true,
-          savedCount,
+          savedCount: insertedCount + updatedCount,
           error: formatSupabaseError('food_catalog_items', r.error),
         };
       }
-      savedCount += r.len;
+      const stat = (r.data || {}) as {
+        inserted?: number;
+        updated?: number;
+        skipped_unchanged?: number;
+        queued_images?: number;
+      };
+      insertedCount += Number(stat.inserted) || 0;
+      updatedCount += Number(stat.updated) || 0;
+      skippedUnchangedCount += Number(stat.skipped_unchanged) || 0;
+      queuedImagesCount += Number(stat.queued_images) || 0;
     }
+    if (rpcMissing) break;
   }
 
-  return { ok: true, tableReady: true, savedCount };
+  if (!rpcMissing) {
+    return {
+      ok: true,
+      tableReady: true,
+      savedCount: insertedCount + updatedCount,
+      insertedCount,
+      updatedCount,
+      skippedUnchangedCount,
+      queuedImagesCount,
+    };
+  }
+
+  // Fallback בטוח אם מיגרציית 20261128 טרם הורצה על DB הפרודקשן
+  let legacySaved = 0;
+  const legacyRows = rows.map(
+    ({
+      content_hash: _ch,
+      source_image_url: _siu,
+      source_image_hash: _sih,
+      source_lastmod: _slm,
+      ...rest
+    }) => rest
+  );
+  for (let i = 0; i < legacyRows.length; i += 350) {
+    const chunk = legacyRows.slice(i, i + 350);
+    const { error } = await supabase!
+      .from('food_catalog_items')
+      .upsert(chunk, { onConflict: 'id' });
+    if (error) {
+      return {
+        ok: false,
+        tableReady: !isMissingFoodTableError(error),
+        savedCount: legacySaved,
+        error: formatSupabaseError('food_catalog_items', error),
+      };
+    }
+    legacySaved += chunk.length;
+  }
+
+  return {
+    ok: true,
+    tableReady: true,
+    savedCount: legacySaved,
+    updatedCount: legacySaved,
+  };
 }
 
 function isMissingRpcOrTableError(err: SbErrorLike): boolean {
@@ -3026,15 +3164,229 @@ export async function fetchFoodCatalogItemByIdSql(
   const cleanId = String(itemId || '').trim().slice(0, 120);
   if (!supabase || !cleanId) return null;
   try {
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('food_catalog_items')
       .select(FOOD_CATALOG_SELECT_COLS)
       .eq('id', cleanId)
       .maybeSingle();
+    if (error && isMissingColumnError(error)) {
+      const legacy = await supabase
+        .from('food_catalog_items')
+        .select(FOOD_CATALOG_SELECT_COLS_LEGACY)
+        .eq('id', cleanId)
+        .maybeSingle();
+      data = legacy.data as unknown as typeof data;
+      error = legacy.error;
+    }
     if (error || !data) return null;
     return mapSqlRowToFoodCatalogItem(data as Record<string, unknown>);
   } catch {
     return null;
+  }
+}
+
+/**
+ * שכבה 1 (Pre-Scrape Guard): שולף נתוני השוואה קיימים לפי רשימת IDs או כתובות מקור
+ * כדי שסקרייפרים ידלגו מראש על דפי HTML של מוצרים שכבר קיימים ומלאים ב-DB.
+ */
+export async function loadCatalogCompareMapFromSupabase(keys: {
+  ids?: string[];
+  sourceUrls?: string[];
+}): Promise<Map<string, ExistingCatalogCompareEntry>> {
+  const result = new Map<string, ExistingCatalogCompareEntry>();
+  if (!supabase) return result;
+
+  const cleanIds = Array.from(new Set((keys.ids || []).filter(Boolean))).slice(0, 250);
+  const cleanUrls = Array.from(new Set((keys.sourceUrls || []).filter(Boolean))).slice(0, 250);
+  if (cleanIds.length === 0 && cleanUrls.length === 0) return result;
+
+  const cols =
+    'id, source_url, content_hash, source_image_hash, image_status, image_url, data_completeness, source_lastmod, updated_at, source_site_id';
+
+  const queries: PromiseLike<{ data: unknown[] | null; error: SbErrorLike }>[] = [];
+  if (cleanIds.length > 0) {
+    queries.push(
+      supabase.from('food_catalog_items').select(cols).in('id', cleanIds)
+    );
+  }
+  if (cleanUrls.length > 0) {
+    queries.push(
+      supabase.from('food_catalog_items').select(cols).in('source_url', cleanUrls)
+    );
+  }
+
+  try {
+    const responses = await Promise.all(queries);
+    for (const r of responses) {
+      if (r.error || !Array.isArray(r.data)) continue;
+      for (const raw of r.data as Record<string, unknown>[]) {
+        const id = String(raw.id || '').trim();
+        if (!id) continue;
+        const entry: ExistingCatalogCompareEntry = {
+          id,
+          sourceUrl: raw.source_url ? String(raw.source_url) : undefined,
+          contentHash: raw.content_hash ? String(raw.content_hash) : null,
+          sourceImageHash: raw.source_image_hash ? String(raw.source_image_hash) : null,
+          imageStatus: raw.image_status ? String(raw.image_status) : null,
+          imageUrl: raw.image_url ? String(raw.image_url) : null,
+          dataCompleteness: Number(raw.data_completeness) || 0,
+          sourceLastmod: raw.source_lastmod ? String(raw.source_lastmod) : null,
+          updatedAtMs: raw.updated_at ? Date.parse(String(raw.updated_at)) || 0 : 0,
+          sourceSiteId: raw.source_site_id ? String(raw.source_site_id) : null,
+        };
+        result.set(id, entry);
+        if (entry.sourceUrl) {
+          result.set(entry.sourceUrl, entry);
+        }
+      }
+    }
+  } catch {
+    // Graceful skip if migration hasn't added compare columns yet
+  }
+
+  return result;
+}
+
+export async function acquireScraperCheckpointLeaseSql(
+  sourceId: string,
+  lockOwner: string,
+  ttlSeconds = 300
+): Promise<{
+  acquired: boolean;
+  cursorState: Record<string, unknown>;
+  cycleCount: number;
+  tableReady: boolean;
+}> {
+  if (!supabase) {
+    return { acquired: true, cursorState: {}, cycleCount: 0, tableReady: false };
+  }
+  try {
+    const { data, error } = await supabase.rpc('acquire_scraper_checkpoint_lease', {
+      p_source_id: sourceId,
+      p_lock_owner: lockOwner,
+      p_ttl_seconds: ttlSeconds,
+    });
+    if (error) {
+      if (isMissingRpcOrTableError(error)) {
+        return { acquired: true, cursorState: {}, cycleCount: 0, tableReady: false };
+      }
+      return { acquired: false, cursorState: {}, cycleCount: 0, tableReady: true };
+    }
+    const obj = (data || {}) as {
+      acquired?: boolean;
+      cursorState?: Record<string, unknown>;
+      cycleCount?: number;
+    };
+    return {
+      acquired: Boolean(obj.acquired),
+      cursorState: obj.cursorState && typeof obj.cursorState === 'object' ? obj.cursorState : {},
+      cycleCount: Number(obj.cycleCount) || 0,
+      tableReady: true,
+    };
+  } catch {
+    return { acquired: false, cursorState: {}, cycleCount: 0, tableReady: false };
+  }
+}
+
+export async function releaseScraperCheckpointLeaseSql(
+  sourceId: string,
+  lockOwner: string
+): Promise<void> {
+  if (!supabase) return;
+  try {
+    await supabase.rpc('release_scraper_checkpoint_lease', {
+      p_source_id: sourceId,
+      p_lock_owner: lockOwner,
+    });
+  } catch {
+    // ignore if table/RPC not migrated yet
+  }
+}
+
+export async function saveScraperCheckpointProgressSql(params: {
+  sourceId: string;
+  lockOwner?: string;
+  cursorState: Record<string, unknown>;
+  status: 'idle' | 'in_progress' | 'completed' | 'error';
+  insertedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  totalInSource?: number;
+  completedFullCycle?: boolean;
+  lastError?: string | null;
+  runnerHost?: string;
+}): Promise<void> {
+  if (!supabase) return;
+  const nowIso = new Date().toISOString();
+  try {
+    let prevCycles = 0;
+    if (params.completedFullCycle) {
+      const { data: existing } = await supabase
+        .from('scraper_sync_checkpoints')
+        .select('cycle_count')
+        .eq('source_id', params.sourceId)
+        .maybeSingle();
+      prevCycles = Number((existing as { cycle_count?: number } | null)?.cycle_count) || 0;
+    }
+
+    await supabase.from('scraper_sync_checkpoints').upsert(
+      {
+        source_id: params.sourceId,
+        cursor_state: params.cursorState || {},
+        status: params.status,
+        last_run_at: nowIso,
+        ...(params.completedFullCycle
+          ? {
+              completed_full_cycle_at: nowIso,
+              cycle_count: prevCycles + 1,
+            }
+          : {}),
+        last_inserted_count: Math.max(0, Math.round(params.insertedCount)),
+        last_updated_count: Math.max(0, Math.round(params.updatedCount)),
+        last_skipped_count: Math.max(0, Math.round(params.skippedCount)),
+        ...(params.totalInSource !== undefined
+          ? { total_items_in_source: Math.max(0, Math.round(params.totalInSource)) }
+          : {}),
+        last_error: params.lastError ? String(params.lastError).slice(0, 300) : null,
+        runner_host: params.runnerHost ? String(params.runnerHost).slice(0, 60) : null,
+      },
+      { onConflict: 'source_id' }
+    );
+  } catch {
+    // ignore if table not migrated yet
+  }
+}
+
+export async function loadScraperCheckpointsSql(): Promise<ScraperCheckpointSummary[]> {
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('scraper_sync_checkpoints')
+      .select(
+        'source_id, status, last_run_at, completed_full_cycle_at, last_inserted_count, last_updated_count, last_skipped_count, total_items_in_source, cycle_count, runner_host, last_error'
+      )
+      .order('last_run_at', { ascending: false });
+    if (error || !Array.isArray(data)) return [];
+    return (data as Record<string, unknown>[]).map((r) => ({
+      sourceId: String(r.source_id || ''),
+      status:
+        r.status === 'in_progress' || r.status === 'completed' || r.status === 'error'
+          ? r.status
+          : 'idle',
+      lastRunAt: r.last_run_at ? String(r.last_run_at) : null,
+      completedFullCycleAt: r.completed_full_cycle_at
+        ? String(r.completed_full_cycle_at)
+        : null,
+      lastInsertedCount: Number(r.last_inserted_count) || 0,
+      lastUpdatedCount: Number(r.last_updated_count) || 0,
+      lastSkippedCount: Number(r.last_skipped_count) || 0,
+      totalItemsInSource: Number(r.total_items_in_source) || 0,
+      cycleCount: Number(r.cycle_count) || 0,
+      runnerHost: r.runner_host ? String(r.runner_host) : null,
+      lastError: r.last_error ? String(r.last_error) : null,
+    }));
+  } catch {
+    return [];
   }
 }
 
@@ -3059,14 +3411,27 @@ export async function getUserFoodHistorySql(
   if (!supabase || !cleanUid) return { items: [], tableReady: false };
   try {
     const safeLimit = Math.min(120, Math.max(10, limit));
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('user_food_history')
       .select(
-        'user_id, food_key, catalog_id, name, brand, category, barcode, calories, protein, carbs, fat, units, last_unit_label, last_grams, source, source_site_id, source_site_name, source_url, action_kind, use_count, last_used_at'
+        'user_id, food_key, catalog_id, name, brand, category, barcode, calories, protein, carbs, fat, units, last_unit_label, last_grams, source, source_site_id, source_site_name, source_url, image_url, action_kind, use_count, last_used_at'
       )
       .eq('user_id', cleanUid)
       .order('last_used_at', { ascending: false })
       .limit(safeLimit);
+
+    if (error && isMissingColumnError(error)) {
+      const legacy = await supabase
+        .from('user_food_history')
+        .select(
+          'user_id, food_key, catalog_id, name, brand, category, barcode, calories, protein, carbs, fat, units, last_unit_label, last_grams, source, source_site_id, source_site_name, source_url, action_kind, use_count, last_used_at'
+        )
+        .eq('user_id', cleanUid)
+        .order('last_used_at', { ascending: false })
+        .limit(safeLimit);
+      data = legacy.data as typeof data;
+      error = legacy.error;
+    }
 
     if (error) {
       return { items: [], tableReady: !isMissingRpcOrTableError(error) };
@@ -3083,6 +3448,12 @@ export async function getUserFoodHistorySql(
       if (!isValidMacroSet(per100g)) continue;
       const rawUnits = Array.isArray(row.units) ? (row.units as FoodUnit[]) : [];
       const units = rawUnits.length > 0 ? rawUnits : [{ label: '100 גרם', grams: 100 }];
+      const histImageRaw = typeof row.image_url === 'string' ? row.image_url.trim() : '';
+      const safeHistImg =
+        histImageRaw &&
+        (/^https:\/\//i.test(histImageRaw) || histImageRaw.startsWith('/api/media/view?path='))
+          ? histImageRaw
+          : undefined;
       items.push({
         id: String(row.catalog_id || row.food_key),
         foodKey: String(row.food_key),
@@ -3091,6 +3462,7 @@ export async function getUserFoodHistorySql(
         brand: row.brand ? String(row.brand) : undefined,
         category: String(row.category || 'היסטוריה אישית'),
         barcode: row.barcode ? String(row.barcode) : undefined,
+        ...(safeHistImg ? { imageDataUrl: safeHistImg } : {}),
         per100g,
         units,
         lastUnitLabel: row.last_unit_label ? String(row.last_unit_label) : undefined,
@@ -3134,6 +3506,7 @@ export async function recordUserFoodHistorySql(
     sourceSiteId?: string;
     sourceSiteName?: string;
     sourceUrl?: string;
+    imageUrl?: string;
     actionKind: 'picked' | 'barcode' | 'logged';
   }>
 ): Promise<{ ok: boolean; savedCount: number }> {
@@ -3165,6 +3538,11 @@ export async function recordUserFoodHistorySql(
         sourceSiteId: e.sourceSiteId || null,
         sourceSiteName: e.sourceSiteName || null,
         sourceUrl: e.sourceUrl || null,
+        imageUrl:
+          e.imageUrl &&
+          (/^https:\/\//i.test(e.imageUrl) || e.imageUrl.startsWith('/api/media/view?path='))
+            ? e.imageUrl.slice(0, 500)
+            : null,
         actionKind: e.actionKind,
       };
     })
@@ -3697,6 +4075,10 @@ export async function getSqlFoodCatalogStats(
             with_brand_count?: number;
             with_barcode_count?: number;
             with_package_units_count?: number;
+            with_image_count?: number;
+            pending_image_count?: number;
+            failed_image_count?: number;
+            complete_items_count?: number;
           })
         : null;
 
@@ -3739,6 +4121,22 @@ export async function getSqlFoodCatalogStats(
       covObj?.with_package_units_count !== undefined
         ? Number(covObj.with_package_units_count) || 0
         : undefined;
+    const withImageCount =
+      covObj?.with_image_count !== undefined
+        ? Number(covObj.with_image_count) || 0
+        : undefined;
+    const pendingImageCount =
+      covObj?.pending_image_count !== undefined
+        ? Number(covObj.pending_image_count) || 0
+        : undefined;
+    const failedImageCount =
+      covObj?.failed_image_count !== undefined
+        ? Number(covObj.failed_image_count) || 0
+        : undefined;
+    const completeItemsCount =
+      covObj?.complete_items_count !== undefined
+        ? Number(covObj.complete_items_count) || 0
+        : undefined;
 
     return {
       available: true,
@@ -3749,6 +4147,10 @@ export async function getSqlFoodCatalogStats(
       withBrandCount,
       withBarcodeCount,
       withPackageUnitCount,
+      withImageCount,
+      pendingImageCount,
+      failedImageCount,
+      completeItemsCount,
     };
   } catch {
     return { available: false, totalCount: 0, bySource: {} };

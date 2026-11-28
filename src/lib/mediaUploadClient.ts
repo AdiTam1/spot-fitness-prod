@@ -34,13 +34,13 @@ function uploadBlobDirectViaXhr(
   signedUrl: string,
   blob: Blob,
   mimeType: string,
-  timeoutMs: number
+  timeoutMs: number,
+  uploadMode: 'r2-raw' | 'supabase-form' = 'supabase-form'
 ): Promise<boolean> {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', signedUrl, true);
     xhr.timeout = timeoutMs;
-    xhr.setRequestHeader('x-upsert', 'true');
 
     xhr.onload = () => {
       resolve(xhr.status >= 200 && xhr.status < 300);
@@ -48,6 +48,14 @@ function uploadBlobDirectViaXhr(
     xhr.onerror = () => resolve(false);
     xhr.ontimeout = () => resolve(false);
 
+    if (uploadMode === 'r2-raw') {
+      // Cloudflare R2 Presigned PUT: אסור לשלוח x-upsert או FormData; שולחים Raw Blob עם Content-Type תואם לחתימה
+      xhr.setRequestHeader('Content-Type', mimeType);
+      xhr.send(blob);
+      return;
+    }
+
+    xhr.setRequestHeader('x-upsert', 'true');
     const ext =
       mimeType === 'image/webp'
         ? 'webp'
@@ -67,7 +75,7 @@ function uploadBlobDirectViaXhr(
 }
 
 /**
- * מעלה DataURL דחוס ל-Supabase Storage (Bucket פרטי `meal-media`) ומחזיר קישור קצר `/api/media/view?path=...`.
+ * מעלה DataURL דחוס ל-Cloudflare R2 (או MinIO כגיבוי) ומחזיר קישור קצר `/api/media/view?path=...`.
  * אם Storage אינו זמין או שהמכשיר במצב Offline, מחזיר את ה-DataURL המקורי כ-Fallback שקט כדי לא לעכב שמירת ארוחה.
  */
 export async function uploadCompressedDataUrlToStorage(
@@ -119,6 +127,8 @@ export async function uploadCompressedDataUrlToStorage(
       ok?: boolean;
       signedUrl?: string;
       mediaUrl?: string;
+      uploadMode?: 'r2-raw' | 'supabase-form';
+      mimeType?: string;
     } | null;
 
     if (!signJson?.ok || !signJson.signedUrl || !signJson.mediaUrl) {
@@ -128,8 +138,9 @@ export async function uploadCompressedDataUrlToStorage(
     const uploaded = await uploadBlobDirectViaXhr(
       signJson.signedUrl,
       decoded.blob,
-      decoded.mimeType,
-      timeoutMs
+      signJson.mimeType || decoded.mimeType,
+      timeoutMs,
+      signJson.uploadMode === 'r2-raw' ? 'r2-raw' : 'supabase-form'
     );
     return uploaded ? signJson.mediaUrl : dataUrl;
   } catch {

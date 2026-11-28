@@ -16,7 +16,7 @@ function normalizeOrigin(rawOrigin?: string): string {
     process.env.VERCEL_URL ||
     ''
   ).trim();
-  if (!raw) return 'https://spot-fitness-prod.vercel.app';
+  if (!raw) return 'https://fitness.spot-base.com';
   const withProto = raw.startsWith('http://') || raw.startsWith('https://')
     ? raw
     : `https://${raw}`;

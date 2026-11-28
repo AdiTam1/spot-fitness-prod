@@ -253,7 +253,7 @@ export function buildAppUpdateInfoFromRemote(
       remote.apkDownloadUrl ||
         (typeof window !== 'undefined' && window.location?.origin
           ? `${window.location.origin}/downloads/spot-fitness-release.apk`
-          : 'https://spot-fitness-prod.vercel.app/downloads/spot-fitness-release.apk')
+          : 'https://fitness.spot-base.com/downloads/spot-fitness-release.apk')
     ),
     releaseNotes: remote.releaseNotes,
   };

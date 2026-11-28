@@ -8,10 +8,16 @@ import {
   isScraperReportStale,
   persistCatalogItemsToDb,
   runScrapersHealthCheck,
+  SyncableCatalogSourceId,
+  syncCatalogStepBatch,
   syncOpenFoodFactsToCatalog,
   syncScrapersCatalog,
   testSingleScraperSearch,
 } from '@/lib/scrapers/scraperStore';
+import {
+  disableSourceCatalogImages,
+  syncPendingCatalogImagesBatch,
+} from '@/lib/catalogImageSync';
 import { isEmbeddingConfigured } from '@/lib/foodSemanticEngine';
 import {
   getServerMetaAndCoachesState,
@@ -135,8 +141,14 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
     const body = (await request.json()) as {
       action?: string;
       scraperId?: ScraperSourceId;
+      sourceIds?: SyncableCatalogSourceId[];
       query?: string;
       pages?: number;
+      limit?: number;
+      maxRequestsPerSource?: number;
+      maxItemsPerSource?: number;
+      force?: boolean;
+      runnerHost?: string;
       enabled?: boolean;
       items?: FoodCatalogItem[];
     };
@@ -152,7 +164,9 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
       body.action !== 'seed_items' &&
       body.action !== 'sync_openfoodfacts' &&
       body.action !== 'backfill_catalog_meta' &&
-      body.action !== 'backfill_embeddings'
+      body.action !== 'backfill_embeddings' &&
+      body.action !== 'sync_catalog_step' &&
+      body.action !== 'backfill_images'
     ) {
       return NextResponse.json({ error: 'פעולה מוגבלת לממשק המנהל' }, { status: 403 });
     }
@@ -263,6 +277,41 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
           ...res,
           report,
         });
+      }
+      case 'sync_catalog_step': {
+        const res = await syncCatalogStepBatch({
+          sourceIds:
+            Array.isArray(body.sourceIds) && body.sourceIds.length > 0
+              ? body.sourceIds
+              : body.scraperId
+              ? [body.scraperId]
+              : undefined,
+          timeBudgetMs: 40_000,
+          maxRequestsPerSource: Math.min(12, Math.max(1, Number(body.maxRequestsPerSource) || 4)),
+          maxItemsPerSource: Math.min(300, Math.max(20, Number(body.maxItemsPerSource) || 85)),
+          force: Boolean(body.force),
+          runnerHost: sanitizeText(body.runnerHost || (secretAuthed ? 'external-worker' : 'vercel-admin'), 40),
+        });
+        return NextResponse.json({ ok: true, ...res });
+      }
+      case 'backfill_images': {
+        const limit = Math.min(60, Math.max(5, Number(body.limit) || Number(body.pages) || 25));
+        const res = await syncPendingCatalogImagesBatch({
+          limit,
+          concurrency: 2,
+          sourceSiteId: body.scraperId,
+          timeBudgetMs: 42_000,
+        });
+        const { report } = await getScraperState(true);
+        return NextResponse.json({ ...res, report });
+      }
+      case 'disable_source_images': {
+        if (!body.scraperId) {
+          return NextResponse.json({ error: 'חסר מזהה סקרייפר' }, { status: 400 });
+        }
+        const res = await disableSourceCatalogImages(body.scraperId);
+        const { report } = await getScraperState(true);
+        return NextResponse.json({ ...res, report });
       }
       case 'seed_items': {
         const incoming = Array.isArray(body.items) ? body.items.slice(0, 600) : [];

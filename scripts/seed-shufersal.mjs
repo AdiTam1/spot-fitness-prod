@@ -12,7 +12,7 @@
  * הרצה:
  *   node --use-system-ca scripts/seed-shufersal.mjs              # מצב ברירת מחדל מאוזן (~7,000–9,000 מוצרים, 2–3 דקות)
  *   node --use-system-ca scripts/seed-shufersal.mjs --full       # מצב עומק מלא (~12,000–16,000+ מוצרים, כ-6–10 דקות)
- *   node --use-system-ca scripts/seed-shufersal.mjs --api-url=https://YOUR-SITE.vercel.app --secret=YOUR_CRON_SECRET
+ *   node --use-system-ca scripts/seed-shufersal.mjs --api-url=https://fitness.spot-base.com --secret=YOUR_CRON_SECRET
  */
 
 import fs from 'fs';
@@ -279,7 +279,7 @@ function createUploader(apiUrl, secret) {
   if (!useApi && (!supabaseBase || !supabaseKey)) {
     throw new Error(
       'חסרים פרטי חיבור: הגדר SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY בקובץ .env.local,\n' +
-        'או הרץ עם --api-url=https://YOUR-SITE.vercel.app --secret=CRON_SECRET'
+        'או הרץ עם --api-url=https://fitness.spot-base.com --secret=CRON_SECRET'
     );
   }
 
@@ -629,7 +629,7 @@ async function seedOpenFoodFacts(uploader, maxPages = 15) {
     const res = await fetchWithRetry(
       `https://world.openfoodfacts.org/api/v2/search?countries_tags_en=israel&sort_by=unique_scans_n&page_size=100&page=${page}&fields=code,product_name_he,product_name,brands,stores,serving_quantity,product_quantity,quantity,nutriments`,
       {
-        'User-Agent': 'SpotFitnessIsrael/1.0 (https://spot-fitness.vercel.app)',
+        'User-Agent': 'SpotFitnessIsrael/1.0 (https://fitness.spot-base.com)',
         Accept: 'application/json',
       }
     );

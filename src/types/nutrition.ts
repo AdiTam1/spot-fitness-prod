@@ -59,6 +59,24 @@ export interface SqlFoodCatalogStats {
   withBrandCount?: number;
   withBarcodeCount?: number;
   withPackageUnitCount?: number;
+  withImageCount?: number;
+  pendingImageCount?: number;
+  failedImageCount?: number;
+  completeItemsCount?: number;
+}
+
+export interface ScraperCheckpointSummary {
+  sourceId: string;
+  status: 'idle' | 'in_progress' | 'completed' | 'error';
+  lastRunAt?: string | null;
+  completedFullCycleAt?: string | null;
+  lastInsertedCount?: number;
+  lastUpdatedCount?: number;
+  lastSkippedCount?: number;
+  totalItemsInSource?: number;
+  cycleCount?: number;
+  runnerHost?: string | null;
+  lastError?: string | null;
 }
 
 export type ScraperHealthStatus = 'healthy' | 'warning' | 'broken';
@@ -111,6 +129,7 @@ export interface ScraperSuiteReport {
   results: ScraperHealthResult[];
   history: ScraperCheckHistoryEntry[];
   sqlCatalogStats?: SqlFoodCatalogStats;
+  checkpoints?: ScraperCheckpointSummary[];
 }
 
 export interface FoodCatalogItem {
@@ -120,6 +139,8 @@ export interface FoodCatalogItem {
   category: string;
   barcode?: string;
   imageDataUrl?: string;
+  sourceImageUrl?: string;
+  sourceLastmod?: string;
   per100g: MacroTargets;
   units: FoodUnit[];
   isPopular?: boolean;

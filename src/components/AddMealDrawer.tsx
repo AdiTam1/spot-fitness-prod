@@ -5921,6 +5921,11 @@ export function AddMealDrawer({
                                 <img
                                   src={getFoodImageThumb(food)}
                                   alt={food.name}
+                                  loading="lazy"
+                                  decoding="async"
+                                  onError={(e) => {
+                                    e.currentTarget.style.display = 'none';
+                                  }}
                                   style={{
                                     width: 40,
                                     height: 40,
@@ -7987,6 +7992,11 @@ export function AddMealDrawer({
                 <img
                   src={getFoodImageThumb(selectedFood)}
                   alt={selectedFood.name}
+                  loading="lazy"
+                  decoding="async"
+                  onError={(e) => {
+                    e.currentTarget.style.display = 'none';
+                  }}
                   style={{
                     width: 48,
                     height: 48,

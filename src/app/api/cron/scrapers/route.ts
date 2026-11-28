@@ -2,8 +2,9 @@ import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import {
   runScrapersHealthCheck,
-  syncScrapersCatalog,
+  syncCatalogStepBatch,
 } from '@/lib/scrapers/scraperStore';
+import { syncPendingCatalogImagesBatch } from '@/lib/catalogImageSync';
 import { getSemanticSearchEnabledFast } from '@/lib/serverStore';
 import { backfillFoodCatalogEmbeddingsBatch } from '@/lib/supabase';
 import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
@@ -52,13 +53,23 @@ export const GET = withTelemetryHandler(
     }
 
     const healthReport = await runScrapersHealthCheck('cron');
-    const synced = await syncScrapersCatalog();
+    const synced = await syncCatalogStepBatch({
+      timeBudgetMs: 20_000,
+      maxRequestsPerSource: 2,
+      maxItemsPerSource: 45,
+      runnerHost: 'vercel-cron',
+    });
+    const imageSyncRes = await syncPendingCatalogImagesBatch({
+      limit: 15,
+      concurrency: 2,
+      timeBudgetMs: 12_000,
+    }).catch(() => null);
 
     let embeddingsAdded = 0;
     let embeddingsRemaining = 0;
     const semanticOn = await getSemanticSearchEnabledFast().catch(() => false);
     if (semanticOn) {
-      const embedRes = await backfillFoodCatalogEmbeddingsBatch(100).catch(() => null);
+      const embedRes = await backfillFoodCatalogEmbeddingsBatch(60).catch(() => null);
       if (embedRes?.ok) {
         embeddingsAdded = embedRes.embedded;
         embeddingsRemaining = embedRes.remainingEstimate;
@@ -71,8 +82,12 @@ export const GET = withTelemetryHandler(
       healthy: healthReport.totalHealthy,
       warning: healthReport.totalWarning,
       broken: healthReport.totalBroken,
-      syncedTotal: synced.totalCount,
-      addedCount: synced.addedCount,
+      syncedTotal: synced.report.sqlCatalogStats?.totalCount || 0,
+      insertedCount: synced.insertedTotal,
+      updatedCount: synced.updatedTotal,
+      skippedCount: synced.skippedTotal,
+      imagesSynced: imageSyncRes?.synced ?? 0,
+      imagesRecovered: imageSyncRes?.recovered ?? 0,
       semanticSearchEnabled: semanticOn,
       embeddingsAdded,
       embeddingsRemaining,

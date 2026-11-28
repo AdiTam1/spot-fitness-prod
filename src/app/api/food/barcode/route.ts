@@ -16,6 +16,8 @@ import {
 } from '@/lib/scrapers/scraperStore';
 import { recordUserFoodHistorySql } from '@/lib/supabase';
 import { lookupRetailerByBarcodeLive } from '@/lib/scrapers/israeliScrapers';
+import { lazySyncCatalogItemImage } from '@/lib/catalogImageSync';
+import { normalizeHttpImageUrl } from '@/lib/scrapers/catalogHash';
 import { FoodCatalogItem } from '@/types/nutrition';
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import { checkRateLimit, sanitizeText } from '@/lib/serverAuth';
@@ -42,6 +44,7 @@ function scheduleBarcodeHistorySave(userId: string, item: FoodCatalogItem, code:
       sourceSiteId: item.sourceSiteId,
       sourceSiteName: item.sourceSiteName,
       sourceUrl: item.sourceUrl,
+      imageUrl: item.imageDataUrl,
       actionKind: 'barcode',
     },
   ]).catch(() => undefined);
@@ -155,12 +158,17 @@ export const GET = withTelemetryHandler('/api/food/barcode', async (request: Nex
           [{ label: '100 גרם', grams: 100 }]
         );
 
+        const offSourceImageUrl = normalizeHttpImageUrl(
+          p.image_front_small_url || p.image_front_url
+        );
+
         const item: FoodCatalogItem = {
           id: `openfoodfacts-${code}`,
           name,
           brand,
           category: 'סריקת ברקוד (OpenFoodFacts)',
           barcode: code,
+          ...(offSourceImageUrl ? { sourceImageUrl: offSourceImageUrl } : {}),
           per100g: {
             calories: Math.round(calories),
             protein: Math.round(protein * 10) / 10,
@@ -183,7 +191,11 @@ export const GET = withTelemetryHandler('/api/food/barcode', async (request: Nex
           isValidMacroSet(item.per100g)
         ) {
           try {
-            waitUntil(persistCatalogItemsToDb([item]).catch(() => undefined));
+            waitUntil(
+              persistCatalogItemsToDb([item])
+                .then(() => lazySyncCatalogItemImage(item))
+                .catch(() => undefined)
+            );
           } catch {
             // ignore outside Vercel lifecycle
           }
@@ -205,7 +217,11 @@ export const GET = withTelemetryHandler('/api/food/barcode', async (request: Nex
     const retailItem = await lookupRetailerByBarcodeLive(code);
     if (retailItem && isValidMacroSet(retailItem.per100g)) {
       try {
-        waitUntil(persistCatalogItemsToDb([retailItem]).catch(() => undefined));
+        waitUntil(
+          persistCatalogItemsToDb([retailItem])
+            .then(() => lazySyncCatalogItemImage(retailItem))
+            .catch(() => undefined)
+        );
       } catch {
         // ignore outside Vercel lifecycle
       }

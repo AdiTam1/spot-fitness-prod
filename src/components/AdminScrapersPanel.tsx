@@ -10,10 +10,12 @@ import {
   Database,
   ExternalLink,
   Globe,
+  Image as ImageIcon,
   Loader2,
   RefreshCw,
   Search,
   ShieldAlert,
+  ShieldOff,
   Wrench,
 } from 'lucide-react';
 import {
@@ -76,6 +78,14 @@ export function AdminScrapersPanel({
   } | null>(null);
   const [lastEmbedError, setLastEmbedError] = useState<string | null>(null);
   const embedCancelRef = useRef(false);
+  const [imageSyncProgress, setImageSyncProgress] = useState<{
+    batchNum: number;
+    syncedTotal: number;
+    recoveredTotal: number;
+    failedTotal: number;
+    remainingPending: number;
+  } | null>(null);
+  const imageCancelRef = useRef(false);
   const [lastMetaBackfillSummary, setLastMetaBackfillSummary] = useState<{
     scanned: number;
     completedAll: boolean;
@@ -88,6 +98,7 @@ export function AdminScrapersPanel({
   useEffect(() => {
     return () => {
       embedCancelRef.current = true;
+      imageCancelRef.current = true;
     };
   }, []);
 
@@ -507,6 +518,110 @@ export function AdminScrapersPanel({
     }
   };
 
+  const handleSyncCatalogStep = async () => {
+    setBusyAction('sync_step');
+    try {
+      const data = await callScraperApi({
+        action: 'sync_catalog_step',
+        maxRequestsPerSource: 4,
+        maxItemsPerSource: 90,
+      });
+      if (data.report) onReportUpdate(data.report);
+      onNotify(
+        `סנכרון מדורג הושלם: +${Number(data.insertedTotal || 0).toLocaleString('he-IL')} חדשים, ${Number(data.updatedTotal || 0).toLocaleString('he-IL')} עודכנו, ${Number(data.skippedTotal || 0).toLocaleString('he-IL')} דולגו ללא שינוי.`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'שגיאה בסנכרון המדורג', true);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleBackfillImages = async () => {
+    setBusyAction('backfill_images');
+    imageCancelRef.current = false;
+    let syncedTotal = 0;
+    let recoveredTotal = 0;
+    let failedTotal = 0;
+    let remaining = Number(report?.sqlCatalogStats?.pendingImageCount || 0);
+    setImageSyncProgress({
+      batchNum: 0,
+      syncedTotal: 0,
+      recoveredTotal: 0,
+      failedTotal: 0,
+      remainingPending: remaining,
+    });
+
+    try {
+      for (let b = 1; b <= 250; b++) {
+        if (imageCancelRef.current) {
+          onNotify(`סנכרון התמונות נעצר ידנית (הועלו ${syncedTotal} תמונות ל-R2).`);
+          break;
+        }
+        const data = await callScraperApi({
+          action: 'backfill_images',
+          limit: 25,
+        });
+        if (data.report) onReportUpdate(data.report);
+
+        if (!data.r2Configured) {
+          onNotify(
+            'Cloudflare R2 טרם הוגדר במשתני הסביבה (CLOUDFLARE_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY). כתובות התמונות כבר נשמרות ב-DB ויועלו מיד עם הזנת המפתחות.',
+            true
+          );
+          break;
+        }
+
+        syncedTotal += Number(data.synced || 0);
+        recoveredTotal += Number(data.recovered || 0);
+        failedTotal += Number(data.failed || 0);
+        remaining = Number(data.remainingPending ?? 0);
+
+        setImageSyncProgress({
+          batchNum: b,
+          syncedTotal,
+          recoveredTotal,
+          failedTotal,
+          remainingPending: remaining,
+        });
+
+        if (!data.ok) {
+          onNotify(data.error || 'סנכרון תמונות נכשל', true);
+          break;
+        }
+        if (remaining === 0 || Number(data.processed || 0) === 0) {
+          onNotify(
+            `סנכרון תמונות ל-Cloudflare R2 הושלם! הועלו ${syncedTotal.toLocaleString('he-IL')}, שוחזרו ${recoveredTotal.toLocaleString('he-IL')}.`
+          );
+          break;
+        }
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'שגיאה בסנכרון תמונות ל-R2', true);
+    } finally {
+      setBusyAction(null);
+      setImageSyncProgress(null);
+    }
+  };
+
+  const handleDisableSourceImages = async (scraperId: ScraperSourceId, label: string) => {
+    setBusyAction(`disable_img:${scraperId}`);
+    try {
+      const data = await callScraperApi({
+        action: 'disable_source_images',
+        scraperId,
+      });
+      if (data.report) onReportUpdate(data.report);
+      onNotify(
+        `Kill Switch הופעל עבור ${label}: נוטרלו ${Number(data.disabledCount || 0)} רשומות ונמחקו ${Number(data.deletedObjects || 0)} קבצים מ-R2.`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'כשל בביטול תמונות מקור', true);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleRunTestSearch = async (scraperId: ScraperSourceId) => {
     setTestingId(scraperId);
     try {
@@ -525,6 +640,9 @@ export function AdminScrapersPanel({
 
   const results: ScraperHealthResult[] = report?.results || [];
   const brokenList = results.filter((r) => r.status === 'broken');
+  const checkpointMap = new Map(
+    (report?.checkpoints || []).map((cp) => [cp.sourceId, cp] as const)
+  );
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -980,6 +1098,42 @@ export function AdminScrapersPanel({
                   {report.sqlCatalogStats.totalCount.toLocaleString('he-IL')}
                 </span>
               )}
+              {typeof report.sqlCatalogStats.withImageCount === 'number' && (
+                <span
+                  className="num-mono"
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: 800,
+                    padding: '3px 9px',
+                    borderRadius: 999,
+                    background: 'rgba(56, 189, 248, 0.12)',
+                    border: '1px solid rgba(56, 189, 248, 0.35)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  תמונות R2: {report.sqlCatalogStats.withImageCount.toLocaleString('he-IL')} /{' '}
+                  {report.sqlCatalogStats.totalCount.toLocaleString('he-IL')}
+                  {(report.sqlCatalogStats.pendingImageCount || 0) > 0
+                    ? ` (ממתינות: ${report.sqlCatalogStats.pendingImageCount?.toLocaleString('he-IL')})`
+                    : ''}
+                </span>
+              )}
+              {typeof report.sqlCatalogStats.completeItemsCount === 'number' && (
+                <span
+                  className="num-mono"
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: 700,
+                    padding: '3px 9px',
+                    borderRadius: 999,
+                    background: 'var(--surface-2)',
+                    border: '1px solid var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  פריטים שלמים: {report.sqlCatalogStats.completeItemsCount.toLocaleString('he-IL')}
+                </span>
+              )}
               {report.sqlCatalogStats.semanticReady && (
                 <span
                   className="num-mono"
@@ -1142,16 +1296,116 @@ export function AdminScrapersPanel({
             </div>
           )}
           <div style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 4 }}>
-            להזנה מלאה של אלפי מוצרים (שופרסל, משרד הבריאות 4,624+, Fuder וברקודים):{' '}
+            להרצה מלאה ללא הגבלת זמן על Hetzner VPS / Docker:{' '}
             <bdi dir="ltr">
               <code style={{ color: 'var(--text)', background: 'var(--surface-2)', padding: '2px 8px', borderRadius: 8 }}>
-                node --use-system-ca scripts/seed-shufersal.mjs --full
+                node scripts/catalog-sync-worker.mjs --direct
               </code>
             </bdi>
           </div>
+          {busyAction === 'backfill_images' && imageSyncProgress && (
+            <div
+              style={{
+                marginTop: 8,
+                padding: '10px 12px',
+                borderRadius: 12,
+                background: 'var(--surface-2)',
+                border: '1px solid var(--border-subtle)',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap',
+                fontSize: 12,
+                fontWeight: 700,
+              }}
+            >
+              <span>
+                סבב תמונות #{imageSyncProgress.batchNum} · הועלו ל-R2:{' '}
+                {imageSyncProgress.syncedTotal.toLocaleString('he-IL')} · שוחזרו:{' '}
+                {imageSyncProgress.recoveredTotal.toLocaleString('he-IL')} · נותרו בתור:{' '}
+                {imageSyncProgress.remainingPending.toLocaleString('he-IL')}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  imageCancelRef.current = true;
+                }}
+                style={{
+                  padding: '3px 10px',
+                  borderRadius: 999,
+                  border: '1px solid var(--line-2)',
+                  background: 'var(--card)',
+                  color: 'var(--danger-text)',
+                  fontSize: 11.5,
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                }}
+              >
+                עצור העלאת תמונות
+              </button>
+            </div>
+          )}
         </div>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            disabled={Boolean(busyAction) || loading}
+            onClick={handleSyncCatalogStep}
+            className="btn-surface"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '8px 14px',
+              fontSize: 13,
+              fontWeight: 700,
+              cursor: 'pointer',
+              borderColor: 'var(--line-2)',
+            }}
+          >
+            {busyAction === 'sync_step' ? (
+              <Loader2 size={14} className="spot-spinner" />
+            ) : (
+              <RefreshCw size={14} color="currentColor" />
+            )}
+            <span>
+              {busyAction === 'sync_step'
+                ? 'מריץ פעימת Checkpoint...'
+                : 'הרץ פעימת קטלוג מדורגת (Checkpoints)'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={Boolean(busyAction) || loading}
+            onClick={handleBackfillImages}
+            className="btn-surface"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '8px 14px',
+              fontSize: 13,
+              fontWeight: 700,
+              cursor: 'pointer',
+              borderColor: 'var(--line-2)',
+            }}
+          >
+            {busyAction === 'backfill_images' ? (
+              <Loader2 size={14} className="spot-spinner" />
+            ) : (
+              <ImageIcon size={14} color="currentColor" />
+            )}
+            <span>
+              {busyAction === 'backfill_images'
+                ? 'ממיר ל-WebP ומעלה ל-R2...'
+                : (report?.sqlCatalogStats?.pendingImageCount || 0) > 0
+                  ? `סנכרן תמונות ל-R2 (ממתינות ${report?.sqlCatalogStats?.pendingImageCount?.toLocaleString('he-IL')})`
+                  : 'סנכרן תמונות ל-Cloudflare R2'}
+            </span>
+          </button>
           <button
             type="button"
             disabled={Boolean(busyAction) || loading}
@@ -1369,6 +1623,13 @@ export function AdminScrapersPanel({
                 <span>· HTTP: <strong>{item.httpStatus || '—'}</strong></span>
                 <span>· תגובה: <strong>{item.latencyMs ? `${item.latencyMs}ms` : '—'}</strong></span>
                 <span>· 4 מאקרו: <strong>{item.schemaValid ? '✔ מלא' : '✖ חסר'}</strong></span>
+                {checkpointMap.get(item.id) && (
+                  <span>
+                    · Worker: <strong>{checkpointMap.get(item.id)?.runnerHost || 'db'}</strong> (סבב{' '}
+                    {checkpointMap.get(item.id)?.cycleCount ?? 0} · דולגו{' '}
+                    {(checkpointMap.get(item.id)?.lastSkippedCount ?? 0).toLocaleString('he-IL')})
+                  </span>
+                )}
               </div>
 
               {/* תצוגת דגימה אמיתית שחולצה */}
@@ -1481,6 +1742,30 @@ export function AdminScrapersPanel({
                 >
                   <Search size={12} />
                   <span>בדיקת שליפה חיה</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => handleDisableSourceImages(item.id, item.name)}
+                  className="btn-surface"
+                  title="Kill Switch — הסרת תמונות מאתר זה בלבד"
+                  style={{
+                    padding: '6px 10px',
+                    fontSize: 12,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    cursor: 'pointer',
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  {busyAction === `disable_img:${item.id}` ? (
+                    <Loader2 size={11} className="spot-spinner" />
+                  ) : (
+                    <ShieldOff size={11} />
+                  )}
+                  <span>השבת תמונות</span>
                 </button>
               </div>
 

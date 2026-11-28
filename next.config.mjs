@@ -14,7 +14,7 @@ const nextConfig = {
   },
   experimental: {
     optimizePackageImports: ['@mantine/core', '@mantine/hooks', 'lucide-react'],
-    serverComponentsExternalPackages: ['web-push'],
+    serverComponentsExternalPackages: ['web-push', 'sharp'],
   },
   async headers() {
     const apkDownloadHeaders = [

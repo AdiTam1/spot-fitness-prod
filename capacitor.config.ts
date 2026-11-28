@@ -1,7 +1,19 @@
 import type { CapacitorConfig } from '@capacitor/cli';
 
-const PRODUCTION_APP_URL =
-  process.env.CAPACITOR_SERVER_URL || 'https://spot-fitness-prod.vercel.app';
+const DEFAULT_PRODUCTION_URL = 'https://fitness.spot-base.com';
+const PRODUCTION_APP_URL = (
+  process.env.CAPACITOR_SERVER_URL || DEFAULT_PRODUCTION_URL
+)
+  .trim()
+  .replace(/\/+$/, '');
+
+function resolveAllowedHost(urlStr: string): string {
+  try {
+    return new URL(urlStr).hostname;
+  } catch {
+    return 'fitness.spot-base.com';
+  }
+}
 
 const config: CapacitorConfig = {
   appId: 'app.spotfitness.mobile',
@@ -13,10 +25,9 @@ const config: CapacitorConfig = {
     androidScheme: 'https',
     cleartext: false,
     errorPath: 'offline.html',
-    allowNavigation: [
-      'spot-fitness-prod.vercel.app',
-      '*.vercel.app',
-    ],
+    allowNavigation: Array.from(
+      new Set([resolveAllowedHost(PRODUCTION_APP_URL), 'fitness.spot-base.com'])
+    ),
   },
   android: {
     backgroundColor: '#08090c',

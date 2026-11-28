@@ -2,9 +2,14 @@ import fs from 'fs';
 import path from 'path';
 import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
 import {
+  acquireScraperCheckpointLeaseSql,
   findFoodByBarcodeSql,
   getSqlFoodCatalogStats,
+  loadCatalogCompareMapFromSupabase,
+  loadScraperCheckpointsSql,
   loadScraperSuiteFromSupabase,
+  releaseScraperCheckpointLeaseSql,
+  saveScraperCheckpointProgressSql,
   saveScraperSuiteCatalogToSupabase,
   saveScraperSuiteMetaToSupabase,
   searchFoodCatalogSql,
@@ -27,6 +32,8 @@ import {
   fetchOpenFoodFactsIsraelItems,
   getScraperById,
   ISRAELI_SCRAPERS,
+  ScraperPageSyncResult,
+  syncOpenFoodFactsIsraelPage,
 } from './israeliScrapers';
 
 export const AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // בדיקה אוטומטית כל 6 שעות
@@ -37,8 +44,6 @@ const BARCODE_MISS_TTL_MS = 30 * 60 * 1000;
 const BARCODE_MISS_MAX = 500;
 const CIRCUIT_BREAKER_THRESHOLD = 3;
 const CIRCUIT_BREAKER_COOLDOWN_MS = 15 * 60 * 1000;
-const MAX_CATALOG_ITEMS = 2200;
-const MAX_PER_SOURCE_CAP = 220;
 
 const LOCAL_CACHE_DIR = path.join(process.cwd(), '.data');
 const LOCAL_CACHE_FILE = path.join(LOCAL_CACHE_DIR, 'spot-scrapers-db.json');
@@ -206,9 +211,16 @@ export async function getScraperState(forceReload = false): Promise<{
   ]);
   catalog = catalog.filter((item) => !item.sourceSiteId || activeIds.has(item.sourceSiteId));
 
-  const sqlStats = await getSqlFoodCatalogStats(ISRAELI_SCRAPERS.map((s) => s.meta.id));
+  const [sqlStats, checkpoints] = await Promise.all([
+    getSqlFoodCatalogStats(ISRAELI_SCRAPERS.map((s) => s.meta.id)),
+    loadScraperCheckpointsSql(),
+  ]);
   const baseReport = recomputeReportSummary(report || buildInitialReport(catalog), catalog);
-  const finalReport: ScraperSuiteReport = { ...baseReport, sqlCatalogStats: sqlStats };
+  const finalReport: ScraperSuiteReport = {
+    ...baseReport,
+    sqlCatalogStats: sqlStats,
+    checkpoints,
+  };
 
   globalThis.__spotScraperCache = {
     report: finalReport,
@@ -344,9 +356,229 @@ export async function runScrapersHealthCheck(
   return p;
 }
 
+export type SyncableCatalogSourceId = ScraperSourceId | 'openfoodfacts';
+
+export interface SingleSourceCheckpointStepResult {
+  sourceId: SyncableCatalogSourceId;
+  skippedLock?: boolean;
+  done: boolean;
+  blocked?: boolean;
+  extractedCount: number;
+  insertedCount: number;
+  updatedCount: number;
+  skippedDbUnchanged: number;
+  skippedPreFetch: number;
+  queuedImagesCount: number;
+  error?: string;
+}
+
 /**
- * מסנכרן פריטי מזון מכל האתרים והסופרים הפעילים (או מאתר נבחר) ושומר במאגר האפליקציה עם דה-דופליקציה מלאה.
- * אם אתר אחד נכשל זמנית — הפריטים הקיימים שלו נשמרים ואינם נמחקים.
+ * מריץ פעימת סנכרון אחת עבור מקור נבחר (כולל OpenFoodFacts וכל 12 הסקרייפרים)
+ * עם נעילת Lease אטומית, שכבה 1 (דילוג לפני HTTP) ושכבה 2 (upsert_food_catalog_batch אטומי).
+ */
+export async function syncScraperSourceCheckpointStep(opts: {
+  sourceId: SyncableCatalogSourceId;
+  lockOwner?: string;
+  runnerHost?: string;
+  maxRequests?: number;
+  maxItems?: number;
+  force?: boolean;
+  leaseTtlSeconds?: number;
+}): Promise<SingleSourceCheckpointStepResult> {
+  const lockOwner =
+    opts.lockOwner ||
+    `${opts.runnerHost || 'vercel'}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  const lease = await acquireScraperCheckpointLeaseSql(
+    opts.sourceId,
+    lockOwner,
+    opts.leaseTtlSeconds ?? 300
+  );
+  if (!lease.acquired) {
+    return {
+      sourceId: opts.sourceId,
+      skippedLock: true,
+      done: false,
+      extractedCount: 0,
+      insertedCount: 0,
+      updatedCount: 0,
+      skippedDbUnchanged: 0,
+      skippedPreFetch: 0,
+      queuedImagesCount: 0,
+    };
+  }
+
+  let pageRes: ScraperPageSyncResult = {
+    items: [],
+    nextCursor: lease.cursorState,
+    done: false,
+    skippedPreFetch: 0,
+  };
+  let runError: string | undefined;
+
+  try {
+    const syncOpts = {
+      maxRequests: opts.maxRequests,
+      maxItems: opts.maxItems,
+      force: opts.force,
+      loadCompareMap: loadCatalogCompareMapFromSupabase,
+    };
+
+    if (opts.sourceId === 'openfoodfacts') {
+      pageRes = await syncOpenFoodFactsIsraelPage(lease.cursorState, syncOpts);
+    } else {
+      const scraper = getScraperById(opts.sourceId);
+      if (!scraper) {
+        return {
+          sourceId: opts.sourceId,
+          done: true,
+          extractedCount: 0,
+          insertedCount: 0,
+          updatedCount: 0,
+          skippedDbUnchanged: 0,
+          skippedPreFetch: 0,
+          queuedImagesCount: 0,
+          error: 'מקור לא מוכר',
+        };
+      }
+      if (scraper.syncCatalogPage) {
+        pageRes = await scraper.syncCatalogPage(lease.cursorState, syncOpts);
+      } else {
+        const legacyItems = await scraper.syncCatalog();
+        pageRes = {
+          items: legacyItems,
+          nextCursor: {},
+          done: true,
+          skippedPreFetch: 0,
+        };
+      }
+    }
+
+    const dbRes = await upsertFoodCatalogItemsToSupabase(pageRes.items);
+    if (!dbRes.ok) {
+      runError = dbRes.error || 'כשל בשמירה לטבלת food_catalog_items';
+    }
+
+    await saveScraperCheckpointProgressSql({
+      sourceId: opts.sourceId,
+      lockOwner,
+      cursorState: pageRes.nextCursor || {},
+      status: runError || pageRes.blocked ? 'error' : pageRes.done ? 'completed' : 'in_progress',
+      insertedCount: dbRes.insertedCount ?? 0,
+      updatedCount: dbRes.updatedCount ?? dbRes.savedCount ?? 0,
+      skippedCount: (dbRes.skippedUnchangedCount ?? 0) + (pageRes.skippedPreFetch || 0),
+      totalInSource: pageRes.totalEstimatedInSource,
+      completedFullCycle: pageRes.done && !runError && !pageRes.blocked,
+      lastError: runError || (pageRes.blocked ? 'WAF/Anti-Bot block detected' : pageRes.error || null),
+      runnerHost: opts.runnerHost || 'vercel',
+    });
+
+    if ((dbRes.savedCount || 0) > 0 && globalThis.__spotScraperCache) {
+      globalThis.__spotScraperCache.loadedAt = 0;
+    }
+
+    return {
+      sourceId: opts.sourceId,
+      done: pageRes.done,
+      blocked: pageRes.blocked,
+      extractedCount: pageRes.items.length,
+      insertedCount: dbRes.insertedCount ?? 0,
+      updatedCount: dbRes.updatedCount ?? dbRes.savedCount ?? 0,
+      skippedDbUnchanged: dbRes.skippedUnchangedCount ?? 0,
+      skippedPreFetch: pageRes.skippedPreFetch || 0,
+      queuedImagesCount: dbRes.queuedImagesCount ?? 0,
+      ...(runError ? { error: runError } : {}),
+    };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    await saveScraperCheckpointProgressSql({
+      sourceId: opts.sourceId,
+      lockOwner,
+      cursorState: lease.cursorState,
+      status: 'error',
+      insertedCount: 0,
+      updatedCount: 0,
+      skippedCount: 0,
+      lastError: errMsg,
+      runnerHost: opts.runnerHost || 'vercel',
+    }).catch(() => {});
+    return {
+      sourceId: opts.sourceId,
+      done: false,
+      extractedCount: 0,
+      insertedCount: 0,
+      updatedCount: 0,
+      skippedDbUnchanged: 0,
+      skippedPreFetch: 0,
+      queuedImagesCount: 0,
+      error: errMsg,
+    };
+  } finally {
+    await releaseScraperCheckpointLeaseSql(opts.sourceId, lockOwner);
+  }
+}
+
+/**
+ * מריץ סבב מדורג של כמה מקורות בתוך תקציב זמן בטוח (למשל פעימת Admin / Cron קצרה)
+ * מבלי להסתמך על קאש ה-2,200 הישן.
+ */
+export async function syncCatalogStepBatch(opts: {
+  sourceIds?: SyncableCatalogSourceId[];
+  timeBudgetMs?: number;
+  maxItemsPerSource?: number;
+  maxRequestsPerSource?: number;
+  force?: boolean;
+  runnerHost?: string;
+} = {}): Promise<{
+  steps: SingleSourceCheckpointStepResult[];
+  insertedTotal: number;
+  updatedTotal: number;
+  skippedTotal: number;
+  queuedImagesTotal: number;
+  report: ScraperSuiteReport;
+}> {
+  const defaultOrder: SyncableCatalogSourceId[] = [
+    'openfoodfacts',
+    ...ISRAELI_SCRAPERS.map((s) => s.meta.id),
+  ];
+  const targets = opts.sourceIds && opts.sourceIds.length > 0 ? opts.sourceIds : defaultOrder;
+  const budgetMs = Math.max(5_000, opts.timeBudgetMs ?? 38_000);
+  const startedAt = Date.now();
+  const steps: SingleSourceCheckpointStepResult[] = [];
+
+  for (const sid of targets) {
+    if (Date.now() - startedAt > budgetMs && steps.length > 0) break;
+    const stepRes = await syncScraperSourceCheckpointStep({
+      sourceId: sid,
+      runnerHost: opts.runnerHost || 'vercel',
+      maxItems: opts.maxItemsPerSource ?? 80,
+      maxRequests: opts.maxRequestsPerSource ?? 4,
+      force: opts.force,
+    });
+    steps.push(stepRes);
+  }
+
+  const { report: currentReport, catalog } = await getScraperState(true);
+  const updatedReport = await persistScraperState(
+    {
+      ...currentReport,
+      lastSyncedAt: new Date().toISOString(),
+    },
+    catalog,
+    { saveMeta: true, saveCatalog: false }
+  );
+
+  return {
+    steps,
+    insertedTotal: steps.reduce((s, r) => s + r.insertedCount, 0),
+    updatedTotal: steps.reduce((s, r) => s + r.updatedCount, 0),
+    skippedTotal: steps.reduce((s, r) => s + r.skippedDbUnchanged + r.skippedPreFetch, 0),
+    queuedImagesTotal: steps.reduce((s, r) => s + r.queuedImagesCount, 0),
+    report: updatedReport,
+  };
+}
+
+/**
+ * מסנכרן פריטי מזון מכל האתרים והסופרים הפעילים (או מאתר נבחר) ושומר ישירות ל-Postgres ללא תקרת 2,200.
  */
 export async function syncScrapersCatalog(targetScraperId?: ScraperSourceId): Promise<{
   report: ScraperSuiteReport;
@@ -358,87 +590,19 @@ export async function syncScrapersCatalog(targetScraperId?: ScraperSourceId): Pr
   }
 
   const exec = async () => {
-    const { report, catalog: existingCatalog } = await getScraperState();
-    const targets = targetScraperId
-      ? ISRAELI_SCRAPERS.filter((s) => s.meta.id === targetScraperId)
-      : ISRAELI_SCRAPERS;
+    const batch = await syncCatalogStepBatch({
+      sourceIds: targetScraperId ? [targetScraperId] : ISRAELI_SCRAPERS.map((s) => s.meta.id),
+      timeBudgetMs: 42_000,
+      maxRequestsPerSource: targetScraperId ? 8 : 3,
+      maxItemsPerSource: targetScraperId ? 150 : 65,
+      runnerHost: 'vercel-sync',
+    });
 
-    const syncedPerSite = await Promise.all(
-      targets.map(async (scraper) => {
-        try {
-          const items = await scraper.syncCatalog();
-          return { id: scraper.meta.id, items };
-        } catch {
-          return { id: scraper.meta.id, items: [] as FoodCatalogItem[] };
-        }
-      })
-    );
-
-    // איחוד לפי אתר: אם הסנכרון הצליח (>0), מעדכן את אותו אתר; אם נכשל (0), שומר על המלאי הקודם
-    const succeededSiteIds = new Set(
-      syncedPerSite.filter((s) => s.items.length > 0).map((s) => s.id)
-    );
-
-    const bySource = new Map<string, Map<string, FoodCatalogItem>>();
-    for (const item of existingCatalog) {
-      const sid = item.sourceSiteId || 'other';
-      if (succeededSiteIds.has(sid as ScraperSourceId)) continue;
-      if (!bySource.has(sid)) bySource.set(sid, new Map());
-      bySource.get(sid)!.set(normalizeFoodKey(item.name), item);
-    }
-
-    let freshAdded = 0;
-    for (const batch of syncedPerSite) {
-      if (batch.items.length === 0) continue;
-      if (!bySource.has(batch.id)) bySource.set(batch.id, new Map());
-      const siteMap = bySource.get(batch.id)!;
-      for (const item of batch.items) {
-        const key = normalizeFoodKey(item.name);
-        if (!key) continue;
-        if (!siteMap.has(key)) {
-          siteMap.set(key, item);
-          freshAdded += 1;
-        }
-      }
-    }
-
-    // איחוד מאוזן של כל האתרים הפעילים (דה-דופליקציה חוצת-אתרים) עם מכסת מקסימום בטוחה ל-DB
-    const globalSeen = new Set<string>(
-      ISRAELI_FOOD_CATALOG.map((c) => normalizeFoodKey(c.name))
-    );
-    const merged: FoodCatalogItem[] = [];
-
-    for (const scraper of ISRAELI_SCRAPERS) {
-      const siteItems = Array.from(bySource.get(scraper.meta.id)?.values() || []);
-      let keptForSite = 0;
-      for (const item of siteItems) {
-        if (keptForSite >= MAX_PER_SOURCE_CAP || merged.length >= MAX_CATALOG_ITEMS) break;
-        const key = `${scraper.meta.id}:${normalizeFoodKey(item.name)}`;
-        if (globalSeen.has(key)) continue;
-        globalSeen.add(key);
-        merged.push(item);
-        keptForSite += 1;
-      }
-    }
-
-    const allFreshItems = syncedPerSite.flatMap((b) => b.items);
-    await upsertFoodCatalogItemsToSupabase(allFreshItems).catch(() => undefined);
-    const sqlStats = await getSqlFoodCatalogStats(ISRAELI_SCRAPERS.map((s) => s.meta.id));
-
-    const updatedReport = await persistScraperState(
-      {
-        ...report,
-        lastSyncedAt: new Date().toISOString(),
-        sqlCatalogStats: sqlStats,
-      },
-      merged,
-      { saveMeta: true, saveCatalog: true }
-    );
-
+    const totalCount = batch.report.sqlCatalogStats?.totalCount || 0;
     return {
-      report: updatedReport,
-      addedCount: freshAdded,
-      totalCount: sqlStats.available ? Math.max(merged.length, sqlStats.totalCount) : merged.length,
+      report: batch.report,
+      addedCount: batch.insertedTotal + batch.updatedTotal,
+      totalCount,
     };
   };
 

@@ -4,9 +4,10 @@
 .pnp.js
 .yarn/install-state.gz
 
-# next.js build output
+# next.js & worker build output
 /.next/
 /out/
+/build-worker/
 
 # production
 /build

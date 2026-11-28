@@ -17,6 +17,7 @@ import {
   MAX_MEAL_MEDIA_BYTES,
   MEAL_MEDIA_BUCKET,
 } from '@/lib/mediaServer';
+import { createR2PresignedPutUrl, getR2Config } from '@/lib/r2Storage';
 import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 
 export const runtime = 'nodejs';
@@ -72,10 +73,12 @@ export const POST = withTelemetryHandler('/api/media/sign-upload', async (reques
 
   const rawKind = typeof body.kind === 'string' ? body.kind.trim() : 'meal';
   const kind = ALLOWED_MEDIA_KINDS.has(rawKind) ? rawKind : 'meal';
-  const contentTypeRaw =
+  const contentTypeRaw0 =
     typeof body.contentType === 'string'
       ? body.contentType.toLowerCase().trim()
       : 'image/jpeg';
+  const contentTypeRaw =
+    contentTypeRaw0 === 'image/jpg' ? 'image/jpeg' : contentTypeRaw0;
   if (!ALLOWED_IMAGE_MIMES.has(contentTypeRaw)) {
     return NextResponse.json(
       { error: 'סוג קובץ תמונה אינו נתמך' },
@@ -87,7 +90,7 @@ export const POST = withTelemetryHandler('/api/media/sign-upload', async (reques
   );
   if (Number(body.byteSize) > MAX_MEAL_MEDIA_BYTES) {
     return NextResponse.json(
-      { error: 'תמונה חורגת ממגבלת הגודל (עד 5MB)' },
+      { error: 'תמונה חורגת ממגבלת הגודל (עד 3.5MB)' },
       { status: 400 }
     );
   }
@@ -119,22 +122,56 @@ export const POST = withTelemetryHandler('/api/media/sign-upload', async (reques
     ownerPrefix = `coaches/${session.id}`;
   }
 
+  const ext = extFromMediaMimeType(contentTypeRaw);
+  const dateFolder = getTodayIso().replace(/[^0-9-]/g, '') || 'misc';
+  const safeKind = kind === 'custom_food' ? 'custom_food' : kind;
+  const objectPath = `${ownerPrefix}/${safeKind}/${dateFolder}/${generateSecureId('img')}.${ext}`;
+
+  const r2Cfg = getR2Config();
+  if ((r2Cfg.privateDriver === 'r2' || r2Cfg.privateDriver === 'dual') && r2Cfg.privateConfigured) {
+    const presigned = await createR2PresignedPutUrl({
+      bucket: r2Cfg.privateBucket,
+      key: objectPath,
+      contentType: contentTypeRaw,
+      expiresSeconds: 120,
+    });
+    if (presigned.ok && presigned.url) {
+      return NextResponse.json({
+        ok: true,
+        uploadMode: 'r2-raw' as const,
+        driver: r2Cfg.privateDriver,
+        bucketName: r2Cfg.privateBucket,
+        objectPath,
+        signedUrl: presigned.url,
+        mimeType: contentTypeRaw,
+        expiresSeconds: presigned.expiresSeconds ?? 120,
+        byteSize,
+        mediaUrl: buildMediaViewUrl(objectPath),
+      });
+    }
+    if (r2Cfg.privateDriver === 'r2') {
+      return NextResponse.json(
+        {
+          ok: false,
+          fallbackToInline: true,
+          error: presigned.error || 'לא ניתן להנפיק כתובת העלאה חתומה ב-R2',
+        },
+        { status: 503 }
+      );
+    }
+  }
+
   const bucketCheck = await ensurePrivateMealMediaBucketIfPossible();
   if (!bucketCheck.ok || !supabase) {
     return NextResponse.json(
       {
         ok: false,
         fallbackToInline: true,
-        error: bucketCheck.error || 'Supabase Storage אינו זמין להעלאת מדיה',
+        error: bucketCheck.error || 'אחסון מדיה אינו זמין להעלאה',
       },
       { status: 503 }
     );
   }
-
-  const ext = extFromMediaMimeType(contentTypeRaw);
-  const dateFolder = getTodayIso().replace(/[^0-9-]/g, '') || 'misc';
-  const safeKind = kind === 'custom_food' ? 'custom_food' : kind;
-  const objectPath = `${ownerPrefix}/${safeKind}/${dateFolder}/${generateSecureId('img')}.${ext}`;
 
   const { data: signedData, error: signErr } = await supabase.storage
     .from(MEAL_MEDIA_BUCKET)
@@ -169,9 +206,12 @@ export const POST = withTelemetryHandler('/api/media/sign-upload', async (reques
 
   return NextResponse.json({
     ok: true,
+    uploadMode: 'supabase-form' as const,
+    driver: 'minio' as const,
     bucketName: MEAL_MEDIA_BUCKET,
     objectPath,
     signedUrl: normalizedSignedUrl,
+    mimeType: contentTypeRaw,
     token: signedData.token,
     byteSize,
     mediaUrl: buildMediaViewUrl(objectPath),

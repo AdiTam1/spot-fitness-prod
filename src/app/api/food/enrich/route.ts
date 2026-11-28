@@ -4,6 +4,7 @@ import { authenticateActiveSession } from '@/lib/liveAuth';
 import { checkRateLimit, sanitizeText, verifyCsrfOrigin } from '@/lib/serverAuth';
 import { enrichCatalogItemFromSourceUrl } from '@/lib/scrapers/israeliScrapers';
 import { persistCatalogItemsToDb } from '@/lib/scrapers/scraperStore';
+import { lazySyncCatalogItemImage } from '@/lib/catalogImageSync';
 import { fetchFoodCatalogItemByIdSql } from '@/lib/supabase';
 import { assertAllowedScraperUrl, isValidMacroSet } from '@/lib/scrapers/helpers';
 import { FoodCatalogItem } from '@/types/nutrition';
@@ -100,11 +101,16 @@ export const POST = withTelemetryHandler('/api/food/enrich', async (request: Nex
     const enriched = await enrichCatalogItemFromSourceUrl(targetItem);
     const improved =
       Boolean(enriched.barcode && !targetItem.barcode) ||
+      Boolean(enriched.sourceImageUrl && !targetItem.imageDataUrl) ||
       (enriched.units?.length || 0) > (targetItem.units?.length || 0);
 
     if (improved && isValidMacroSet(enriched.per100g)) {
       try {
-        waitUntil(persistCatalogItemsToDb([enriched]).catch(() => undefined));
+        waitUntil(
+          persistCatalogItemsToDb([enriched])
+            .then(() => lazySyncCatalogItemImage(enriched))
+            .catch(() => undefined)
+        );
       } catch {
         // ignore outside Vercel lifecycle
       }

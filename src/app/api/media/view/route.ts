@@ -52,9 +52,16 @@ export async function GET(request: NextRequest) {
 
   const dl = await downloadMealMediaFromStorage(rawPath);
   if (!dl.ok || !dl.buffer) {
+    const errStatus = dl.notFound
+      ? 404
+      : dl.oversized
+      ? 413
+      : dl.invalidMime
+      ? 415
+      : 503;
     return NextResponse.json(
-      { error: dl.notFound ? 'התמונה לא נמצאה' : 'שגיאה בטעינת התמונה' },
-      { status: dl.notFound ? 404 : 503 }
+      { error: dl.error || (dl.notFound ? 'התמונה לא נמצאה' : 'שגיאה בטעינת התמונה') },
+      { status: errStatus }
     );
   }
 
@@ -67,6 +74,7 @@ export async function GET(request: NextRequest) {
       Vary: 'Cookie',
       ETag: etag,
       'X-Content-Type-Options': 'nosniff',
+      'Cross-Origin-Resource-Policy': 'same-origin',
     },
   });
 }
