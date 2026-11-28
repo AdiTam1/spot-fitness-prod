@@ -86,6 +86,18 @@ export function AdminScrapersPanel({
     remainingPending: number;
   } | null>(null);
   const imageCancelRef = useRef(false);
+  const [catalogSyncProgress, setCatalogSyncProgress] = useState<{
+    batchNum: number;
+    completedSources: number;
+    totalSources: number;
+    currentSourceName: string;
+    insertedTotal: number;
+    updatedTotal: number;
+    skippedTotal: number;
+    queuedImagesTotal: number;
+    blockedNames: string[];
+  } | null>(null);
+  const catalogCancelRef = useRef(false);
   const [lastMetaBackfillSummary, setLastMetaBackfillSummary] = useState<{
     scanned: number;
     completedAll: boolean;
@@ -99,6 +111,7 @@ export function AdminScrapersPanel({
     return () => {
       embedCancelRef.current = true;
       imageCancelRef.current = true;
+      catalogCancelRef.current = true;
     };
   }, []);
 
@@ -518,32 +531,41 @@ export function AdminScrapersPanel({
     }
   };
 
-  const handleSyncCatalogStep = async () => {
-    setBusyAction('sync_step');
-    try {
-      const data = await callScraperApi({
-        action: 'sync_catalog_step',
-        maxRequestsPerSource: 4,
-        maxItemsPerSource: 90,
-      });
-      if (data.report) onReportUpdate(data.report);
-      onNotify(
-        `סנכרון מדורג הושלם: +${Number(data.insertedTotal || 0).toLocaleString('he-IL')} חדשים, ${Number(data.updatedTotal || 0).toLocaleString('he-IL')} עודכנו, ${Number(data.skippedTotal || 0).toLocaleString('he-IL')} דולגו ללא שינוי.`
-      );
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'שגיאה בסנכרון המדורג', true);
-    } finally {
-      setBusyAction(null);
-    }
+  const results: ScraperHealthResult[] = report?.results || [];
+  const brokenList = results.filter((r) => r.status === 'broken');
+  const checkpointMap = new Map(
+    (report?.checkpoints || []).map((cp) => [cp.sourceId, cp] as const)
+  );
+  const totalSyncSourcesCount = Math.max(results.length, 12) + 1;
+  const recentCutoffMs = Date.now() - 12 * 3600_000;
+  const completedRecentSourcesCount = (report?.checkpoints || []).filter((cp) => {
+    const doneMs = cp.completedFullCycleAt ? Date.parse(cp.completedFullCycleAt) : NaN;
+    return (
+      cp.status === 'completed' &&
+      (cp.cycleCount ?? 0) > 0 &&
+      Number.isFinite(doneMs) &&
+      doneMs >= recentCutoffMs
+    );
+  }).length;
+
+  const resolveSourceLabel = (sourceId?: string | null): string => {
+    if (!sourceId) return '';
+    if (sourceId === 'openfoodfacts') return 'Open Food Facts ישראל';
+    return results.find((r) => r.id === sourceId)?.name || sourceId;
   };
 
-  const handleBackfillImages = async () => {
+  const runBackfillImagesLoop = async (opts: {
+    fromAutoAll?: boolean;
+    catalogSummaryPrefix?: string;
+    initialPendingCount?: number;
+  } = {}) => {
     setBusyAction('backfill_images');
     imageCancelRef.current = false;
     let syncedTotal = 0;
     let recoveredTotal = 0;
     let failedTotal = 0;
-    let remaining = Number(report?.sqlCatalogStats?.pendingImageCount || 0);
+    let remaining =
+      opts.initialPendingCount ?? Number(report?.sqlCatalogStats?.pendingImageCount || 0);
     setImageSyncProgress({
       batchNum: 0,
       syncedTotal: 0,
@@ -554,8 +576,10 @@ export function AdminScrapersPanel({
 
     try {
       for (let b = 1; b <= 250; b++) {
-        if (imageCancelRef.current) {
-          onNotify(`סנכרון התמונות נעצר ידנית (הועלו ${syncedTotal} תמונות ל-R2).`);
+        if (imageCancelRef.current || (opts.fromAutoAll && catalogCancelRef.current)) {
+          onNotify(
+            `${opts.catalogSummaryPrefix ? `${opts.catalogSummaryPrefix} · ` : ''}העלאת התמונות נעצרה ידנית (הועלו ${syncedTotal.toLocaleString('he-IL')} ל-R2, נותרו ${remaining.toLocaleString('he-IL')}).`
+          );
           break;
         }
         const data = await callScraperApi({
@@ -590,12 +614,148 @@ export function AdminScrapersPanel({
           break;
         }
         if (remaining === 0 || Number(data.processed || 0) === 0) {
-          onNotify(
-            `סנכרון תמונות ל-Cloudflare R2 הושלם! הועלו ${syncedTotal.toLocaleString('he-IL')}, שוחזרו ${recoveredTotal.toLocaleString('he-IL')}.`
-          );
+          if (!opts.fromAutoAll && syncedTotal === 0 && recoveredTotal === 0) {
+            onNotify(
+              'תור התמונות ריק (0 ממתינות). לחץ על "סנכרן קטלוג + תמונות ברצף" כדי לאסוף קישורי תמונות מהאתרים ולהעלות אוטומטית.',
+              true
+            );
+          } else {
+            onNotify(
+              `${opts.catalogSummaryPrefix ? `${opts.catalogSummaryPrefix} · ` : ''}סנכרון תמונות ל-Cloudflare R2 הושלם! הועלו ${syncedTotal.toLocaleString('he-IL')}, שוחזרו ${recoveredTotal.toLocaleString('he-IL')}${failedTotal > 0 ? ` (${failedTotal} נכשלו)` : ''}.`
+            );
+          }
           break;
         }
       }
+    } finally {
+      setImageSyncProgress(null);
+    }
+  };
+
+  const handleSyncCatalogStep = async (startFresh = false) => {
+    setBusyAction('sync_step');
+    catalogCancelRef.current = false;
+    const cycleCutoffIso = startFresh
+      ? new Date().toISOString()
+      : new Date(Date.now() - 12 * 3600_000).toISOString();
+    const skipSet = new Set<string>();
+    const blockedLabels: string[] = [];
+    let insertedTotal = 0;
+    let updatedTotal = 0;
+    let skippedTotal = 0;
+    let queuedImagesTotal = 0;
+    let latestReport: ScraperSuiteReport | null = report;
+    let completedSources = startFresh ? 0 : completedRecentSourcesCount;
+    let totalSources = totalSyncSourcesCount;
+    let finishedAll = false;
+
+    setCatalogSyncProgress({
+      batchNum: 0,
+      completedSources,
+      totalSources,
+      currentSourceName: 'מאתחל...',
+      insertedTotal: 0,
+      updatedTotal: 0,
+      skippedTotal: 0,
+      queuedImagesTotal: 0,
+      blockedNames: [],
+    });
+
+    try {
+      for (let batch = 1; batch <= 120; batch++) {
+        if (catalogCancelRef.current) {
+          onNotify(
+            `סנכרון הקטלוג נעצר ידנית לאחר ${completedSources}/${totalSources} מקורות (ההתקדמות נשמרה ב-Checkpoints — לחיצה חוזרת תמשיך מאותה נקודה).`
+          );
+          break;
+        }
+
+        const data = await callScraperApi({
+          action: 'sync_catalog_step',
+          cycleCutoffIso,
+          skipSourceIds: Array.from(skipSet),
+          timeBudgetMs: 26_000,
+          maxRequestsPerSource: 4,
+          maxItemsPerSource: 90,
+          force: startFresh && batch === 1,
+        });
+        if (data.report) {
+          latestReport = data.report;
+          onReportUpdate(data.report);
+        }
+
+        insertedTotal += Number(data.insertedTotal || 0);
+        updatedTotal += Number(data.updatedTotal || 0);
+        skippedTotal += Number(data.skippedTotal || 0);
+        queuedImagesTotal += Number(data.queuedImagesTotal || 0);
+        completedSources = Number(data.completedSourcesCount ?? completedSources);
+        totalSources = Number(data.totalSourcesCount ?? totalSources);
+
+        const newlyBlocked: string[] = Array.isArray(data.blockedOrErroredSourceIds)
+          ? data.blockedOrErroredSourceIds
+          : [];
+        for (const bid of newlyBlocked) {
+          if (!skipSet.has(bid)) {
+            skipSet.add(bid);
+            const lbl = resolveSourceLabel(bid);
+            if (lbl) blockedLabels.push(lbl);
+          }
+        }
+
+        const ranNames = Array.isArray(data.steps)
+          ? (data.steps as Array<{ sourceId?: string }>)
+              .map((s) => resolveSourceLabel(s.sourceId))
+              .filter(Boolean)
+          : [];
+        const currentLabel = data.nextSourceId
+          ? `הבא בתור: ${resolveSourceLabel(data.nextSourceId)}`
+          : ranNames.join(' · ') || 'מסיים...';
+
+        setCatalogSyncProgress({
+          batchNum: batch,
+          completedSources,
+          totalSources,
+          currentSourceName: currentLabel,
+          insertedTotal,
+          updatedTotal,
+          skippedTotal,
+          queuedImagesTotal,
+          blockedNames: [...blockedLabels],
+        });
+
+        const stepCount = Array.isArray(data.steps) ? data.steps.length : 0;
+        if (data.allSourcesDone || Number(data.remainingSourcesCount ?? 0) === 0 || stepCount === 0) {
+          finishedAll = true;
+          break;
+        }
+      }
+
+      if (finishedAll && !catalogCancelRef.current) {
+        const pendingImgs = Number(latestReport?.sqlCatalogStats?.pendingImageCount || 0);
+        const catalogSummaryPrefix = `קטלוג (${completedSources}/${totalSources} מקורות: +${insertedTotal.toLocaleString('he-IL')} חדשים, ${updatedTotal.toLocaleString('he-IL')} עודכנו${blockedLabels.length > 0 ? `, דולגו שגיאות: ${blockedLabels.join(', ')}` : ''})`;
+        if (pendingImgs > 0) {
+          setCatalogSyncProgress(null);
+          await runBackfillImagesLoop({
+            fromAutoAll: true,
+            catalogSummaryPrefix,
+            initialPendingCount: pendingImgs,
+          });
+        } else {
+          onNotify(`${catalogSummaryPrefix} — הכול מסונכרן!`);
+        }
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'שגיאה בסנכרון הקטלוג המדורג', true);
+    } finally {
+      setBusyAction(null);
+      setCatalogSyncProgress(null);
+    }
+  };
+
+  const handleBackfillImages = async () => {
+    setBusyAction('backfill_images');
+    try {
+      await runBackfillImagesLoop({ fromAutoAll: false });
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'שגיאה בסנכרון תמונות ל-R2', true);
     } finally {
@@ -637,12 +797,6 @@ export function AdminScrapersPanel({
       setTestingId(null);
     }
   };
-
-  const results: ScraperHealthResult[] = report?.results || [];
-  const brokenList = results.filter((r) => r.status === 'broken');
-  const checkpointMap = new Map(
-    (report?.checkpoints || []).map((cp) => [cp.sourceId, cp] as const)
-  );
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -1134,6 +1288,32 @@ export function AdminScrapersPanel({
                   פריטים שלמים: {report.sqlCatalogStats.completeItemsCount.toLocaleString('he-IL')}
                 </span>
               )}
+              <span
+                className="num-mono"
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: 800,
+                  padding: '3px 9px',
+                  borderRadius: 999,
+                  background:
+                    completedRecentSourcesCount >= totalSyncSourcesCount
+                      ? 'rgba(74, 222, 128, 0.14)'
+                      : completedRecentSourcesCount > 0
+                        ? 'rgba(250, 204, 21, 0.14)'
+                        : 'var(--surface-2)',
+                  border: '1px solid var(--border-subtle)',
+                  color:
+                    completedRecentSourcesCount >= totalSyncSourcesCount
+                      ? 'var(--ok-text)'
+                      : completedRecentSourcesCount > 0
+                        ? 'var(--warn-text)'
+                        : 'var(--text-secondary)',
+                }}
+              >
+                {completedRecentSourcesCount >= totalSyncSourcesCount
+                  ? `סבב מקורות (12h): ${completedRecentSourcesCount}/${totalSyncSourcesCount} הושלמו ✓`
+                  : `סבב מקורות (12h): ${completedRecentSourcesCount}/${totalSyncSourcesCount} הושלמו`}
+              </span>
               {report.sqlCatalogStats.semanticReady && (
                 <span
                   className="num-mono"
@@ -1303,6 +1483,96 @@ export function AdminScrapersPanel({
               </code>
             </bdi>
           </div>
+          {busyAction === 'sync_step' && catalogSyncProgress && (
+            <div
+              style={{
+                marginTop: 8,
+                padding: '10px 12px',
+                borderRadius: 12,
+                background: 'var(--surface-2)',
+                border: '1px solid var(--border-subtle)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                  fontSize: 12,
+                  fontWeight: 700,
+                }}
+              >
+                <span>
+                  סבב קטלוג אוטומטי #{catalogSyncProgress.batchNum} · הושלמו{' '}
+                  {catalogSyncProgress.completedSources}/{catalogSyncProgress.totalSources} מקורות ·{' '}
+                  {catalogSyncProgress.currentSourceName}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    catalogCancelRef.current = true;
+                  }}
+                  style={{
+                    padding: '3px 10px',
+                    borderRadius: 999,
+                    border: '1px solid var(--line-2)',
+                    background: 'var(--card)',
+                    color: 'var(--danger-text)',
+                    fontSize: 11.5,
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                  }}
+                >
+                  עצור סנכרון
+                </button>
+              </div>
+              <div
+                style={{
+                  height: 6,
+                  borderRadius: 999,
+                  background: 'var(--card)',
+                  overflow: 'hidden',
+                }}
+              >
+                <div
+                  style={{
+                    height: '100%',
+                    width: `${
+                      catalogSyncProgress.totalSources > 0
+                        ? Math.max(
+                            8,
+                            Math.min(
+                              100,
+                              Math.round(
+                                (catalogSyncProgress.completedSources /
+                                  catalogSyncProgress.totalSources) *
+                                  100
+                              )
+                            )
+                          )
+                        : 10
+                    }%`,
+                    background: 'var(--accent)',
+                    transition: 'width 240ms ease',
+                  }}
+                />
+              </div>
+              <div className="num-mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                +{catalogSyncProgress.insertedTotal.toLocaleString('he-IL')} חדשים ·{' '}
+                {catalogSyncProgress.updatedTotal.toLocaleString('he-IL')} עודכנו ·{' '}
+                {catalogSyncProgress.skippedTotal.toLocaleString('he-IL')} דולגו · נוספו לתור תמונות:{' '}
+                {catalogSyncProgress.queuedImagesTotal.toLocaleString('he-IL')}
+                {catalogSyncProgress.blockedNames.length > 0
+                  ? ` · דולגו עקב שגיאה: ${catalogSyncProgress.blockedNames.join(', ')}`
+                  : ''}
+              </div>
+            </div>
+          )}
           {busyAction === 'backfill_images' && imageSyncProgress && (
             <div
               style={{
@@ -1330,6 +1600,7 @@ export function AdminScrapersPanel({
                 type="button"
                 onClick={() => {
                   imageCancelRef.current = true;
+                  catalogCancelRef.current = true;
                 }}
                 style={{
                   padding: '3px 10px',
@@ -1352,7 +1623,7 @@ export function AdminScrapersPanel({
           <button
             type="button"
             disabled={Boolean(busyAction) || loading}
-            onClick={handleSyncCatalogStep}
+            onClick={() => void handleSyncCatalogStep(false)}
             className="btn-surface"
             style={{
               display: 'inline-flex',
@@ -1372,10 +1643,37 @@ export function AdminScrapersPanel({
             )}
             <span>
               {busyAction === 'sync_step'
-                ? 'מריץ פעימת Checkpoint...'
-                : 'הרץ פעימת קטלוג מדורגת (Checkpoints)'}
+                ? 'מסנכרן ברצף (ניתן לעצור בכל רגע)...'
+                : completedRecentSourcesCount >= totalSyncSourcesCount
+                  ? 'כל המקורות סונכרנו ✓ (הפעל סבב חוזר)'
+                  : completedRecentSourcesCount > 0
+                    ? `המשך סנכרון קטלוג + תמונות ברצף (נותרו ${totalSyncSourcesCount - completedRecentSourcesCount}/${totalSyncSourcesCount})`
+                    : 'סנכרן קטלוג + תמונות ברצף (לחיצה אחת)'}
             </span>
           </button>
+
+          {completedRecentSourcesCount > 0 && busyAction !== 'sync_step' && (
+            <button
+              type="button"
+              disabled={Boolean(busyAction) || loading}
+              onClick={() => void handleSyncCatalogStep(true)}
+              className="btn-surface"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '8px 12px',
+                fontSize: 12.5,
+                fontWeight: 700,
+                cursor: 'pointer',
+                borderColor: 'var(--line)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <RefreshCw size={13} color="currentColor" />
+              <span>סבב חדש מאפס</span>
+            </button>
+          )}
 
           <button
             type="button"

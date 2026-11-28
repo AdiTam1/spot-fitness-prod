@@ -7,6 +7,7 @@ import {
   extractImageUrlFromHtml,
   normalizeHttpImageUrl,
   parseXmlSitemapEntries,
+  planCheckpointSyncTargets,
   shouldSkipProductDetailFetch,
 } from '../scrapers/catalogHash';
 import {
@@ -236,5 +237,93 @@ describe('R2 Storage Security, SSRF Protection, Magic Bytes & Cache Busting', ()
     } finally {
       process.env = prevEnv;
     }
+  });
+
+  it('planCheckpointSyncTargets prevents source starvation, skips recent completions, and prioritizes in_progress', () => {
+    const sources = [
+      'openfoodfacts',
+      'shufersal',
+      'victory',
+      'rami_levy',
+      'nizat',
+      'teva_bri',
+      'myprotein',
+    ] as const;
+
+    const cutoff = '2026-11-28T10:00:00.000Z';
+    const plan = planCheckpointSyncTargets(
+      sources,
+      [
+        {
+          sourceId: 'openfoodfacts',
+          status: 'completed',
+          completedFullCycleAt: '2026-11-28T11:30:00.000Z',
+          lastRunAt: '2026-11-28T11:30:00.000Z',
+          cycleCount: 2,
+        },
+        {
+          sourceId: 'shufersal',
+          status: 'error',
+          lastRunAt: '2026-11-28T09:00:00.000Z',
+          cycleCount: 0,
+        },
+        {
+          sourceId: 'victory',
+          status: 'completed',
+          // Older than cutoff -> should run again
+          completedFullCycleAt: '2026-11-28T08:00:00.000Z',
+          lastRunAt: '2026-11-28T08:00:00.000Z',
+          cycleCount: 1,
+        },
+        {
+          sourceId: 'rami_levy',
+          status: 'in_progress',
+          lastRunAt: '2026-11-28T12:00:00.000Z',
+          cycleCount: 0,
+        },
+        {
+          sourceId: 'nizat',
+          status: 'completed',
+          // cycleCount === 0 should NOT count as completed cycle
+          completedFullCycleAt: '2026-11-28T12:00:00.000Z',
+          lastRunAt: '2026-11-28T07:00:00.000Z',
+          cycleCount: 0,
+        },
+      ],
+      {
+        cycleCutoffIso: cutoff,
+        skipSourceIds: new Set(['shufersal']),
+      }
+    );
+
+    assert.equal(plan.totalSourcesCount, 7);
+    assert.deepEqual(plan.completedSourceIds, ['openfoodfacts']);
+    assert.deepEqual(plan.skippedInSessionIds, ['shufersal']);
+    // Priority order: in_progress (rami_levy) -> never run / idle (teva_bri, myprotein)
+    // -> stale/cycleCount=0 completed sorted by oldest lastRunAt (nizat 07:00, victory 08:00)
+    assert.deepEqual(plan.pendingTargets, [
+      'rami_levy',
+      'teva_bri',
+      'myprotein',
+      'nizat',
+      'victory',
+    ]);
+
+    // force: true overrides cycleCutoffIso and includes openfoodfacts back in the queue
+    const forcedPlan = planCheckpointSyncTargets(
+      sources,
+      [
+        {
+          sourceId: 'openfoodfacts',
+          status: 'completed',
+          completedFullCycleAt: '2026-11-28T11:30:00.000Z',
+          lastRunAt: '2026-11-28T11:30:00.000Z',
+          cycleCount: 2,
+        },
+      ],
+      { cycleCutoffIso: cutoff, force: true }
+    );
+    assert.deepEqual(forcedPlan.completedSourceIds, []);
+    assert.ok(forcedPlan.pendingTargets.includes('openfoodfacts'));
   });
 });

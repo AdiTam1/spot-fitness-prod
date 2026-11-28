@@ -142,6 +142,9 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
       action?: string;
       scraperId?: ScraperSourceId;
       sourceIds?: SyncableCatalogSourceId[];
+      skipSourceIds?: string[];
+      cycleCutoffIso?: string;
+      timeBudgetMs?: number;
       query?: string;
       pages?: number;
       limit?: number;
@@ -286,9 +289,22 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
               : body.scraperId
               ? [body.scraperId]
               : undefined,
-          timeBudgetMs: 40_000,
+          skipSourceIds: Array.isArray(body.skipSourceIds)
+            ? body.skipSourceIds
+                .map((id) => sanitizeText(id, 40))
+                .filter(Boolean)
+                .slice(0, 20)
+            : undefined,
+          cycleCutoffIso:
+            typeof body.cycleCutoffIso === 'string' && body.cycleCutoffIso.trim()
+              ? sanitizeText(body.cycleCutoffIso, 40)
+              : undefined,
+          timeBudgetMs: Math.min(
+            35_000,
+            Math.max(10_000, Number(body.timeBudgetMs) || 26_000)
+          ),
           maxRequestsPerSource: Math.min(12, Math.max(1, Number(body.maxRequestsPerSource) || 4)),
-          maxItemsPerSource: Math.min(300, Math.max(20, Number(body.maxItemsPerSource) || 85)),
+          maxItemsPerSource: Math.min(300, Math.max(20, Number(body.maxItemsPerSource) || 90)),
           force: Boolean(body.force),
           runnerHost: sanitizeText(body.runnerHost || (secretAuthed ? 'external-worker' : 'vercel-admin'), 40),
         });

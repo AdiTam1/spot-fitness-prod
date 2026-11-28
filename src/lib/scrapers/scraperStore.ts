@@ -23,6 +23,7 @@ import {
   ScraperSuiteReport,
 } from '@/types/nutrition';
 import { normalizeFoodKey, normalizeFoodSearchQuery } from './helpers';
+import { planCheckpointSyncTargets } from './catalogHash';
 import { extractRealBrandFromProduct } from '@/lib/foodBrands';
 import {
   filterLiveScraperItemsSemantically,
@@ -523,6 +524,8 @@ export async function syncScraperSourceCheckpointStep(opts: {
  */
 export async function syncCatalogStepBatch(opts: {
   sourceIds?: SyncableCatalogSourceId[];
+  cycleCutoffIso?: string;
+  skipSourceIds?: string[];
   timeBudgetMs?: number;
   maxItemsPerSource?: number;
   maxRequestsPerSource?: number;
@@ -534,18 +537,33 @@ export async function syncCatalogStepBatch(opts: {
   updatedTotal: number;
   skippedTotal: number;
   queuedImagesTotal: number;
+  completedSourcesCount: number;
+  totalSourcesCount: number;
+  remainingSourcesCount: number;
+  nextSourceId: SyncableCatalogSourceId | null;
+  blockedOrErroredSourceIds: SyncableCatalogSourceId[];
+  allSourcesDone: boolean;
   report: ScraperSuiteReport;
 }> {
   const defaultOrder: SyncableCatalogSourceId[] = [
     'openfoodfacts',
     ...ISRAELI_SCRAPERS.map((s) => s.meta.id),
   ];
-  const targets = opts.sourceIds && opts.sourceIds.length > 0 ? opts.sourceIds : defaultOrder;
+  const universe =
+    opts.sourceIds && opts.sourceIds.length > 0 ? opts.sourceIds : defaultOrder;
+  const existingCheckpoints = await loadScraperCheckpointsSql();
+  const initialPlan = planCheckpointSyncTargets(universe, existingCheckpoints, {
+    cycleCutoffIso: opts.cycleCutoffIso,
+    skipSourceIds: opts.skipSourceIds,
+    force: opts.force,
+  });
+
   const budgetMs = Math.max(5_000, opts.timeBudgetMs ?? 38_000);
   const startedAt = Date.now();
   const steps: SingleSourceCheckpointStepResult[] = [];
+  const blockedOrErroredSet = new Set<SyncableCatalogSourceId>();
 
-  for (const sid of targets) {
+  for (const sid of initialPlan.pendingTargets) {
     if (Date.now() - startedAt > budgetMs && steps.length > 0) break;
     const stepRes = await syncScraperSourceCheckpointStep({
       sourceId: sid,
@@ -555,6 +573,9 @@ export async function syncCatalogStepBatch(opts: {
       force: opts.force,
     });
     steps.push(stepRes);
+    if (stepRes.blocked || Boolean(stepRes.error)) {
+      blockedOrErroredSet.add(sid);
+    }
   }
 
   const { report: currentReport, catalog } = await getScraperState(true);
@@ -567,12 +588,32 @@ export async function syncCatalogStepBatch(opts: {
     { saveMeta: true, saveCatalog: false }
   );
 
+  const combinedSkip = new Set<string>([
+    ...(opts.skipSourceIds || []),
+    ...Array.from(blockedOrErroredSet),
+  ]);
+  const postPlan = planCheckpointSyncTargets(
+    universe,
+    updatedReport.checkpoints || existingCheckpoints,
+    {
+      cycleCutoffIso: opts.cycleCutoffIso,
+      skipSourceIds: combinedSkip,
+      force: opts.force,
+    }
+  );
+
   return {
     steps,
     insertedTotal: steps.reduce((s, r) => s + r.insertedCount, 0),
     updatedTotal: steps.reduce((s, r) => s + r.updatedCount, 0),
     skippedTotal: steps.reduce((s, r) => s + r.skippedDbUnchanged + r.skippedPreFetch, 0),
     queuedImagesTotal: steps.reduce((s, r) => s + r.queuedImagesCount, 0),
+    completedSourcesCount: postPlan.completedSourceIds.length,
+    totalSourcesCount: postPlan.totalSourcesCount,
+    remainingSourcesCount: postPlan.pendingTargets.length,
+    nextSourceId: (postPlan.pendingTargets[0] as SyncableCatalogSourceId) || null,
+    blockedOrErroredSourceIds: Array.from(blockedOrErroredSet),
+    allSourcesDone: postPlan.pendingTargets.length === 0,
     report: updatedReport,
   };
 }

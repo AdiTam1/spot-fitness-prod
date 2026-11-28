@@ -252,3 +252,96 @@ export function shouldSkipProductDetailFetch(
 
   return imageResolved;
 }
+
+export interface CheckpointPlanSourceEntry {
+  sourceId: string;
+  status: string;
+  completedFullCycleAt?: string | null;
+  lastRunAt?: string | null;
+  cycleCount?: number;
+}
+
+export interface CheckpointSyncPlanResult<T extends string = string> {
+  pendingTargets: T[];
+  completedSourceIds: T[];
+  skippedInSessionIds: T[];
+  totalSourcesCount: number;
+}
+
+/**
+ * מתעדף ומסנן מקורות סנכרון כך שמקורות שטרם סיימו סבב לא יורעבו מאחורי מקורות שכבר הושלמו,
+ * וממשיך קודם מקורות שנמצאים באמצע pagination (`in_progress`).
+ */
+export function planCheckpointSyncTargets<T extends string>(
+  allSources: readonly T[],
+  checkpoints: readonly CheckpointPlanSourceEntry[],
+  opts: {
+    cycleCutoffIso?: string;
+    skipSourceIds?: readonly string[] | ReadonlySet<string>;
+    force?: boolean;
+  } = {}
+): CheckpointSyncPlanResult<T> {
+  const cpMap = new Map<string, CheckpointPlanSourceEntry>();
+  for (const cp of checkpoints || []) {
+    if (cp?.sourceId) cpMap.set(cp.sourceId, cp);
+  }
+  const skipSet =
+    opts.skipSourceIds instanceof Set
+      ? opts.skipSourceIds
+      : new Set(opts.skipSourceIds || []);
+  const cutoffMs = opts.cycleCutoffIso ? Date.parse(opts.cycleCutoffIso) : NaN;
+  const hasCutoff = Number.isFinite(cutoffMs);
+
+  const completedSourceIds: T[] = [];
+  const skippedInSessionIds: T[] = [];
+  const remaining: T[] = [];
+
+  for (const sid of allSources) {
+    const cp = cpMap.get(sid);
+    const doneMs = cp?.completedFullCycleAt ? Date.parse(cp.completedFullCycleAt) : NaN;
+    const isCompletedForCycle =
+      !opts.force &&
+      hasCutoff &&
+      cp?.status === 'completed' &&
+      (cp.cycleCount || 0) > 0 &&
+      Number.isFinite(doneMs) &&
+      doneMs >= cutoffMs;
+
+    if (isCompletedForCycle) {
+      completedSourceIds.push(sid);
+      continue;
+    }
+    if (skipSet.has(sid)) {
+      skippedInSessionIds.push(sid);
+      continue;
+    }
+    remaining.push(sid);
+  }
+
+  const indexOrder = new Map<string, number>();
+  allSources.forEach((s, idx) => indexOrder.set(s, idx));
+
+  const priorityRank = (sid: T): number => {
+    const st = cpMap.get(sid)?.status;
+    if (st === 'in_progress') return 0;
+    if (!st || st === 'idle') return 1;
+    if (st === 'error') return 3;
+    return 2;
+  };
+
+  remaining.sort((a, b) => {
+    const rankDiff = priorityRank(a) - priorityRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    const aRun = cpMap.get(a)?.lastRunAt ? Date.parse(cpMap.get(a)!.lastRunAt!) : 0;
+    const bRun = cpMap.get(b)?.lastRunAt ? Date.parse(cpMap.get(b)!.lastRunAt!) : 0;
+    if (aRun !== bRun) return aRun - bRun;
+    return (indexOrder.get(a) ?? 0) - (indexOrder.get(b) ?? 0);
+  });
+
+  return {
+    pendingTargets: remaining,
+    completedSourceIds,
+    skippedInSessionIds,
+    totalSourcesCount: allSources.length,
+  };
+}
