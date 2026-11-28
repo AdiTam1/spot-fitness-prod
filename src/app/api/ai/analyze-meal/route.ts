@@ -9,6 +9,9 @@ import {
   AiClarificationAnswer,
   AiClarificationQuestion,
   AiContextParams,
+  AiGeminiAttemptRecord,
+  AiGeminiUsageMetadata,
+  AiTraceForensics,
   AiTraceStepItem,
   AuthSessionUser,
   FoodCatalogItem,
@@ -67,6 +70,19 @@ import {
   mergeMealPhotoStore,
 } from '@/lib/mealHistory';
 import { recordAiConversationTrace } from '@/lib/aiTracing';
+import {
+  applyPostGroundingSanityChecks,
+  groundAndNormalizeAiItemsWithAudit,
+  inspectBeverageOrWaterGuard,
+} from '@/lib/aiFoodGrounding';
+import {
+  buildGeminiAttemptTraceStep,
+  buildGroundingTraceSteps,
+  capTraceForensicsPayload,
+  compactLoggedItemsForTrace,
+  PromptImageTraceContext,
+  summarizeGeminiPromptParts,
+} from '@/lib/aiTraceDiagnostics';
 import {
   sendUnifiedPushToTrainee,
   shouldNotifyTraineeCoachMealChange,
@@ -173,13 +189,14 @@ function smartHebrewMealParser(
       }
     }
 
-    // גיבוי כללי לפי התאמה לשמות המוצרים בקטלוג הישראלי
+    // גיבוי כללי לפי התאמה לשמות המוצרים בקטלוג הישראלי (מונע התאמה למשקאות מים/תה נקיים)
     if (!matchedCatalogId) {
+      const segGuard = inspectBeverageOrWaterGuard(segLower);
       const cleanedWord = segLower
         .replace(/\d+(?:\.\d+)?/g, '')
         .replace(/(?:גרם|ק"ג|מ"ל|מ׳ל|מ״ל|מל|יחידות|יחידה|כוסות|כוס|כפות|כף|פרוסות|פרוסה|גביע|חצי|ml)/gi, '')
         .trim();
-      if (cleanedWord.length >= 2) {
+      if (cleanedWord.length >= 2 && segGuard.kind === 'none') {
         const directMatch = catalogPool.find((c) =>
           c.name.toLowerCase().includes(cleanedWord)
         );
@@ -402,6 +419,11 @@ async function callGeminiStructured(
   modelName?: string;
   errorMsg?: string;
   cancelled?: boolean;
+  rawText?: string;
+  finishReason?: string;
+  safetyRatings?: unknown[];
+  usageMetadata?: AiGeminiUsageMetadata;
+  attempts?: AiGeminiAttemptRecord[];
 }> {
   return callGeminiJson(apiKey, parts, GEMINI_VISION_MODELS, options);
 }
@@ -845,6 +867,33 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       .toString(36)
       .slice(2, 6)}`;
     const aiTraceSteps: AiTraceStepItem[] = [];
+    const traceForensics: AiTraceForensics = {
+      requestInputs: {
+        mode,
+        isDryRun,
+        textPrompt: textPrompt || undefined,
+        adjustmentPrompt: adjustmentPrompt || undefined,
+        hasAudio: Boolean(audioDataUrl),
+        selectedTargetIdsCount: Array.isArray(selectedTargetIds) ? selectedTargetIds.length : 0,
+        correctionHistoryCount: Array.isArray(correctionHistory) ? correctionHistory.length : 0,
+        baseItemsCount: Array.isArray(baseItems) ? baseItems.length : 0,
+        contextParams: contextParams
+          ? {
+              servingToolLabel: contextParams.servingToolLabel,
+              mealSource: contextParams.mealSource,
+              strictUserList: contextParams.strictUserList,
+              netFoodWeightGrams: contextParams.netFoodWeightGrams,
+              activeChipLabels: contextParams.activeChipLabels,
+              portionOrGrams: contextParams.portionOrGrams,
+              prepState: contextParams.prepState,
+              saucesAndOils: contextParams.saucesAndOils,
+              drinksAndSides: contextParams.drinksAndSides,
+              imageAngles: contextParams.imageAngles,
+              imageLabelProducts: contextParams.imageLabelProducts,
+            }
+          : undefined,
+      },
+    };
     const pushTraceStep = (
       stage: string,
       summary: string,
@@ -858,6 +907,82 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
         summary,
         ...(details !== undefined ? { details } : {}),
       });
+    };
+    const recordSentPrompt = (
+      parts: GeminiPart[],
+      imgs: PromptImageTraceContext[] = []
+    ) => {
+      const summarized = summarizeGeminiPromptParts(parts, imgs);
+      traceForensics.sentPromptParts = summarized.sentPromptParts;
+      traceForensics.totalPromptChars = summarized.totalPromptChars;
+      pushTraceStep(
+        'prompt_built',
+        `נבנה פרומפט מלא (${summarized.sentPromptParts.length} חלקים · ${summarized.totalPromptChars} תווים · ${imgs.length} תמונות)`,
+        'info'
+      );
+    };
+    const recordGeminiCallOutcome = (res: {
+      parsed: Record<string, unknown> | null;
+      modelName?: string;
+      errorMsg?: string;
+      rawText?: string;
+      finishReason?: string;
+      safetyRatings?: unknown[];
+      usageMetadata?: AiGeminiUsageMetadata;
+      attempts?: AiGeminiAttemptRecord[];
+    }) => {
+      traceForensics.geminiAttempts = [
+        ...(traceForensics.geminiAttempts || []),
+        ...(res.attempts || []),
+      ];
+      if (res.rawText !== undefined) traceForensics.rawGeminiResponseText = res.rawText;
+      if (res.parsed !== undefined) traceForensics.rawGeminiParsedJson = res.parsed;
+      if (res.finishReason) traceForensics.finishReason = res.finishReason;
+      if (res.safetyRatings) traceForensics.safetyRatings = res.safetyRatings;
+      if (res.usageMetadata) traceForensics.usageMetadata = res.usageMetadata;
+      const attemptStep = buildGeminiAttemptTraceStep(
+        res.attempts,
+        res.modelName,
+        res.errorMsg
+      );
+      pushTraceStep('gemini_call', attemptStep.summary, attemptStep.status, attemptStep.details);
+    };
+    const runGroundingWithForensics = async (
+      rawItems: LoggedFoodItem[],
+      priorityCatalog: FoodCatalogItem[],
+      rawExtras: LoggedFoodItem[] = []
+    ): Promise<{ items: LoggedFoodItem[]; suggestedExtras: LoggedFoodItem[] }> => {
+      traceForensics.rawMappedItems = compactLoggedItemsForTrace(rawItems);
+      const [itemsRes, extrasRes] = await Promise.all([
+        rawItems.length > 0
+          ? groundAndNormalizeAiItemsWithAudit(rawItems, priorityCatalog)
+          : Promise.resolve({
+              items: [] as LoggedFoodItem[],
+              decisions: [],
+              sanityAdjustments: [],
+              hasAnomalies: false,
+              anomalyCount: 0,
+            }),
+        rawExtras.length > 0
+          ? groundAndNormalizeAiItemsWithAudit(rawExtras, priorityCatalog)
+          : Promise.resolve({
+              items: [] as LoggedFoodItem[],
+              decisions: [],
+              sanityAdjustments: [],
+              hasAnomalies: false,
+              anomalyCount: 0,
+            }),
+      ]);
+      const combinedDecisions = [...itemsRes.decisions, ...extrasRes.decisions];
+      const combinedSanity = [...itemsRes.sanityAdjustments, ...extrasRes.sanityAdjustments];
+      traceForensics.groundingDecisions = combinedDecisions;
+      traceForensics.sanityAdjustments = combinedSanity;
+      traceForensics.anomalyCount = itemsRes.anomalyCount + extrasRes.anomalyCount;
+      traceForensics.hasAnomalies = itemsRes.hasAnomalies || extrasRes.hasAnomalies;
+      for (const st of buildGroundingTraceSteps(combinedDecisions, combinedSanity)) {
+        aiTraceSteps.push(st);
+      }
+      return { items: itemsRes.items, suggestedExtras: extrasRes.items };
     };
     pushTraceStep('request', `התקבלה בקשת ${mode}${isDryRun ? ' (Sandbox Replay)' : ''}`, 'ok');
 
@@ -902,39 +1027,82 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       const rawMime = audioMatch[1].toLowerCase();
       const mimeType = rawMime === 'video/mp4' ? 'audio/mp4' : rawMime;
       const cleanB64 = audioMatch[2].replace(/\s+/g, '');
+      const transcribeParts: GeminiPart[] = [
+        {
+          text:
+            'תמלל לעברית מדויקת, טבעית ונקייה בלבד את מה שנאמר בהקלטה (תיאור ארוחה או שם מוצר מזון שהמשתמש מחפש). החזר JSON בלבד במבנה {"transcript": "..."}. אם אין דיבור ברור החזר {"transcript": ""}.',
+        },
+        {
+          inlineData: {
+            mimeType,
+            data: cleanB64,
+          },
+        },
+      ];
+      recordSentPrompt(transcribeParts);
 
       const transcribeRes = await callGeminiStructured(
         apiKey,
-        [
-          {
-            text:
-              'תמלל לעברית מדויקת, טבעית ונקייה בלבד את מה שנאמר בהקלטה (תיאור ארוחה או שם מוצר מזון שהמשתמש מחפש). החזר JSON בלבד במבנה {"transcript": "..."}. אם אין דיבור ברור החזר {"transcript": ""}.',
-          },
-          {
-            inlineData: {
-              mimeType,
-              data: cleanB64,
-            },
-          },
-        ],
+        transcribeParts,
         {
           perAttemptTimeoutMs: 18_000,
           totalBudgetMs: 45_000,
         }
       );
+      recordGeminiCallOutcome(transcribeRes);
 
       if (!transcribeRes.parsed) {
-        return NextResponse.json(
-          {
-            error: `תמלול ההקלטה נכשל (${transcribeRes.errorMsg || 'נסה לדבר קרוב יותר למיקרופון'})`,
-          },
-          { status: 422 }
-        );
+        const errMsg = `תמלול ההקלטה נכשל (${transcribeRes.errorMsg || 'נסה לדבר קרוב יותר למיקרופון'})`;
+        pushTraceStep('failed', errMsg, 'error');
+        const failTrace = recordAiConversationTrace({
+          id: aiTraceId,
+          userId: telemetryTargetTraineeId || sessionUser.id,
+          userName: sessionUser.name,
+          userRole: sessionUser.role,
+          mode,
+          queueType: 'crashed',
+          crashStage: 'vision_api',
+          errorCode: 'AUDIO_TRANSCRIBE_FAILED',
+          errorMessage: errMsg,
+          durationMs: Date.now() - aiStartedAt,
+          model: transcribeRes.modelName,
+          stepsTimeline: aiTraceSteps,
+          forensics: capTraceForensicsPayload(traceForensics),
+        }).catch(() => {});
+        try {
+          waitUntil(failTrace);
+        } catch {
+          // ignore outside Vercel
+        }
+        return NextResponse.json({ error: errMsg }, { status: 422 });
+      }
+
+      const transcript = sanitizeText(transcribeRes.parsed.transcript, 500) || '';
+      pushTraceStep('transcribe_done', `תמלול הושלם (${transcript.length} תווים)`, 'ok');
+      traceForensics.finalResponseSnapshot = { transcript };
+      const okTrace = recordAiConversationTrace({
+        id: aiTraceId,
+        userId: telemetryTargetTraineeId || sessionUser.id,
+        userName: sessionUser.name,
+        userRole: sessionUser.role,
+        mode,
+        queueType: 'history',
+        durationMs: Date.now() - aiStartedAt,
+        model: transcribeRes.modelName,
+        promptText: transcript || '[הקלטה קולית]',
+        stepsTimeline: aiTraceSteps,
+        rawResponseSummary: transcript ? `תמלול: "${transcript}"` : 'תמלול ריק',
+        forensics: capTraceForensicsPayload(traceForensics),
+      }).catch(() => {});
+      try {
+        waitUntil(okTrace);
+      } catch {
+        // ignore outside Vercel
       }
 
       return NextResponse.json({
         mode: 'transcribe-audio',
-        transcript: sanitizeText(transcribeRes.parsed.transcript, 500) || '',
+        transcript,
         engine: transcribeRes.modelName,
       });
     }
@@ -988,6 +1156,14 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       );
     }
 
+    const imageTraceCtx: PromptImageTraceContext[] = validatedImages.map((img) => ({
+      hash: img.hash,
+      angle: img.angle,
+      angleLabel: img.angleLabel,
+      mimeType: img.mimeType,
+      base64Length: img.data?.length || 0,
+    }));
+
     const persistAiTrace = (params: {
       queueType: 'history' | 'crashed';
       crashStage?: 'client' | 'validation' | 'vision_api' | 'parser' | 'db_save' | null;
@@ -1000,7 +1176,18 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       rawResponseSummary?: string;
       targetName?: string;
       slotName?: string;
+      finalResponseSnapshot?: Record<string, unknown>;
     }) => {
+      if (params.finalResponseSnapshot) {
+        traceForensics.finalResponseSnapshot = params.finalResponseSnapshot;
+      } else if (params.parsedItems || params.rawResponseSummary) {
+        traceForensics.finalResponseSnapshot = {
+          ...(params.rawResponseSummary ? { summary: params.rawResponseSummary } : {}),
+          ...(params.parsedItems
+            ? { items: compactLoggedItemsForTrace(params.parsedItems) }
+            : {}),
+        };
+      }
       const thumbnails = validatedImages
         .filter((v) => v.rawDataUrl.length <= 260_000)
         .map((v) => ({
@@ -1034,6 +1221,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
         parsedItems: params.parsedItems,
         stepsTimeline: aiTraceSteps,
         rawResponseSummary: params.rawResponseSummary,
+        forensics: capTraceForensicsPayload(traceForensics),
         thumbnails,
       }).catch(() => {});
       try {
@@ -1711,13 +1899,15 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
         parts.push({ text: `תמונה ${idx + 1}: ${img.angleLabel}` });
         parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
       });
+      recordSentPrompt(parts, imageTraceCtx);
 
       const res = await callGeminiStructured(apiKey, parts, {
         perAttemptTimeoutMs: 18_000,
         totalBudgetMs: 45_000,
       });
+      recordGeminiCallOutcome(res);
       if (res.parsed) {
-        return NextResponse.json({
+        const measureResp = {
           mode: 'measure-tool',
           recommendedName: sanitizeText(res.parsed.recommendedName, 60) || toolName || 'כלי מדוד',
           diameterCm: sanitizeNumber(res.parsed.diameterCm, 2, 55, 24),
@@ -1733,12 +1923,32 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
             'המידות חולצו מתמונת הכלי ביחס לאובייקט הייחוס.',
           engine: res.modelName,
           isAiFallback: false,
+        };
+        pushTraceStep(
+          'measure_done',
+          `מדידת כלי הושלמה: ${measureResp.recommendedName} (${measureResp.volumeMl} מ"ל)`,
+          'ok'
+        );
+        persistAiTrace({
+          queueType: 'history',
+          model: res.modelName,
+          rawResponseSummary: `${measureResp.recommendedName}: ${measureResp.volumeMl}ml · ~${measureResp.defaultFoodGrams}g`,
+          finalResponseSnapshot: measureResp,
         });
+        return NextResponse.json(measureResp);
       }
 
+      const measureErr = `מדידת הכלי ב-AI נכשלה (${res.errorMsg}). ניתן להזין מידות ידנית או לנסות לצלם שוב באור טוב.`;
+      pushTraceStep('measure_failed', measureErr, 'error');
+      persistAiTrace({
+        queueType: 'crashed',
+        crashStage: 'vision_api',
+        errorCode: 'MEASURE_TOOL_FAILED',
+        errorMessage: measureErr,
+      });
       return NextResponse.json(
         {
-          error: `מדידת הכלי ב-AI נכשלה (${res.errorMsg}). ניתן להזין מידות ידנית או לנסות לצלם שוב באור טוב.`,
+          error: measureErr,
           isAiFallback: true,
           fallbackReason: res.errorMsg,
         },
@@ -1838,20 +2048,25 @@ ${nonSkippedPairs
 
 החזר JSON בלבד במבנה {"summary": "...", "items": [{ "name": "שם המוצר המלא בעברית", "unitLabel": "תיאור יחידה ומשקל", "quantity": 1, "grams": 100, "fromUserText": true, "inputConfidence": "reported", "per100g": {...}, "macros": {...} }]} לפי נתוני הטבלה והכמות.`;
 
-        const clarRes = await callGeminiStructured(apiKey, [{ text: clarPrompt }], {
+        const clarParts: GeminiPart[] = [{ text: clarPrompt }];
+        recordSentPrompt(clarParts);
+        const clarRes = await callGeminiStructured(apiKey, clarParts, {
           perAttemptTimeoutMs: 20_000,
           totalBudgetMs: 45_000,
         });
+        recordGeminiCallOutcome(clarRes);
         clarModelName = clarRes.modelName;
         if (clarRes.parsed && Array.isArray(clarRes.parsed.items)) {
-          const { groundAndNormalizeAiItems } = await import('@/lib/aiFoodGrounding');
           const mapped = mapRawGeminiItems(
             clarRes.parsed.items as Record<string, unknown>[],
             'ai-photo',
             clarModelName || GEMINI_VISION_MODELS[0]
           );
-          const grounded = await groundAndNormalizeAiItems(mapped, priorityCustomCatalog);
-          resolvedItems.push(...grounded);
+          const grounded = await runGroundingWithForensics(
+            mapped,
+            priorityCustomCatalog
+          );
+          resolvedItems.push(...grounded.items);
         }
       }
 
@@ -1880,13 +2095,23 @@ ${nonSkippedPairs
         }
       }
 
+      const finalClarSanity = applyPostGroundingSanityChecks(resolvedItems);
+      if (finalClarSanity.adjustments.length > 0) {
+        traceForensics.sanityAdjustments = [
+          ...(traceForensics.sanityAdjustments || []),
+          ...finalClarSanity.adjustments,
+        ];
+        traceForensics.hasAnomalies = true;
+      }
+      const finalClarItems = finalClarSanity.items;
+
       pushTraceStep(
         'clarify_done',
-        `הבהרה הושלמה — נוספו ${resolvedItems.length} פריטים`,
+        `הבהרה הושלמה — נוספו ${finalClarItems.length} פריטים`,
         'ok'
       );
       const syncedJob = await syncAnalyzeResultToServer({
-        items: resolvedItems,
+        items: finalClarItems,
         clarificationQuestions: questions,
         clarificationAnswers: answers,
         isClarifyResponse: true,
@@ -1900,14 +2125,14 @@ ${nonSkippedPairs
         model: clarModelName || 'label-resolver',
         clarificationQuestions: questions,
         clarificationAnswers: answers,
-        parsedItems: resolvedItems,
-        rawResponseSummary: `השלמת הבהרה (${resolvedItems.length} פריטים)`,
+        parsedItems: finalClarItems,
+        rawResponseSummary: `השלמת הבהרה (${finalClarItems.length} פריטים)`,
         targetName: targetTraineeClar?.name,
         slotName: backgroundJob?.mealSlotName,
       });
 
       return NextResponse.json({
-        items: resolvedItems,
+        items: finalClarItems,
         summary: 'תווית הערכים זוהתה ונוספה לארוחה לפי בחירתך',
         engine: clarModelName || 'label-resolver',
         isAiFallback: !clarModelName,
@@ -2052,10 +2277,10 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
 4. **עדכון כמות ("האורז הוא 120 גרם", "רק חצי שניצל", "פחות שמן"):** עדכן רק את הגרמים, היחידה והמאקרו של הפריט הקיים — אל תיצור שורה חדשה נוספת!
 5. **שמירה על מבנה מנה ומרכיבים (\`components\`):** אם הפריט הוא מנה מורכבת ואיננו במצב בחירה חלקית, השב את המנה כולה עם \`components\` מעודכנים ומאוחדים; עדכן שמן/תבלינים בצורה מפורשת (\`componentRole\`: \`"cooking-oil"\` / \`"spice-group"\` עם \`spiceDetails\`).
 6. אם המתאמן ציין שם מאכל מתוקן, שיטת הכנה (אפוי/מבושל/מטוגן) או משקל מפורש בגרמים — אלה נתוני אמת נעולים ו-\`inputConfidence: "reported"\`.
-7. לכל פריט/מרכיב חדש או מעודכן, ספק "per100g" לפי מצב ההכנה המוכן והמדויק בישראל (כגון אורז מבושל ~130 קק"ל, כבד עוף אפוי ~172 קק"ל, שניצל אפוי ~165 קק"ל), וחשב את "macros" לפי grams * per100g / 100.
+7. לכל פריט/מרכיב חדש או מעודכן, ספק "per100g" לפי מצב ההכנה המוכן והמדויק בישראל (כגון אורז מבושל ~130 קק"ל, כבד עוף אפוי ~172 קק"ל, שניצל אפוי ~165 קק"ל), וחשב את "macros" לפי grams * per100g / 100. **מים, מים חמים/קרים, סודה, תה/חליטה ללא סוכר ואמריקנו/אספרסו נקי = 0 עד 2 קק"ל ל-100g ואפס שומן (בפירוק קפה/תה לעולם אל תיתן למים חמים ערכים קלוריים!).**
 8. אם המשתמש ציין העדפה עקרונית שחוזרת על עצמה ("אני תמיד אופה שניצל בלי שמן", "הקפה שלי תמיד עם חלב סויה"), ציין אותה בקצרה בשדה האופציונלי "learnedRuleHint" (עד 70 תווים), אחרת null.
 
-החזר JSON תקני בלבד:
+ החזר JSON תקני בלבד:
 {
   "summary": "סיכום קצר בעברית של מה הוסר, מה הוחלף ומה נשאר",
   "learnedRuleHint": null,
@@ -2077,6 +2302,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
           parts.push({ text: `תמונה מהארוחה ${idx + 1}: ${img.angleLabel}` });
           parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
         });
+        recordSentPrompt(parts, imageTraceCtx);
 
         const res = await callGeminiStructured(apiKey, parts, {
           perAttemptTimeoutMs: 28_000,
@@ -2090,22 +2316,23 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
                 : `מתקן את הארוחה מול מודל ${m}...`
             ),
         });
+        recordGeminiCallOutcome(res);
         if (res.cancelled) {
           return NextResponse.json({ cancelled: true, items: [] });
         }
         if (res.parsed && Array.isArray(res.parsed.items)) {
           const isExplicitClearInScoped = isScoped && res.parsed.items.length === 0;
           if (res.parsed.items.length > 0 || isExplicitClearInScoped) {
-            const { groundAndNormalizeAiItems } = await import('@/lib/aiFoodGrounding');
             const rawMapped = mapRawGeminiItems(
               res.parsed.items as Record<string, unknown>[],
               sourceType,
               res.modelName || GEMINI_VISION_MODELS[0]
             );
-            let normalizedTargets =
+            const groundedAdj =
               rawMapped.length > 0
-                ? await groundAndNormalizeAiItems(rawMapped, priorityCustomCatalog)
-                : [];
+                ? await runGroundingWithForensics(rawMapped, priorityCustomCatalog)
+                : { items: [] as LoggedFoodItem[] };
+            let normalizedTargets = groundedAdj.items;
 
             // הגנה מפני מצב ש-Gemini החזיר מנת אב עטופה גם כשנבחרו מרכיבים חלקיים מתוכה
             if (
@@ -2170,16 +2397,22 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
               sanitizeText(res.parsed.summary, 240) ||
               'הארוחה עודכנה בהצלחה לפי בקשתך';
             pushTraceStep('adjust_done', `תיקון הושלם בהצלחה (${items.length} פריטים)`, 'ok');
+            const cappedForensics = capTraceForensicsPayload({
+              ...traceForensics,
+              finalResponseSnapshot: { summary: adjSummary, items: compactLoggedItemsForTrace(items) },
+            });
             persistAiTrace({
               queueType: 'history',
               model: res.modelName,
               parsedItems: items,
               rawResponseSummary: adjSummary,
               targetName: targetTrainee?.name,
+              finalResponseSnapshot: cappedForensics.finalResponseSnapshot,
             });
             return NextResponse.json({
               dryRun: isDryRun || undefined,
               stepsTimeline: isDryRun ? aiTraceSteps : undefined,
+              forensics: isDryRun ? cappedForensics : undefined,
               items,
               summary: adjSummary,
               ...(learnedRuleHint ? { learnedRuleHint } : {}),
@@ -2206,13 +2439,22 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
           fallbackReason,
         })
       );
-      const adjusted = isScoped
+      const mergedAdjusted = isScoped
         ? mergeScopedAdjustmentResult({
             currentItems: cleanBaseItems,
             selectedTargetIds: cleanSelectedIds,
             adjustedItems: fallbackAdjustedTargets,
           })
         : fallbackAdjustedTargets;
+      const fallbackSanity = applyPostGroundingSanityChecks(mergedAdjusted);
+      const adjusted = fallbackSanity.items;
+      if (fallbackSanity.adjustments.length > 0) {
+        traceForensics.sanityAdjustments = [
+          ...(traceForensics.sanityAdjustments || []),
+          ...fallbackSanity.adjustments,
+        ];
+        traceForensics.hasAnomalies = true;
+      }
 
       if (adjusted.length > 0) {
         const syncedJob = await syncAnalyzeResultToServer({
@@ -2223,18 +2465,30 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
           replaceItems: true,
         });
         pushTraceStep('adjust_fallback', `תיקון דטרמיניסטי (${fallbackReason})`, 'warn');
+        const adjFallbackSummary = `הארוחה הותאמה דטרמיניסטית (${adjusted.length} מרכיבים).`;
+        const cappedFbForensics = capTraceForensicsPayload({
+          ...traceForensics,
+          finalResponseSnapshot: {
+            summary: adjFallbackSummary,
+            isAiFallback: true,
+            fallbackReason,
+            items: compactLoggedItemsForTrace(adjusted),
+          },
+        });
         persistAiTrace({
           queueType: 'history',
           model: 'smart-hebrew-builtin',
           parsedItems: adjusted,
           rawResponseSummary: `Fallback: ${fallbackReason}`,
           targetName: targetTrainee?.name,
+          finalResponseSnapshot: cappedFbForensics.finalResponseSnapshot,
         });
         return NextResponse.json({
           dryRun: isDryRun || undefined,
           stepsTimeline: isDryRun ? aiTraceSteps : undefined,
+          forensics: isDryRun ? cappedFbForensics : undefined,
           items: adjusted,
-          summary: `הארוחה הותאמה דטרמיניסטית (${adjusted.length} מרכיבים).`,
+          summary: adjFallbackSummary,
           engine: 'smart-hebrew-builtin',
           isAiFallback: true,
           fallbackReason,
@@ -2257,7 +2511,15 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
         errorMessage: errMsg,
         targetName: targetTrainee?.name,
       });
-      return NextResponse.json({ error: errMsg, syncedJob }, { status: 422 });
+      return NextResponse.json(
+        {
+          error: errMsg,
+          syncedJob,
+          stepsTimeline: isDryRun ? aiTraceSteps : undefined,
+          forensics: isDryRun ? capTraceForensicsPayload(traceForensics) : undefined,
+        },
+        { status: 422 }
+      );
     }
 
     // =========================================================================
@@ -2456,7 +2718,8 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
    - 2 תמונות (מלמעלה + ~45°): למעלה לשטח/קוטר ומהצד לגובה/עובי; קזז אפקט זווית וקח בחשבון Packing Fraction.
 6. חישוב "per100g", נוזלים, אלכוהול ומצב הכנה מוכן לאכילה:
    - עבור כל פריט/מרכיב, ציין ערכים ל-100 גרם לפי מצב ההכנה *המוכן* (אורז *מבושל* ~130 קק"ל ל-100g ולא יבש ~360 קק"ל; שניצל *אפוי* ~165 קק"ל ולא מטוגן ~225 קק"ל), וחשב "macros" כ-"per100g * (grams / 100)" בהתאמה לנתוני משרד הבריאות / מוצרים ישראליים.
-   - במשקאות אלכוהוליים (יין ~83-85 קק"ל/100g, בירה ~43 קק"ל/100g), שמור את הקלוריות הכוללות גם של האלכוהול (~7 קק"ל/גרם אלכוהול).`;
+   - במשקאות אלכוהוליים (יין ~83-85 קק"ל/100g, בירה ~43 קק"ל/100g), שמור את הקלוריות הכוללות גם של האלכוהול (~7 קק"ל/גרם אלכוהול).
+   - **משקאות מים/תה/קפה נקי:** מים, מים חמים, סודה = 0 קק"ל ו-0 שומן/חלבון/פחמימה; תה/חליטה ללא סוכר ואמריקנו/אספרסו נקי = 0 עד 2 קק"ל ל-100g ואפס שומן. בפירוק "קפה עם חלב" או "תה" אל תייחס למים חמים שום ערכים קלוריים!`;
 
       const parts: GeminiPart[] = [{ text: systemInstruction }];
 
@@ -2492,6 +2755,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
         parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
       });
       const prevAuthCache = new Map<string, boolean>();
+      const prevImgCtx: PromptImageTraceContext[] = [...imageTraceCtx];
       for (let idx = 0; idx < prevPhotosForComparison.length; idx++) {
         const resolvedPrev = await resolveSingleMediaUrlToInline(
           sessionUser,
@@ -2505,8 +2769,16 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
           parts.push({
             inlineData: { mimeType: resolvedPrev.mimeType, data: resolvedPrev.data },
           });
+          prevImgCtx.push({
+            hash: computeShortPhotoHash(prevPhotosForComparison[idx]),
+            angle: 'other',
+            angleLabel: `תמונה קודמת מהארוחה #${idx + 1}`,
+            mimeType: resolvedPrev.mimeType,
+            base64Length: resolvedPrev.data.length,
+          });
         }
       }
+      recordSentPrompt(parts, prevImgCtx);
 
       const res = await callGeminiStructured(apiKey, parts, {
         perAttemptTimeoutMs: 28_000,
@@ -2520,6 +2792,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
               : `מפענח מרכיבים, תוויות וכמויות מול מודל ${m}...`
           ),
       });
+      recordGeminiCallOutcome(res);
       if (res.cancelled) {
         return NextResponse.json({ cancelled: true, items: [] });
       }
@@ -2578,7 +2851,6 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
         Boolean(res.parsed && Array.isArray(res.parsed.items) && res.parsed.items.length > 0);
       if (res.parsed && (hasParsedItems || clarificationQuestions.length > 0)) {
         const modelName = res.modelName || GEMINI_VISION_MODELS[0];
-        const { groundAndNormalizeAiItems } = await import('@/lib/aiFoodGrounding');
 
         const rawItems = hasParsedItems
           ? mapRawGeminiItems(
@@ -2607,14 +2879,11 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
                 .slice(0, 6)
             : [];
 
-        const [items, suggestedExtras] = await Promise.all([
-          rawItems.length > 0
-            ? groundAndNormalizeAiItems(rawItems, priorityCustomCatalog)
-            : Promise.resolve([]),
-          rawExtras.length > 0
-            ? groundAndNormalizeAiItems(rawExtras, priorityCustomCatalog)
-            : Promise.resolve([]),
-        ]);
+        const { items, suggestedExtras } = await runGroundingWithForensics(
+          rawItems,
+          priorityCustomCatalog,
+          rawExtras
+        );
 
         pendingSuggestedExtras = suggestedExtras;
         const syncedJob = await syncAnalyzeResultToServer({
@@ -2638,6 +2907,17 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
           }`,
           'ok'
         );
+        const cappedForensics = capTraceForensicsPayload({
+          ...traceForensics,
+          finalResponseSnapshot: {
+            summary: finalSummary,
+            items: compactLoggedItemsForTrace(items),
+            ...(suggestedExtras.length > 0
+              ? { suggestedExtras: compactLoggedItemsForTrace(suggestedExtras) }
+              : {}),
+            ...(clarificationQuestions.length > 0 ? { clarificationQuestions } : {}),
+          },
+        });
         persistAiTrace({
           queueType: 'history',
           model: res.modelName,
@@ -2646,10 +2926,12 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
           parsedItems: items,
           rawResponseSummary: finalSummary,
           targetName: targetTraineeC?.name,
+          finalResponseSnapshot: cappedForensics.finalResponseSnapshot,
         });
         return NextResponse.json({
           dryRun: isDryRun || undefined,
           stepsTimeline: isDryRun ? aiTraceSteps : undefined,
+          forensics: isDryRun ? cappedForensics : undefined,
           items,
           suggestedExtras,
           clarificationQuestions:
@@ -2694,7 +2976,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
       ...sqlFallbackRes.items,
       ...cachedPool,
     ];
-    let items = smartHebrewMealParser(
+    let items: LoggedFoodItem[] = smartHebrewMealParser(
       combinedFallbackText,
       sourceType,
       contextParams?.customUnits,
@@ -2736,6 +3018,16 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
       }
     }
 
+    const fallbackSanityC = applyPostGroundingSanityChecks(items);
+    items = fallbackSanityC.items;
+    if (fallbackSanityC.adjustments.length > 0) {
+      traceForensics.sanityAdjustments = [
+        ...(traceForensics.sanityAdjustments || []),
+        ...fallbackSanityC.adjustments,
+      ];
+      traceForensics.hasAnomalies = true;
+    }
+
     if (items.length > 0) {
       const syncedJob = await syncAnalyzeResultToServer({
         items,
@@ -2747,16 +3039,27 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
         ? `מנוע התמונות לא הגיב כרגע — זוהה לפי התיאור שכתבת (${items.length} מרכיבים).`
         : `מנוע התמונות אינו זמין ללא מפתח Gemini בשרת — זוהה לפי התיאור שכתבת (${items.length} מרכיבים).`;
       pushTraceStep('fallback', `זיהוי גיבוי מקומי (${fallbackReason})`, 'warn');
+      const cappedFbForensicsC = capTraceForensicsPayload({
+        ...traceForensics,
+        finalResponseSnapshot: {
+          summary: fbSummary,
+          isAiFallback: true,
+          fallbackReason,
+          items: compactLoggedItemsForTrace(items),
+        },
+      });
       persistAiTrace({
         queueType: 'history',
         model: 'smart-hebrew-builtin',
         parsedItems: items,
         rawResponseSummary: fbSummary,
         targetName: targetTraineeC?.name,
+        finalResponseSnapshot: cappedFbForensicsC.finalResponseSnapshot,
       });
       return NextResponse.json({
         dryRun: isDryRun || undefined,
         stepsTimeline: isDryRun ? aiTraceSteps : undefined,
+        forensics: isDryRun ? cappedFbForensicsC : undefined,
         items,
         summary: fbSummary,
         engine: 'smart-hebrew-builtin',
@@ -2790,6 +3093,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
         error: errMsg,
         syncedJob,
         stepsTimeline: isDryRun ? aiTraceSteps : undefined,
+        forensics: isDryRun ? capTraceForensicsPayload(traceForensics) : undefined,
       },
       { status: 422 }
     );

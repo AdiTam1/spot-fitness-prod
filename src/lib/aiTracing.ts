@@ -4,6 +4,7 @@ import {
   AiClarificationAnswer,
   AiClarificationQuestion,
   AiConversationTraceRecord,
+  AiTraceForensics,
   AiTraceStepItem,
   LoggedFoodItem,
   PhotoAngleKind,
@@ -78,6 +79,7 @@ export interface RecordAiTraceParams {
   parsedItems?: LoggedFoodItem[];
   stepsTimeline: AiTraceStepItem[];
   rawResponseSummary?: string;
+  forensics?: AiTraceForensics;
   thumbnails?: {
     hash: string;
     angle: PhotoAngleKind;
@@ -98,6 +100,7 @@ export async function recordAiConversationTrace(
     parsedItems: params.parsedItems,
     stepsTimeline: params.stepsTimeline,
     rawResponseSummary: params.rawResponseSummary,
+    ...(params.forensics ? { forensics: params.forensics } : {}),
   };
 
   if (isSupabaseConfigured && supabase) {
@@ -209,6 +212,8 @@ export async function recordAiConversationTrace(
     totalImageKB: params.totalImageKB,
     isSandboxReplay: params.isSandboxReplay,
     ...payloadObj,
+    hasAnomalies: Boolean(params.forensics?.hasAnomalies),
+    anomalyCount: params.forensics?.anomalyCount ?? 0,
     thumbnails: params.thumbnails,
   };
   const next = pruneQueueInMemory(
@@ -240,7 +245,7 @@ export async function listAdminAiTraces(params: {
     let q = supabase
       .from('ai_trace_conversations')
       .select(
-        'id, created_at, user_id, user_name, user_role, meal_slot_id, meal_slot_name, meal_date, mode, queue_type, is_saved, review_status, crash_stage, error_code, error_message, duration_ms, model, image_count, total_image_kb, is_sandbox_replay, prompt_text:payload->>promptText',
+        'id, created_at, user_id, user_name, user_role, meal_slot_id, meal_slot_name, meal_date, mode, queue_type, is_saved, review_status, crash_stage, error_code, error_message, duration_ms, model, image_count, total_image_kb, is_sandbox_replay, prompt_text:payload->>promptText, has_anomalies:payload->forensics->>hasAnomalies, anomaly_count:payload->forensics->>anomalyCount',
         { count: 'exact' }
       )
       .eq('queue_type', params.queueType)
@@ -284,6 +289,14 @@ export async function listAdminAiTraces(params: {
         typeof row.prompt_text === 'string' && row.prompt_text
           ? row.prompt_text
           : undefined;
+      const hasAnomalies =
+        row.has_anomalies === true || row.has_anomalies === 'true';
+      const parsedAnomalyCount = Number(row.anomaly_count);
+      const anomalyCount = Number.isFinite(parsedAnomalyCount)
+        ? parsedAnomalyCount
+        : hasAnomalies
+        ? 1
+        : 0;
       return {
         id: String(row.id),
         createdAt: String(row.created_at),
@@ -306,6 +319,8 @@ export async function listAdminAiTraces(params: {
         totalImageKB: typeof row.total_image_kb === 'number' ? row.total_image_kb : 0,
         isSandboxReplay: Boolean(row.is_sandbox_replay),
         promptText,
+        hasAnomalies,
+        anomalyCount,
         stepsTimeline: [],
       };
     });
@@ -338,7 +353,13 @@ export async function listAdminAiTraces(params: {
   return {
     traces: matching
       .slice(offset, offset + limit)
-      .map((t) => ({ ...t, thumbnails: undefined })),
+      .map((t) => ({
+        ...t,
+        hasAnomalies: Boolean(t.hasAnomalies || t.forensics?.hasAnomalies),
+        anomalyCount: t.anomalyCount ?? t.forensics?.anomalyCount ?? 0,
+        forensics: undefined,
+        thumbnails: undefined,
+      })),
     totalCount: matching.length,
     savedCount,
     cap,
@@ -381,6 +402,10 @@ export async function getAdminAiTraceDetail(
 
     if (!r) return { thumbnails };
     const payload = (r.payload || {}) as Record<string, unknown>;
+    const forensics =
+      payload.forensics && typeof payload.forensics === 'object'
+        ? (payload.forensics as AiTraceForensics)
+        : undefined;
     return {
       trace: {
         id: String(r.id),
@@ -423,6 +448,9 @@ export async function getAdminAiTraceDetail(
           typeof payload.rawResponseSummary === 'string'
             ? payload.rawResponseSummary
             : undefined,
+        hasAnomalies: Boolean(forensics?.hasAnomalies),
+        anomalyCount: forensics?.anomalyCount ?? 0,
+        forensics,
         thumbnails,
       },
       thumbnails,

@@ -789,6 +789,103 @@ export interface AiTraceStepItem {
   details?: unknown;
 }
 
+export interface AiSentPromptPartSummary {
+  index: number;
+  kind:
+    | 'system'
+    | 'user_text'
+    | 'context'
+    | 'profile'
+    | 'timeline'
+    | 'custom_catalog'
+    | 'adjust_base'
+    | 'image_label'
+    | 'image'
+    | 'audio'
+    | 'clarify'
+    | 'other';
+  label: string;
+  charCount: number;
+  text?: string;
+  truncated?: boolean;
+  imageMeta?: {
+    mimeType: string;
+    kb: number;
+    hash?: string;
+    angle?: string;
+    angleLabel?: string;
+  };
+  audioMeta?: {
+    mimeType: string;
+    kb: number;
+  };
+}
+
+export interface AiGeminiUsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  totalTokenCount?: number;
+  thoughtsTokenCount?: number;
+}
+
+export interface AiGeminiAttemptRecord {
+  model: string;
+  attemptIdx: number;
+  configMode: string;
+  durationMs: number;
+  status: 'ok' | 'error' | 'aborted';
+  errorKind?: string;
+  errorMessage?: string;
+  finishReason?: string;
+  usageMetadata?: AiGeminiUsageMetadata;
+  rawSnippet?: string;
+}
+
+export type AiGroundingSource =
+  | 'gemini'
+  | 'custom_catalog'
+  | 'local_catalog'
+  | 'sql_lexical'
+  | 'sql_semantic_rrf'
+  | 'water_lock'
+  | 'sanity_clamp'
+  | 'deterministic_fallback';
+
+export interface AiGroundingDecisionRecord {
+  path: string;
+  itemName: string;
+  parentName?: string;
+  grams: number;
+  source: AiGroundingSource;
+  geminiPer100g?: MacroTargets;
+  finalPer100g: MacroTargets;
+  matchedCatalogId?: string;
+  matchedCatalogName?: string;
+  matchScore?: number;
+  calorieDeltaPer100g: number;
+  isAnomalousDrift?: boolean;
+  reason?: string;
+}
+
+export interface AiTraceForensics {
+  totalPromptChars?: number;
+  sentPromptParts?: AiSentPromptPartSummary[];
+  requestInputs?: Record<string, unknown>;
+  geminiAttempts?: AiGeminiAttemptRecord[];
+  finishReason?: string;
+  safetyRatings?: unknown[];
+  usageMetadata?: AiGeminiUsageMetadata;
+  rawGeminiResponseText?: string;
+  rawGeminiResponseTruncated?: boolean;
+  rawGeminiParsedJson?: unknown;
+  rawMappedItems?: LoggedFoodItem[];
+  groundingDecisions?: AiGroundingDecisionRecord[];
+  sanityAdjustments?: string[];
+  finalResponseSnapshot?: Record<string, unknown>;
+  anomalyCount?: number;
+  hasAnomalies?: boolean;
+}
+
 export interface AiConversationTraceRecord {
   id: string;
   createdAt: string;
@@ -817,6 +914,9 @@ export interface AiConversationTraceRecord {
   parsedItems?: LoggedFoodItem[];
   stepsTimeline: AiTraceStepItem[];
   rawResponseSummary?: string;
+  hasAnomalies?: boolean;
+  anomalyCount?: number;
+  forensics?: AiTraceForensics;
   thumbnails?: {
     hash: string;
     angle: PhotoAngleKind;

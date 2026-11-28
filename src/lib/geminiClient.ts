@@ -1,4 +1,8 @@
 import { GenerationConfig, GoogleGenerativeAI } from '@google/generative-ai';
+import type {
+  AiGeminiAttemptRecord,
+  AiGeminiUsageMetadata,
+} from '@/types/nutrition';
 
 /**
  * מודלים פעילים ב-Free Tier של Google AI Studio (נובמבר 2026) מדור 3.x עם רשת ביטחון יציבה של דור 2.5:
@@ -237,6 +241,29 @@ async function cancelAwareSleep(
   return Boolean(shouldCancel && (await shouldCancel()));
 }
 
+function describeGenerationConfig(cfg?: Record<string, unknown>): string {
+  if (!cfg) return 'plain-text';
+  const parts: string[] = [];
+  if (cfg.responseMimeType) parts.push('json');
+  if (cfg.thinkingConfig) parts.push('thinking:low');
+  return parts.join('+') || 'default';
+}
+
+function extractUsageMetadata(response: unknown): AiGeminiUsageMetadata | undefined {
+  const usage = (response as { usageMetadata?: Record<string, unknown> } | undefined)?.usageMetadata;
+  if (!usage || typeof usage !== 'object') return undefined;
+  const out: AiGeminiUsageMetadata = {};
+  if (typeof usage.promptTokenCount === 'number') out.promptTokenCount = usage.promptTokenCount;
+  if (typeof usage.candidatesTokenCount === 'number') {
+    out.candidatesTokenCount = usage.candidatesTokenCount;
+  }
+  if (typeof usage.totalTokenCount === 'number') out.totalTokenCount = usage.totalTokenCount;
+  if (typeof usage.thoughtsTokenCount === 'number') {
+    out.thoughtsTokenCount = usage.thoughtsTokenCount;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * קריאה חסינה למודלי Gemini ב-Free Tier:
  * 1. מיון דינמי לפי בריאות (מדלג מיידית על מודל שסובל כרגע מ-503/429 לתחילת התור, אך שומר אותו לגיבוי אחרון).
@@ -253,9 +280,15 @@ export async function callGeminiJson(
   modelName?: string;
   errorMsg?: string;
   cancelled?: boolean;
+  rawText?: string;
+  finishReason?: string;
+  safetyRatings?: unknown[];
+  usageMetadata?: AiGeminiUsageMetadata;
+  attempts?: AiGeminiAttemptRecord[];
 }> {
   const genAI = new GoogleGenerativeAI(apiKey);
   const errors: string[] = [];
+  const attempts: AiGeminiAttemptRecord[] = [];
   const primaryTimeoutMs = options?.perAttemptTimeoutMs ?? 28_000;
   const fallbackTimeoutMs = options?.fallbackAttemptTimeoutMs ?? 23_500;
   const totalBudgetMs = options?.totalBudgetMs ?? 120_000;
@@ -270,6 +303,7 @@ export async function callGeminiJson(
         parsed: null,
         cancelled: true,
         errorMsg: 'הפענוח בוטל ע"י המשתמש',
+        attempts,
       };
     }
     const elapsedTotal = Date.now() - startedAt;
@@ -327,6 +361,7 @@ export async function callGeminiJson(
       }
 
       const cfg = configAttempts[attemptIdx];
+      const configMode = describeGenerationConfig(cfg);
       const remainingBudget = Math.max(4_000, totalBudgetMs - (Date.now() - startedAt));
       const attemptTimeout = Math.min(baseTimeout, remainingBudget);
       const controller = new AbortController();
@@ -334,6 +369,7 @@ export async function callGeminiJson(
       const timeoutHandle = setTimeout(() => {
         controller.abort(new Error(`Gemini timeout (${attemptTimeout}ms)`));
       }, attemptTimeout);
+      let capturedRawText: string | undefined;
 
       try {
         totalTriesForModel += 1;
@@ -346,9 +382,35 @@ export async function callGeminiJson(
           signal: controller.signal,
         });
         clearTimeout(timeoutHandle);
-        const parsed = safeParseGeminiJson(result.response.text());
+        capturedRawText = result.response.text();
+        const cand0 = (result.response as unknown as {
+          candidates?: Array<{ finishReason?: string; safetyRatings?: unknown[] }>;
+        })?.candidates?.[0];
+        const finishReason = cand0?.finishReason ? String(cand0.finishReason) : undefined;
+        const safetyRatings = Array.isArray(cand0?.safetyRatings)
+          ? cand0.safetyRatings
+          : undefined;
+        const usageMetadata = extractUsageMetadata(result.response);
+        const parsed = safeParseGeminiJson(capturedRawText);
         cooldownMap.delete(modelName);
-        return { parsed, modelName };
+        attempts.push({
+          model: modelName,
+          attemptIdx,
+          configMode,
+          durationMs: Date.now() - callStarted,
+          status: 'ok',
+          finishReason,
+          usageMetadata,
+        });
+        return {
+          parsed,
+          modelName,
+          rawText: capturedRawText,
+          finishReason,
+          safetyRatings,
+          usageMetadata,
+          attempts,
+        };
       } catch (err) {
         clearTimeout(timeoutHandle);
         const callDuration = Date.now() - callStarted;
@@ -363,6 +425,16 @@ export async function callGeminiJson(
           isSyntaxError
         );
         lastModelErrTag = compactModelErrorTag(kind, normalizedMsg);
+        attempts.push({
+          model: modelName,
+          attemptIdx,
+          configMode,
+          durationMs: callDuration,
+          status: controller.signal.aborted ? 'aborted' : 'error',
+          errorKind: kind,
+          errorMessage: normalizedMsg.slice(0, 400),
+          ...(capturedRawText ? { rawSnippet: capturedRawText.slice(0, 4000) } : {}),
+        });
 
         if (kind === 'auth') {
           errors.push(`${modelName}: ${lastModelErrTag}`);
@@ -370,6 +442,7 @@ export async function callGeminiJson(
           return {
             parsed: null,
             errorMsg: errors.join(' | '),
+            attempts,
           };
         }
 
@@ -407,6 +480,7 @@ export async function callGeminiJson(
               parsed: null,
               cancelled: true,
               errorMsg: 'הפענוח בוטל ע"י המשתמש',
+              attempts,
             };
           }
           continue;
@@ -425,5 +499,6 @@ export async function callGeminiJson(
     parsed: null,
     errorMsg:
       errors.length > 0 ? errors.join(' | ') : 'מודל Gemini לא החזיר תוצאה',
+    attempts,
   };
 }

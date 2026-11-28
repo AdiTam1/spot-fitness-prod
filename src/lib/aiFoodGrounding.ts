@@ -17,7 +17,13 @@ import {
   recalculateParentDish,
   stripNestedComponents,
 } from '@/lib/compositeDishes';
-import { FoodCatalogItem, LoggedFoodItem, MacroTargets } from '@/types/nutrition';
+import {
+  AiGroundingDecisionRecord,
+  AiGroundingSource,
+  FoodCatalogItem,
+  LoggedFoodItem,
+  MacroTargets,
+} from '@/types/nutrition';
 
 const PREP_GROUPS: Record<string, string[]> = {
   cooked_moist: ['מבושל', 'מבושלת', 'מבושלים', 'מאודה', 'מאודים', 'שלוק', 'מוכן'],
@@ -129,7 +135,215 @@ function areFoodVariantsCompatible(queryName: string, candidateName: string): bo
   return true;
 }
 
-function scoreCatalogMatch(
+const HEBREW_PREFIXES = new Set(['ב', 'ה', 'ו', 'כ', 'ל', 'מ', 'ש']);
+
+const CALORIC_DRINK_ADDIN_WORDS = new Set([
+  'חלב',
+  'סוכר',
+  'דבש',
+  'סילאן',
+  'סירופ',
+  'שמנת',
+  'שוקו',
+  'שוקולד',
+  'אבקה',
+  'אבקת',
+  'מגורען',
+  'שיבולת',
+  'שקדים',
+  'סויה',
+  'אגוז',
+  'אגוזי',
+  'חמאה',
+  'חמאת',
+  'גבינה',
+  'קרם',
+  'מיץ',
+  'נקטר',
+  'אייס',
+  'ברד',
+  'קצפת',
+  'גלידה',
+  'שייק',
+  'גיינר',
+  'חלבון',
+  'רוטב',
+  'טחינה',
+  'ממרח',
+  'לימונדה',
+  'ממותק',
+  'ממותקת',
+  'קוקוס',
+  'אלכוהול',
+  'טונה',
+  'עוף',
+  'בשר',
+  'דג',
+  'ביצה',
+  'סלט',
+  'מרק',
+  'מאפה',
+  'עוגה',
+  'לחם',
+  'פיתה',
+  'אורז',
+  'פסטה',
+]);
+
+const PURE_WATER_QUALIFIER_WORDS = new Set([
+  'מים',
+  'חמים',
+  'קרים',
+  'רותחים',
+  'פושרים',
+  'מי',
+  'ברז',
+  'מינרלים',
+  'מינרליים',
+  'מסוננים',
+  'סודה',
+  'רגיל',
+  'פשוט',
+  'נקי',
+  'נקיים',
+  'ללא',
+  'בלי',
+  'תוספת',
+  'עם',
+  'קצת',
+]);
+
+const ZERO_CAL_BREW_ANCHORS = new Set([
+  'תה',
+  'חליטה',
+  'חליטת',
+  'קמומיל',
+  'נענע',
+  'מרווה',
+  'לואיזה',
+  'אספרסו',
+  'אמריקנו',
+]);
+
+export interface BeverageOrWaterGuard {
+  kind: 'none' | 'water' | 'zero_drink';
+  maxCaloriesPer100g: number;
+  maxFatPer100g: number;
+  lockPer100g?: MacroTargets;
+  reason?: string;
+}
+
+/**
+ * מזהה משקאות בסיסיים נטולי קלוריות או דלי קלוריות ביותר (כמו מים חמים, סודה, תה או אמריקנו נקי)
+ * כדי לחסום דריסה קטלוגית עוינת וכדי לכפות חסם שפיות אם מודל התבלבל.
+ */
+export function inspectBeverageOrWaterGuard(
+  rawName: string,
+  grams = 100
+): BeverageOrWaterGuard {
+  const normRaw = String(rawName || '')
+    .toLowerCase()
+    .replace(/[״"'`׳(),./\\\-–—+]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const norm = normRaw
+    .replace(/(?:^|\s)(?:ללא|בלי)\s+(?:תוספת\s+)?(?:סוכר|חלב|שמן|דבש|סילאן|סירופ|שמנת|קצפת|קלוריות)(?=\s|$)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!norm) {
+    return { kind: 'none', maxCaloriesPer100g: Infinity, maxFatPer100g: Infinity };
+  }
+
+  const tokens = norm.split(/\s+/).filter(Boolean);
+  if (tokens.some((t) => CALORIC_DRINK_ADDIN_WORDS.has(t))) {
+    return { kind: 'none', maxCaloriesPer100g: Infinity, maxFatPer100g: Infinity };
+  }
+
+  const hasWaterWord = tokens.includes('מים') || tokens.includes('סודה');
+  if (hasWaterWord && tokens.every((t) => PURE_WATER_QUALIFIER_WORDS.has(t))) {
+    return {
+      kind: 'water',
+      maxCaloriesPer100g: 2,
+      maxFatPer100g: 0.2,
+      lockPer100g: { calories: 0, protein: 0, carbs: 0, fat: 0 },
+      reason: 'נעילת מים/סודה נקיים (0 קק״ל)',
+    };
+  }
+
+  const isBareCoffeeLiquid =
+    tokens.includes('קפה') &&
+    (tokens.includes('שחור') ||
+      tokens.includes('בוץ') ||
+      tokens.includes('טורקי') ||
+      tokens.includes('פילטר')) &&
+    grams >= 35;
+
+  const isBrewAnchor =
+    tokens.some((t) => ZERO_CAL_BREW_ANCHORS.has(t)) || isBareCoffeeLiquid;
+
+  if (isBrewAnchor) {
+    return {
+      kind: 'zero_drink',
+      maxCaloriesPer100g: 15,
+      maxFatPer100g: 0.5,
+      reason: 'משקה חלוט נקי (תה / אספרסו / אמריקנו ללא סוכר וחלב)',
+    };
+  }
+
+  return { kind: 'none', maxCaloriesPer100g: Infinity, maxFatPer100g: Infinity };
+}
+
+function areHebrewTokensCompatible(qt: string, ct: string): boolean {
+  if (qt === ct) return true;
+  if (qt.length < 2 || ct.length < 2) return false;
+
+  // נטיות קידומת עברית תקניות (ב/ה/ו/כ/ל/מ/ש + מילה), בלי תת-מחרוזות אקראיות ("מים" בתוך "חמים")
+  if (ct.length === qt.length + 1 && HEBREW_PREFIXES.has(ct[0]) && ct.slice(1) === qt) {
+    return true;
+  }
+  if (qt.length === ct.length + 1 && HEBREW_PREFIXES.has(qt[0]) && qt.slice(1) === ct) {
+    return true;
+  }
+
+  // נטיות רבים בעברית
+  if (qt.length >= 3 && (ct === `${qt}ים` || ct === `${qt}ות`)) return true;
+  if (ct.length >= 3 && (qt === `${ct}ים` || qt === `${ct}ות`)) return true;
+
+  // התאמת תחילית למילים ארוכות בלבד (>= 5 תווים)
+  if (qt.length >= 5 && ct.length >= 5 && (ct.startsWith(qt) || qt.startsWith(ct))) {
+    return true;
+  }
+  return false;
+}
+
+function passesCaloriePlausibility(
+  aiPer100g: MacroTargets | undefined,
+  candidatePer100g: MacroTargets,
+  skipCaloriePlausibility: boolean,
+  matchedCount: number,
+  qTokenCount: number
+): boolean {
+  if (!aiPer100g || !Number.isFinite(aiPer100g.calories) || candidatePer100g.calories < 0) {
+    return true;
+  }
+  // גם במוצר אישי, מונעים דריסה של רכיב אפס קלוריות (>100 קק"ל) מהתאמה חלקית של מילים
+  if (skipCaloriePlausibility) {
+    if (aiPer100g.calories <= 10 && candidatePer100g.calories > 100 && matchedCount < qTokenCount) {
+      return false;
+    }
+    return true;
+  }
+  if (aiPer100g.calories <= 10) {
+    return candidatePer100g.calories <= 35;
+  }
+  if (aiPer100g.calories < 30) {
+    return candidatePer100g.calories <= Math.max(60, aiPer100g.calories * 2.5);
+  }
+  const ratio = candidatePer100g.calories / aiPer100g.calories;
+  return ratio >= 0.55 && ratio <= 1.75;
+}
+
+export function scoreCatalogMatch(
   queryName: string,
   candidate: FoodCatalogItem,
   aiPer100g?: MacroTargets,
@@ -138,6 +352,15 @@ function scoreCatalogMatch(
   isSemanticDbPool = false
 ): number {
   if (!candidate.per100g || !Number.isFinite(candidate.per100g.calories)) {
+    return 0;
+  }
+  const bevGuard = inspectBeverageOrWaterGuard(queryName);
+  if (
+    bevGuard.kind === 'water' ||
+    (bevGuard.kind === 'zero_drink' &&
+      (candidate.per100g.calories > bevGuard.maxCaloriesPer100g ||
+        candidate.per100g.fat > bevGuard.maxFatPer100g))
+  ) {
     return 0;
   }
   if (!areFoodVariantsCompatible(queryName, candidate.name)) {
@@ -155,16 +378,18 @@ function scoreCatalogMatch(
   if (qTokens.length === 0 || cTokens.length === 0) return 0;
 
   const matchedCount = qTokens.filter((qt) =>
-    cTokens.some((ct) => ct === qt || ct.includes(qt) || qt.includes(ct))
+    cTokens.some((ct) => areHebrewTokensCompatible(qt, ct))
   ).length;
   const synBonus = semanticEnabled
     ? scoreSynonymTextMatch(queryName, `${candidate.name} ${candidate.brand || ''}`)
     : 0;
 
-  // במצב רגיל דרוש כיסוי טוקנים מלא; במצב סמנטי מתאפשרת גם התאמה נרדפת או וקטורית בתנאי סבירות קלורית
+  // במצב רגיל דרוש כיסוי טוקנים מלא; במצב סמנטי מתאפשרת התאמה נרדפת חזקה או וקטורית רק לשאילתות מרובות מילים (3+)
   if (matchedCount < qTokens.length) {
     if (!semanticEnabled) return 0;
-    const semanticOk = synBonus >= 66 || (isSemanticDbPool && matchedCount >= Math.max(1, qTokens.length - 1));
+    const semanticOk =
+      synBonus >= 72 ||
+      (isSemanticDbPool && qTokens.length >= 3 && matchedCount >= qTokens.length - 1);
     if (!semanticOk) return 0;
   }
 
@@ -172,18 +397,16 @@ function scoreCatalogMatch(
   const extraTokens = cTokens.length - qTokens.length;
   if (extraTokens > 3) return 0;
 
-  // שער סבירות קלורי: מונע קפיצות חדות ממאגר חיצוני עקב מצב צבירה שונה
-  // במוצרים אישיים שהמשתמש הגדיר בעצמו — מכבדים את הערכים שבחר ללא פסילה
   if (
-    !skipCaloriePlausibility &&
-    aiPer100g &&
-    aiPer100g.calories >= 30 &&
-    candidate.per100g.calories >= 0
+    !passesCaloriePlausibility(
+      aiPer100g,
+      candidate.per100g,
+      skipCaloriePlausibility,
+      matchedCount,
+      qTokens.length
+    )
   ) {
-    const ratio = candidate.per100g.calories / aiPer100g.calories;
-    if (ratio < 0.55 || ratio > 1.75) {
-      return 0;
-    }
+    return 0;
   }
 
   let score =
@@ -240,7 +463,7 @@ function findBestCandidate(
   skipCaloriePlausibility = false,
   semanticEnabled = false,
   isSemanticDbPool = false
-): FoodCatalogItem | undefined {
+): { item: FoodCatalogItem; score: number } | undefined {
   let best: FoodCatalogItem | undefined;
   let bestScore = 0;
   for (const cand of pool) {
@@ -257,7 +480,7 @@ function findBestCandidate(
       best = cand;
     }
   }
-  return bestScore >= 76 ? best : undefined;
+  return best && bestScore >= 76 ? { item: best, score: bestScore } : undefined;
 }
 
 async function querySupabaseCatalogWithTimeout(
@@ -305,36 +528,99 @@ async function querySupabaseCatalogWithTimeout(
   }
 }
 
-async function groundSingleFlatItem(
+function isMacroDriftAnomalous(
+  geminiPer100g: MacroTargets,
+  finalPer100g: MacroTargets
+): boolean {
+  const delta = Math.abs(finalPer100g.calories - geminiPer100g.calories);
+  if (geminiPer100g.calories < 20 && finalPer100g.calories >= 40) return true;
+  if (geminiPer100g.calories >= 20 && delta >= 25) {
+    const ratio = finalPer100g.calories / Math.max(1, geminiPer100g.calories);
+    if (ratio >= 1.5 || ratio <= 0.65) return true;
+  }
+  return false;
+}
+
+async function groundSingleFlatItemWithAudit(
   item: LoggedFoodItem,
   priorityCatalog: FoodCatalogItem[] | undefined,
-  semanticEnabled: boolean
-): Promise<LoggedFoodItem> {
+  semanticEnabled: boolean,
+  path: string,
+  parentName?: string
+): Promise<{ item: LoggedFoodItem; decision: AiGroundingDecisionRecord }> {
   const grams = clampGrams(item.grams, 100);
   const validAiPer100g =
     sanitizePer100g(item.per100g) || derivePer100gFromMacros(item.macros, grams);
 
   // תבלינים מאוחדים שומרים על חישוב המודל ופירוט השמות בלי שיחליפו אותם בתבלין בודד מהמאגר
   if (item.componentRole === 'spice-group') {
-    return {
+    const out: LoggedFoodItem = {
       ...item,
       grams,
       per100g: validAiPer100g,
       macros: calculateMacrosForGrams(validAiPer100g, grams),
     };
+    return {
+      item: out,
+      decision: {
+        path,
+        itemName: item.name,
+        parentName,
+        grams,
+        source: 'gemini',
+        geminiPer100g: validAiPer100g,
+        finalPer100g: validAiPer100g,
+        calorieDeltaPer100g: 0,
+        reason: 'קבוצת תבלינים — שומר חישוב מודל',
+      },
+    };
   }
 
-  let matched =
-    Array.isArray(priorityCatalog) && priorityCatalog.length > 0
-      ? findBestCandidate(
-          item.name,
-          priorityCatalog,
-          validAiPer100g,
-          true,
-          semanticEnabled,
-          false
-        )
-      : undefined;
+  const bevGuard = inspectBeverageOrWaterGuard(item.name, grams);
+  if (bevGuard.kind === 'water' && bevGuard.lockPer100g) {
+    const locked = bevGuard.lockPer100g;
+    const clampedFromModel =
+      validAiPer100g.calories > bevGuard.maxCaloriesPer100g ||
+      validAiPer100g.fat > bevGuard.maxFatPer100g;
+    const out: LoggedFoodItem = {
+      ...item,
+      grams,
+      per100g: locked,
+      macros: calculateMacrosForGrams(locked, grams),
+    };
+    return {
+      item: out,
+      decision: {
+        path,
+        itemName: item.name,
+        parentName,
+        grams,
+        source: clampedFromModel ? 'sanity_clamp' : 'water_lock',
+        geminiPer100g: validAiPer100g,
+        finalPer100g: locked,
+        calorieDeltaPer100g: locked.calories - validAiPer100g.calories,
+        isAnomalousDrift: clampedFromModel,
+        reason: clampedFromModel
+          ? `בלימת שפיות למים (${validAiPer100g.calories} -> 0 קק"ל/100g)`
+          : bevGuard.reason,
+      },
+    };
+  }
+
+  let matched: { item: FoodCatalogItem; score: number } | undefined;
+  let source: AiGroundingSource = 'gemini';
+
+  if (Array.isArray(priorityCatalog) && priorityCatalog.length > 0) {
+    matched = findBestCandidate(
+      item.name,
+      priorityCatalog,
+      validAiPer100g,
+      true,
+      semanticEnabled,
+      false
+    );
+    if (matched) source = 'custom_catalog';
+  }
 
   if (!matched) {
     matched = findBestCandidate(
@@ -345,9 +631,10 @@ async function groundSingleFlatItem(
       semanticEnabled,
       false
     );
+    if (matched) source = 'local_catalog';
   }
 
-  if (!matched) {
+  if (!matched && bevGuard.kind === 'none') {
     const dbLookup = await querySupabaseCatalogWithTimeout(
       item.name,
       semanticEnabled
@@ -361,19 +648,205 @@ async function groundSingleFlatItem(
         semanticEnabled,
         dbLookup.usedSemanticRrf
       );
+      if (matched) {
+        source = dbLookup.usedSemanticRrf ? 'sql_semantic_rrf' : 'sql_lexical';
+      }
     }
   }
 
-  const resolvedPer100g = matched
-    ? sanitizePer100g(matched.per100g) || validAiPer100g
+  let resolvedPer100g = matched
+    ? sanitizePer100g(matched.item.per100g) || validAiPer100g
     : validAiPer100g;
 
-  return {
+  let clampReason: string | undefined;
+  if (
+    bevGuard.kind === 'zero_drink' &&
+    grams >= 50 &&
+    (resolvedPer100g.calories > 20 || resolvedPer100g.fat > 1)
+  ) {
+    clampReason = `בלימת שפיות למשקה חלוט נקי (${resolvedPer100g.calories} קק"ל -> 2 קק"ל/100g)`;
+    resolvedPer100g = { calories: 2, protein: 0, carbs: 0.4, fat: 0 };
+    source = 'sanity_clamp';
+    matched = undefined;
+  }
+
+  const out: LoggedFoodItem = {
     ...item,
     grams,
     per100g: resolvedPer100g,
     macros: calculateMacrosForGrams(resolvedPer100g, grams),
-    matchedCatalogId: matched?.id ?? item.matchedCatalogId,
+    matchedCatalogId: matched?.item.id ?? (source === 'sanity_clamp' ? undefined : item.matchedCatalogId),
+  };
+
+  const calorieDeltaPer100g = resolvedPer100g.calories - validAiPer100g.calories;
+  const anomalous =
+    source === 'sanity_clamp' || isMacroDriftAnomalous(validAiPer100g, resolvedPer100g);
+
+  return {
+    item: out,
+    decision: {
+      path,
+      itemName: item.name,
+      parentName,
+      grams,
+      source,
+      geminiPer100g: validAiPer100g,
+      finalPer100g: resolvedPer100g,
+      ...(matched
+        ? {
+            matchedCatalogId: matched.item.id,
+            matchedCatalogName: matched.item.name,
+            matchScore: matched.score,
+          }
+        : {}),
+      calorieDeltaPer100g,
+      isAnomalousDrift: anomalous,
+      ...(clampReason ? { reason: clampReason } : {}),
+    },
+  };
+}
+
+export interface GroundingWithAuditResult {
+  items: LoggedFoodItem[];
+  decisions: AiGroundingDecisionRecord[];
+  sanityAdjustments: string[];
+  hasAnomalies: boolean;
+  anomalyCount: number;
+}
+
+/**
+ * שער שפיות סופי לפריטים לפני שמירה/תגובה (גם למסלולי fallback או הבהרה):
+ * מוודא שמים נקיים לעולם לא יישאו קלוריות או שומן ומשקה חלוט נקי לא ינופח.
+ */
+export function applyPostGroundingSanityChecks(
+  items: LoggedFoodItem[]
+): { items: LoggedFoodItem[]; adjustments: string[] } {
+  const adjustments: string[] = [];
+
+  const sanitizeSingle = (it: LoggedFoodItem, parent?: string): LoggedFoodItem => {
+    const grams = clampGrams(it.grams, 100);
+    const curPer100g =
+      sanitizePer100g(it.per100g) || derivePer100gFromMacros(it.macros, grams);
+    const guard = inspectBeverageOrWaterGuard(it.name, grams);
+    const prefix = parent ? `${parent} -> ${it.name}` : it.name;
+
+    if (guard.kind === 'water' && (curPer100g.calories > 2 || curPer100g.fat > 0.2)) {
+      adjustments.push(
+        `${prefix}: אופס מ-${curPer100g.calories} ל-0 קק"ל/100g (${guard.reason})`
+      );
+      const locked = { calories: 0, protein: 0, carbs: 0, fat: 0 };
+      return {
+        ...it,
+        grams,
+        per100g: locked,
+        macros: { calories: 0, protein: 0, carbs: 0, fat: 0 },
+        matchedCatalogId: undefined,
+      };
+    }
+
+    if (
+      guard.kind === 'zero_drink' &&
+      grams >= 50 &&
+      (curPer100g.calories > 20 || curPer100g.fat > 1)
+    ) {
+      adjustments.push(
+        `${prefix}: תוקן מ-${curPer100g.calories} ל-2 קק"ל/100g (${guard.reason})`
+      );
+      const locked = { calories: 2, protein: 0, carbs: 0.4, fat: 0 };
+      return {
+        ...it,
+        grams,
+        per100g: locked,
+        macros: calculateMacrosForGrams(locked, grams),
+        matchedCatalogId: undefined,
+      };
+    }
+
+    return it;
+  };
+
+  const sanitized = (items || []).map((item) => {
+    if (hasCompositeComponents(item)) {
+      const nextComps = item.components!.map((comp) =>
+        sanitizeSingle(stripNestedComponents(comp), item.name)
+      );
+      return recalculateParentDish({
+        ...item,
+        components: nextComps,
+      });
+    }
+    return sanitizeSingle(item);
+  });
+
+  return { items: sanitized, adjustments };
+}
+
+/**
+ * Split-Brain DB Grounding + Audit Trail מלא:
+ * מחזיר גם את הפריטים המנורמלים וגם החלטה מלאה לכל פריט/מרכיב (מה המודל הציע מול מה הקטלוג שינה).
+ */
+export async function groundAndNormalizeAiItemsWithAudit(
+  items: LoggedFoodItem[],
+  priorityCatalog?: FoodCatalogItem[]
+): Promise<GroundingWithAuditResult> {
+  if (!Array.isArray(items) || items.length === 0) {
+    return {
+      items: [],
+      decisions: [],
+      sanityAdjustments: [],
+      hasAnomalies: false,
+      anomalyCount: 0,
+    };
+  }
+  const semanticEnabled = await getSemanticSearchEnabledFast().catch(() => false);
+  const decisions: AiGroundingDecisionRecord[] = [];
+
+  const grounded = await Promise.all(
+    items.map(async (item, idx) => {
+      if (hasCompositeComponents(item)) {
+        const compResults = await Promise.all(
+          item.components!.map((comp, cIdx) =>
+            groundSingleFlatItemWithAudit(
+              stripNestedComponents(comp),
+              priorityCatalog,
+              semanticEnabled,
+              `${idx}.${cIdx}`,
+              item.name
+            )
+          )
+        );
+        for (const r of compResults) {
+          decisions.push(r.decision);
+        }
+        return recalculateParentDish({
+          ...item,
+          components: compResults.map((r) => r.item),
+        });
+      }
+      const res = await groundSingleFlatItemWithAudit(
+        item,
+        priorityCatalog,
+        semanticEnabled,
+        `${idx}`
+      );
+      decisions.push(res.decision);
+      return res.item;
+    })
+  );
+
+  const sanity = applyPostGroundingSanityChecks(grounded);
+  const anomalyCount =
+    decisions.filter((d) => d.isAnomalousDrift).length +
+    sanity.adjustments.filter((adj) =>
+      !decisions.some((d) => d.source === 'sanity_clamp' && adj.startsWith(d.itemName))
+    ).length;
+
+  return {
+    items: sanity.items,
+    decisions,
+    sanityAdjustments: sanity.adjustments,
+    hasAnomalies: anomalyCount > 0 || sanity.adjustments.length > 0,
+    anomalyCount,
   };
 }
 
@@ -386,27 +859,6 @@ export async function groundAndNormalizeAiItems(
   items: LoggedFoodItem[],
   priorityCatalog?: FoodCatalogItem[]
 ): Promise<LoggedFoodItem[]> {
-  if (!Array.isArray(items) || items.length === 0) return [];
-  const semanticEnabled = await getSemanticSearchEnabledFast().catch(() => false);
-
-  return Promise.all(
-    items.map(async (item) => {
-      if (hasCompositeComponents(item)) {
-        const groundedChildren = await Promise.all(
-          item.components!.map((comp) =>
-            groundSingleFlatItem(
-              stripNestedComponents(comp),
-              priorityCatalog,
-              semanticEnabled
-            )
-          )
-        );
-        return recalculateParentDish({
-          ...item,
-          components: groundedChildren,
-        });
-      }
-      return groundSingleFlatItem(item, priorityCatalog, semanticEnabled);
-    })
-  );
+  const res = await groundAndNormalizeAiItemsWithAudit(items, priorityCatalog);
+  return res.items;
 }

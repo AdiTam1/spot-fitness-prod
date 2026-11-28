@@ -8,15 +8,17 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Clock,
   Image as ImageIcon,
   Play,
   Search,
   Sparkles,
 } from 'lucide-react';
 import { SegmentedPill } from './ui/SegmentedPill';
+import { AdminAiForensicsPanel } from './AdminAiForensicsPanel';
 import type {
   AiConversationTraceRecord,
+  AiTraceForensics,
+  AiTraceStepItem,
   LoggedFoodItem,
   PhotoAngleKind,
 } from '@/types/nutrition';
@@ -88,6 +90,8 @@ export function AdminAiTracesInspector({
         summary?: string;
         engine?: string;
         items?: LoggedFoodItem[];
+        stepsTimeline?: AiTraceStepItem[];
+        forensics?: AiTraceForensics;
         error?: string;
       }
     >
@@ -198,6 +202,13 @@ export function AdminAiTracesInspector({
   const handleSandboxReplay = async (trace: AiConversationTraceRecord) => {
     const detail = detailsById[trace.id];
     const thumbs = detail?.thumbnails || [];
+    const full = detail?.trace || trace;
+    const savedContext =
+      full.forensics?.requestInputs &&
+      typeof full.forensics.requestInputs.contextParams === 'object' &&
+      full.forensics.requestInputs.contextParams
+        ? (full.forensics.requestInputs.contextParams as Record<string, unknown>)
+        : {};
     setReplayingId(trace.id);
     try {
       const res = await fetch('/api/ai/analyze-meal', {
@@ -205,17 +216,18 @@ export function AdminAiTracesInspector({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           dryRun: true,
-          mode: trace.mode === 'adjust-meal' ? 'adjust-meal' : 'analyze',
-          textPrompt: trace.promptText || '',
+          mode: full.mode === 'adjust-meal' ? 'adjust-meal' : 'analyze',
+          textPrompt: full.promptText || '',
           imageDataUrls: thumbs.map((th) => th.dataUrl).filter(Boolean),
           contextParams: {
-            activeChipLabels: trace.activeChips,
+            ...savedContext,
+            activeChipLabels: full.activeChips,
             imageAngles: thumbs.map((th) => th.angle),
             imageLabelProducts: thumbs.map((th) => th.labelProductName),
           },
-          traineeId: trace.userId,
-          date: trace.mealDate,
-          mealSlotId: trace.mealSlotId,
+          traineeId: full.userId,
+          date: full.mealDate,
+          mealSlotId: full.mealSlotId,
         }),
       });
       const data = await res.json();
@@ -227,10 +239,14 @@ export function AdminAiTracesInspector({
               summary: data.summary,
               engine: data.engine,
               items: Array.isArray(data.items) ? data.items : [],
+              stepsTimeline: Array.isArray(data.stepsTimeline) ? data.stepsTimeline : [],
+              forensics: data.forensics,
             }
           : {
               ok: false,
               error: data?.error || 'השחזור נכשל במודל הנוכחי',
+              stepsTimeline: Array.isArray(data?.stepsTimeline) ? data.stepsTimeline : [],
+              forensics: data?.forensics,
             },
       }));
     } catch {
@@ -448,6 +464,21 @@ export function AdminAiTracesInspector({
                         שמור קבוע
                       </span>
                     )}
+                    {trace.hasAnomalies && (
+                      <span
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 700,
+                          padding: '2px 8px',
+                          borderRadius: 999,
+                          background: 'rgba(245, 158, 11, 0.16)',
+                          color: 'var(--warn-text)',
+                          border: '1px solid rgba(245, 158, 11, 0.42)',
+                        }}
+                      >
+                        חריגת מאקרו / בלימה ({trace.anomalyCount || 1})
+                      </span>
+                    )}
                     {trace.imageCount ? (
                       <span
                         style={{
@@ -568,57 +599,6 @@ export function AdminAiTracesInspector({
                       </div>
                     )}
 
-                    {/* ציר שלבי ה-AI */}
-                    {fullTrace.stepsTimeline.length > 0 && (
-                      <div
-                        style={{
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: 4,
-                          background: 'var(--card)',
-                          borderRadius: 12,
-                          padding: 10,
-                        }}
-                      >
-                        <div
-                          style={{
-                            fontSize: 12,
-                            fontWeight: 800,
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 5,
-                          }}
-                        >
-                          <Clock size={13} />
-                          <span>שלבי עיבוד AI ({fullTrace.stepsTimeline.length})</span>
-                        </div>
-                        {fullTrace.stepsTimeline.map((st, idx) => (
-                          <div
-                            key={`${st.stage}-${idx}`}
-                            style={{
-                              fontSize: 12,
-                              display: 'flex',
-                              justifyContent: 'space-between',
-                              gap: 8,
-                              color:
-                                st.status === 'error'
-                                  ? 'var(--danger-text)'
-                                  : st.status === 'warn'
-                                  ? 'var(--warn-text)'
-                                  : 'var(--text-2)',
-                            }}
-                          >
-                            <span>
-                              {idx + 1}. [{st.stage}] {st.summary}
-                            </span>
-                            <span className="num-mono" dir="ltr">
-                              {formatTimeHe(st.timestamp)}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
                     {/* הבהרות ומשוב שה-AI הבין */}
                     {fullTrace.clarificationQuestions &&
                       fullTrace.clarificationQuestions.length > 0 && (
@@ -651,6 +631,16 @@ export function AdminAiTracesInspector({
                           )
                           .join(' · ')}
                       </div>
+                    )}
+
+                    {/* ניתוח מלא: החלטות Grounding, שלבים, פרומפט ותשובות גולמיות */}
+                    {(fullTrace.forensics || fullTrace.stepsTimeline.length > 0) && (
+                      <AdminAiForensicsPanel
+                        forensics={fullTrace.forensics}
+                        stepsTimeline={fullTrace.stepsTimeline}
+                        formatTimeHe={formatTimeHe}
+                        onNotify={onNotify}
+                      />
                     )}
 
                     {/* כפתורי ניהול + Sandbox Replay */}
@@ -729,6 +719,9 @@ export function AdminAiTracesInspector({
                             ? '1px solid rgba(34, 197, 94, 0.35)'
                             : '1px solid rgba(239, 68, 68, 0.35)',
                           fontSize: 12,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8,
                         }}
                       >
                         {replay.ok ? (
@@ -748,6 +741,14 @@ export function AdminAiTracesInspector({
                           <div style={{ color: 'var(--danger-text)' }}>
                             <strong>Replay נכשל:</strong> {replay.error}
                           </div>
+                        )}
+                        {(replay.forensics || (replay.stepsTimeline && replay.stepsTimeline.length > 0)) && (
+                          <AdminAiForensicsPanel
+                            forensics={replay.forensics}
+                            stepsTimeline={replay.stepsTimeline}
+                            formatTimeHe={formatTimeHe}
+                            onNotify={onNotify}
+                          />
                         )}
                       </div>
                     )}
