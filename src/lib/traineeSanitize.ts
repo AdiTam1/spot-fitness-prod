@@ -27,13 +27,14 @@ export function redactWebPushSubscriptions(
 export function sanitizeTraineeForClient(
   trainee: TraineeProfile
 ): TraineeProfile {
+  const { recentIdempotencyKeys: _ignoredIdem, ...publicFields } = trainee;
   return {
-    ...trainee,
+    ...publicFields,
     password: '',
-    pendingAiJobs: normalizePendingAiJobs(trainee.pendingAiJobs).jobs,
-    fcmTokens: redactFcmTokens(trainee.fcmTokens),
+    pendingAiJobs: normalizePendingAiJobs(publicFields.pendingAiJobs).jobs,
+    fcmTokens: redactFcmTokens(publicFields.fcmTokens),
     webPushSubscriptions: redactWebPushSubscriptions(
-      trainee.webPushSubscriptions
+      publicFields.webPushSubscriptions
     ),
   };
 }
@@ -76,9 +77,11 @@ export function sanitizeTraineeForRosterList(
     ? base.savedMeals.map((preset) => {
         if (!preset || typeof preset !== 'object') return preset;
         const { photoDataUrl, photoDataUrls, ...restPreset } = preset;
-        // השמטת תמונות Base64 כבדות מרשימת הרוסטר (נשלפות לפי דרישה בכניסה למתאמן) תוך שמירת קישורי HTTPS קצרים
+        // השמטת תמונות Base64 כבדות מרשימת הרוסטר (נשלפות לפי דרישה בכניסה למתאמן) תוך שמירת קישורי HTTPS/Storage קצרים
         const singleRemoteUrl = [photoDataUrl, ...(photoDataUrls || [])].find(
-          (u) => typeof u === 'string' && /^https?:\/\//i.test(u.trim())
+          (u) =>
+            typeof u === 'string' &&
+            (/^https?:\/\//i.test(u.trim()) || u.trim().startsWith('/api/media/view?path='))
         );
         return singleRemoteUrl
           ? { ...restPreset, photoDataUrl: singleRemoteUrl }
@@ -199,31 +202,121 @@ export function mergeHydratedTraineeFieldsForRoster(
   const prevById = new Map(prevTrainees.map((t) => [t.id, t]));
   return rosterTrainees.map((incoming) => {
     const prev = prevById.get(incoming.id);
-    if (!prev || !Array.isArray(incoming.savedMeals) || !Array.isArray(prev.savedMeals)) {
+    if (!prev) return incoming;
+
+    let nextSavedMeals = incoming.savedMeals;
+    let savedRestored = false;
+    if (Array.isArray(incoming.savedMeals) && Array.isArray(prev.savedMeals)) {
+      const prevMealById = new Map(prev.savedMeals.map((m) => [m.id, m]));
+      const mergedSavedMeals = incoming.savedMeals.map((meal) => {
+        if (meal.photoDataUrl || (meal.photoDataUrls && meal.photoDataUrls.length > 0)) {
+          return meal;
+        }
+        const prevMeal = prevMealById.get(meal.id);
+        if (
+          prevMeal &&
+          prevMeal.updatedAt === meal.updatedAt &&
+          (prevMeal.photoDataUrl || (prevMeal.photoDataUrls && prevMeal.photoDataUrls.length > 0))
+        ) {
+          savedRestored = true;
+          return {
+            ...meal,
+            ...(prevMeal.photoDataUrl ? { photoDataUrl: prevMeal.photoDataUrl } : {}),
+            ...(prevMeal.photoDataUrls ? { photoDataUrls: prevMeal.photoDataUrls } : {}),
+          };
+        }
+        return meal;
+      });
+      if (savedRestored) nextSavedMeals = mergedSavedMeals;
+    }
+
+    let nextLogs = incoming.logs;
+    let logsRestored = false;
+    if (incoming.logs && prev.logs) {
+      const mergedLogs: TraineeProfile['logs'] = { ...incoming.logs };
+      for (const [dateKey, incDay] of Object.entries(incoming.logs)) {
+        const prevDay = prev.logs[dateKey];
+        if (!incDay?.meals || !prevDay?.meals) continue;
+        let dayChanged = false;
+        const mergedMeals = { ...incDay.meals };
+        for (const [slotId, incMeal] of Object.entries(incDay.meals)) {
+          const prevMeal = prevDay.meals[slotId];
+          if (!incMeal || !prevMeal) continue;
+          const incomingWasStripped =
+            !incMeal.photoDataUrl &&
+            !(incMeal.photoDataUrls && incMeal.photoDataUrls.length > 0) &&
+            !incMeal.photoStore &&
+            !incMeal.history;
+          const prevHasHydratedMediaOrHistory = Boolean(
+            prevMeal.photoDataUrl ||
+              (prevMeal.photoDataUrls && prevMeal.photoDataUrls.length > 0) ||
+              prevMeal.photoStore ||
+              (prevMeal.history && prevMeal.history.length > 0)
+          );
+          if (
+            incomingWasStripped &&
+            prevHasHydratedMediaOrHistory &&
+            prevMeal.updatedAt === incMeal.updatedAt &&
+            (prevMeal.items?.length || 0) === (incMeal.items?.length || 0)
+          ) {
+            dayChanged = true;
+            mergedMeals[slotId] = {
+              ...incMeal,
+              ...(prevMeal.photoDataUrl ? { photoDataUrl: prevMeal.photoDataUrl } : {}),
+              ...(prevMeal.photoDataUrls ? { photoDataUrls: prevMeal.photoDataUrls } : {}),
+              ...(prevMeal.photoMetas ? { photoMetas: prevMeal.photoMetas } : {}),
+              ...(prevMeal.photoStore ? { photoStore: prevMeal.photoStore } : {}),
+              ...(prevMeal.history ? { history: prevMeal.history } : {}),
+            };
+          }
+        }
+        if (dayChanged) {
+          logsRestored = true;
+          mergedLogs[dateKey] = {
+            ...incDay,
+            meals: mergedMeals,
+          };
+        }
+      }
+      if (logsRestored) nextLogs = mergedLogs;
+    }
+
+    let nextJobs = incoming.pendingAiJobs;
+    let jobsRestored = false;
+    if (Array.isArray(incoming.pendingAiJobs) && Array.isArray(prev.pendingAiJobs)) {
+      const prevJobById = new Map(prev.pendingAiJobs.map((j) => [j.id, j]));
+      const mergedJobs = incoming.pendingAiJobs.map((job) => {
+        if (job.photoDataUrls && job.photoDataUrls.length > 0) return job;
+        const prevJob = prevJobById.get(job.id);
+        if (
+          prevJob &&
+          prevJob.status === job.status &&
+          prevJob.photoDataUrls &&
+          prevJob.photoDataUrls.length > 0
+        ) {
+          jobsRestored = true;
+          return {
+            ...job,
+            photoDataUrls: prevJob.photoDataUrls,
+            ...(prevJob.retryPayload && !job.retryPayload
+              ? { retryPayload: prevJob.retryPayload }
+              : {}),
+          };
+        }
+        return job;
+      });
+      if (jobsRestored) nextJobs = mergedJobs;
+    }
+
+    if (!savedRestored && !logsRestored && !jobsRestored) {
       return incoming;
     }
-    const prevMealById = new Map(prev.savedMeals.map((m) => [m.id, m]));
-    let anyRestored = false;
-    const mergedSavedMeals = incoming.savedMeals.map((meal) => {
-      if (meal.photoDataUrl || (meal.photoDataUrls && meal.photoDataUrls.length > 0)) {
-        return meal;
-      }
-      const prevMeal = prevMealById.get(meal.id);
-      if (
-        prevMeal &&
-        prevMeal.updatedAt === meal.updatedAt &&
-        (prevMeal.photoDataUrl || (prevMeal.photoDataUrls && prevMeal.photoDataUrls.length > 0))
-      ) {
-        anyRestored = true;
-        return {
-          ...meal,
-          ...(prevMeal.photoDataUrl ? { photoDataUrl: prevMeal.photoDataUrl } : {}),
-          ...(prevMeal.photoDataUrls ? { photoDataUrls: prevMeal.photoDataUrls } : {}),
-        };
-      }
-      return meal;
-    });
-    return anyRestored ? { ...incoming, savedMeals: mergedSavedMeals } : incoming;
+    return {
+      ...incoming,
+      savedMeals: nextSavedMeals,
+      logs: nextLogs,
+      pendingAiJobs: nextJobs,
+    };
   });
 }
 
@@ -290,4 +383,177 @@ export function trimTraineeLogsToWindow(
       cutoffDateIso,
     },
   };
+}
+
+export type GranularDayMetricsPatch = {
+  dayType?: TraineeProfile['logs'][string]['dayType'];
+  isObservationDay?: boolean;
+  waterCups?: number;
+  waterGoal?: number;
+  weightKg?: number | null;
+  sleepHours?: number | null;
+  steps?: number;
+  stepsSource?: TraineeProfile['logs'][string]['stepsSource'];
+  stepsSyncedAt?: string;
+  workoutLog?: TraineeProfile['logs'][string]['workoutLog'] | null;
+  cardioLog?: TraineeProfile['logs'][string]['cardioLog'] | null;
+};
+
+export type GranularTraineeMutationPayload =
+  | {
+      kind: 'patch-day-metrics';
+      traineeId: string;
+      date: string;
+      patch: GranularDayMetricsPatch;
+    }
+  | {
+      kind: 'upsert-meal-slot';
+      traineeId: string;
+      date: string;
+      mealSlotId: string;
+      meal: TraineeProfile['logs'][string]['meals'][string];
+    }
+  | {
+      kind: 'full-delta';
+      delta: TraineeUpdateDeltaPayload;
+    };
+
+const DAY_METRIC_KEYS = [
+  'dayType',
+  'isObservationDay',
+  'waterCups',
+  'waterGoal',
+  'weightKg',
+  'sleepHours',
+  'steps',
+  'stepsSource',
+  'stepsSyncedAt',
+  'workoutLog',
+  'cardioLog',
+] as const;
+
+/**
+ * מפרק מוטציית מתאמן למוטציה אטומית דקה (patch-day-metrics ~150B או upsert-meal-slot)
+ * כל אימת שרק יום בודד או ארוחה בודדת השתנו — ומונע שליחה חוזרת של יומנים/תמונות שלמות.
+ */
+export function extractGranularTraineeMutation(
+  prev: TraineeProfile | undefined,
+  next: TraineeProfile
+): GranularTraineeMutationPayload {
+  if (!prev || prev.id !== next.id) {
+    return { kind: 'full-delta', delta: buildTraineeUpdateDeltaPayload(prev, next) };
+  }
+
+  const profileFieldsSame =
+    next.name === prev.name &&
+    next.goal === prev.goal &&
+    next.currentWeight === prev.currentWeight &&
+    next.targetWeight === prev.targetWeight &&
+    next.weightHistory === prev.weightHistory &&
+    next.measurementsHistory === prev.measurementsHistory &&
+    next.weeklyCheckIns === prev.weeklyCheckIns &&
+    next.onboarding === prev.onboarding &&
+    next.favoriteFoodIds === prev.favoriteFoodIds &&
+    next.mealCardShortcuts === prev.mealCardShortcuts &&
+    next.savedMeals === prev.savedMeals &&
+    next.customServingTools === prev.customServingTools &&
+    next.customFoodUnits === prev.customFoodUnits &&
+    next.recentContextChips === prev.recentContextChips &&
+    next.recentLabelProducts === prev.recentLabelProducts &&
+    next.customFoods === prev.customFoods &&
+    next.pendingAiJobs === prev.pendingAiJobs &&
+    next.coachMealAlerts === prev.coachMealAlerts;
+
+  if (!profileFieldsSame) {
+    return { kind: 'full-delta', delta: buildTraineeUpdateDeltaPayload(prev, next) };
+  }
+
+  const prevLogs = prev.logs || {};
+  const nextLogs = next.logs || {};
+  const allDates = new Set([...Object.keys(prevLogs), ...Object.keys(nextLogs)]);
+  const changedDates: string[] = [];
+  for (const d of Array.from(allDates)) {
+    if (prevLogs[d] !== nextLogs[d]) {
+      changedDates.push(d);
+    }
+  }
+
+  if (changedDates.length !== 1) {
+    return { kind: 'full-delta', delta: buildTraineeUpdateDeltaPayload(prev, next) };
+  }
+
+  const dateKey = changedDates[0];
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+    return { kind: 'full-delta', delta: buildTraineeUpdateDeltaPayload(prev, next) };
+  }
+
+  const prevDay = prevLogs[dateKey];
+  const nextDay = nextLogs[dateKey];
+  if (!nextDay) {
+    return { kind: 'full-delta', delta: buildTraineeUpdateDeltaPayload(prev, next) };
+  }
+
+  const mealsMapSameRef = Boolean(prevDay && nextDay.meals === prevDay.meals);
+  const nextMealEntries = Object.entries(nextDay.meals || {});
+
+  if (mealsMapSameRef || (!prevDay && nextMealEntries.length === 0)) {
+    const patch: GranularDayMetricsPatch = {};
+    let hasMetricDiff = false;
+    for (const k of DAY_METRIC_KEYS) {
+      if (!prevDay || nextDay[k] !== prevDay[k]) {
+        if (nextDay[k] !== undefined || (prevDay && prevDay[k] !== undefined)) {
+          (patch as Record<string, unknown>)[k] = nextDay[k] ?? null;
+          hasMetricDiff = true;
+        }
+      }
+    }
+    if (hasMetricDiff) {
+      return {
+        kind: 'patch-day-metrics',
+        traineeId: next.id,
+        date: dateKey,
+        patch,
+      };
+    }
+  }
+
+  // בדיקה אם רק תא ארוחה בודד השתנה באותו יום (ללא שינויי מדדי יום אחרים)
+  const scalarsEqual =
+    Boolean(prevDay) &&
+    DAY_METRIC_KEYS.every((k) => nextDay[k] === prevDay![k]);
+
+  if (scalarsEqual || (!prevDay && nextMealEntries.length === 1)) {
+    const prevMeals = prevDay?.meals || {};
+    const nextMeals = nextDay.meals || {};
+    const allSlotIds = new Set([
+      ...Object.keys(prevMeals),
+      ...Object.keys(nextMeals),
+    ]);
+    const changedSlots = Array.from(allSlotIds).filter(
+      (sid) => prevMeals[sid] !== nextMeals[sid]
+    );
+    if (changedSlots.length === 1) {
+      const slotId = changedSlots[0];
+      const nextMeal = nextMeals[slotId];
+      const prevMeal = prevMeals[slotId];
+      if (nextMeal) {
+        const compactMeal = { ...nextMeal };
+        if (prevMeal && nextMeal.photoStore === prevMeal.photoStore) {
+          delete compactMeal.photoStore;
+        }
+        if (prevMeal && nextMeal.history === prevMeal.history) {
+          delete compactMeal.history;
+        }
+        return {
+          kind: 'upsert-meal-slot',
+          traineeId: next.id,
+          date: dateKey,
+          mealSlotId: slotId,
+          meal: compactMeal,
+        };
+      }
+    }
+  }
+
+  return { kind: 'full-delta', delta: buildTraineeUpdateDeltaPayload(prev, next) };
 }

@@ -11,7 +11,9 @@ import {
 } from '@/lib/serverAuth';
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import {
-  getSingleTraineeFromServer,
+  getSingleTraineeOutcomeFromServer,
+  getTraineePendingAiJobsOnServer,
+  touchUserLastSeenOnServer,
   updateTraineeAtomic,
 } from '@/lib/serverStore';
 import {
@@ -36,14 +38,8 @@ export async function POST(request: NextRequest) {
       return auth.response;
     }
     const session = auth.session;
-    if (session.role !== 'trainee') {
-      return NextResponse.json(
-        { error: 'נדרשת התחברות כמתאמן' },
-        { status: 403 }
-      );
-    }
 
-    const body = (await request.json()) as {
+    let body: {
       op?: string;
       token?: string;
       deviceLabel?: string;
@@ -62,9 +58,47 @@ export async function POST(request: NextRequest) {
       coachMessages?: boolean;
       coachMealChanges?: boolean;
     };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return NextResponse.json(
+        { error: 'מבנה הבקשה אינו תקין (JSON)' },
+        { status: 400 }
+      );
+    }
 
     const op = body?.op || '';
     const nowIso = new Date().toISOString();
+
+    if (op === 'heartbeat') {
+      void touchUserLastSeenOnServer(
+        session.role === 'trainee' ? 'trainee' : 'coach',
+        session.id
+      ).catch(() => {});
+      if (session.role === 'trainee') {
+        const jobs = await getTraineePendingAiJobsOnServer(session.id).catch(() => null);
+        const hasRunningJob = Array.isArray(jobs)
+          ? jobs.some((j) => j.status === 'processing' && !j.acknowledged)
+          : false;
+        if (hasRunningJob) {
+          await updateTraineeAtomic(session.id, (t) => ({
+            ...t,
+            lastForegroundState: {
+              isInForeground: Boolean(body.isInForeground),
+              updatedAt: nowIso,
+            },
+          })).catch(() => {});
+        }
+      }
+      return NextResponse.json({ ok: true });
+    }
+
+    if (session.role !== 'trainee') {
+      return NextResponse.json(
+        { error: 'נדרשת התחברות כמתאמן' },
+        { status: 403 }
+      );
+    }
 
     if (op === 'register-token') {
       const token =
@@ -191,45 +225,53 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ ok: true });
     }
 
-    if (op === 'heartbeat') {
-      await updateTraineeAtomic(session.id, (t) => ({
-        ...t,
-        lastForegroundState: {
-          isInForeground: Boolean(body.isInForeground),
-          updatedAt: nowIso,
-        },
-      }));
-      return NextResponse.json({ ok: true });
-    }
-
     if (op === 'update-preferences') {
-      const liveTrainee = await getSingleTraineeFromServer(session.id);
+      const liveOutcome = await getSingleTraineeOutcomeFromServer(session.id);
+      if (liveOutcome.dbUnavailable) {
+        return NextResponse.json(
+          { error: 'תקלה זמנית בחיבור למסד הנתונים — נסה שוב בעוד רגע', transient: true },
+          { status: 503 }
+        );
+      }
+      const liveTrainee = liveOutcome.trainee;
       if (!liveTrainee || liveTrainee.status !== 'active') {
         return NextResponse.json({ error: 'החשבון אינו פעיל' }, { status: 403 });
       }
-      const nextPrefs = {
-        aiMealReady:
-          typeof body.aiMealReady === 'boolean'
-            ? body.aiMealReady
-            : liveTrainee.pushPreferences?.aiMealReady !== false,
-        coachMessages:
-          typeof body.coachMessages === 'boolean'
-            ? body.coachMessages
-            : liveTrainee.pushPreferences?.coachMessages !== false,
-        coachMealChanges:
-          typeof body.coachMealChanges === 'boolean'
-            ? body.coachMealChanges
-            : liveTrainee.pushPreferences?.coachMealChanges !== false,
-      };
-      await updateTraineeAtomic(session.id, (t) => ({
+      const { next: updatedPrefTrainee } = await updateTraineeAtomic(session.id, (t) => ({
         ...t,
-        pushPreferences: nextPrefs,
+        pushPreferences: {
+          aiMealReady:
+            typeof body.aiMealReady === 'boolean'
+              ? body.aiMealReady
+              : t.pushPreferences?.aiMealReady !== false,
+          coachMessages:
+            typeof body.coachMessages === 'boolean'
+              ? body.coachMessages
+              : t.pushPreferences?.coachMessages !== false,
+          coachMealChanges:
+            typeof body.coachMealChanges === 'boolean'
+              ? body.coachMealChanges
+              : t.pushPreferences?.coachMealChanges !== false,
+        },
       }));
-      return NextResponse.json({ ok: true, pushPreferences: nextPrefs });
+      if (!updatedPrefTrainee) {
+        return NextResponse.json({ error: 'שגיאה בעדכון העדפות התראות' }, { status: 503 });
+      }
+      return NextResponse.json({
+        ok: true,
+        pushPreferences: updatedPrefTrainee.pushPreferences,
+      });
     }
 
     if (op === 'test-self') {
-      const liveTrainee = await getSingleTraineeFromServer(session.id);
+      const liveOutcome = await getSingleTraineeOutcomeFromServer(session.id);
+      if (liveOutcome.dbUnavailable) {
+        return NextResponse.json(
+          { error: 'תקלה זמנית בחיבור למסד הנתונים — נסה שוב בעוד רגע', transient: true },
+          { status: 503 }
+        );
+      }
+      const liveTrainee = liveOutcome.trainee;
       if (!liveTrainee || liveTrainee.status !== 'active') {
         return NextResponse.json({ error: 'החשבון אינו פעיל' }, { status: 403 });
       }

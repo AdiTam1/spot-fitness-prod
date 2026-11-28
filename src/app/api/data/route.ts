@@ -25,6 +25,8 @@ import {
   canCoachEditTemplate,
   canCoachManageGroup,
   canCoachViewTemplate,
+  checkTraineeEmailExistsOnServer,
+  createSingleTraineeOnServer,
   deleteCoachWithOrphanProtection,
   deleteGroupOnServer,
   deleteTemplateOnServer,
@@ -34,6 +36,9 @@ import {
   getServerMetaAndCoachesState,
   getSingleCoachFromServer,
   getSingleTraineeFromServer,
+  getSingleTraineeOutcomeFromServer,
+  getTraineeIdsForCoachOnServer,
+  getTraineeIdsInGroupOnServer,
   getTraineeSyncBundleOnServer,
   getTraineeSyncStampOnServer,
   isPrimaryOwnerOfTrainee,
@@ -43,7 +48,6 @@ import {
   sanitizeTraineeForClient,
   sanitizeTraineeForRosterList,
   trimTraineeLogsToWindow,
-  updateServerDbState,
   updateServerMetaState,
   updateTraineeAtomic,
 } from '@/lib/serverStore';
@@ -73,6 +77,7 @@ import { diagnoseSupabaseError } from '@/lib/supabase';
 import {
   AccountStatus,
   AppReleasePolicy,
+  AuthSessionUser,
   CoachOnboardingData,
   CoachProfile,
   DailyLog,
@@ -95,6 +100,68 @@ import {
   TraineeProfile,
   TraineeServingTool,
 } from '@/types/nutrition';
+
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+async function requireAccessibleTraineeForCoach(
+  session: AuthSessionUser,
+  traineeId: string,
+  opts?: { primaryOwnerOnly?: boolean; forbiddenMessage?: string }
+): Promise<
+  | { ok: true; trainee: TraineeProfile }
+  | { ok: false; response: NextResponse }
+> {
+  if (!traineeId) {
+    return {
+      ok: false,
+      response: NextResponse.json({ error: 'חסר מזהה מתאמן' }, { status: 400 }),
+    };
+  }
+  const outcome = await getSingleTraineeOutcomeFromServer(traineeId);
+  if (outcome.dbUnavailable) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        {
+          error:
+            outcome.dbError ||
+            'השרת עמוס או מתאושש מחיבור מסד הנתונים, נסו שוב בעוד רגע',
+          transient: true,
+        },
+        { status: 503 }
+      ),
+    };
+  }
+  if (!outcome.trainee) {
+    return {
+      ok: false,
+      response: NextResponse.json({ error: 'מתאמן לא נמצא' }, { status: 404 }),
+    };
+  }
+  const allowed = opts?.primaryOwnerOnly
+    ? isPrimaryOwnerOfTrainee(session, outcome.trainee)
+    : canCoachAccessTrainee(session, outcome.trainee);
+  if (!allowed) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: opts?.forbiddenMessage || 'אין הרשאה לפעולה זו עבור מתאמן זה' },
+        { status: 403 }
+      ),
+    };
+  }
+  return { ok: true, trainee: outcome.trainee };
+}
+
+async function runBatched<T>(
+  items: T[],
+  batchSize: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  for (let i = 0; i < items.length; i += batchSize) {
+    await Promise.all(items.slice(i, i + batchSize).map((item) => worker(item)));
+  }
+}
 
 function mergeHistoryLists(
   serverHist?: MealHistoryEntry[],
@@ -155,21 +222,27 @@ function recordTraineeMealDiffsToHistory(
       const finalNextItems = nextMeal?.items || [];
       const nextMealPhotos = resolveMealPhotos(nextMeal);
       const prevMealPhotos = resolveMealPhotos(prevMeal);
-      const mergedMealPhotos = [...nextMealPhotos, ...prevMealPhotos]
-        .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx)
-        .slice(0, 16);
-      const mergedPrimaryPhoto =
-        nextMeal?.photoDataUrl ||
-        prevMeal?.photoDataUrl ||
-        mergedMealPhotos[0];
+      const explicitPhotoArrayProvided = Array.isArray(nextMeal?.photoDataUrls);
+      const mergedMealPhotos = explicitPhotoArrayProvided
+        ? nextMealPhotos
+        : [...nextMealPhotos, ...prevMealPhotos]
+            .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx)
+            .slice(0, 16);
+      const mergedPrimaryPhoto = explicitPhotoArrayProvided
+        ? nextMealPhotos[0]
+        : nextMeal?.photoDataUrl ||
+          prevMeal?.photoDataUrl ||
+          mergedMealPhotos[0];
 
       const baseMeal: LoggedMealEntry = nextMeal
         ? {
             ...nextMeal,
-            ...(mergedPrimaryPhoto ? { photoDataUrl: mergedPrimaryPhoto } : {}),
-            ...(mergedMealPhotos.length > 0
-              ? { photoDataUrls: mergedMealPhotos }
-              : {}),
+            photoDataUrl: mergedPrimaryPhoto,
+            photoDataUrls: explicitPhotoArrayProvided
+              ? mergedMealPhotos
+              : mergedMealPhotos.length > 0
+              ? mergedMealPhotos
+              : undefined,
             photoStore: {
               ...(prevMeal?.photoStore || {}),
               ...(nextMeal.photoStore || {}),
@@ -177,6 +250,8 @@ function recordTraineeMealDiffsToHistory(
             photoMetas:
               nextMeal.photoMetas && nextMeal.photoMetas.length > 0
                 ? nextMeal.photoMetas
+                : explicitPhotoArrayProvided && mergedMealPhotos.length === 0
+                ? []
                 : prevMeal?.photoMetas,
             coachEditState:
               nextMeal.coachEditState !== undefined
@@ -191,10 +266,12 @@ function recordTraineeMealDiffsToHistory(
         : {
             mealSlotId: slotId,
             items: [],
-            ...(mergedPrimaryPhoto ? { photoDataUrl: mergedPrimaryPhoto } : {}),
-            ...(mergedMealPhotos.length > 0
-              ? { photoDataUrls: mergedMealPhotos }
-              : {}),
+            photoDataUrl: mergedPrimaryPhoto,
+            photoDataUrls: explicitPhotoArrayProvided
+              ? mergedMealPhotos
+              : mergedMealPhotos.length > 0
+              ? mergedMealPhotos
+              : undefined,
             photoStore: prevMeal?.photoStore,
             photoMetas: prevMeal?.photoMetas,
             coachEditState: prevMeal?.coachEditState,
@@ -203,6 +280,7 @@ function recordTraineeMealDiffsToHistory(
             updatedAt: new Date().toLocaleTimeString('he-IL', {
               hour: '2-digit',
               minute: '2-digit',
+              timeZone: 'Asia/Jerusalem',
             }),
           };
 
@@ -773,14 +851,22 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
 
   // 1. מתאמן מחובר: מקבל אך ורק את הפרופיל של עצמו + צ'יפים קבוצתיים/כלליים לקונטקסט AI
   if (session.role === 'trainee') {
+    const hasWindowParam = searchParams.has('windowDays');
     const rawWindowDays = Number(searchParams.get('windowDays') || 0);
     const fullHistoryReq = searchParams.get('fullHistory') === '1';
     const includeDate = sanitizeText(searchParams.get('includeDate') || '', 12);
-    const effectiveWindowDays =
-      !fullHistoryReq && Number.isFinite(rawWindowDays) && rawWindowDays > 0
-        ? Math.max(7, Math.min(365, Math.round(rawWindowDays)))
-        : 0;
-    const windowScope = effectiveWindowDays > 0 ? `w${effectiveWindowDays}` : 'full';
+    const effectiveWindowDays = fullHistoryReq
+      ? 0
+      : !hasWindowParam
+      ? 14
+      : Number.isFinite(rawWindowDays) && rawWindowDays > 0
+      ? Math.max(7, Math.min(365, Math.round(rawWindowDays)))
+      : 14;
+    const baseWindowScope = effectiveWindowDays > 0 ? `w${effectiveWindowDays}` : 'full';
+    const windowScope =
+      includeDate && /^\d{4}-\d{2}-\d{2}$/.test(includeDate) && effectiveWindowDays > 0
+        ? `${baseWindowScope}:${includeDate}`
+        : baseWindowScope;
 
     if (since) {
       const stampCheck = await getTraineeSyncStampOnServer(session.id);
@@ -963,8 +1049,19 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
   const requestedTraineeId = sanitizeText(searchParams.get('traineeId') || '', 80);
   if (requestedTraineeId) {
     const singleStartMs = Date.now();
-    const singleTrainee = await getSingleTraineeFromServer(requestedTraineeId);
+    const singleOutcome = await getSingleTraineeOutcomeFromServer(requestedTraineeId);
     const singleLoadMs = Date.now() - singleStartMs;
+    if (singleOutcome.dbUnavailable) {
+      ctx.setErrorCode('DB_UNAVAILABLE', singleOutcome.dbError || 'Supabase transient error');
+      return NextResponse.json(
+        {
+          error: 'תקלה זמנית בחיבור למסד הנתונים — נסה שוב בעוד רגע',
+          transient: true,
+        },
+        { status: 503, headers: { 'Cache-Control': 'no-store, max-age=0' } }
+      );
+    }
+    const singleTrainee = singleOutcome.trainee;
     if (!singleTrainee || !canCoachAccessTrainee(session, singleTrainee)) {
       ctx.setErrorCode('FORBIDDEN', 'אין הרשאה לצפות במתאמן זה');
       return NextResponse.json(
@@ -1038,7 +1135,21 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
     const liveCoach =
       state.coaches.find((c) => c.id === session.id) ||
       (await getSingleCoachFromServer(session.id));
-    if (!liveCoach || liveCoach.status !== 'active') {
+    if (!liveCoach) {
+      if ((state.readErrors || []).some((e) => e.includes('coaches'))) {
+        ctx.setErrorCode('DB_UNAVAILABLE', 'Transient coaches lookup failure');
+        return NextResponse.json(
+          { error: 'תקלה זמנית בחיבור למסד הנתונים — נסה שוב בעוד רגע', transient: true },
+          { status: 503, headers: { 'Cache-Control': 'no-store, max-age=0' } }
+        );
+      }
+      const res = NextResponse.json(
+        { error: 'חשבון המאמן מושהה' },
+        { status: 403, headers: { 'Cache-Control': 'no-store, max-age=0' } }
+      );
+      return clearSessionCookie(res);
+    }
+    if (liveCoach.status !== 'active') {
       const res = NextResponse.json(
         { error: 'חשבון המאמן מושהה' },
         { status: 403, headers: { 'Cache-Control': 'no-store, max-age=0' } }
@@ -1155,6 +1266,72 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
   });
 });
 
+declare global {
+  // eslint-disable-next-line no-var
+  var __spotDataIdempotencyCache:
+    | Map<string, { expiresAt: number; status: number; body: Record<string, unknown> }>
+    | undefined;
+}
+
+function getCachedIdempotentPostResponse(
+  scopeKey: string
+): NextResponse | null {
+  const map = globalThis.__spotDataIdempotencyCache;
+  if (!map) return null;
+  const hit = map.get(scopeKey);
+  if (!hit) return null;
+  if (hit.expiresAt < Date.now()) {
+    map.delete(scopeKey);
+    return null;
+  }
+  return NextResponse.json(hit.body, { status: hit.status });
+}
+
+function saveIdempotentPostResponse(
+  scopeKey: string,
+  status: number,
+  body: Record<string, unknown>
+): void {
+  if (!globalThis.__spotDataIdempotencyCache) {
+    globalThis.__spotDataIdempotencyCache = new Map();
+  }
+  const map = globalThis.__spotDataIdempotencyCache;
+  if (map.size >= 400) {
+    const now = Date.now();
+    for (const [k, v] of Array.from(map.entries())) {
+      if (v.expiresAt < now || map.size >= 380) map.delete(k);
+    }
+  }
+  map.set(scopeKey, {
+    expiresAt: Date.now() + 15 * 60 * 1000,
+    status,
+    body: { ...body, idempotentReplay: true },
+  });
+}
+
+function hasTraineeDbIdempotencyKey(
+  t: TraineeProfile,
+  scopeKey: string
+): boolean {
+  if (!scopeKey || !Array.isArray(t.recentIdempotencyKeys)) return false;
+  return t.recentIdempotencyKeys.some((entry) => entry && entry.key === scopeKey);
+}
+
+function appendTraineeDbIdempotencyKey(
+  t: TraineeProfile,
+  scopeKey: string,
+  action: string
+): { key: string; action: string; at: string }[] | undefined {
+  if (!scopeKey) return t.recentIdempotencyKeys;
+  const prev = Array.isArray(t.recentIdempotencyKeys)
+    ? t.recentIdempotencyKeys.filter((e) => e && e.key !== scopeKey)
+    : [];
+  return [
+    ...prev,
+    { key: scopeKey, action, at: new Date().toISOString() },
+  ].slice(-30);
+}
+
 async function handleDataPost(
   request: NextRequest,
   ctx: ApiTelemetryContext
@@ -1179,6 +1356,16 @@ async function handleDataPost(
     const body = await request.json();
     const action = typeof body?.action === 'string' ? body.action : '';
     ctx.setActionName(action);
+    const rawIdemKey = sanitizeText(request.headers.get('x-idempotency-key') || '', 100);
+    const idemScopeKey =
+      rawIdemKey &&
+      (action === 'patch-day-metrics' || action === 'upsert-meal-slot')
+        ? `${session.id}:${action}:${rawIdemKey}`
+        : '';
+    if (idemScopeKey) {
+      const cached = getCachedIdempotentPostResponse(idemScopeKey);
+      if (cached) return cached;
+    }
     const mappedAudit = mapDataActionToAudit(action, body);
     if (mappedAudit) {
       ctx.setPendingAudit({
@@ -1396,13 +1583,22 @@ async function handleDataPost(
             : undefined;
         const nowIso = new Date().toISOString();
 
-        const state = await getServerDbState();
+        const state = await getServerMetaAndCoachesState();
+        if (state.readErrors && state.readErrors.length > 0) {
+          return NextResponse.json(
+            {
+              error: 'מסד הנתונים עמוס כרגע — נסו שוב בעוד רגע',
+              transient: true,
+            },
+            { status: 503 }
+          );
+        }
         const ownedGroups = state.groups.filter((g) => canCoachManageGroup(session, g));
-        const accessibleTrainees = state.trainees.filter((t) =>
-          canCoachAccessTrainee(session, t)
-        );
         const ownedGroupIds = new Set(ownedGroups.map((g) => g.id));
-        const accessibleTraineeIds = new Set(accessibleTrainees.map((t) => t.id));
+        const accessibleTraineeIds = await getTraineeIdsForCoachOnServer(
+          session.id,
+          isSuperAdmin(session)
+        );
 
         const upsertIntoList = (
           existingList: QuickContextChip[],
@@ -1435,7 +1631,7 @@ async function handleDataPost(
           return list.slice(0, 60);
         };
 
-        const nextState = await updateServerDbState((prev) => ({
+        const nextMeta = await updateServerMetaState((prev) => ({
           ...prev,
           groups: prev.groups.map((g) =>
             ownedGroupIds.has(g.id)
@@ -1450,25 +1646,30 @@ async function handleDataPost(
                 }
               : g
           ),
-          trainees: prev.trainees.map((t) =>
-            accessibleTraineeIds.has(t.id)
-              ? {
-                  ...t,
-                  recentContextChips: upsertIntoList(
-                    t.recentContextChips || [],
-                    'coach',
-                    'cchip'
-                  ),
-                }
-              : t
-          ),
         }));
+
+        let updatedTraineesCount = 0;
+        await runBatched(accessibleTraineeIds, 6, async (tid) => {
+          const res = await updateTraineeAtomic(tid, (t) => {
+            if (!canCoachAccessTrainee(session, t)) return t;
+            updatedTraineesCount++;
+            return {
+              ...t,
+              recentContextChips: upsertIntoList(
+                t.recentContextChips || [],
+                'coach',
+                'cchip'
+              ),
+            };
+          });
+          void res;
+        });
 
         return NextResponse.json({
           ok: true,
           scope: 'coach-trainees',
-          updatedGroups: nextState.groups.filter((g) => ownedGroupIds.has(g.id)),
-          updatedTraineesCount: accessibleTraineeIds.size,
+          updatedGroups: nextMeta.groups.filter((g) => ownedGroupIds.has(g.id)),
+          updatedTraineesCount,
         });
       }
 
@@ -1478,7 +1679,14 @@ async function handleDataPost(
       if (session.role === 'trainee' && body.traineeId && body.traineeId !== session.id) {
         return NextResponse.json({ error: 'אין הרשאה' }, { status: 403 });
       }
-      const target = await getSingleTraineeFromServer(targetId);
+      const targetOutcome = await getSingleTraineeOutcomeFromServer(targetId);
+      if (targetOutcome.dbUnavailable) {
+        return NextResponse.json(
+          { error: targetOutcome.dbError || 'מסד הנתונים אינו זמין כרגע', transient: true },
+          { status: 503 }
+        );
+      }
+      const target = targetOutcome.trainee;
       if (
         !target ||
         (session.role === 'trainee'
@@ -1559,7 +1767,14 @@ async function handleDataPost(
       if (session.role === 'trainee' && body.traineeId && body.traineeId !== session.id) {
         return NextResponse.json({ error: 'אין הרשאה' }, { status: 403 });
       }
-      const targetTrainee = await getSingleTraineeFromServer(targetId);
+      const targetOutcome = await getSingleTraineeOutcomeFromServer(targetId);
+      if (targetOutcome.dbUnavailable) {
+        return NextResponse.json(
+          { error: targetOutcome.dbError || 'מסד הנתונים אינו זמין כרגע', transient: true },
+          { status: 503 }
+        );
+      }
+      const targetTrainee = targetOutcome.trainee;
       if (
         !targetTrainee ||
         (session.role === 'trainee'
@@ -1601,6 +1816,7 @@ async function handleDataPost(
         }
       }
 
+      let presetNotFound = false;
       const { next: updatedSavedTrainee } = await updateTraineeAtomic(
         targetId,
         (prevTr) => {
@@ -1608,8 +1824,16 @@ async function handleDataPost(
           let nextMeals = [...currentMeals];
 
           if (op === 'delete') {
+            if (!presetId || !currentMeals.some((m) => m.id === presetId)) {
+              presetNotFound = true;
+              return prevTr;
+            }
             nextMeals = currentMeals.filter((m) => m.id !== presetId);
           } else if (op === 'toggle-pin' || op === 'toggle-favorite' || op === 'increment-use') {
+            if (!presetId || !currentMeals.some((m) => m.id === presetId)) {
+              presetNotFound = true;
+              return prevTr;
+            }
             const nowIso = new Date().toISOString();
             nextMeals = currentMeals.map((m) => {
               if (m.id !== presetId) return m;
@@ -1627,6 +1851,10 @@ async function handleDataPost(
               };
             });
           } else if (op === 'ask-question') {
+            if (!presetId || !currentMeals.some((m) => m.id === presetId)) {
+              presetNotFound = true;
+              return prevTr;
+            }
             const question = sanitizeText(body.question, 400);
             const nowIso = new Date().toISOString();
             nextMeals = currentMeals.map((m) =>
@@ -1661,6 +1889,25 @@ async function handleDataPost(
         }
       );
 
+      if (presetNotFound) {
+        return NextResponse.json(
+          { error: 'הארוחה השמורה לא נמצאה' },
+          { status: 404 }
+        );
+      }
+
+      if (body.compact && presetId) {
+        const updatedPreset = (updatedSavedTrainee?.savedMeals || []).find(
+          (m) => m.id === presetId
+        );
+        return NextResponse.json({
+          ok: true,
+          compact: true,
+          presetId,
+          updatedPreset,
+        });
+      }
+
       return NextResponse.json({
         ok: true,
         savedMeals: updatedSavedTrainee?.savedMeals || [],
@@ -1673,7 +1920,14 @@ async function handleDataPost(
       if (session.role === 'trainee' && body.traineeId && body.traineeId !== session.id) {
         return NextResponse.json({ error: 'אין הרשאה' }, { status: 403 });
       }
-      const targetTrainee = await getSingleTraineeFromServer(targetId);
+      const targetOutcome = await getSingleTraineeOutcomeFromServer(targetId);
+      if (targetOutcome.dbUnavailable) {
+        return NextResponse.json(
+          { error: targetOutcome.dbError || 'מסד הנתונים אינו זמין כרגע', transient: true },
+          { status: 503 }
+        );
+      }
+      const targetTrainee = targetOutcome.trainee;
       if (
         !targetTrainee ||
         (session.role === 'trainee'
@@ -1846,17 +2100,33 @@ async function handleDataPost(
         return NextResponse.json({ error: 'חסר תאריך או ארוחה' }, { status: 400 });
       }
 
+      const selfOutcome = await getSingleTraineeOutcomeFromServer(session.id);
+      if (selfOutcome.dbUnavailable) {
+        return NextResponse.json(
+          { error: selfOutcome.dbError || 'מסד הנתונים אינו זמין כרגע', transient: true },
+          { status: 503 }
+        );
+      }
+      if (!selfOutcome.trainee || selfOutcome.trainee.status !== 'active') {
+        return NextResponse.json({ error: 'אין הרשאה' }, { status: 403 });
+      }
+
       const nowIso = new Date().toISOString();
       const nowTime = new Date().toLocaleTimeString('he-IL', {
         hour: '2-digit',
         minute: '2-digit',
+        timeZone: 'Asia/Jerusalem',
       });
 
+      let notFoundForRestore = false;
       const { next: updated } = await updateTraineeAtomic(session.id, (t) => {
         if (t.status !== 'active') return null;
         const dayLog = t.logs[dateKey];
         const meal = dayLog?.meals?.[mealSlotId];
-        if (!dayLog || !meal) return null;
+        if (!dayLog || !meal) {
+          notFoundForRestore = true;
+          return t;
+        }
 
         let restoredItem: LoggedFoodItem | undefined;
         let nextNotices = meal.pendingCoachDeletedItems || [];
@@ -1888,7 +2158,10 @@ async function handleDataPost(
             nextNotices = nextNotices.filter((n) => n.id !== found.id);
           }
         }
-        if (!restoredItem) return null;
+        if (!restoredItem) {
+          notFoundForRestore = true;
+          return t;
+        }
 
         const cleanRestored: LoggedFoodItem = {
           ...stripTransientCoachBadges([restoredItem])[0],
@@ -1928,9 +2201,16 @@ async function handleDataPost(
         };
       });
 
+      if (notFoundForRestore || !updated) {
+        return NextResponse.json(
+          { error: 'הפריט שנמחק לא נמצא בהיסטוריית הארוחה' },
+          { status: 404 }
+        );
+      }
+
       return NextResponse.json({
         ok: true,
-        trainee: updated ? sanitizeTraineeForClient(updated) : undefined,
+        trainee: sanitizeTraineeForClient(updated),
       });
     }
 
@@ -1944,12 +2224,21 @@ async function handleDataPost(
       if (!targetId || !dateKey || !mealSlotId || !historyEntryId) {
         return NextResponse.json({ error: 'חסרים פרמטרים לשחזור' }, { status: 400 });
       }
-      const existingCheck = await getSingleTraineeFromServer(targetId);
+      const existingOutcome = await getSingleTraineeOutcomeFromServer(targetId);
+      if (existingOutcome.dbUnavailable) {
+        return NextResponse.json(
+          { error: existingOutcome.dbError || 'מסד הנתונים אינו זמין כרגע', transient: true },
+          { status: 503 }
+        );
+      }
+      const existingCheck = existingOutcome.trainee;
+      if (!existingCheck) {
+        return NextResponse.json({ error: 'מתאמן לא נמצא' }, { status: 404 });
+      }
       if (
-        !existingCheck ||
-        (session.role === 'trainee'
+        session.role === 'trainee'
           ? existingCheck.id !== session.id || existingCheck.status !== 'active'
-          : !canCoachAccessTrainee(session, existingCheck))
+          : !canCoachAccessTrainee(session, existingCheck)
       ) {
         return NextResponse.json({ error: 'אין הרשאה' }, { status: 403 });
       }
@@ -1958,14 +2247,22 @@ async function handleDataPost(
       const nowTime = new Date().toLocaleTimeString('he-IL', {
         hour: '2-digit',
         minute: '2-digit',
+        timeZone: 'Asia/Jerusalem',
       });
 
+      let notFoundSnapshot = false;
       const { next: updated } = await updateTraineeAtomic(targetId, (t) => {
         const dayLog = t.logs[dateKey];
         const meal = dayLog?.meals?.[mealSlotId];
-        if (!dayLog || !meal) return null;
+        if (!dayLog || !meal) {
+          notFoundSnapshot = true;
+          return t;
+        }
         const targetEv = (meal.history || []).find((h) => h.id === historyEntryId);
-        if (!targetEv || !Array.isArray(targetEv.itemsSnapshot)) return null;
+        if (!targetEv || !Array.isArray(targetEv.itemsSnapshot)) {
+          notFoundSnapshot = true;
+          return t;
+        }
 
         const restoredItems = stripTransientCoachBadges(targetEv.itemsSnapshot);
         const histRes = appendMealHistoryEntry(meal, restoredItems, {
@@ -2011,17 +2308,497 @@ async function handleDataPost(
         };
       });
 
+      if (notFoundSnapshot || !updated) {
+        return NextResponse.json(
+          { error: 'גרסת השחזור המבוקשת לא נמצאה בהיסטוריה' },
+          { status: 404 }
+        );
+      }
+
       return NextResponse.json({
         ok: true,
-        trainee: updated ? sanitizeTraineeForClient(updated) : undefined,
+        trainee: sanitizeTraineeForClient(updated),
       });
+    }
+
+    // 0b. מוטציה דקה למדדי יום בודד (מים/סוג יום/שינה/אימון/אירובי/משקל יום) — ~150B במקום כל היומן
+    if (action === 'patch-day-metrics') {
+      const targetId =
+        session.role === 'trainee' ? session.id : String(body.traineeId || '');
+      if (session.role === 'trainee' && body.traineeId && body.traineeId !== session.id) {
+        return NextResponse.json({ error: 'אין הרשאה' }, { status: 403 });
+      }
+      const dateKey = sanitizeText(body.date, 20);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+        return NextResponse.json({ error: 'תאריך לא תקין' }, { status: 400 });
+      }
+      const rawPatch =
+        body.patch && typeof body.patch === 'object'
+          ? (body.patch as Record<string, unknown>)
+          : null;
+      if (!rawPatch) {
+        return NextResponse.json({ error: 'חסרים נתוני עדכון ליום' }, { status: 400 });
+      }
+
+      if (session.role === 'trainee') {
+        const selfOutcome = await getSingleTraineeOutcomeFromServer(session.id);
+        if (selfOutcome.dbUnavailable) {
+          return NextResponse.json(
+            { error: selfOutcome.dbError || 'מסד הנתונים אינו זמין כרגע', transient: true },
+            { status: 503 }
+          );
+        }
+        if (!selfOutcome.trainee || selfOutcome.trainee.status !== 'active') {
+          return NextResponse.json({ error: 'חשבון אינו פעיל' }, { status: 403 });
+        }
+        if ((selfOutcome.trainee.blockedDates || []).includes(dateKey)) {
+          return NextResponse.json(
+            { error: 'תאריך זה נחסם לעריכה ע"י המאמן' },
+            { status: 403 }
+          );
+        }
+      } else {
+        const access = await requireAccessibleTraineeForCoach(session, targetId);
+        if (!access.ok) return access.response;
+      }
+
+      let blockedRejected = false;
+      let replayedByDbIdem = false;
+
+      const { prev: prevSnap, next: nextSnap } = await updateTraineeAtomic(
+        targetId,
+        (t) => {
+          blockedRejected = false;
+          replayedByDbIdem = false;
+          if (idemScopeKey && hasTraineeDbIdempotencyKey(t, idemScopeKey)) {
+            replayedByDbIdem = true;
+            return t;
+          }
+          if (session.role === 'trainee' && (t.blockedDates || []).includes(dateKey)) {
+            blockedRejected = true;
+            return t;
+          }
+          const curDay: DailyLog = t.logs?.[dateKey] || {
+          date: dateKey,
+          dayType: 'workout',
+          waterCups: 0,
+          waterGoal: 12,
+          weightKg: t.currentWeight,
+          meals: {},
+        };
+        const nextDay: DailyLog = { ...curDay };
+
+        if (rawPatch.dayType === 'workout' || rawPatch.dayType === 'rest') {
+          nextDay.dayType = rawPatch.dayType;
+        }
+        if (typeof rawPatch.isObservationDay === 'boolean') {
+          nextDay.isObservationDay = rawPatch.isObservationDay;
+        }
+        if ('waterCups' in rawPatch && rawPatch.waterCups !== null) {
+          nextDay.waterCups = Math.round(
+            sanitizeNumber(rawPatch.waterCups, 0, 50, curDay.waterCups || 0)
+          );
+        }
+        if ('waterGoal' in rawPatch && rawPatch.waterGoal !== null) {
+          nextDay.waterGoal = Math.round(
+            sanitizeNumber(rawPatch.waterGoal, 4, 30, curDay.waterGoal || 12)
+          );
+        }
+        if ('weightKg' in rawPatch) {
+          if (rawPatch.weightKg === null || rawPatch.weightKg === undefined) {
+            delete nextDay.weightKg;
+          } else {
+            nextDay.weightKg =
+              Math.round(
+                sanitizeNumber(rawPatch.weightKg, 25, 300, curDay.weightKg || t.currentWeight) *
+                  10
+              ) / 10;
+          }
+        }
+        if ('sleepHours' in rawPatch) {
+          if (rawPatch.sleepHours === null || rawPatch.sleepHours === undefined) {
+            delete nextDay.sleepHours;
+          } else {
+            nextDay.sleepHours =
+              Math.round(sanitizeNumber(rawPatch.sleepHours, 0, 24, 0) * 10) / 10;
+          }
+        }
+        if ('steps' in rawPatch && typeof rawPatch.steps === 'number') {
+          const incomingSteps = Math.round(sanitizeNumber(rawPatch.steps, 0, 200_000, 0));
+          const curSynced = curDay.stepsSyncedAt || '';
+          const incSynced =
+            typeof rawPatch.stepsSyncedAt === 'string'
+              ? sanitizeText(rawPatch.stepsSyncedAt, 40)
+              : '';
+          if (
+            !(
+              typeof curDay.steps === 'number' &&
+              curDay.steps > incomingSteps &&
+              curSynced > incSynced
+            )
+          ) {
+            nextDay.steps = incomingSteps;
+            if (
+              rawPatch.stepsSource === 'health-connect' ||
+              rawPatch.stepsSource === 'play-services-local' ||
+              rawPatch.stepsSource === 'device-sensor' ||
+              rawPatch.stepsSource === 'manual'
+            ) {
+              nextDay.stepsSource = rawPatch.stepsSource;
+            }
+            if (incSynced) {
+              nextDay.stepsSyncedAt = incSynced;
+            }
+          }
+        }
+        if ('workoutLog' in rawPatch) {
+          const rawWl = rawPatch.workoutLog as Record<string, unknown> | null;
+          if (!rawWl || typeof rawWl !== 'object') {
+            delete nextDay.workoutLog;
+          } else {
+            nextDay.workoutLog = {
+              completed: Boolean(rawWl.completed),
+              ...(rawWl.workoutType
+                ? { workoutType: sanitizeText(rawWl.workoutType, 60) }
+                : {}),
+              ...(Number(rawWl.durationMinutes) > 0
+                ? {
+                    durationMinutes: Math.round(
+                      sanitizeNumber(rawWl.durationMinutes, 1, 600, 45)
+                    ),
+                  }
+                : {}),
+              ...(rawWl.note ? { note: sanitizeText(rawWl.note, 240) } : {}),
+            };
+          }
+        }
+        if ('cardioLog' in rawPatch) {
+          const rawCl = rawPatch.cardioLog as Record<string, unknown> | null;
+          if (!rawCl || typeof rawCl !== 'object') {
+            delete nextDay.cardioLog;
+          } else {
+            nextDay.cardioLog = {
+              completed: Boolean(rawCl.completed),
+              ...(rawCl.mode === 'walk' || rawCl.mode === 'run'
+                ? { mode: rawCl.mode }
+                : {}),
+              ...(rawCl.label ? { label: sanitizeText(rawCl.label, 60) } : {}),
+              ...(Number(rawCl.durationMinutes) > 0
+                ? {
+                    durationMinutes: Math.round(
+                      sanitizeNumber(rawCl.durationMinutes, 1, 600, 30)
+                    ),
+                  }
+                : {}),
+            };
+          }
+        }
+
+        const updated: TraineeProfile = {
+          ...t,
+          logs: {
+            ...(t.logs || {}),
+            [dateKey]: nextDay,
+          },
+          ...(idemScopeKey
+            ? {
+                recentIdempotencyKeys: appendTraineeDbIdempotencyKey(
+                  t,
+                  idemScopeKey,
+                  'patch-day-metrics'
+                ),
+              }
+            : {}),
+        };
+        return updated;
+      });
+
+      if (replayedByDbIdem) {
+        const replayBody = {
+          ok: true,
+          idempotentReplay: true,
+          date: dateKey,
+          dayLog: nextSnap?.logs?.[dateKey],
+        };
+        if (idemScopeKey) saveIdempotentPostResponse(idemScopeKey, 200, replayBody);
+        return NextResponse.json(replayBody);
+      }
+
+      if (blockedRejected) {
+        return NextResponse.json(
+          { error: 'תאריך זה נחסם לעריכה ע"י המאמן' },
+          { status: 403 }
+        );
+      }
+
+      if (session.role === 'trainee' && prevSnap && nextSnap) {
+        const events = detectTraineeActivityEvents(prevSnap, nextSnap);
+        if (events.length > 0) {
+          const notifyTask = notifySubscribedCoachesForEvents({
+            trainee: nextSnap,
+            events,
+            origin: request.nextUrl.origin,
+          }).catch(() => {});
+          try {
+            waitUntil(notifyTask);
+          } catch {
+            // ignore outside Vercel
+          }
+        }
+      }
+
+      const dayOkBody = {
+        ok: true,
+        date: dateKey,
+        dayLog: nextSnap?.logs?.[dateKey],
+      };
+      if (idemScopeKey) saveIdempotentPostResponse(idemScopeKey, 200, dayOkBody);
+      return NextResponse.json(dayOkBody);
+    }
+
+    // 0c. מוטציה דקה לארוחה בודדת בתאריך בודד — חוסכת שליחה חוזרת של כל הימים והארוחות האחרות
+    if (action === 'upsert-meal-slot') {
+      const targetId =
+        session.role === 'trainee' ? session.id : String(body.traineeId || '');
+      if (session.role === 'trainee' && body.traineeId && body.traineeId !== session.id) {
+        return NextResponse.json({ error: 'אין הרשאה' }, { status: 403 });
+      }
+      const dateKey = sanitizeText(body.date, 20);
+      const mealSlotId = sanitizeText(body.mealSlotId, 60);
+      const rawMeal = body.meal as LoggedMealEntry | undefined;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || !mealSlotId || !rawMeal || !Array.isArray(rawMeal.items)) {
+        return NextResponse.json({ error: 'חסרים פרטי ארוחה תקינים לשמירה' }, { status: 400 });
+      }
+
+      if (session.role === 'trainee') {
+        const selfOutcome = await getSingleTraineeOutcomeFromServer(session.id);
+        if (selfOutcome.dbUnavailable) {
+          return NextResponse.json(
+            { error: selfOutcome.dbError || 'מסד הנתונים אינו זמין כרגע', transient: true },
+            { status: 503 }
+          );
+        }
+        if (!selfOutcome.trainee || selfOutcome.trainee.status !== 'active') {
+          return NextResponse.json({ error: 'חשבון אינו פעיל' }, { status: 403 });
+        }
+        if ((selfOutcome.trainee.blockedDates || []).includes(dateKey)) {
+          return NextResponse.json(
+            { error: 'תאריך זה נחסם לעריכה ע"י המאמן' },
+            { status: 403 }
+          );
+        }
+      } else {
+        const access = await requireAccessibleTraineeForCoach(session, targetId);
+        if (!access.ok) return access.response;
+      }
+
+      let blockedRejected = false;
+      let replayedByDbIdem = false;
+
+      const { prev: prevSnap, next: nextSnap } = await updateTraineeAtomic(
+        targetId,
+        (t) => {
+          blockedRejected = false;
+          replayedByDbIdem = false;
+          if (idemScopeKey && hasTraineeDbIdempotencyKey(t, idemScopeKey)) {
+            replayedByDbIdem = true;
+            return t;
+          }
+          if (session.role === 'trainee' && (t.blockedDates || []).includes(dateKey)) {
+            blockedRejected = true;
+            return t;
+          }
+          const curDay: DailyLog = t.logs?.[dateKey] || {
+          date: dateKey,
+          dayType: 'workout',
+          waterCups: 0,
+          waterGoal: 12,
+          weightKg: t.currentWeight,
+          meals: {},
+        };
+        const incomingMeal: LoggedMealEntry = {
+          ...rawMeal,
+          mealSlotId,
+        };
+
+        if (session.role === 'trainee') {
+          const candidateLogs: Record<string, DailyLog> = {
+            ...(t.logs || {}),
+            [dateKey]: {
+              ...curDay,
+              meals: {
+                ...(curDay.meals || {}),
+                [mealSlotId]: incomingMeal,
+              },
+            },
+          };
+          const historyAware = recordTraineeMealDiffsToHistory(
+            t.logs || {},
+            candidateLogs,
+            session.id,
+            t.name
+          );
+          const updated: TraineeProfile = {
+            ...t,
+            logs: historyAware,
+            ...(idemScopeKey
+              ? {
+                  recentIdempotencyKeys: appendTraineeDbIdempotencyKey(
+                    t,
+                    idemScopeKey,
+                    'upsert-meal-slot'
+                  ),
+                }
+              : {}),
+          };
+          return updated;
+        }
+
+        const nowIso = new Date().toISOString();
+        const prevMeal = curDay.meals?.[mealSlotId];
+        const slotName =
+          t.workoutTemplate?.meals?.find((m) => m.id === mealSlotId)?.name ||
+          t.restTemplate?.meals?.find((m) => m.id === mealSlotId)?.name ||
+          mealSlotId;
+        const diffRes = applyCoachDiffToMeal({
+          prevMeal,
+          nextMeal: incomingMeal,
+          coachId: session.id,
+          coachName: session.name,
+          nowIso,
+          slotName,
+        });
+        const newAlerts = diffRes.changed
+          ? [
+              {
+                id: `calert-${Date.now().toString(36)}-${mealSlotId.slice(0, 8)}`,
+                coachId: session.id,
+                coachName: session.name,
+                date: dateKey,
+                mealSlotId,
+                mealSlotName: slotName,
+                summaryText:
+                  diffRes.meal.coachEditState?.summaryText ||
+                  `המאמן ${session.name} ערך את ${slotName}`,
+                editedAt: nowIso,
+                shownOnJournalVisit: false,
+                dismissed: false,
+              },
+              ...(t.coachMealAlerts || []).filter(
+                (old) => !(old.date === dateKey && old.mealSlotId === mealSlotId)
+              ),
+            ].slice(0, 15)
+          : t.coachMealAlerts;
+
+        const updated: TraineeProfile = {
+          ...t,
+          coachMealAlerts: newAlerts,
+          logs: {
+            ...(t.logs || {}),
+            [dateKey]: {
+              ...curDay,
+              meals: {
+                ...(curDay.meals || {}),
+                [mealSlotId]: diffRes.changed ? diffRes.meal : incomingMeal,
+              },
+            },
+          },
+          ...(idemScopeKey
+            ? {
+                recentIdempotencyKeys: appendTraineeDbIdempotencyKey(
+                  t,
+                  idemScopeKey,
+                  'upsert-meal-slot'
+                ),
+              }
+            : {}),
+        };
+        return updated;
+      });
+
+      if (replayedByDbIdem) {
+        const slotReplayBody = {
+          ok: true,
+          idempotentReplay: true,
+          date: dateKey,
+          mealSlotId,
+        };
+        if (idemScopeKey) saveIdempotentPostResponse(idemScopeKey, 200, slotReplayBody);
+        return NextResponse.json(slotReplayBody);
+      }
+
+      if (blockedRejected) {
+        return NextResponse.json(
+          { error: 'תאריך זה נחסם לעריכה ע"י המאמן' },
+          { status: 403 }
+        );
+      }
+
+      if (prevSnap && nextSnap) {
+        if (session.role === 'trainee') {
+          const events = detectTraineeActivityEvents(prevSnap, nextSnap);
+          if (events.length > 0) {
+            const notifyTask = notifySubscribedCoachesForEvents({
+              trainee: nextSnap,
+              events,
+              origin: request.nextUrl.origin,
+            }).catch(() => {});
+            try {
+              waitUntil(notifyTask);
+            } catch {
+              // ignore
+            }
+          }
+        } else {
+          const mealChanges = detectCoachChangedLoggedMeals(
+            prevSnap,
+            nextSnap.logs
+          );
+          if (mealChanges.length > 0) {
+            const primary = mealChanges[0];
+            const title = `המאמן ${session.name} עדכן את ${primary.mealSlotName} ✨`;
+            const pushTask = dispatchCoachMealChangePushes([
+              {
+                trainee: nextSnap,
+                coachName: session.name,
+                title,
+                body: primary.summaryText,
+                screen: 'meal',
+                mealSlotId: primary.mealSlotId,
+                date: primary.date,
+                origin: request.nextUrl.origin,
+              },
+            ]);
+            try {
+              waitUntil(pushTask);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+
+      const slotOkBody = { ok: true, date: dateKey, mealSlotId };
+      if (idemScopeKey) saveIdempotentPostResponse(idemScopeKey, 200, slotOkBody);
+      return NextResponse.json(slotOkBody);
     }
 
     // =========================================================================
     // 1. פעולת מתאמן: עדכון יומן הארוחות, ספריית הארוחות השמורות והמשקל של עצמו בלבד
     // =========================================================================
     if (session.role === 'trainee') {
-      const liveTrainee = await getSingleTraineeFromServer(session.id);
+      const liveOutcome = await getSingleTraineeOutcomeFromServer(session.id);
+      if (liveOutcome.dbUnavailable) {
+        ctx.setErrorCode('DB_UNAVAILABLE', liveOutcome.dbError || 'Supabase error');
+        return NextResponse.json(
+          {
+            error: 'תקלה זמנית בחיבור למסד הנתונים — הנתונים שלך שמורים ואפשר לנסות שוב בעוד רגע',
+            transient: true,
+          },
+          { status: 503 }
+        );
+      }
+      const liveTrainee = liveOutcome.trainee;
       if (!liveTrainee || liveTrainee.status !== 'active') {
         const res = NextResponse.json(
           { error: 'החשבון אינו פעיל' },
@@ -2152,7 +2929,16 @@ async function handleDataPost(
     // =========================================================================
     // 2. פעולות מאמן ומנהל ראשי (אכיפת הרשאות פרטנית לכל אובייקט - BOLA/BFLA)
     // =========================================================================
-    const state = await getServerDbState();
+    const state = await getServerMetaAndCoachesState();
+    if (state.readErrors && state.readErrors.length > 0) {
+      return NextResponse.json(
+        {
+          error: 'מסד הנתונים עמוס או מתאושש כרגע, נסו שוב בעוד רגע',
+          transient: true,
+        },
+        { status: 503 }
+      );
+    }
 
     // השלמת Onboarding למאמן (פרופיל, ברירות מחדל לימי תשקיף, טמפלייטים וקבוצות התחלתיות)
     if (action === 'coach-complete-onboarding') {
@@ -2160,6 +2946,12 @@ async function handleDataPost(
       const phone = sanitizeText(body.phone, 30);
       const newPassword =
         typeof body.newPassword === 'string' ? body.newPassword.trim() : '';
+      if (newPassword && newPassword.length < 4) {
+        return NextResponse.json(
+          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
+          { status: 400 }
+        );
+      }
       const onboarding = body.onboarding;
       const starterTemplates = Array.isArray(body.starterTemplates)
         ? (body.starterTemplates as NutritionTemplate[])
@@ -2177,24 +2969,9 @@ async function handleDataPost(
       );
 
       const palette = ['#d67d09', '#38bdf8', '#ff5e7e', '#ffb800', '#22c55e'];
-      const newGroups: TraineeGroup[] = starterGroupNames
+      const cleanedGroupNames = starterGroupNames
         .map((gName) => sanitizeText(gName, 50))
-        .filter(Boolean)
-        .filter(
-          (gName) =>
-            !state.groups.some(
-              (existingG) =>
-                existingG.name === gName &&
-                (existingG.ownerCoachId === session.id ||
-                  existingG.ownerCoachId === 'coach-admin')
-            )
-        )
-        .map((gName, idx) => ({
-          id: generateSecureId('grp'),
-          name: gName,
-          color: palette[idx % palette.length],
-          ownerCoachId: session.id,
-        }));
+        .filter(Boolean);
 
       const rawOnboarding = onboarding as CoachOnboardingData | undefined;
       const sanitizedOnboarding: CoachOnboardingData | undefined = rawOnboarding
@@ -2241,7 +3018,7 @@ async function handleDataPost(
           }
         : undefined;
 
-      await updateServerDbState((prev) => {
+      await updateServerMetaState((prev) => {
         const hasCoachEntry = prev.coaches.some((c) => c.id === session.id);
         const updatedCoaches = hasCoachEntry
           ? prev.coaches.map((c) => {
@@ -2270,6 +3047,23 @@ async function handleDataPost(
             ]
           : prev.coaches;
 
+        const newGroups: TraineeGroup[] = cleanedGroupNames
+          .filter(
+            (gName) =>
+              !prev.groups.some(
+                (existingG) =>
+                  existingG.name === gName &&
+                  (existingG.ownerCoachId === session.id ||
+                    existingG.ownerCoachId === 'coach-admin')
+              )
+          )
+          .map((gName, idx) => ({
+            id: generateSecureId('grp'),
+            name: gName,
+            color: palette[idx % palette.length],
+            ownerCoachId: session.id,
+          }));
+
         return {
           ...prev,
           coaches: updatedCoaches,
@@ -2284,136 +3078,132 @@ async function handleDataPost(
     // ניהול פיצול יום אימון/מנוחה (enableWorkoutRestSplit) והערות מאמן/למידת AI למתאמן
     if (action === 'coach-update-ai-notes-and-split') {
       const traineeId = String(body.traineeId || '');
-      const target = state.trainees.find((t) => t.id === traineeId);
-      if (!target || !canCoachAccessTrainee(session, target)) {
-        return NextResponse.json(
-          { error: 'אין הרשאה לערוך הגדרות מתאמן זה' },
-          { status: 403 }
-        );
-      }
-
-      const enableWorkoutRestSplit =
-        typeof body.enableWorkoutRestSplit === 'boolean'
-          ? body.enableWorkoutRestSplit
-          : target.enableWorkoutRestSplit;
-
-      const coachAiNotes =
-        typeof body.coachAiNotes === 'string'
-          ? sanitizeText(body.coachAiNotes, 500)
-          : target.coachAiNotes;
-
-      const aiLearnedPreferences = Array.isArray(body.aiLearnedPreferences)
-        ? body.aiLearnedPreferences
-            .map((p: unknown) => sanitizeText(p, 200))
-            .filter(Boolean)
-            .slice(-30)
-        : target.aiLearnedPreferences;
-
-      const showLearnedPreferencesInRecommendations =
-        typeof body.showLearnedPreferencesInRecommendations === 'boolean'
-          ? body.showLearnedPreferencesInRecommendations
-          : target.showLearnedPreferencesInRecommendations;
-
-      const nextGoal =
-        typeof body.goal === 'string' && sanitizeText(body.goal, 120)
-          ? sanitizeText(body.goal, 120)
-          : target.goal;
+      const access = await requireAccessibleTraineeForCoach(session, traineeId, {
+        forbiddenMessage: 'אין הרשאה לערוך הגדרות מתאמן זה',
+      });
+      if (!access.ok) return access.response;
 
       const rawOverrides =
         body.onboardingOverrides && typeof body.onboardingOverrides === 'object'
           ? (body.onboardingOverrides as Record<string, unknown>)
           : null;
+      const sanitizeArrayField = (val: unknown, fallback: string[]) =>
+        Array.isArray(val)
+          ? val.map((x) => sanitizeText(x, 80)).filter(Boolean).slice(0, 20)
+          : fallback;
 
-      let nextOnboarding = target.onboarding;
-      if (rawOverrides || typeof body.goal === 'string') {
-        const baseOb = target.onboarding || {
-          completed: false,
-          measurementsCompleted: false,
-          dietaryPreferences: [],
-          favoriteMustHaveFoods: [],
-          dislikedOrAllergies: [],
-          eatingChallenges: [],
+      const { next: updated } = await updateTraineeAtomic(traineeId, (target) => {
+        const enableWorkoutRestSplit =
+          typeof body.enableWorkoutRestSplit === 'boolean'
+            ? body.enableWorkoutRestSplit
+            : target.enableWorkoutRestSplit;
+
+        const coachAiNotes =
+          typeof body.coachAiNotes === 'string'
+            ? sanitizeText(body.coachAiNotes, 500)
+            : target.coachAiNotes;
+
+        const aiLearnedPreferences = Array.isArray(body.aiLearnedPreferences)
+          ? body.aiLearnedPreferences
+              .map((p: unknown) => sanitizeText(p, 200))
+              .filter(Boolean)
+              .slice(-30)
+          : target.aiLearnedPreferences;
+
+        const showLearnedPreferencesInRecommendations =
+          typeof body.showLearnedPreferencesInRecommendations === 'boolean'
+            ? body.showLearnedPreferencesInRecommendations
+            : target.showLearnedPreferencesInRecommendations;
+
+        const nextGoal =
+          typeof body.goal === 'string' && sanitizeText(body.goal, 120)
+            ? sanitizeText(body.goal, 120)
+            : target.goal;
+
+        let nextOnboarding = target.onboarding;
+        if (rawOverrides || typeof body.goal === 'string') {
+          const baseOb = target.onboarding || {
+            completed: false,
+            measurementsCompleted: false,
+            dietaryPreferences: [],
+            favoriteMustHaveFoods: [],
+            dislikedOrAllergies: [],
+            eatingChallenges: [],
+          };
+          nextOnboarding = {
+            ...baseOb,
+            ...(nextGoal ? { goal: nextGoal } : {}),
+            ...(rawOverrides
+              ? {
+                  dietaryPreferences: sanitizeArrayField(
+                    rawOverrides.dietaryPreferences,
+                    baseOb.dietaryPreferences || []
+                  ),
+                  dietaryPreferencesNote:
+                    typeof rawOverrides.dietaryPreferencesNote === 'string'
+                      ? sanitizeText(rawOverrides.dietaryPreferencesNote, 300)
+                      : baseOb.dietaryPreferencesNote,
+                  favoriteMustHaveFoods: sanitizeArrayField(
+                    rawOverrides.favoriteMustHaveFoods,
+                    baseOb.favoriteMustHaveFoods || []
+                  ),
+                  favoriteMustHaveFoodsNote:
+                    typeof rawOverrides.favoriteMustHaveFoodsNote === 'string'
+                      ? sanitizeText(rawOverrides.favoriteMustHaveFoodsNote, 300)
+                      : baseOb.favoriteMustHaveFoodsNote,
+                  dislikedOrAllergies: sanitizeArrayField(
+                    rawOverrides.dislikedOrAllergies,
+                    baseOb.dislikedOrAllergies || []
+                  ),
+                  dislikedOrAllergiesNote:
+                    typeof rawOverrides.dislikedOrAllergiesNote === 'string'
+                      ? sanitizeText(rawOverrides.dislikedOrAllergiesNote, 300)
+                      : baseOb.dislikedOrAllergiesNote,
+                  eatingChallenges: sanitizeArrayField(
+                    rawOverrides.eatingChallenges,
+                    baseOb.eatingChallenges || []
+                  ),
+                  scheduleAndNotes:
+                    typeof rawOverrides.scheduleAndNotes === 'string'
+                      ? sanitizeText(rawOverrides.scheduleAndNotes, 400)
+                      : baseOb.scheduleAndNotes,
+                }
+              : {}),
+          };
+        }
+
+        return {
+          ...target,
+          enableWorkoutRestSplit,
+          coachAiNotes,
+          aiLearnedPreferences,
+          showLearnedPreferencesInRecommendations,
+          goal: nextGoal,
+          onboarding: nextOnboarding,
         };
-        const sanitizeArrayField = (val: unknown, fallback: string[]) =>
-          Array.isArray(val)
-            ? val.map((x) => sanitizeText(x, 80)).filter(Boolean).slice(0, 20)
-            : fallback;
+      });
 
-        nextOnboarding = {
-          ...baseOb,
-          ...(nextGoal ? { goal: nextGoal } : {}),
-          ...(rawOverrides
-            ? {
-                dietaryPreferences: sanitizeArrayField(
-                  rawOverrides.dietaryPreferences,
-                  baseOb.dietaryPreferences || []
-                ),
-                dietaryPreferencesNote:
-                  typeof rawOverrides.dietaryPreferencesNote === 'string'
-                    ? sanitizeText(rawOverrides.dietaryPreferencesNote, 300)
-                    : baseOb.dietaryPreferencesNote,
-                favoriteMustHaveFoods: sanitizeArrayField(
-                  rawOverrides.favoriteMustHaveFoods,
-                  baseOb.favoriteMustHaveFoods || []
-                ),
-                favoriteMustHaveFoodsNote:
-                  typeof rawOverrides.favoriteMustHaveFoodsNote === 'string'
-                    ? sanitizeText(rawOverrides.favoriteMustHaveFoodsNote, 300)
-                    : baseOb.favoriteMustHaveFoodsNote,
-                dislikedOrAllergies: sanitizeArrayField(
-                  rawOverrides.dislikedOrAllergies,
-                  baseOb.dislikedOrAllergies || []
-                ),
-                dislikedOrAllergiesNote:
-                  typeof rawOverrides.dislikedOrAllergiesNote === 'string'
-                    ? sanitizeText(rawOverrides.dislikedOrAllergiesNote, 300)
-                    : baseOb.dislikedOrAllergiesNote,
-                eatingChallenges: sanitizeArrayField(
-                  rawOverrides.eatingChallenges,
-                  baseOb.eatingChallenges || []
-                ),
-                scheduleAndNotes:
-                  typeof rawOverrides.scheduleAndNotes === 'string'
-                    ? sanitizeText(rawOverrides.scheduleAndNotes, 400)
-                    : baseOb.scheduleAndNotes,
-              }
-            : {}),
-        };
-      }
-
-      await updateTraineeAtomic(traineeId, (t) => ({
-        ...t,
-        enableWorkoutRestSplit,
-        coachAiNotes,
-        aiLearnedPreferences,
-        showLearnedPreferencesInRecommendations,
-        goal: nextGoal,
-        onboarding: nextOnboarding,
-      }));
-
+      const out = updated || access.trainee;
       return NextResponse.json({
         ok: true,
-        enableWorkoutRestSplit,
-        coachAiNotes,
-        aiLearnedPreferences,
+        enableWorkoutRestSplit: out.enableWorkoutRestSplit,
+        coachAiNotes: out.coachAiNotes,
+        aiLearnedPreferences: out.aiLearnedPreferences,
         showLearnedPreferencesInRecommendations: Boolean(
-          showLearnedPreferencesInRecommendations
+          out.showLearnedPreferencesInRecommendations
         ),
-        goal: nextGoal,
-        onboarding: nextOnboarding,
+        goal: out.goal,
+        onboarding: out.onboarding,
       });
     }
 
     // ניהול יעדי אימונים שבועיים, סוגי אימון, הליכות/ריצות ושעות שינה ע"י המאמן
     if (action === 'coach-update-activity-targets') {
       const traineeId = String(body.traineeId || '');
-      const target = state.trainees.find((t) => t.id === traineeId);
-      if (!target || !canCoachAccessTrainee(session, target)) {
-        return NextResponse.json(
-          { error: 'אין הרשאה לערוך יעדי אימונים למתאמן זה' },
-          { status: 403 }
-        );
-      }
+      const access = await requireAccessibleTraineeForCoach(session, traineeId, {
+        forbiddenMessage: 'אין הרשאה לערוך יעדי אימונים למתאמן זה',
+      });
+      if (!access.ok) return access.response;
 
       const incoming = body.activityTargets || {};
       const nextTargets = {
@@ -2455,11 +3245,9 @@ async function handleDataPost(
         ),
       };
 
-      await updateServerDbState((prev) => ({
-        ...prev,
-        trainees: prev.trainees.map((t) =>
-          t.id === traineeId ? { ...t, activityTargets: nextTargets } : t
-        ),
+      await updateTraineeAtomic(traineeId, (t) => ({
+        ...t,
+        activityTargets: nextTargets,
       }));
 
       return NextResponse.json({ ok: true, activityTargets: nextTargets });
@@ -2468,13 +3256,10 @@ async function handleDataPost(
     // ניהול ימי תשקיף (Observation Days) ומתג חישוב ביעדים ע"י המאמן
     if (action === 'coach-manage-observation-days') {
       const traineeId = String(body.traineeId || '');
-      const target = state.trainees.find((t) => t.id === traineeId);
-      if (!target || !canCoachAccessTrainee(session, target)) {
-        return NextResponse.json(
-          { error: 'אין הרשאה לערוך ימי תשקיף למתאמן זה' },
-          { status: 403 }
-        );
-      }
+      const access = await requireAccessibleTraineeForCoach(session, traineeId, {
+        forbiddenMessage: 'אין הרשאה לערוך ימי תשקיף למתאמן זה',
+      });
+      if (!access.ok) return access.response;
 
       const toggleDate = body.toggleDate
         ? sanitizeText(body.toggleDate, 20)
@@ -2498,101 +3283,84 @@ async function handleDataPost(
         body.activeDateRange !== undefined
           ? sanitizeActiveDateRange(body.activeDateRange)
           : undefined;
-      const incomingMetricsSchedule =
-        body.metricsSchedule !== undefined
-          ? sanitizeMetricsScheduleConfig(body.metricsSchedule, target.metricsSchedule)
-          : undefined;
 
-      let nextDates = [...(target.observationDates || [])];
+      const { next: updatedObs } = await updateTraineeAtomic(traineeId, (t) => {
+        const incomingMetricsSchedule =
+          body.metricsSchedule !== undefined
+            ? sanitizeMetricsScheduleConfig(body.metricsSchedule, t.metricsSchedule)
+            : undefined;
 
-      if (clearAll) {
-        nextDates = [];
-      } else if (toggleDate) {
-        if (nextDates.includes(toggleDate)) {
-          nextDates = nextDates.filter((d) => d !== toggleDate);
-        } else {
-          nextDates.push(toggleDate);
-        }
-      } else if (addFutureDays > 0 && addFutureDays <= 90) {
-        for (let i = 0; i < addFutureDays; i++) {
-          const iso = getTodayIso(i);
-          if (!nextDates.includes(iso)) {
-            nextDates.push(iso);
+        let nextDates = [...(t.observationDates || [])];
+        if (clearAll) {
+          nextDates = [];
+        } else if (toggleDate) {
+          if (nextDates.includes(toggleDate)) {
+            nextDates = nextDates.filter((d) => d !== toggleDate);
+          } else {
+            nextDates.push(toggleDate);
+          }
+        } else if (addFutureDays > 0 && addFutureDays <= 90) {
+          for (let i = 0; i < addFutureDays; i++) {
+            const iso = getTodayIso(i);
+            if (!nextDates.includes(iso)) {
+              nextDates.push(iso);
+            }
           }
         }
-      }
+        nextDates.sort();
 
-      nextDates.sort();
-
-      let nextBlockedDates = [...(target.blockedDates || [])];
-      if (clearBlockedAll) {
-        nextBlockedDates = [];
-      } else if (toggleBlockedDate && /^\d{4}-\d{2}-\d{2}$/.test(toggleBlockedDate)) {
-        if (nextBlockedDates.includes(toggleBlockedDate)) {
-          nextBlockedDates = nextBlockedDates.filter((d) => d !== toggleBlockedDate);
-        } else {
-          nextBlockedDates.push(toggleBlockedDate);
-        }
-      } else if (addBlockedFutureDays > 0 && addBlockedFutureDays <= 90) {
-        for (let i = 0; i < addBlockedFutureDays; i++) {
-          const iso = getTodayIso(i);
-          if (!nextBlockedDates.includes(iso)) {
-            nextBlockedDates.push(iso);
+        let nextBlockedDates = [...(t.blockedDates || [])];
+        if (clearBlockedAll) {
+          nextBlockedDates = [];
+        } else if (toggleBlockedDate && /^\d{4}-\d{2}-\d{2}$/.test(toggleBlockedDate)) {
+          if (nextBlockedDates.includes(toggleBlockedDate)) {
+            nextBlockedDates = nextBlockedDates.filter((d) => d !== toggleBlockedDate);
+          } else {
+            nextBlockedDates.push(toggleBlockedDate);
+          }
+        } else if (addBlockedFutureDays > 0 && addBlockedFutureDays <= 90) {
+          for (let i = 0; i < addBlockedFutureDays; i++) {
+            const iso = getTodayIso(i);
+            if (!nextBlockedDates.includes(iso)) {
+              nextBlockedDates.push(iso);
+            }
           }
         }
-      }
+        nextBlockedDates.sort();
 
-      nextBlockedDates.sort();
+        return {
+          ...t,
+          observationDates: nextDates,
+          blockedDates: nextBlockedDates,
+          restrictToObservationDaysWhenTodayIsObservation:
+            toggleRestrictToObs !== undefined
+              ? toggleRestrictToObs
+              : t.restrictToObservationDaysWhenTodayIsObservation,
+          countObservationInStats:
+            toggleCountInStats !== undefined
+              ? toggleCountInStats
+              : t.countObservationInStats,
+          activeDateRange:
+            incomingActiveRange !== undefined
+              ? incomingActiveRange
+              : t.activeDateRange,
+          metricsSchedule:
+            incomingMetricsSchedule !== undefined
+              ? incomingMetricsSchedule
+              : t.metricsSchedule,
+        };
+      });
 
-      await updateServerDbState((prev) => ({
-        ...prev,
-        trainees: prev.trainees.map((t) =>
-          t.id === traineeId
-            ? {
-                ...t,
-                observationDates: nextDates,
-                blockedDates: nextBlockedDates,
-                restrictToObservationDaysWhenTodayIsObservation:
-                  toggleRestrictToObs !== undefined
-                    ? toggleRestrictToObs
-                    : t.restrictToObservationDaysWhenTodayIsObservation,
-                countObservationInStats:
-                  toggleCountInStats !== undefined
-                    ? toggleCountInStats
-                    : t.countObservationInStats,
-                activeDateRange:
-                  incomingActiveRange !== undefined
-                    ? incomingActiveRange
-                    : t.activeDateRange,
-                metricsSchedule:
-                  incomingMetricsSchedule !== undefined
-                    ? incomingMetricsSchedule
-                    : t.metricsSchedule,
-              }
-            : t
-        ),
-      }));
-
+      const outObs = updatedObs || access.trainee;
       return NextResponse.json({
         ok: true,
-        observationDates: nextDates,
-        blockedDates: nextBlockedDates,
+        observationDates: outObs.observationDates || [],
+        blockedDates: outObs.blockedDates || [],
         restrictToObservationDaysWhenTodayIsObservation:
-          toggleRestrictToObs !== undefined
-            ? toggleRestrictToObs
-            : target.restrictToObservationDaysWhenTodayIsObservation,
-        countObservationInStats:
-          toggleCountInStats !== undefined
-            ? toggleCountInStats
-            : target.countObservationInStats,
-        activeDateRange:
-          incomingActiveRange !== undefined
-            ? incomingActiveRange
-            : target.activeDateRange,
-        metricsSchedule:
-          incomingMetricsSchedule !== undefined
-            ? incomingMetricsSchedule
-            : target.metricsSchedule,
+          outObs.restrictToObservationDaysWhenTodayIsObservation,
+        countObservationInStats: outObs.countObservationInStats,
+        activeDateRange: outObs.activeDateRange,
+        metricsSchedule: outObs.metricsSchedule,
       });
     }
 
@@ -2601,39 +3369,39 @@ async function handleDataPost(
       const traineeId = String(body.traineeId || '');
       const dayType = (body.dayType as DayType) || 'workout';
       const updatedTemplate = body.updatedTemplate as NutritionTemplate;
+      if (
+        !updatedTemplate ||
+        typeof updatedTemplate !== 'object' ||
+        !Array.isArray(updatedTemplate.meals)
+      ) {
+        return NextResponse.json({ error: 'תבנית תפריט לא תקינה' }, { status: 400 });
+      }
       const tolerancePercent = sanitizeNumber(body.tolerancePercent, 1, 30, 10);
 
-      const target = state.trainees.find((t) => t.id === traineeId);
-      if (!target || !canCoachAccessTrainee(session, target)) {
-        return NextResponse.json(
-          { error: 'אין הרשאה לערוך מתאמן זה' },
-          { status: 403 }
+      const access = await requireAccessibleTraineeForCoach(session, traineeId, {
+        forbiddenMessage: 'אין הרשאה לערוך מתאמן זה',
+      });
+      if (!access.ok) return access.response;
+
+      let changedPlanSlots: string[] = [];
+      let updatedTraineeSnapshot: TraineeProfile | null = null;
+
+      const { next } = await updateTraineeAtomic(traineeId, (t) => {
+        const prevTemplate =
+          dayType === 'workout' ? t.workoutTemplate : t.restTemplate;
+        changedPlanSlots = detectCoachChangedPlanMeals(
+          prevTemplate,
+          updatedTemplate
         );
-      }
-
-      const prevTemplate =
-        dayType === 'workout' ? target.workoutTemplate : target.restTemplate;
-      const changedPlanSlots = detectCoachChangedPlanMeals(
-        prevTemplate,
-        updatedTemplate
-      );
-      let updatedTraineeSnapshot: TraineeProfile | undefined;
-
-      await updateServerDbState((prev) => ({
-        ...prev,
-        trainees: prev.trainees.map((t) => {
-          if (t.id !== traineeId) return t;
-          const nextT: TraineeProfile = {
-            ...t,
-            tolerancePercent,
-            ...(dayType === 'workout'
-              ? { workoutTemplate: updatedTemplate }
-              : { restTemplate: updatedTemplate }),
-          };
-          updatedTraineeSnapshot = nextT;
-          return nextT;
-        }),
-      }));
+        return {
+          ...t,
+          tolerancePercent,
+          ...(dayType === 'workout'
+            ? { workoutTemplate: updatedTemplate }
+            : { restTemplate: updatedTemplate }),
+        };
+      });
+      updatedTraineeSnapshot = next;
 
       if (changedPlanSlots.length > 0 && updatedTraineeSnapshot) {
         const pushTask = dispatchCoachMealChangePushes([
@@ -2658,16 +3426,15 @@ async function handleDataPost(
     // ב. שמירת יומן מתאמן מתוך תצוגת מאמן ("צפה כמתאמן")
     if (action === 'coach-update-trainee-log') {
       const traineeInput = body.trainee as TraineeProfile | undefined;
-      if (!traineeInput) {
+      if (!traineeInput || !traineeInput.id) {
         return NextResponse.json({ error: 'חסר מתאמן' }, { status: 400 });
       }
-      const target = state.trainees.find((t) => t.id === traineeInput.id);
-      if (!target || !canCoachAccessTrainee(session, target)) {
-        return NextResponse.json(
-          { error: 'אין הרשאה לערוך יומן של מתאמן זה' },
-          { status: 403 }
-        );
-      }
+      const access = await requireAccessibleTraineeForCoach(
+        session,
+        String(traineeInput.id),
+        { forbiddenMessage: 'אין הרשאה לערוך יומן של מתאמן זה' }
+      );
+      if (!access.ok) return access.response;
 
       const resolveSlotDisplayName = (t: TraineeProfile, slotId: string) =>
         t.workoutTemplate?.meals?.find((m) => m.id === slotId)?.name ||
@@ -2710,6 +3477,7 @@ async function handleDataPost(
               updatedAt: new Date().toLocaleTimeString('he-IL', {
                 hour: '2-digit',
                 minute: '2-digit',
+                timeZone: 'Asia/Jerusalem',
               }),
             };
             const diffRes = applyCoachDiffToMeal({
@@ -2854,13 +3622,6 @@ async function handleDataPost(
         ? sanitizeText(body.promoteToSlotId, 50)
         : '';
 
-      const target = state.trainees.find((t) => t.id === traineeId);
-      if (!target || !canCoachAccessTrainee(session, target)) {
-        return NextResponse.json(
-          { error: 'אין הרשאה להגיב למתאמן זה' },
-          { status: 403 }
-        );
-      }
       if (!presetId || !reply) {
         return NextResponse.json(
           { error: 'נא להזין תשובה לשאלת המתאמן' },
@@ -2868,71 +3629,86 @@ async function handleDataPost(
         );
       }
 
+      const access = await requireAccessibleTraineeForCoach(session, traineeId, {
+        forbiddenMessage: 'אין הרשאה להגיב למתאמן זה',
+      });
+      if (!access.ok) return access.response;
+
       const nowIso = new Date().toISOString();
       let promotedText = '';
+      let presetFound = false;
 
-      await updateServerDbState((prev) => ({
-        ...prev,
-        trainees: prev.trainees.map((t) => {
-          if (t.id !== traineeId) return t;
-          const nextSaved = (t.savedMeals || []).map((m) => {
-            if (m.id !== presetId) return m;
-            if (promoteToSlotId) {
-              promotedText = `${m.title} (${m.items.map((i) => i.name).join(' + ')} · ${Math.round(
-                m.totalCalories
-              )} קק״ל · ${Math.round(m.totalProtein)}g חלבון)`;
-            }
-            return {
-              ...m,
-              updatedAt: nowIso,
-              coachQuestion: m.coachQuestion
-                ? {
-                    ...m.coachQuestion,
-                    reply,
-                    repliedAt: nowIso,
-                    repliedBy: session.name,
-                    status: 'answered' as const,
-                    recommendedPromoted:
-                      Boolean(promoteToSlotId) || m.coachQuestion.recommendedPromoted,
-                  }
-                : {
-                    id: generateSecureId('q'),
-                    question: 'הערת מאמן על הארוחה',
-                    askedAt: nowIso,
-                    reply,
-                    repliedAt: nowIso,
-                    repliedBy: session.name,
-                    status: 'answered' as const,
-                    recommendedPromoted: Boolean(promoteToSlotId),
-                  },
-            };
-          });
-
-          const addPromoToTemplate = (tpl: NutritionTemplate): NutritionTemplate => {
-            if (!promoteToSlotId || !promotedText) return tpl;
-            return {
-              ...tpl,
-              meals: tpl.meals.map((slot) =>
-                slot.id === promoteToSlotId
-                  ? {
-                      ...slot,
-                      recommendedOptions: Array.from(
-                        new Set([...(slot.recommendedOptions || []), promotedText])
-                      ).slice(0, 12),
-                    }
-                  : slot
-              ),
-            };
-          };
-
+      await updateTraineeAtomic(traineeId, (t) => {
+        const currentSaved = t.savedMeals || [];
+        if (!currentSaved.some((m) => m.id === presetId)) {
+          presetFound = false;
+          return t;
+        }
+        presetFound = true;
+        const nextSaved = currentSaved.map((m) => {
+          if (m.id !== presetId) return m;
+          if (promoteToSlotId) {
+            promotedText = `${m.title} (${m.items.map((i) => i.name).join(' + ')} · ${Math.round(
+              m.totalCalories
+            )} קק״ל · ${Math.round(m.totalProtein)}g חלבון)`;
+          }
           return {
-            ...t,
-            savedMeals: nextSaved,
-            workoutTemplate: addPromoToTemplate(t.workoutTemplate),
-            restTemplate: addPromoToTemplate(t.restTemplate),
+            ...m,
+            updatedAt: nowIso,
+            coachQuestion: m.coachQuestion
+              ? {
+                  ...m.coachQuestion,
+                  reply,
+                  repliedAt: nowIso,
+                  repliedBy: session.name,
+                  status: 'answered' as const,
+                  recommendedPromoted:
+                    Boolean(promoteToSlotId) || m.coachQuestion.recommendedPromoted,
+                }
+              : {
+                  id: generateSecureId('q'),
+                  question: 'הערת מאמן על הארוחה',
+                  askedAt: nowIso,
+                  reply,
+                  repliedAt: nowIso,
+                  repliedBy: session.name,
+                  status: 'answered' as const,
+                  recommendedPromoted: Boolean(promoteToSlotId),
+                },
           };
-        }),
-      }));
+        });
+
+        const addPromoToTemplate = (tpl: NutritionTemplate): NutritionTemplate => {
+          if (!promoteToSlotId || !promotedText) return tpl;
+          return {
+            ...tpl,
+            meals: tpl.meals.map((slot) =>
+              slot.id === promoteToSlotId
+                ? {
+                    ...slot,
+                    recommendedOptions: Array.from(
+                      new Set([...(slot.recommendedOptions || []), promotedText])
+                    ).slice(0, 12),
+                  }
+                : slot
+            ),
+          };
+        };
+
+        return {
+          ...t,
+          savedMeals: nextSaved,
+          workoutTemplate: addPromoToTemplate(t.workoutTemplate),
+          restTemplate: addPromoToTemplate(t.restTemplate),
+        };
+      });
+
+      if (!presetFound) {
+        return NextResponse.json(
+          { error: 'הארוחה השמורה לא נמצאה' },
+          { status: 404 }
+        );
+      }
 
       return NextResponse.json({
         ok: true,
@@ -2949,18 +3725,23 @@ async function handleDataPost(
       const mealSlotId = sanitizeText(body.mealSlotId, 60);
       const feedback = sanitizeText(body.feedback, 400);
 
-      const target = state.trainees.find((t) => t.id === traineeId);
-      if (!target || !canCoachAccessTrainee(session, target)) {
+      if (!date || !mealSlotId || !feedback) {
         return NextResponse.json(
-          { error: 'אין הרשאה להגיב למתאמן זה' },
-          { status: 403 }
+          { error: 'חסרים תאריך, ארוחה או תוכן משוב' },
+          { status: 400 }
         );
       }
+
+      const access = await requireAccessibleTraineeForCoach(session, traineeId, {
+        forbiddenMessage: 'אין הרשאה להגיב למתאמן זה',
+      });
+      if (!access.ok) return access.response;
 
       const nowIso = new Date().toISOString();
       const nowTime = new Date().toLocaleTimeString('he-IL', {
         hour: '2-digit',
         minute: '2-digit',
+        timeZone: 'Asia/Jerusalem',
       });
 
       await updateTraineeAtomic(traineeId, (t) => {
@@ -3042,13 +3823,42 @@ async function handleDataPost(
       const templateId = String(body.templateId || '');
       const groupId = body.groupId ? String(body.groupId) : undefined;
 
-      // בדיקת ייחודיות אימייל גלובלית
-      const emailExists =
-        email === state.coachEmail.toLowerCase() ||
-        state.coaches.some((c) => c.email.toLowerCase() === email) ||
-        state.trainees.some((t) => (t.email || '').toLowerCase() === email);
+      if (!name || !email || !SIMPLE_EMAIL_RE.test(email)) {
+        return NextResponse.json(
+          { error: 'נא להזין שם וכתובת אימייל תקינה' },
+          { status: 400 }
+        );
+      }
+      if (rawPassword.length < 4) {
+        return NextResponse.json(
+          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
+          { status: 400 }
+        );
+      }
 
-      if (emailExists) {
+      // בדיקת ייחודיות אימייל גלובלית (בלי SELECT * של כל המתאמנים!)
+      const coachEmailMatch =
+        email === state.coachEmail.toLowerCase() ||
+        state.coaches.some((c) => c.email.toLowerCase() === email);
+      if (coachEmailMatch) {
+        return NextResponse.json(
+          { error: 'כתובת האימייל כבר קיימת במערכת' },
+          { status: 409 }
+        );
+      }
+      const traineeEmailCheck = await checkTraineeEmailExistsOnServer(email);
+      if (traineeEmailCheck.dbUnavailable) {
+        return NextResponse.json(
+          {
+            error:
+              traineeEmailCheck.dbError ||
+              'מסד הנתונים אינו זמין כרגע לבדיקת האימייל',
+            transient: true,
+          },
+          { status: 503 }
+        );
+      }
+      if (traineeEmailCheck.exists) {
         return NextResponse.json(
           { error: 'כתובת האימייל כבר קיימת במערכת' },
           { status: 409 }
@@ -3061,8 +3871,24 @@ async function handleDataPost(
           ? String(body.primaryCoachId)
           : session.id;
       const coachObj = state.coaches.find((c) => c.id === primaryCoachId);
-      const coachDefaults = coachObj?.onboarding;
+      if (primaryCoachId !== 'coach-admin' && !coachObj) {
+        return NextResponse.json(
+          { error: 'מאמן השיוך הנבחר לא נמצא במערכת' },
+          { status: 400 }
+        );
+      }
 
+      if (groupId) {
+        const grp = state.groups.find((g) => g.id === groupId);
+        if (!grp || !canCoachManageGroup(session, grp)) {
+          return NextResponse.json(
+            { error: 'קבוצה לא חוקית או ללא הרשאה' },
+            { status: 403 }
+          );
+        }
+      }
+
+      const coachDefaults = coachObj?.onboarding;
       const defaultObsCount = Math.max(
         0,
         Math.min(90, Math.round(Number(coachDefaults?.defaultObservationDays ?? 0) || 0))
@@ -3073,8 +3899,10 @@ async function handleDataPost(
       }
 
       const tpl =
-        state.templates.find((t) => t.id === templateId) ||
-        state.templates[0] ||
+        state.templates.find(
+          (t) => t.id === templateId && canCoachViewTemplate(session, t)
+        ) ||
+        state.templates.find((t) => canCoachViewTemplate(session, t)) ||
         DEFAULT_TEMPLATES[0];
 
       const newTrainee: TraineeProfile = {
@@ -3112,10 +3940,7 @@ async function handleDataPost(
         logs: {},
       };
 
-      await updateServerDbState((prev) => ({
-        ...prev,
-        trainees: [...prev.trainees, newTrainee],
-      }));
+      await createSingleTraineeOnServer(newTrainee);
 
       return NextResponse.json({
         ok: true,
@@ -3126,53 +3951,46 @@ async function handleDataPost(
     // ה. שיתוף מתאמן עם מאמנים נוספים / העברת בעלות (בעלים ראשי או מנהל ראשי בלבד!)
     if (action === 'update-trainee-sharing') {
       const traineeId = String(body.traineeId || '');
-      const target = state.trainees.find((t) => t.id === traineeId);
-
-      if (!target || !isPrimaryOwnerOfTrainee(session, target)) {
-        return NextResponse.json(
-          { error: 'רק המאמן הראשי של המתאמן או המנהל הראשי רשאים לנהל שיתוף' },
-          { status: 403 }
-        );
-      }
+      const access = await requireAccessibleTraineeForCoach(session, traineeId, {
+        primaryOwnerOnly: true,
+        forbiddenMessage:
+          'רק המאמן הראשי של המתאמן או המנהל הראשי רשאים לנהל שיתוף',
+      });
+      if (!access.ok) return access.response;
 
       const validCoachIds = new Set([
         'coach-admin',
         ...state.coaches.filter((c) => c.status === 'active').map((c) => c.id),
       ]);
 
-      // רק מנהל ראשי רשאי לשנות את המאמן הראשי (primaryCoachId) של מתאמן קיים
-      const nextPrimaryCoachId =
-        isSuperAdmin(session) &&
-        body.primaryCoachId &&
-        validCoachIds.has(String(body.primaryCoachId))
-          ? String(body.primaryCoachId)
-          : target.primaryCoachId;
+      const { next: updated } = await updateTraineeAtomic(traineeId, (target) => {
+        const nextPrimaryCoachId =
+          isSuperAdmin(session) &&
+          body.primaryCoachId &&
+          validCoachIds.has(String(body.primaryCoachId))
+            ? String(body.primaryCoachId)
+            : target.primaryCoachId;
 
-      const incomingShared = Array.isArray(body.sharedCoachIds)
-        ? (body.sharedCoachIds as string[])
-        : target.sharedCoachIds;
+        const incomingShared = Array.isArray(body.sharedCoachIds)
+          ? (body.sharedCoachIds as string[])
+          : target.sharedCoachIds;
 
-      const cleanShared = Array.from(new Set(incomingShared)).filter(
-        (id) => validCoachIds.has(id) && id !== nextPrimaryCoachId
-      );
+        const cleanShared = Array.from(new Set(incomingShared)).filter(
+          (id) => validCoachIds.has(id) && id !== nextPrimaryCoachId
+        );
 
-      await updateServerDbState((prev) => ({
-        ...prev,
-        trainees: prev.trainees.map((t) =>
-          t.id === traineeId
-            ? {
-                ...t,
-                primaryCoachId: nextPrimaryCoachId,
-                sharedCoachIds: cleanShared,
-              }
-            : t
-        ),
-      }));
+        return {
+          ...target,
+          primaryCoachId: nextPrimaryCoachId,
+          sharedCoachIds: cleanShared,
+        };
+      });
 
+      const out = updated || access.trainee;
       return NextResponse.json({
         ok: true,
-        primaryCoachId: nextPrimaryCoachId,
-        sharedCoachIds: cleanShared,
+        primaryCoachId: out.primaryCoachId,
+        sharedCoachIds: out.sharedCoachIds,
       });
     }
 
@@ -3181,10 +3999,10 @@ async function handleDataPost(
       const traineeId = String(body.traineeId || '');
       const groupId = body.groupId ? String(body.groupId) : undefined;
 
-      const target = state.trainees.find((t) => t.id === traineeId);
-      if (!target || !canCoachAccessTrainee(session, target)) {
-        return NextResponse.json({ error: 'אין הרשאה' }, { status: 403 });
-      }
+      const access = await requireAccessibleTraineeForCoach(session, traineeId, {
+        forbiddenMessage: 'אין הרשאה',
+      });
+      if (!access.ok) return access.response;
 
       if (groupId) {
         const grp = state.groups.find((g) => g.id === groupId);
@@ -3196,12 +4014,7 @@ async function handleDataPost(
         }
       }
 
-      await updateServerDbState((prev) => ({
-        ...prev,
-        trainees: prev.trainees.map((t) =>
-          t.id === traineeId ? { ...t, groupId } : t
-        ),
-      }));
+      await updateTraineeAtomic(traineeId, (t) => ({ ...t, groupId }));
 
       return NextResponse.json({ ok: true });
     }
@@ -3227,7 +4040,7 @@ async function handleDataPost(
         ownerCoachId: session.id,
       };
 
-      await updateServerDbState((prev) => ({
+      await updateServerMetaState((prev) => ({
         ...prev,
         groups: [...prev.groups, newGroup],
       }));
@@ -3239,10 +4052,10 @@ async function handleDataPost(
     if (action === 'delete-group') {
       const groupId = String(body.groupId || '');
       const grp = state.groups.find((g) => g.id === groupId);
-      if (
-        !grp ||
-        (!isSuperAdmin(session) && grp.ownerCoachId !== session.id)
-      ) {
+      if (!grp) {
+        return NextResponse.json({ error: 'קבוצה לא נמצאה' }, { status: 404 });
+      }
+      if (!isSuperAdmin(session) && grp.ownerCoachId !== session.id) {
         return NextResponse.json(
           { error: 'אין הרשאה למחוק קבוצה זו' },
           { status: 403 }
@@ -3259,6 +4072,17 @@ async function handleDataPost(
       const templateId = String(body.templateId || '');
       const dayType = (body.dayType as DayType) || 'workout';
 
+      const grp = state.groups.find((g) => g.id === groupId);
+      if (!grp) {
+        return NextResponse.json({ error: 'קבוצה לא נמצאה' }, { status: 404 });
+      }
+      if (!canCoachManageGroup(session, grp)) {
+        return NextResponse.json(
+          { error: 'אין הרשאה לקבוצה זו' },
+          { status: 403 }
+        );
+      }
+
       const tpl = state.templates.find(
         (t) => t.id === templateId && canCoachViewTemplate(session, t)
       );
@@ -3269,31 +4093,41 @@ async function handleDataPost(
         );
       }
 
+      const groupTraineeIds = await getTraineeIdsInGroupOnServer(groupId);
       let updatedCount = 0;
       const bulkPushItems: CoachMealPushDispatchItem[] = [];
-      await updateServerDbState((prev) => ({
-        ...prev,
-        trainees: prev.trainees.map((t) => {
+
+      await runBatched(groupTraineeIds, 6, async (tid) => {
+        let changedSlotsForTrainee: string[] = [];
+        const { next } = await updateTraineeAtomic(tid, (t) => {
           if (t.groupId !== groupId || !canCoachAccessTrainee(session, t)) {
             return t;
           }
+          const cloned = JSON.parse(JSON.stringify(tpl)) as NutritionTemplate;
+          const prevTemplate =
+            dayType === 'workout' ? t.workoutTemplate : t.restTemplate;
+          changedSlotsForTrainee = detectCoachChangedPlanMeals(
+            prevTemplate,
+            cloned
+          );
           updatedCount++;
-          const cloned = JSON.parse(JSON.stringify(tpl));
-          const nextT =
-            dayType === 'workout'
-              ? { ...t, workoutTemplate: cloned }
-              : { ...t, restTemplate: cloned };
+          return dayType === 'workout'
+            ? { ...t, workoutTemplate: cloned }
+            : { ...t, restTemplate: cloned };
+        });
+        if (next && changedSlotsForTrainee.length > 0) {
           bulkPushItems.push({
-            trainee: nextT,
+            trainee: next,
             coachName: session.name,
             title: `המאמן ${session.name} עדכן את התפריט שלך ✨`,
-            body: `הוקצה תפריט מעודכן (${tpl.name}) עבור ${dayType === 'workout' ? 'יום אימון' : 'יום מנוחה'}`,
+            body: `הוקצה תפריט מעודכן (${tpl.name}) עבור ${
+              dayType === 'workout' ? 'יום אימון' : 'יום מנוחה'
+            }`,
             screen: 'journal',
             origin: request.nextUrl.origin,
           });
-          return nextT;
-        }),
-      }));
+        }
+      });
 
       if (bulkPushItems.length > 0) {
         const pushTask = dispatchCoachMealChangePushes(bulkPushItems);
@@ -3312,6 +4146,17 @@ async function handleDataPost(
       const groupId = String(body.groupId || '');
       const targetCoachId = String(body.targetCoachId || '');
 
+      const grp = state.groups.find((g) => g.id === groupId);
+      if (!grp) {
+        return NextResponse.json({ error: 'קבוצה לא נמצאה' }, { status: 404 });
+      }
+      if (!canCoachManageGroup(session, grp)) {
+        return NextResponse.json(
+          { error: 'אין הרשאה לקבוצה זו' },
+          { status: 403 }
+        );
+      }
+
       const validCoach =
         targetCoachId === 'coach-admin' ||
         state.coaches.some(
@@ -3324,10 +4169,11 @@ async function handleDataPost(
         );
       }
 
+      const groupTraineeIds = await getTraineeIdsInGroupOnServer(groupId);
       let sharedCount = 0;
-      await updateServerDbState((prev) => ({
-        ...prev,
-        trainees: prev.trainees.map((t) => {
+
+      await runBatched(groupTraineeIds, 6, async (tid) => {
+        await updateTraineeAtomic(tid, (t) => {
           // בדיקת בעלות פרטנית על כל מתאמן בקבוצה!
           if (
             t.groupId !== groupId ||
@@ -3341,8 +4187,8 @@ async function handleDataPost(
             new Set([...(t.sharedCoachIds || []), targetCoachId])
           );
           return { ...t, sharedCoachIds: nextShared };
-        }),
-      }));
+        });
+      });
 
       return NextResponse.json({ ok: true, sharedCount });
     }
@@ -3351,35 +4197,48 @@ async function handleDataPost(
     if (action === 'update-trainee-status') {
       const traineeId = String(body.traineeId || '');
       const status = body.status as AccountStatus;
+      if (status !== 'active' && status !== 'pending' && status !== 'paused') {
+        return NextResponse.json({ error: 'סטטוס חשבון לא חוקי' }, { status: 400 });
+      }
       const assignPrimaryCoachId = body.primaryCoachId
         ? String(body.primaryCoachId)
         : undefined;
-
-      const target = state.trainees.find((t) => t.id === traineeId);
-      if (!target || !isPrimaryOwnerOfTrainee(session, target)) {
+      if (
+        assignPrimaryCoachId &&
+        isSuperAdmin(session) &&
+        assignPrimaryCoachId !== 'coach-admin' &&
+        !state.coaches.some((c) => c.id === assignPrimaryCoachId)
+      ) {
         return NextResponse.json(
-          { error: 'רק המאמן הראשי של המתאמן או המנהל הראשי רשאים לשנות סטטוס מנוי' },
-          { status: 403 }
+          { error: 'מאמן היעד לא נמצא במערכת' },
+          { status: 400 }
         );
       }
 
-      await updateServerDbState((prev) => ({
-        ...prev,
-        trainees: prev.trainees.map((t) =>
-          t.id === traineeId
-            ? {
-                ...t,
-                status,
-                ...(status === 'paused'
-                  ? { sessionVersion: Math.max(1, Number(t.sessionVersion) || 1) + 1 }
-                  : {}),
-                ...(isSuperAdmin(session) && assignPrimaryCoachId
-                  ? { primaryCoachId: assignPrimaryCoachId }
-                  : {}),
-              }
-            : t
-        ),
-      }));
+      const access = await requireAccessibleTraineeForCoach(session, traineeId, {
+        primaryOwnerOnly: true,
+        forbiddenMessage:
+          'רק המאמן הראשי של המתאמן או המנהל הראשי רשאים לשנות סטטוס מנוי',
+      });
+      if (!access.ok) return access.response;
+
+      await updateTraineeAtomic(traineeId, (t) => {
+        const ownershipChanged = Boolean(
+          isSuperAdmin(session) &&
+            assignPrimaryCoachId &&
+            assignPrimaryCoachId !== t.primaryCoachId
+        );
+        return {
+          ...t,
+          status,
+          ...(status === 'paused' || ownershipChanged
+            ? { sessionVersion: Math.max(1, Number(t.sessionVersion) || 1) + 1 }
+            : {}),
+          ...(isSuperAdmin(session) && assignPrimaryCoachId
+            ? { primaryCoachId: assignPrimaryCoachId }
+            : {}),
+        };
+      });
 
       return NextResponse.json({ ok: true });
     }
@@ -3387,39 +4246,34 @@ async function handleDataPost(
     // יא-2. ניתוק מתאמן מרחוק מכל המכשירים המחוברים (Force Logout ללא חסימת חשבון)
     if (action === 'force-logout-trainee') {
       const traineeId = String(body.traineeId || '');
-      const target = state.trainees.find((t) => t.id === traineeId);
-      if (!target || !isPrimaryOwnerOfTrainee(session, target)) {
-        return NextResponse.json(
-          { error: 'רק המאמן הראשי של המתאמן או המנהל הראשי רשאים לנתק מתאמן מרחוק' },
-          { status: 403 }
-        );
-      }
+      const access = await requireAccessibleTraineeForCoach(session, traineeId, {
+        primaryOwnerOnly: true,
+        forbiddenMessage:
+          'רק המאמן הראשי של המתאמן או המנהל הראשי רשאים לנתק מתאמן מרחוק',
+      });
+      if (!access.ok) return access.response;
 
-      const nextSessionVersion = Math.max(1, Number(target.sessionVersion) || 1) + 1;
-      await updateServerDbState((prev) => ({
-        ...prev,
-        trainees: prev.trainees.map((t) =>
-          t.id === traineeId
-            ? { ...t, sessionVersion: nextSessionVersion }
-            : t
-        ),
+      const { next } = await updateTraineeAtomic(traineeId, (t) => ({
+        ...t,
+        sessionVersion: Math.max(1, Number(t.sessionVersion) || 1) + 1,
       }));
 
-      return NextResponse.json({ ok: true, sessionVersion: nextSessionVersion });
+      return NextResponse.json({
+        ok: true,
+        sessionVersion: next?.sessionVersion || 2,
+      });
     }
 
     // יא-3. איפוס מתאמן כהתחברות ראשונה מחדש (איפוס Onboarding + ניתוק סשן פעיל להצגה בכניסה הבאה)
     if (action === 'coach-reset-trainee-onboarding') {
       const traineeId = String(body.traineeId || '');
-      const target = state.trainees.find((t) => t.id === traineeId);
-      if (!target || !isPrimaryOwnerOfTrainee(session, target)) {
-        return NextResponse.json(
-          { error: 'רק המאמן הראשי של המתאמן או המנהל הראשי רשאים להגדיר התחברות ראשונה מחדש' },
-          { status: 403 }
-        );
-      }
+      const access = await requireAccessibleTraineeForCoach(session, traineeId, {
+        primaryOwnerOnly: true,
+        forbiddenMessage:
+          'רק המאמן הראשי של המתאמן או המנהל הראשי רשאים להגדיר התחברות ראשונה מחדש',
+      });
+      if (!access.ok) return access.response;
 
-      const nextSessionVersion = Math.max(1, Number(target.sessionVersion) || 1) + 1;
       const resetOnboarding: TraineeOnboardingData = {
         completed: false,
         measurementsCompleted: false,
@@ -3429,23 +4283,16 @@ async function handleDataPost(
         eatingChallenges: [],
       };
 
-      await updateServerDbState((prev) => ({
-        ...prev,
-        trainees: prev.trainees.map((t) =>
-          t.id === traineeId
-            ? {
-                ...t,
-                onboarding: resetOnboarding,
-                lastSeenAt: undefined,
-                sessionVersion: nextSessionVersion,
-              }
-            : t
-        ),
+      const { next } = await updateTraineeAtomic(traineeId, (t) => ({
+        ...t,
+        onboarding: resetOnboarding,
+        lastSeenAt: undefined,
+        sessionVersion: Math.max(1, Number(t.sessionVersion) || 1) + 1,
       }));
 
       return NextResponse.json({
         ok: true,
-        sessionVersion: nextSessionVersion,
+        sessionVersion: next?.sessionVersion || 2,
         onboarding: resetOnboarding,
       });
     }
@@ -3453,29 +4300,66 @@ async function handleDataPost(
     // יב. איפוס אימייל וסיסמה למתאמן - בעלים ראשי או מנהל ראשי בלבד!
     if (action === 'coach-update-credentials') {
       const traineeId = String(body.traineeId || '');
-      const target = state.trainees.find((t) => t.id === traineeId);
-      if (!target || !isPrimaryOwnerOfTrainee(session, target)) {
-        return NextResponse.json(
-          { error: 'אין הרשאה לאפס סיסמה למתאמן זה' },
-          { status: 403 }
-        );
-      }
+      const access = await requireAccessibleTraineeForCoach(session, traineeId, {
+        primaryOwnerOnly: true,
+        forbiddenMessage: 'אין הרשאה לאפס סיסמה למתאמן זה',
+      });
+      if (!access.ok) return access.response;
 
       const newEmail = sanitizeText(body.email, 120).toLowerCase();
       const rawPassword =
         typeof body.password === 'string' ? body.password.trim() : '';
 
-      await updateServerDbState((prev) => ({
-        ...prev,
-        trainees: prev.trainees.map((t) => {
-          if (t.id !== traineeId) return t;
-          return {
-            ...t,
-            email: newEmail || t.email,
-            password: rawPassword ? hashPassword(rawPassword) : t.password,
-          };
-        }),
-      }));
+      if (newEmail && !SIMPLE_EMAIL_RE.test(newEmail)) {
+        return NextResponse.json(
+          { error: 'כתובת האימייל אינה תקינה' },
+          { status: 400 }
+        );
+      }
+      if (rawPassword && rawPassword.length < 4) {
+        return NextResponse.json(
+          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
+          { status: 400 }
+        );
+      }
+
+      if (newEmail && newEmail !== (access.trainee.email || '').toLowerCase()) {
+        const coachConflict =
+          newEmail === state.coachEmail.toLowerCase() ||
+          state.coaches.some((c) => c.email.toLowerCase() === newEmail);
+        if (coachConflict) {
+          return NextResponse.json(
+            { error: 'כתובת האימייל כבר קיימת במערכת' },
+            { status: 409 }
+          );
+        }
+        const emailCheck = await checkTraineeEmailExistsOnServer(newEmail);
+        if (emailCheck.dbUnavailable) {
+          return NextResponse.json(
+            { error: emailCheck.dbError || 'מסד הנתונים עמוס כרגע', transient: true },
+            { status: 503 }
+          );
+        }
+        if (emailCheck.exists) {
+          return NextResponse.json(
+            { error: 'כתובת האימייל כבר קיימת אצל מתאמן אחר' },
+            { status: 409 }
+          );
+        }
+      }
+
+      await updateTraineeAtomic(traineeId, (t) => {
+        const emailChanged = Boolean(newEmail && newEmail !== (t.email || '').toLowerCase());
+        const passwordChanged = Boolean(rawPassword);
+        return {
+          ...t,
+          email: newEmail || t.email,
+          password: rawPassword ? hashPassword(rawPassword) : t.password,
+          ...(emailChanged || passwordChanged
+            ? { sessionVersion: Math.max(1, Number(t.sessionVersion) || 1) + 1 }
+            : {}),
+        };
+      });
 
       return NextResponse.json({ ok: true });
     }
@@ -3483,13 +4367,15 @@ async function handleDataPost(
     // יג. מחיקת מתאמן - בעלים ראשי או מנהל ראשי בלבד!
     if (action === 'coach-delete-trainee') {
       const deleteTraineeId = String(body.deleteTraineeId || '');
-      const target = state.trainees.find((t) => t.id === deleteTraineeId);
-      if (!target || !isPrimaryOwnerOfTrainee(session, target)) {
-        return NextResponse.json(
-          { error: 'רק המאמן הראשי או המנהל הראשי רשאים למחוק מתאמן' },
-          { status: 403 }
-        );
-      }
+      const access = await requireAccessibleTraineeForCoach(
+        session,
+        deleteTraineeId,
+        {
+          primaryOwnerOnly: true,
+          forbiddenMessage: 'רק המאמן הראשי או המנהל הראשי רשאים למחוק מתאמן',
+        }
+      );
+      if (!access.ok) return access.response;
 
       await deleteTraineeOnServer(deleteTraineeId);
       return NextResponse.json({ ok: true });
@@ -3498,7 +4384,7 @@ async function handleDataPost(
     // יד. שמירה / יצירה / שכפול של טמפלייט תזונה (אכיפת בעלות Global מול Personal)
     if (action === 'save-template') {
       const incomingTpl = body.template as NutritionTemplate | undefined;
-      if (!incomingTpl || !incomingTpl.id) {
+      if (!incomingTpl || !incomingTpl.id || !Array.isArray(incomingTpl.meals)) {
         return NextResponse.json({ error: 'טמפלייט לא תקין' }, { status: 400 });
       }
 
@@ -3520,7 +4406,7 @@ async function handleDataPost(
           : session.id,
       };
 
-      await updateServerDbState((prev) => {
+      await updateServerMetaState((prev) => {
         const exists = prev.templates.some((t) => t.id === stampedTemplate.id);
         return {
           ...prev,
@@ -3539,7 +4425,10 @@ async function handleDataPost(
     if (action === 'delete-template') {
       const templateId = String(body.templateId || '');
       const existing = state.templates.find((t) => t.id === templateId);
-      if (!existing || !canCoachEditTemplate(session, existing)) {
+      if (!existing) {
+        return NextResponse.json({ error: 'טמפלייט לא נמצא' }, { status: 404 });
+      }
+      if (!canCoachEditTemplate(session, existing)) {
         return NextResponse.json(
           { error: 'אין הרשאה למחוק טמפלייט זה' },
           { status: 403 }
@@ -3569,19 +4458,36 @@ async function handleDataPost(
       const phone = sanitizeText(body.phone, 30);
       const inviteCode = sanitizeText(body.inviteCode, 30).toUpperCase();
 
-      if (!name || !email || !inviteCode) {
+      if (!name || !email || !SIMPLE_EMAIL_RE.test(email) || !inviteCode) {
         return NextResponse.json(
-          { error: 'נא למלא שם, אימייל וקוד הזמנה אישי למאמן' },
+          { error: 'נא למלא שם, אימייל תקין וקוד הזמנה אישי למאמן' },
+          { status: 400 }
+        );
+      }
+      if (rawPassword.length < 4) {
+        return NextResponse.json(
+          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
           { status: 400 }
         );
       }
 
-      const emailExists =
+      const coachEmailExists =
         email === state.coachEmail.toLowerCase() ||
-        state.coaches.some((c) => c.email.toLowerCase() === email) ||
-        state.trainees.some((t) => (t.email || '').toLowerCase() === email);
-
-      if (emailExists) {
+        state.coaches.some((c) => c.email.toLowerCase() === email);
+      if (coachEmailExists) {
+        return NextResponse.json(
+          { error: 'כתובת האימייל כבר קיימת במערכת' },
+          { status: 409 }
+        );
+      }
+      const traineeEmailCheck = await checkTraineeEmailExistsOnServer(email);
+      if (traineeEmailCheck.dbUnavailable) {
+        return NextResponse.json(
+          { error: traineeEmailCheck.dbError || 'מסד הנתונים עמוס כרגע', transient: true },
+          { status: 503 }
+        );
+      }
+      if (traineeEmailCheck.exists) {
         return NextResponse.json(
           { error: 'כתובת האימייל כבר קיימת במערכת' },
           { status: 409 }
@@ -3611,7 +4517,7 @@ async function handleDataPost(
         sessionVersion: 1,
       };
 
-      const nextState = await updateServerDbState((prev) => ({
+      const nextState = await updateServerMetaState((prev) => ({
         ...prev,
         coaches: [...prev.coaches, newCoach],
       }));
@@ -3625,9 +4531,12 @@ async function handleDataPost(
 
     if (action === 'admin-update-coach-status') {
       const coachId = String(body.coachId || '');
+      if (!state.coaches.some((c) => c.id === coachId)) {
+        return NextResponse.json({ error: 'מאמן לא נמצא' }, { status: 404 });
+      }
       const status = body.status === 'paused' ? 'paused' : 'active';
 
-      const nextState = await updateServerDbState((prev) => ({
+      const nextState = await updateServerMetaState((prev) => ({
         ...prev,
         coaches: prev.coaches.map((c) =>
           c.id === coachId
@@ -3654,16 +4563,15 @@ async function handleDataPost(
       if (!targetCoach) {
         return NextResponse.json({ error: 'מאמן לא נמצא' }, { status: 404 });
       }
-      const nextSessionVersion =
-        Math.max(1, Number(targetCoach.sessionVersion) || 1) + 1;
+      let nextSessionVersion = Math.max(1, Number(targetCoach.sessionVersion) || 1) + 1;
 
-      await updateServerDbState((prev) => ({
+      await updateServerMetaState((prev) => ({
         ...prev,
-        coaches: prev.coaches.map((c) =>
-          c.id === coachId
-            ? { ...c, sessionVersion: nextSessionVersion }
-            : c
-        ),
+        coaches: prev.coaches.map((c) => {
+          if (c.id !== coachId) return c;
+          nextSessionVersion = Math.max(1, Number(c.sessionVersion) || 1) + 1;
+          return { ...c, sessionVersion: nextSessionVersion };
+        }),
       }));
 
       return NextResponse.json({ ok: true, sessionVersion: nextSessionVersion });
@@ -3715,7 +4623,7 @@ async function handleDataPost(
         updatedAt: new Date().toISOString(),
       };
 
-      await updateServerDbState((prev) => ({
+      await updateServerMetaState((prev) => ({
         ...prev,
         appReleasePolicy: nextPolicy,
       }));
@@ -3728,20 +4636,81 @@ async function handleDataPost(
 
     if (action === 'admin-update-coach-credentials') {
       const coachId = String(body.coachId || '');
+      const targetCoach = state.coaches.find((c) => c.id === coachId);
+      if (!targetCoach) {
+        return NextResponse.json({ error: 'מאמן לא נמצא' }, { status: 404 });
+      }
       const newEmail = sanitizeText(body.email, 120).toLowerCase();
       const rawPassword =
         typeof body.password === 'string' ? body.password.trim() : '';
       const newInviteCode = sanitizeText(body.inviteCode, 30).toUpperCase();
 
-      await updateServerDbState((prev) => ({
+      if (newEmail && !SIMPLE_EMAIL_RE.test(newEmail)) {
+        return NextResponse.json(
+          { error: 'כתובת האימייל אינה תקינה' },
+          { status: 400 }
+        );
+      }
+      if (rawPassword && rawPassword.length < 4) {
+        return NextResponse.json(
+          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
+          { status: 400 }
+        );
+      }
+
+      if (newEmail && newEmail !== targetCoach.email.toLowerCase()) {
+        const coachConflict =
+          newEmail === state.coachEmail.toLowerCase() ||
+          state.coaches.some((c) => c.id !== coachId && c.email.toLowerCase() === newEmail);
+        if (coachConflict) {
+          return NextResponse.json(
+            { error: 'כתובת האימייל כבר קיימת אצל מאמן אחר' },
+            { status: 409 }
+          );
+        }
+        const traineeCheck = await checkTraineeEmailExistsOnServer(newEmail);
+        if (traineeCheck.dbUnavailable) {
+          return NextResponse.json(
+            { error: traineeCheck.dbError || 'מסד הנתונים עמוס כרגע', transient: true },
+            { status: 503 }
+          );
+        }
+        if (traineeCheck.exists) {
+          return NextResponse.json(
+            { error: 'כתובת האימייל כבר קיימת אצל מתאמן' },
+            { status: 409 }
+          );
+        }
+      }
+
+      if (newInviteCode && newInviteCode !== targetCoach.inviteCode.toUpperCase()) {
+        const codeTaken =
+          newInviteCode === state.coachInviteCode.toUpperCase() ||
+          state.coaches.some(
+            (c) => c.id !== coachId && c.inviteCode.toUpperCase() === newInviteCode
+          );
+        if (codeTaken) {
+          return NextResponse.json(
+            { error: 'קוד ההזמנה הזה כבר תפוס ע"י מאמן אחר' },
+            { status: 409 }
+          );
+        }
+      }
+
+      await updateServerMetaState((prev) => ({
         ...prev,
         coaches: prev.coaches.map((c) => {
           if (c.id !== coachId) return c;
+          const emailChanged = Boolean(newEmail && newEmail !== c.email.toLowerCase());
+          const passwordChanged = Boolean(rawPassword);
           return {
             ...c,
             email: newEmail || c.email,
             inviteCode: newInviteCode || c.inviteCode,
             password: rawPassword ? hashPassword(rawPassword) : c.password,
+            ...(emailChanged || passwordChanged
+              ? { sessionVersion: Math.max(1, Number(c.sessionVersion) || 1) + 1 }
+              : {}),
           };
         }),
       }));
@@ -3751,10 +4720,18 @@ async function handleDataPost(
 
     if (action === 'admin-delete-coach') {
       const coachId = String(body.coachId || '');
+      if (coachId === 'coach-admin') {
+        return NextResponse.json(
+          { error: 'לא ניתן למחוק את המנהל הראשי' },
+          { status: 400 }
+        );
+      }
+      if (!state.coaches.some((c) => c.id === coachId)) {
+        return NextResponse.json({ error: 'מאמן לא נמצא' }, { status: 404 });
+      }
       const nextState = await deleteCoachWithOrphanProtection(coachId);
       return NextResponse.json({
         ok: true,
-        trainees: nextState.trainees.map((t) => sanitizeTraineeForClient(t)),
         coachDirectory: buildCoachDirectory(nextState),
       });
     }
@@ -3762,7 +4739,7 @@ async function handleDataPost(
     if (action === 'coach-update-invite-code') {
       const cleanCode =
         sanitizeText(body.inviteCode, 40).toUpperCase() || 'SPOT2026';
-      await updateServerDbState((prev) => ({
+      await updateServerMetaState((prev) => ({
         ...prev,
         coachInviteCode: cleanCode,
       }));
@@ -3773,14 +4750,23 @@ async function handleDataPost(
   } catch (err) {
     console.error('[POST /api/data Error]:', err);
     const rawMsg = err instanceof Error ? err.message : '';
-    ctx.setErrorCode('DATA_POST_ERROR', rawMsg);
+    const isConflict = rawMsg.includes('CONCURRENT_CONFLICT');
+    const isTransientDb =
+      !isConflict &&
+      /57014|statement timeout|fetch failed|ECONNRESET|ETIMEDOUT|502|503|504/i.test(rawMsg);
+    ctx.setErrorCode(
+      isConflict ? 'DATA_CAS_CONFLICT' : isTransientDb ? 'DB_UNAVAILABLE' : 'DATA_POST_ERROR',
+      rawMsg
+    );
     return NextResponse.json(
       {
         error: rawMsg
           ? diagnoseSupabaseError(rawMsg)
           : 'שגיאת שרת בשמירת נתונים',
+        ...(isConflict ? { conflict: true } : {}),
+        ...(isTransientDb || isConflict ? { transient: true } : {}),
       },
-      { status: 500 }
+      { status: isConflict ? 409 : isTransientDb ? 503 : 500 }
     );
   }
 }

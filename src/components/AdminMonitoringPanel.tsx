@@ -380,7 +380,11 @@ export function AdminMonitoringPanel({
   const handleManualRollupAndPrune = async () => {
     setPruning(true);
     try {
-      const res = await fetch('/api/admin/monitoring', { method: 'POST' });
+      const res = await fetch('/api/admin/monitoring', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'rollup_and_prune' }),
+      });
       const data = await res.json();
       if (!res.ok) {
         onNotify(data?.error || 'הפעולה נכשלה', true);
@@ -463,7 +467,7 @@ export function AdminMonitoringPanel({
               size="sm"
               checked={liveRefresh}
               onChange={(e) => setLiveRefresh(e.currentTarget.checked)}
-              label="מעקב חי (5s)"
+              label="מעקב חי (15s)"
             />
           </div>
           <button

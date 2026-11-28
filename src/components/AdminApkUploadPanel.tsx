@@ -43,12 +43,19 @@ function uploadApkDirectViaXhr(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', signedUrl, true);
+    xhr.timeout = 120_000;
     xhr.setRequestHeader('x-upsert', 'true');
 
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && ev.total > 0) {
         onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
       }
+    };
+
+    xhr.ontimeout = () => {
+      reject(
+        new Error('הזמן הקצוב להעלאת ה-APK ל-Storage פג (120 שניות) — נסה חיבור מהיר יותר.')
+      );
     };
 
     xhr.onload = () => {

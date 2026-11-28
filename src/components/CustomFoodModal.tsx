@@ -12,6 +12,7 @@ import {
 import { computePer100gFromServing } from '@/lib/customFoods';
 import { sanitizeDecimalInput } from '@/lib/numericInput';
 import { compressProductImage } from '@/utils/imageCompression';
+import { uploadCompressedDataUrlToStorage } from '@/lib/mediaUploadClient';
 import { SegmentedPill } from './ui/SegmentedPill';
 
 export interface CustomFoodsMutationResult {
@@ -229,7 +230,14 @@ export function CustomFoodModal({
     setError(null);
     try {
       const compressed = await compressProductImage(file);
-      setImageDataUrl(compressed.dataUrl);
+      const uploadedUrl = await uploadCompressedDataUrlToStorage(
+        compressed.dataUrl,
+        {
+          kind: 'custom_food',
+          traineeId: actorRole === 'trainee' ? undefined : traineeId,
+        }
+      );
+      setImageDataUrl(uploadedUrl);
     } catch {
       setError('שגיאה בעיבוד התמונה — נסה תמונה אחרת');
     } finally {

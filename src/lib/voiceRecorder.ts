@@ -318,10 +318,33 @@ export function startUnifiedVoiceCapture(
     };
 
     recognition.onerror = (ev) => {
-      opts.onStateChange('idle');
-      if (wasCancelled) return;
+      if (wasCancelled) {
+        opts.onStateChange('idle');
+        return;
+      }
       const code = ev?.error || '';
-      if (code === 'aborted' && stoppedManually) return;
+      if (code === 'aborted' && stoppedManually) {
+        opts.onStateChange('idle');
+        return;
+      }
+      if (
+        !gotFinal &&
+        code !== 'not-allowed' &&
+        code !== 'no-speech' &&
+        Boolean(navigator.mediaDevices?.getUserMedia) &&
+        typeof MediaRecorder !== 'undefined'
+      ) {
+        stoppedManually = true;
+        try {
+          recognition.abort ? recognition.abort() : recognition.stop();
+        } catch {
+          // ignore
+        }
+        const fallbackCtrl = startMediaRecorderFlow(opts);
+        activeFallbackCtrl = fallbackCtrl;
+        return;
+      }
+      opts.onStateChange('idle');
       if (code === 'not-allowed' || code === 'service-not-allowed') {
         opts.onError(
           'זיהוי הדיבור חסום בהרשאות הדפדפן — אשר מיקרופון או השתמש בהכתבה במקלדת.',
@@ -335,13 +358,20 @@ export function startUnifiedVoiceCapture(
     };
 
     recognition.onend = () => {
-      opts.onStateChange('idle');
+      if (!activeFallbackCtrl) {
+        opts.onStateChange('idle');
+      }
     };
 
+    let activeFallbackCtrl: VoiceCaptureController | null = null;
     recognition.start();
 
     return {
       stop: () => {
+        if (activeFallbackCtrl) {
+          activeFallbackCtrl.stop();
+          return;
+        }
         stoppedManually = true;
         try {
           recognition.stop();
@@ -350,6 +380,10 @@ export function startUnifiedVoiceCapture(
         }
       },
       cancel: () => {
+        if (activeFallbackCtrl) {
+          activeFallbackCtrl.cancel();
+          return;
+        }
         stoppedManually = true;
         wasCancelled = true;
         try {

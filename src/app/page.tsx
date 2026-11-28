@@ -4,9 +4,21 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Modal } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import {
-  buildTraineeUpdateDeltaPayload,
+  extractGranularTraineeMutation,
   mergeHydratedTraineeFieldsForRoster,
 } from '@/lib/traineeSanitize';
+import {
+  applyPendingOutboxOverlayToTrainees,
+  clearOfflineOutbox,
+  discardDeadLetterOutboxItems,
+  enqueueOfflineOutboxItem,
+  flushOfflineOutbox,
+  generateOutboxItemId,
+  getOfflineOutboxItems,
+  pruneOutboxItemsNotOwnedBy,
+  retryDeadLetterOutboxItems,
+  subscribeOfflineOutboxChanges,
+} from '@/lib/offlineOutbox';
 import {
   Crown,
   LogOut,
@@ -176,6 +188,13 @@ export default function HomePage() {
   const [loadingOlderLogs, setLoadingOlderLogs] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [isOffline, setIsOffline] = useState(false);
+  const [pendingOutboxCount, setPendingOutboxCount] = useState(0);
+  const [deadLetterOutboxCount, setDeadLetterOutboxCount] = useState(0);
+  const outboxCountRef = useRef(0);
+  const outboxRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fetchAuthorizedDataRef = useRef<
+    ((opts?: { force?: boolean }) => Promise<void>) | null
+  >(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [manualSyncing, setManualSyncing] = useState(false);
   const [androidUpdateInfo, setAndroidUpdateInfo] = useState<AppUpdateInfo | null>(
@@ -245,6 +264,8 @@ export default function HomePage() {
   const previewLoadingTraineeIdRef = useRef<string | null>(null);
   const hydratedTraineeSyncRef = useRef<Map<string, string>>(new Map());
   const hydratingTraineeIdsRef = useRef<Set<string>>(new Set());
+  const traineeMutationQueueRef = useRef<Map<string, Promise<void>>>(new Map());
+  const traineeMutationDepthRef = useRef<Map<string, number>>(new Map());
   const lastHeartbeatAtRef = useRef<number>(0);
   const lastSlowDataDiagAtRef = useRef<number>(0);
   const lastDataFetchDiagRef = useRef<{
@@ -274,7 +295,11 @@ export default function HomePage() {
   }, []);
 
   const clearAllClientSessionState = useCallback(
-    (notice?: { code: AuthRejectionCode; message: string }, source = 'unknown') => {
+    (
+      notice?: { code: AuthRejectionCode; message: string },
+      source = 'unknown',
+      opts?: { clearOutbox?: boolean }
+    ) => {
       const prevUser = currentUserRef.current;
       const hadUser = Boolean(prevUser);
       if (hadUser || notice) {
@@ -293,12 +318,33 @@ export default function HomePage() {
         });
       }
       abortAllPendingPostActions();
+      clearKnownAuthSessionHint();
+      hydratedTraineeSyncRef.current.clear();
+      hydratingTraineeIdsRef.current.clear();
+      traineeMutationQueueRef.current.clear();
+      traineeMutationDepthRef.current.clear();
       currentUserRef.current = null;
       lastSyncVersionRef.current = null;
       lastSyncUserKeyRef.current = null;
       traineeFullHistoryLoadedRef.current = false;
       setOlderLogsInfo(null);
       setSyncError(null);
+      if (outboxRetryTimerRef.current) {
+        clearTimeout(outboxRetryTimerRef.current);
+        outboxRetryTimerRef.current = null;
+      }
+      outboxCountRef.current = 0;
+      setPendingOutboxCount(0);
+      setDeadLetterOutboxCount(0);
+      // משמר את תור האופליין בעת פקיעת סשן (401/SESSION_REVOKED) כדי ששינויי המשתמש יסתנכרנו בהתחברות חוזרת;
+      // מוחק רק בהתנתקות מפורשת או חסימת חשבון.
+      const shouldWipeOutbox =
+        opts?.clearOutbox === true ||
+        notice?.code === 'ACCOUNT_BLOCKED' ||
+        notice?.code === 'ANDROID_VERSION_BLOCKED';
+      if (shouldWipeOutbox) {
+        void clearOfflineOutbox();
+      }
       setManualSyncing(false);
       setCurrentUser(null);
       setTrainees([]);
@@ -414,28 +460,158 @@ export default function HomePage() {
     });
   }, [hydrated, currentUser, coachPreviewTraineeId]);
 
+  const refreshOutboxCount = useCallback(async (explicitActorId?: string) => {
+    const actorId = explicitActorId || currentUserRef.current?.id;
+    if (!actorId) {
+      outboxCountRef.current = 0;
+      setPendingOutboxCount(0);
+      setDeadLetterOutboxCount(0);
+      return 0;
+    }
+    const items = await getOfflineOutboxItems({
+      actorUserId: actorId,
+      includeDeadLetter: true,
+    });
+    const pendingCnt = items.filter((i) => i.status === 'pending').length;
+    const deadCnt = items.filter((i) => i.status === 'dead_letter').length;
+    outboxCountRef.current = pendingCnt;
+    setPendingOutboxCount(pendingCnt);
+    setDeadLetterOutboxCount(deadCnt);
+    return pendingCnt;
+  }, []);
+
+  const flushPendingOutboxNow = useCallback(
+    async (opts?: { refreshAfter?: boolean; ignoreBackoff?: boolean }) => {
+      const actorId = currentUserRef.current?.id;
+      if (!actorId || typeof window === 'undefined' || !window.navigator.onLine) {
+        return 0;
+      }
+      if (outboxRetryTimerRef.current) {
+        clearTimeout(outboxRetryTimerRef.current);
+        outboxRetryTimerRef.current = null;
+      }
+      const res = await flushOfflineOutbox({
+        actorUserId: actorId,
+        ignoreBackoff: opts?.ignoreBackoff,
+        onPermanentReject: (item, errorMsg) => {
+          notifications.show({
+            title: `שמירת ${item.label || 'הנתונים'} מהתור המקומי נדחתה`,
+            message: errorMsg,
+            color: 'red',
+            autoClose: 8000,
+          });
+        },
+        onDeadLetter: (item, errorMsg) => {
+          notifications.show({
+            title: `שמירת ${item.label || 'הנתונים'} נכשלה לאחר מספר ניסיונות`,
+            message: `${errorMsg} — ניתן לנסות שוב או לבטל מהפס העליון.`,
+            color: 'red',
+            autoClose: 9000,
+          });
+        },
+        onAuthRejected: (status, body) => {
+          clearAllClientSessionState(
+            {
+              code: (body?.code as AuthRejectionCode) || 'SESSION_REVOKED',
+              message:
+                body?.error ||
+                'נותקת מהמערכת או שחשבונך הושהה. השינויים המקומיים נשמרו בבטחה ויסתנכרנו בהתחברות מחדש.',
+            },
+            `outbox_flush_${status}`,
+            { clearOutbox: body?.code === 'ACCOUNT_BLOCKED' }
+          );
+        },
+      });
+      outboxCountRef.current = res.remaining;
+      setPendingOutboxCount(res.remaining);
+      setDeadLetterOutboxCount(res.deadLetterCount);
+
+      if (res.earliestNextRetryAt && typeof window !== 'undefined' && window.navigator.onLine) {
+        const delayMs = Math.min(
+          65_000,
+          Math.max(1200, res.earliestNextRetryAt - Date.now() + 150)
+        );
+        outboxRetryTimerRef.current = setTimeout(() => {
+          outboxRetryTimerRef.current = null;
+          if (currentUserRef.current?.id && window.navigator.onLine) {
+            void flushPendingOutboxNow();
+          }
+        }, delayMs);
+      }
+
+      if (res.synced > 0) {
+        notifications.show({
+          title: 'הנתונים המקומיים סונכרנו לענן',
+          message: `${res.synced} עדכונים שנשמרו אופליין סונכרנו בהצלחה.`,
+          color: 'teal',
+          autoClose: 4500,
+        });
+      }
+
+      if (res.reconcileNeeded || (res.synced > 0 && res.remaining === 0)) {
+        lastSyncVersionRef.current = null;
+        if (opts?.refreshAfter !== false && currentUserRef.current) {
+          void fetchAuthorizedDataRef.current?.({ force: true });
+        }
+      }
+      return res.synced;
+    },
+    [clearAllClientSessionState]
+  );
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     setIsOffline(!window.navigator.onLine);
-    const goOnline = () => setIsOffline(false);
+    const unsubscribeBroadcast = subscribeOfflineOutboxChanges(() => {
+      void refreshOutboxCount();
+    });
+    const goOnline = () => {
+      setIsOffline(false);
+      if (currentUserRef.current?.id) {
+        void flushPendingOutboxNow();
+      }
+    };
     const goOffline = () => setIsOffline(true);
     window.addEventListener('online', goOnline);
     window.addEventListener('offline', goOffline);
     return () => {
+      unsubscribeBroadcast();
+      if (outboxRetryTimerRef.current) {
+        clearTimeout(outboxRetryTimerRef.current);
+        outboxRetryTimerRef.current = null;
+      }
       window.removeEventListener('online', goOnline);
       window.removeEventListener('offline', goOffline);
     };
-  }, []);
+  }, [refreshOutboxCount, flushPendingOutboxNow]);
 
   const fetchAuthorizedData = useCallback(async (opts?: { force?: boolean }): Promise<void> => {
     if (!opts?.force && syncingCountRef.current > 0) {
       lastDataFetchDiagRef.current = { ok: true, status: 200, durationMs: 0, payloadKB: 0 };
       return;
     }
+    const actorId = currentUserRef.current?.id;
+    if (actorId) {
+      const queuedItems = await getOfflineOutboxItems({
+        actorUserId: actorId,
+        includeDeadLetter: false,
+      });
+      outboxCountRef.current = queuedItems.length;
+      setPendingOutboxCount(queuedItems.length);
+      if (
+        queuedItems.length > 0 &&
+        typeof window !== 'undefined' &&
+        window.navigator.onLine &&
+        queuedItems.some((it) => !it.nextRetryAt || it.nextRetryAt <= Date.now())
+      ) {
+        await flushPendingOutboxNow({ refreshAfter: false });
+      }
+    }
     if (!opts?.force && inFlightDataFetchRef.current) {
       return inFlightDataFetchRef.current;
     }
     const runFetch = (async () => {
+      const actorIdAtFetch = currentUserRef.current?.id;
       const startEpoch = mutationEpochRef.current;
       const reqStartedAt = Date.now();
       lastFetchAtRef.current = reqStartedAt;
@@ -492,7 +668,11 @@ export default function HomePage() {
           return;
         }
         if (dataRes.ok) {
-          const remoteData = await dataRes.json();
+          const remoteData = await dataRes.json().catch(() => null);
+          if (!remoteData) {
+            lastDataFetchDiagRef.current = { ok: false, status: dataRes.status, durationMs, payloadKB: 0 };
+            return;
+          }
           if (remoteData?.notModified === true) {
             if (typeof remoteData.syncVersion === 'string') {
               lastSyncVersionRef.current = remoteData.syncVersion;
@@ -536,9 +716,25 @@ export default function HomePage() {
             return;
           }
           if (Array.isArray(remoteData.trainees)) {
-            setTrainees((prev) =>
-              mergeHydratedTraineeFieldsForRoster(remoteData.trainees, prev)
-            );
+            const freshPending = actorIdAtFetch
+              ? await getOfflineOutboxItems({
+                  actorUserId: actorIdAtFetch,
+                  includeDeadLetter: false,
+                })
+              : [];
+            setTrainees((prev) => {
+              const mergedRoster = mergeHydratedTraineeFieldsForRoster(
+                remoteData.trainees,
+                prev
+              );
+              return freshPending.length > 0 && actorIdAtFetch
+                ? applyPendingOutboxOverlayToTrainees(
+                    mergedRoster,
+                    freshPending,
+                    actorIdAtFetch
+                  )
+                : mergedRoster;
+            });
           }
           if (Array.isArray(remoteData.templates)) {
             setTemplates(remoteData.templates);
@@ -610,6 +806,9 @@ export default function HomePage() {
           return;
         }
         lastDataFetchDiagRef.current = { ok: false, status: dataRes.status, durationMs, payloadKB: 0 };
+        if (opts?.force && dataRes.status >= 500) {
+          setSyncError('תקלה זמנית בסנכרון מול השרת — נסה לרענן שוב בעוד רגע.');
+        }
       } catch {
         lastDataFetchDiagRef.current = {
           ok: false,
@@ -628,7 +827,16 @@ export default function HomePage() {
         inFlightDataFetchRef.current = null;
       }
     }
-  }, [clearAllClientSessionState]);
+  }, [clearAllClientSessionState, flushPendingOutboxNow]);
+
+  useEffect(() => {
+    fetchAuthorizedDataRef.current = fetchAuthorizedData;
+  }, [fetchAuthorizedData]);
+
+  const forceRollbackRefresh = useCallback(async () => {
+    lastSyncVersionRef.current = null;
+    await fetchAuthorizedData({ force: true });
+  }, [fetchAuthorizedData]);
 
   const handleLoadOlderTraineeLogs = useCallback(async () => {
     if (
@@ -674,10 +882,11 @@ export default function HomePage() {
           return;
         }
         const fullTrainee = data.trainee;
-        hydratedTraineeSyncRef.current.set(
-          id,
-          lastSyncVersionRef.current || '__loaded__'
-        );
+        const hydratedKey =
+          (fullTrainee as { updatedAt?: string }).updatedAt ||
+          lastSyncVersionRef.current ||
+          '__loaded__';
+        hydratedTraineeSyncRef.current.set(id, hydratedKey);
         setTrainees((prev) =>
           prev.map((t) => (t.id === fullTrainee.id ? fullTrainee : t))
         );
@@ -693,13 +902,13 @@ export default function HomePage() {
   const ensureTraineeDetailsLoaded = useCallback(
     async (id: string) => {
       if (!id) return;
-      const syncTag = lastSyncVersionRef.current || '__loaded__';
-      if (hydratedTraineeSyncRef.current.get(id) === syncTag) return;
       const currentMatch = traineesRef.current.find((t) => t.id === id);
-      if (!currentMatch || (currentMatch.savedMeals || []).length === 0) {
-        hydratedTraineeSyncRef.current.set(id, syncTag);
-        return;
-      }
+      if (!currentMatch) return;
+      const syncTag =
+        (currentMatch as { updatedAt?: string }).updatedAt ||
+        lastSyncVersionRef.current ||
+        '__loaded__';
+      if (hydratedTraineeSyncRef.current.get(id) === syncTag) return;
       await fetchAndMergeSingleTrainee(id);
     },
     [fetchAndMergeSingleTrainee]
@@ -873,18 +1082,20 @@ export default function HomePage() {
         const [sessionRes] = await Promise.all([sessionPromise, hbPromise]);
 
         if (sessionRes.ok) {
-          const sessionData = (await sessionRes.json()) as {
+          const sessionData = (await sessionRes.json().catch(() => null)) as {
             user?: AuthSessionUser | null;
             code?: AuthRejectionCode;
             diagCode?: string;
             error?: string;
-          };
-          if (sessionData.user) {
+          } | null;
+          if (sessionData?.user) {
             recordKnownAuthSessionHint(sessionData.user);
             currentUserRef.current = sessionData.user;
             lastSyncVersionRef.current = null;
             lastSyncUserKeyRef.current = null;
             setCurrentUser(sessionData.user);
+            await pruneOutboxItemsNotOwnedBy(sessionData.user.id);
+            await refreshOutboxCount(sessionData.user.id);
             await fetchAuthorizedData();
             const dataDiag = lastDataFetchDiagRef.current;
             const totalReadyMs = Math.max(0, Date.now() - bootStartAt);
@@ -930,8 +1141,8 @@ export default function HomePage() {
                     ? Math.max(0, Math.round((Date.now() - priorHint.setAt) / 60_000))
                     : null,
                   sessionStatus: sessionRes.status,
-                  diagCode: sessionData.diagCode || 'UNAUTHENTICATED_NO_COOKIE',
-                  code: sessionData.code,
+                  diagCode: sessionData?.diagCode || 'UNAUTHENTICATED_NO_COOKIE',
+                  code: sessionData?.code,
                   sessionMs,
                   hbMs,
                   totalReadyMs: Math.max(0, Date.now() - bootStartAt),
@@ -940,7 +1151,7 @@ export default function HomePage() {
               });
             }
             if (
-              sessionData.code &&
+              sessionData?.code &&
               sessionData.code !== 'UNAUTHENTICATED' &&
               sessionData.error
             ) {
@@ -995,6 +1206,13 @@ export default function HomePage() {
     const onReturnToForeground = () => {
       if (document.visibilityState === 'hidden') return;
       if (!window.navigator.onLine) return;
+      if (outboxCountRef.current > 0) {
+        void flushPendingOutboxNow().then((synced) => {
+          if (synced > 0 && currentUserRef.current) {
+            void fetchAuthorizedData({ force: true });
+          }
+        });
+      }
       if (Date.now() - lastHeartbeatAtRef.current >= 1500) {
         void runHeartbeatAndVersionCheck();
       }
@@ -1075,13 +1293,13 @@ export default function HomePage() {
       });
 
       if (syncRes.ok) {
-        const result = (await syncRes.json()) as {
+        const result = (await syncRes.json().catch(() => ({}))) as {
           synced?: Record<
             string,
             { steps: number; stepsSource: StepsSyncSource; stepsSyncedAt: string }
           >;
         };
-        const syncedMap = result.synced || {};
+        const syncedMap = result?.synced || {};
         if (Object.keys(syncedMap).length > 0) {
           const applyStepsUpdate = (list: TraineeProfile[]) =>
             list.map((t) => {
@@ -1397,6 +1615,7 @@ export default function HomePage() {
     });
 
     const unsubCoachPush = subscribeWebPushLifecycle({
+      enableHeartbeat: false,
       onDeepLinkTarget: (target) => {
         if (cancelled) return;
         if (target.kind === 'app-update' || target.screen === 'app-update') {
@@ -1431,14 +1650,14 @@ export default function HomePage() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name: newName }),
         });
-        const data = (await res.json()) as {
+        const data = (await res.json().catch(() => null)) as {
           error?: string;
           name?: string;
           avatar?: string;
           user?: AuthSessionUser;
-        };
-        if (!res.ok) {
-          return { error: data.error || 'שגיאה בעדכון שם המשתמש' };
+        } | null;
+        if (!res.ok || !data) {
+          return { error: data?.error || 'שגיאה בעדכון שם המשתמש' };
         }
         const cleanName = data.name || newName.trim();
         const nextAvatar = data.avatar || cleanName.charAt(0) || 'מ';
@@ -1488,7 +1707,10 @@ export default function HomePage() {
     photoCount?: number;
   }
 
-  const postDataActionDetailed = async (payload: Record<string, unknown>): Promise<{
+  const postDataActionDetailed = async (
+    payload: Record<string, unknown>,
+    extraHeaders?: Record<string, string>
+  ): Promise<{
     res: Response | null;
     payloadKB: number;
     durationMs: number;
@@ -1509,7 +1731,7 @@ export default function HomePage() {
     try {
       const res = await fetch('/api/data', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...(extraHeaders || {}) },
         body: bodyStr,
         signal: controller.signal,
       });
@@ -1628,17 +1850,157 @@ export default function HomePage() {
     prevProfile?: TraineeProfile,
     contextMeta?: TraineeSaveDiagContext
   ) => {
+    const granular = extractGranularTraineeMutation(prevProfile, updatedProfile);
+    const actorUser = currentUserRef.current;
+    const actorUserId = actorUser?.id || '';
+    const actorRole = actorUser?.role || 'trainee';
+    const isGranularOutboxEligible =
+      Boolean(actorUserId) &&
+      (granular.kind === 'patch-day-metrics' ||
+        granular.kind === 'upsert-meal-slot');
     const action =
-      currentUser?.role === 'trainee'
+      granular.kind === 'patch-day-metrics'
+        ? 'patch-day-metrics'
+        : granular.kind === 'upsert-meal-slot'
+        ? 'upsert-meal-slot'
+        : currentUser?.role === 'trainee'
         ? 'trainee-self-update'
         : 'coach-update-trainee-log';
-    const deltaTrainee = buildTraineeUpdateDeltaPayload(prevProfile, updatedProfile);
-    const { res, payloadKB, durationMs, timedOut, networkError } =
-      await postDataActionDetailed({
-        action,
-        trainee: deltaTrainee,
+
+    const requestPayload: Record<string, unknown> =
+      granular.kind === 'patch-day-metrics'
+        ? {
+            action: 'patch-day-metrics',
+            traineeId: granular.traineeId,
+            date: granular.date,
+            patch: granular.patch,
+          }
+        : granular.kind === 'upsert-meal-slot'
+        ? {
+            action: 'upsert-meal-slot',
+            traineeId: granular.traineeId,
+            date: granular.date,
+            mealSlotId: granular.mealSlotId,
+            meal: granular.meal,
+          }
+        : {
+            action,
+            trainee: granular.delta,
+          };
+
+    const idemKey = isGranularOutboxEligible ? generateOutboxItemId() : '';
+    const granularDate = granular.kind === 'full-delta' ? '' : granular.date;
+    const granularSlotId =
+      granular.kind === 'upsert-meal-slot' ? granular.mealSlotId : undefined;
+
+    const tryQueueOfflineFallback = async (reasonMsg: string): Promise<boolean> => {
+      if (!isGranularOutboxEligible || !idemKey || !actorUserId) return false;
+      const queued = await enqueueOfflineOutboxItem({
+        id: idemKey,
+        actorUserId,
+        actorRole,
+        traineeId: updatedProfile.id,
+        date: granularDate,
+        ...(granularSlotId ? { mealSlotId: granularSlotId } : {}),
+        action: granular.kind as 'patch-day-metrics' | 'upsert-meal-slot',
+        payload: requestPayload,
+        label: contextMeta?.operationLabel || contextMeta?.mealSlotName || 'נתונים',
       });
+      if (!queued) return false;
+      await refreshOutboxCount(actorUserId);
+      notifications.show({
+        title: 'נשמר מקומית (תור אופליין)',
+        message: `${reasonMsg} — השינוי יסתנכרן אוטומטית כשהחיבור יתייצב.`,
+        color: 'yellow',
+        autoClose: 5000,
+      });
+      if (
+        typeof window !== 'undefined' &&
+        window.navigator.onLine &&
+        !outboxRetryTimerRef.current
+      ) {
+        outboxRetryTimerRef.current = setTimeout(() => {
+          outboxRetryTimerRef.current = null;
+          if (currentUserRef.current?.id && window.navigator.onLine) {
+            void flushPendingOutboxNow();
+          }
+        }, 4000);
+      }
+      return true;
+    };
+
+    if (
+      isGranularOutboxEligible &&
+      typeof window !== 'undefined' &&
+      window.navigator.onLine === false
+    ) {
+      if (await tryQueueOfflineFallback('אין חיבור לאינטרנט')) {
+        return;
+      }
+    }
+
+    // מניעת עקיפה כרונולוגית: אם יש עדכון מוקדם יותר באותו נתיב שממתין בתור האופליין,
+    // מנסים לסנכרן קודם או מצטרפים לתור כדי ששינוי חדש לא יידרס ע"י עדכון ישן יותר
+    if (actorUserId && outboxCountRef.current > 0) {
+      const queuedBefore = await getOfflineOutboxItems({
+        actorUserId,
+        traineeId: updatedProfile.id,
+        includeDeadLetter: false,
+      });
+      if (queuedBefore.length > 0 && typeof window !== 'undefined' && window.navigator.onLine) {
+        await flushPendingOutboxNow({ refreshAfter: false });
+      }
+      if (isGranularOutboxEligible) {
+        const remainingAfterFlush = await getOfflineOutboxItems({
+          actorUserId,
+          traineeId: updatedProfile.id,
+          includeDeadLetter: false,
+        });
+        const hasBlockingSameLane = remainingAfterFlush.some(
+          (it) =>
+            it.date === granularDate &&
+            it.action === granular.kind &&
+            (granular.kind !== 'upsert-meal-slot' || it.mealSlotId === granularSlotId)
+        );
+        if (hasBlockingSameLane) {
+          if (await tryQueueOfflineFallback('שמירה ברצף התור המקומי')) {
+            return;
+          }
+        }
+      }
+    }
+
+    const { res, payloadKB, durationMs, timedOut, networkError } =
+      await postDataActionDetailed(
+        requestPayload,
+        idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
+      );
     if (!res || !res.ok) {
+      const isTransientOutage =
+        networkError ||
+        timedOut ||
+        res?.status === 408 ||
+        res?.status === 409 ||
+        res?.status === 429 ||
+        res?.status === 500 ||
+        res?.status === 502 ||
+        res?.status === 503 ||
+        res?.status === 504;
+      if (isTransientOutage && isGranularOutboxEligible) {
+        const reason = timedOut
+          ? 'הבקשה ארכה זמן רב'
+          : networkError
+          ? 'הרשת נקטעה זמנית'
+          : res?.status === 409
+          ? 'התנגשות שמירה מקבילית'
+          : res?.status === 429
+          ? 'עומס רגעי בשרת'
+          : 'השרת עמוס זמנית';
+        if (await tryQueueOfflineFallback(reason)) {
+          return;
+        }
+      }
+
       const errInfo = await parseApiErrorDetails(
         res,
         'שגיאה בשמירת הנתונים בשרת',
@@ -1687,8 +2049,12 @@ export default function HomePage() {
           ...getClientRuntimeContext(),
         },
       });
-      void fetchAuthorizedData({ force: true });
+      void fetchAuthorizedData({ force: (traineeMutationDepthRef.current.get(updatedProfile.id) || 0) <= 1 });
       throw new Error(errInfo.message);
+    }
+
+    if (outboxCountRef.current > 0 && typeof window !== 'undefined' && window.navigator.onLine) {
+      void flushPendingOutboxNow({ refreshAfter: false });
     }
   };
 
@@ -1697,15 +2063,40 @@ export default function HomePage() {
     mutate: (t: TraineeProfile) => TraineeProfile,
     contextMeta?: TraineeSaveDiagContext
   ) => {
-    const target = traineesRef.current.find((t) => t.id === traineeId);
-    if (!target) return;
-    const updatedTrainee = mutate(target);
-    const nextList = traineesRef.current.map((t) =>
-      t.id === traineeId ? updatedTrainee : t
+    const prevDepth = traineeMutationDepthRef.current.get(traineeId) || 0;
+    traineeMutationDepthRef.current.set(traineeId, prevDepth + 1);
+    const prevQueue =
+      traineeMutationQueueRef.current.get(traineeId) || Promise.resolve();
+
+    const runTask = prevQueue
+      .catch(() => {})
+      .then(async () => {
+        const target = traineesRef.current.find((t) => t.id === traineeId);
+        if (!target) return;
+        const updatedTrainee = mutate(target);
+        const nextList = traineesRef.current.map((t) =>
+          t.id === traineeId ? updatedTrainee : t
+        );
+        traineesRef.current = nextList;
+        setTrainees(nextList);
+        await syncTraineeLogUpdate(updatedTrainee, target, contextMeta);
+      });
+
+    const settledMarker = runTask.then(
+      () => undefined,
+      () => undefined
     );
-    traineesRef.current = nextList;
-    setTrainees(nextList);
-    await syncTraineeLogUpdate(updatedTrainee, target, contextMeta);
+    traineeMutationQueueRef.current.set(traineeId, settledMarker);
+
+    try {
+      await runTask;
+    } finally {
+      const rem = Math.max(0, (traineeMutationDepthRef.current.get(traineeId) || 1) - 1);
+      traineeMutationDepthRef.current.set(traineeId, rem);
+      if (traineeMutationQueueRef.current.get(traineeId) === settledMarker) {
+        traineeMutationQueueRef.current.delete(traineeId);
+      }
+    }
   };
 
   const handleLoginSuccess = async (user: AuthSessionUser) => {
@@ -1722,6 +2113,8 @@ export default function HomePage() {
     setCoachPreviewTraineeId(null);
     setSkippedCoachOnboarding(false);
     setSyncError(null);
+    await pruneOutboxItemsNotOwnedBy(user.id);
+    await refreshOutboxCount(user.id);
     await fetchAuthorizedData({ force: true });
     void runHeartbeatAndVersionCheck();
   };
@@ -1731,6 +2124,14 @@ export default function HomePage() {
     setLoggingOut(true);
     clearKnownAuthSessionHint();
     abortAllPendingPostActions();
+    if (outboxRetryTimerRef.current) {
+      clearTimeout(outboxRetryTimerRef.current);
+      outboxRetryTimerRef.current = null;
+    }
+    outboxCountRef.current = 0;
+    setPendingOutboxCount(0);
+    setDeadLetterOutboxCount(0);
+    void clearOfflineOutbox();
     try {
       await Promise.all([
         configureBackgroundStepsSync({
@@ -1912,6 +2313,7 @@ export default function HomePage() {
     activityTargets: TraineeActivityTargets
   ): Promise<{ error?: string }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
+    const prevTrainees = traineesRef.current;
     setTrainees((prev) =>
       prev.map((t) =>
         t.id === traineeId ? { ...t, activityTargets } : t
@@ -1923,7 +2325,9 @@ export default function HomePage() {
       activityTargets,
     });
     if (!res || !res.ok) {
-      await fetchAuthorizedData();
+      traineesRef.current = prevTrainees;
+      setTrainees(prevTrainees);
+      void forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה בעדכון יעדי פעילות') };
     }
     return {};
@@ -1950,6 +2354,7 @@ export default function HomePage() {
     }
   ): Promise<{ error?: string }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
+    const prevTrainees = traineesRef.current;
     setTrainees((prev) =>
       prev.map((t) => {
         if (t.id !== traineeId) return t;
@@ -1998,7 +2403,9 @@ export default function HomePage() {
       ...payload,
     });
     if (!res || !res.ok) {
-      await fetchAuthorizedData();
+      traineesRef.current = prevTrainees;
+      setTrainees(prevTrainees);
+      void forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה בשמירת הנחיות AI') };
     }
     const json = await res.json().catch(() => null);
@@ -2070,7 +2477,8 @@ export default function HomePage() {
     if (!res || !res.ok) {
       return { error: await extractApiError(res, 'שגיאה בעדכון הגדרות ימים') };
     }
-    const json = await res.json();
+    const json = await res.json().catch(() => null);
+    if (!json) return { error: 'תגובה לא תקינה מהשרת' };
     setTrainees((prev) =>
       prev.map((t) =>
         t.id === traineeId
@@ -2124,11 +2532,16 @@ export default function HomePage() {
       question?: string;
     }
   ): Promise<{ error?: string }> => {
+    const isCompactOp =
+      payload.op === 'toggle-pin' ||
+      payload.op === 'toggle-favorite' ||
+      payload.op === 'increment-use';
     const { res, payloadKB, durationMs, timedOut, networkError } =
       await postDataActionDetailed({
         action: 'trainee-manage-saved-meals',
         traineeId,
         ...payload,
+        ...(isCompactOp ? { compact: true } : {}),
       });
     if (!res || !res.ok) {
       const errInfo = await parseApiErrorDetails(
@@ -2165,8 +2578,21 @@ export default function HomePage() {
       });
       return { error: errInfo.message };
     }
-    const json = await res.json();
-    if (Array.isArray(json.savedMeals)) {
+    const json = await res.json().catch(() => null);
+    if (json?.compact && json?.updatedPreset) {
+      setTrainees((prev) =>
+        prev.map((t) =>
+          t.id === traineeId
+            ? {
+                ...t,
+                savedMeals: (t.savedMeals || []).map((m) =>
+                  m.id === json.updatedPreset.id ? json.updatedPreset : m
+                ),
+              }
+            : t
+        )
+      );
+    } else if (json && Array.isArray(json.savedMeals)) {
       setTrainees((prev) =>
         prev.map((t) =>
           t.id === traineeId ? { ...t, savedMeals: json.savedMeals } : t
@@ -2191,7 +2617,8 @@ export default function HomePage() {
     if (!res || !res.ok) {
       return { error: await extractApiError(res, 'שגיאה בשמירת הכלים והיחידות') };
     }
-    const json = await res.json();
+    const json = await res.json().catch(() => null);
+    if (!json) return { error: 'תגובה לא תקינה מהשרת' };
     setTrainees((prev) =>
       prev.map((t) =>
         t.id === traineeId
@@ -2241,7 +2668,8 @@ export default function HomePage() {
     if (!res || !res.ok) {
       return { error: await extractApiError(res, 'שגיאה בעדכון תגיות הקשר מהיר') };
     }
-    const json = await res.json();
+    const json = await res.json().catch(() => null);
+    if (!json) return { error: 'תגובה לא תקינה מהשרת' };
     if (payload.scope === 'global' && Array.isArray(json.globalQuickChips)) {
       setGlobalQuickChips(json.globalQuickChips);
     } else if (
@@ -2494,7 +2922,10 @@ export default function HomePage() {
       try {
         const reqBody = JSON.stringify({
           mode: isAdjust ? 'adjust-meal' : 'analyze',
-          imageDataUrl: payload.imageDataUrl,
+          imageDataUrl:
+            !payload.imageDataUrls || payload.imageDataUrls.length === 0
+              ? payload.imageDataUrl
+              : undefined,
           imageDataUrls: payload.imageDataUrls,
           textPrompt: payload.textPrompt,
           baseItems: payload.baseItems,
@@ -2565,29 +2996,34 @@ export default function HomePage() {
           data.clarificationQuestions.length > 0;
         const hasItems = Array.isArray(data.items) && data.items.length > 0;
 
-        if (res && res.ok && (hasItems || hasClarifications)) {
+        if (res && res.ok && (hasItems || hasClarifications || data?.alreadyCompleted)) {
           void clearFailedAiDraft(payload.traineeId, payload.date, payload.mealSlotId, draftMode);
+          const completedJobFromServer = data?.syncedJob as PendingAiMealJob | undefined;
           setLocalBgJobs((prev) =>
             prev.map((j) =>
               j.id === jobId
                 ? {
                     ...j,
                     status: hasClarifications ? 'awaiting_clarification' : 'completed',
-                    completedAt: hasClarifications ? undefined : new Date().toISOString(),
+                    completedAt: hasClarifications
+                      ? undefined
+                      : completedJobFromServer?.completedAt || new Date().toISOString(),
                     lastHeartbeatAt: new Date().toISOString(),
                     stageText: hasClarifications
                       ? 'ממתין להבהרה קצרה על תווית הערכים'
                       : isAdjust
                       ? 'התיקון הושלם וסונכרן ליומן'
                       : 'הושלם וסונכרן ליומן',
-                    itemsCount: hasItems ? data.items.length : 0,
+                    itemsCount: hasItems
+                      ? data.items.length
+                      : completedJobFromServer?.itemsCount ?? j.itemsCount ?? 0,
                     clarificationQuestions: hasClarifications
                       ? data.clarificationQuestions
                       : undefined,
-                    engine: data.engine,
+                    engine: data.engine || completedJobFromServer?.engine,
                     isAiFallback: Boolean(data.isAiFallback),
                     fallbackReason: data.fallbackReason,
-                    autoSyncedToLog: hasItems,
+                    autoSyncedToLog: hasItems || Boolean(data?.alreadyCompleted),
                     replaceMealItems: isAdjust,
                   }
                 : j
@@ -2760,6 +3196,7 @@ export default function HomePage() {
   };
 
   const handleAcknowledgeAiJob = async (jobId: string, traineeId?: string) => {
+    const prevLocalJobs = localBgJobs;
     acknowledgedAiJobIdsRef.current.add(jobId);
     setLocalBgJobs((prev) => prev.filter((j) => j.id !== jobId));
     const targetId =
@@ -2770,6 +3207,7 @@ export default function HomePage() {
       currentUserRef.current?.id;
     if (!targetId) return;
 
+    const prevTrainee = traineesRef.current.find((t) => t.id === targetId);
     setTrainees((prev) =>
       prev.map((t) =>
         t.id === targetId
@@ -2780,11 +3218,27 @@ export default function HomePage() {
           : t
       )
     );
-    await postDataAction({
+    const res = await postDataAction({
       action: 'ack-ai-jobs',
       traineeId: targetId,
       jobId,
     });
+    if (!res || !res.ok) {
+      acknowledgedAiJobIdsRef.current.delete(jobId);
+      setLocalBgJobs(prevLocalJobs);
+      if (prevTrainee) {
+        setTrainees((prev) =>
+          prev.map((t) => (t.id === targetId ? prevTrainee : t))
+        );
+      }
+      const errMsg = await extractApiError(res, 'שגיאה בסגירת התראת ה-AI');
+      notifications.show({
+        title: 'סנכרון סטטוס נכשל',
+        message: errMsg,
+        color: 'red',
+        autoClose: 5000,
+      });
+    }
   };
 
   const handleCancelAiJob = async (jobId: string, traineeId?: string) => {
@@ -2793,6 +3247,7 @@ export default function HomePage() {
       controller.abort();
       bgJobAbortControllersRef.current.delete(jobId);
     }
+    const prevLocalJobs = localBgJobs;
     setLiveBgJobIds((prev) => prev.filter((id) => id !== jobId));
     acknowledgedAiJobIdsRef.current.add(jobId);
     setLocalBgJobs((prev) => prev.filter((j) => j.id !== jobId));
@@ -2805,6 +3260,7 @@ export default function HomePage() {
       currentUserRef.current?.id;
     if (!targetId) return;
 
+    const prevTrainee = traineesRef.current.find((t) => t.id === targetId);
     setTrainees((prev) =>
       prev.map((t) =>
         t.id === targetId
@@ -2815,12 +3271,28 @@ export default function HomePage() {
           : t
       )
     );
-    await postDataAction({
+    const res = await postDataAction({
       action: 'ack-ai-jobs',
       traineeId: targetId,
       jobId,
       cancelProcessing: true,
     });
+    if (!res || !res.ok) {
+      acknowledgedAiJobIdsRef.current.delete(jobId);
+      setLocalBgJobs(prevLocalJobs);
+      if (prevTrainee) {
+        setTrainees((prev) =>
+          prev.map((t) => (t.id === targetId ? prevTrainee : t))
+        );
+      }
+      const errMsg = await extractApiError(res, 'שגיאה בביטול פעולת ה-AI');
+      notifications.show({
+        title: 'ביטול המשימה נכשל בשרת',
+        message: errMsg,
+        color: 'red',
+        autoClose: 5000,
+      });
+    }
   };
 
   const handleSaveMeal = async (
@@ -2841,6 +3313,7 @@ export default function HomePage() {
     const nowTime = new Date().toLocaleTimeString('he-IL', {
       hour: '2-digit',
       minute: '2-digit',
+      timeZone: 'Asia/Jerusalem',
     });
 
     const cleanMealTime =
@@ -2990,7 +3463,7 @@ export default function HomePage() {
                     : undefined,
                 mealTime: nextMealTime,
                 photoDataUrl: nextPhotos?.[0] ?? photoDataUrl,
-                photoDataUrls: nextPhotos,
+                photoDataUrls: nextPhotos ?? [],
                 photoNote,
                 history: histRes.history,
                 coachFeedback: existingMeal?.coachFeedback,
@@ -3022,25 +3495,29 @@ export default function HomePage() {
     alertId?: string;
     date?: string;
     mealSlotId?: string;
-  }) => {
+  }): Promise<{ error?: string }> => {
     // לעולם לא מאפסים צפייה כשמאמן או מנהל פותחים את תצוגת המתאמן
     if (currentUserRef.current?.role !== 'trainee' || coachPreviewTraineeId) {
-      return;
+      return {};
     }
     const res = await postDataAction({
       action: 'mark-coach-meal-edits-read',
       ...params,
     });
-    if (res?.ok) {
-      const json = await res.json().catch(() => null);
-      if (json?.trainee) {
-        setTrainees((prev) =>
-          prev.map((t) => (t.id === json.trainee.id ? json.trainee : t))
-        );
-      } else {
-        await fetchAuthorizedData();
-      }
+    if (!res || !res.ok) {
+      const errMsg = await extractApiError(res, 'שגיאה בעדכון סימון הצפייה');
+      void forceRollbackRefresh();
+      return { error: errMsg };
     }
+    const json = await res.json().catch(() => null);
+    if (json?.trainee) {
+      setTrainees((prev) =>
+        prev.map((t) => (t.id === json.trainee.id ? json.trainee : t))
+      );
+    } else {
+      await forceRollbackRefresh();
+    }
+    return {};
   };
 
   const handleRestoreCoachDeletedItem = async (params: {
@@ -3049,20 +3526,29 @@ export default function HomePage() {
     noticeId?: string;
     historyEventId?: string;
     itemId?: string;
-  }) => {
+  }): Promise<{ error?: string }> => {
     const res = await postDataAction({
       action: 'restore-coach-deleted-item',
       ...params,
     });
-    if (res?.ok) {
-      const json = await res.json().catch(() => null);
-      if (json?.trainee) {
-        setTrainees((prev) =>
-          prev.map((t) => (t.id === json.trainee.id ? json.trainee : t))
-        );
-      }
-      await fetchAuthorizedData({ force: true });
+    if (!res || !res.ok) {
+      const errMsg = await extractApiError(res, 'שגיאה בשחזור הפריט שנמחק');
+      notifications.show({
+        title: 'השחזור נכשל',
+        message: errMsg,
+        color: 'red',
+        autoClose: 6000,
+      });
+      return { error: errMsg };
     }
+    const json = await res.json().catch(() => null);
+    if (json?.trainee) {
+      setTrainees((prev) =>
+        prev.map((t) => (t.id === json.trainee.id ? json.trainee : t))
+      );
+    }
+    await forceRollbackRefresh();
+    return {};
   };
 
   const handleRollbackMealHistory = async (params: {
@@ -3070,20 +3556,29 @@ export default function HomePage() {
     date: string;
     mealSlotId: string;
     historyEntryId: string;
-  }) => {
+  }): Promise<{ error?: string }> => {
     const res = await postDataAction({
       action: 'rollback-meal-history',
       ...params,
     });
-    if (res?.ok) {
-      const json = await res.json().catch(() => null);
-      if (json?.trainee) {
-        setTrainees((prev) =>
-          prev.map((t) => (t.id === json.trainee.id ? json.trainee : t))
-        );
-      }
-      await fetchAuthorizedData({ force: true });
+    if (!res || !res.ok) {
+      const errMsg = await extractApiError(res, 'שגיאה בשחזור גרסת הארוחה');
+      notifications.show({
+        title: 'שחזור הגרסה נכשל',
+        message: errMsg,
+        color: 'red',
+        autoClose: 6000,
+      });
+      return { error: errMsg };
     }
+    const json = await res.json().catch(() => null);
+    if (json?.trainee) {
+      setTrainees((prev) =>
+        prev.map((t) => (t.id === json.trainee.id ? json.trainee : t))
+      );
+    }
+    await forceRollbackRefresh();
+    return {};
   };
 
   const handleUpdateMealTime = async (
@@ -3308,10 +3803,10 @@ export default function HomePage() {
       template: updatedTemplate,
     });
     if (!res || !res.ok) {
-      await fetchAuthorizedData();
+      await forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה בשמירת הטמפלייט') };
     }
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     const saved = (data.template as NutritionTemplate) || updatedTemplate;
     setTemplates((prev) => {
       const exists = prev.some((t) => t.id === saved.id);
@@ -3331,7 +3826,7 @@ export default function HomePage() {
       templateId,
     });
     if (!res || !res.ok) {
-      await fetchAuthorizedData();
+      await forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה במחיקת הטמפלייט') };
     }
     setTemplates((prev) => prev.filter((t) => t.id !== templateId));
@@ -3362,6 +3857,7 @@ export default function HomePage() {
     tolerancePercent: number
   ): Promise<{ error?: string }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
+    const prevTrainees = traineesRef.current;
     setTrainees((prev) =>
       prev.map((t) => {
         if (t.id !== traineeId) return t;
@@ -3382,7 +3878,9 @@ export default function HomePage() {
       tolerancePercent,
     });
     if (!res || !res.ok) {
-      await fetchAuthorizedData();
+      traineesRef.current = prevTrainees;
+      setTrainees(prevTrainees);
+      void forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה בעדכון תוכנית המתאמן') };
     }
     return {};
@@ -3398,8 +3896,10 @@ export default function HomePage() {
     const nowTime = new Date().toLocaleTimeString('he-IL', {
       hour: '2-digit',
       minute: '2-digit',
+      timeZone: 'Asia/Jerusalem',
     });
 
+    const prevTrainees = traineesRef.current;
     setTrainees((prev) =>
       prev.map((t) => {
         if (t.id !== traineeId) return t;
@@ -3444,7 +3944,9 @@ export default function HomePage() {
       feedback,
     });
     if (!res || !res.ok) {
-      await fetchAuthorizedData();
+      traineesRef.current = prevTrainees;
+      setTrainees(prevTrainees);
+      void forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה בשליחת פידבק המאמן') };
     }
     return {};
@@ -3478,6 +3980,7 @@ export default function HomePage() {
     primaryCoachId?: string
   ): Promise<{ error?: string }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
+    const prevTrainees = traineesRef.current;
     setTrainees((prev) =>
       prev.map((t) =>
         t.id === traineeId
@@ -3496,7 +3999,9 @@ export default function HomePage() {
       primaryCoachId,
     });
     if (!res || !res.ok) {
-      await fetchAuthorizedData();
+      traineesRef.current = prevTrainees;
+      setTrainees(prevTrainees);
+      void forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה בעדכון סטטוס המתאמן') };
     }
     return {};
@@ -3508,6 +4013,7 @@ export default function HomePage() {
     password: string
   ): Promise<{ error?: string }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
+    const prevTrainees = traineesRef.current;
     setTrainees((prev) =>
       prev.map((t) => (t.id === traineeId ? { ...t, email } : t))
     );
@@ -3518,7 +4024,9 @@ export default function HomePage() {
       password,
     });
     if (!res || !res.ok) {
-      await fetchAuthorizedData();
+      traineesRef.current = prevTrainees;
+      setTrainees(prevTrainees);
+      void forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה בעדכון פרטי הגישה') };
     }
     return {};
@@ -3548,6 +4056,7 @@ export default function HomePage() {
     groupId?: string
   ): Promise<{ error?: string }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
+    const prevTrainees = traineesRef.current;
     setTrainees((prev) =>
       prev.map((t) => (t.id === traineeId ? { ...t, groupId } : t))
     );
@@ -3557,7 +4066,9 @@ export default function HomePage() {
       groupId,
     });
     if (!res || !res.ok) {
-      await fetchAuthorizedData();
+      traineesRef.current = prevTrainees;
+      setTrainees(prevTrainees);
+      void forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה בשיוך הקבוצה') };
     }
     return {};
@@ -3576,7 +4087,7 @@ export default function HomePage() {
     if (!res || !res.ok) {
       return { error: await extractApiError(res, 'שגיאה ביצירת הקבוצה') };
     }
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (data.group) {
       setGroups((prev) => [...prev, data.group as TraineeGroup]);
     }
@@ -3587,6 +4098,8 @@ export default function HomePage() {
     groupId: string
   ): Promise<{ error?: string }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
+    const prevGroups = groups;
+    const prevTrainees = traineesRef.current;
     setGroups((prev) => prev.filter((g) => g.id !== groupId));
     setTrainees((prev) =>
       prev.map((t) =>
@@ -3598,7 +4111,10 @@ export default function HomePage() {
       groupId,
     });
     if (!res || !res.ok) {
-      await fetchAuthorizedData();
+      setGroups(prevGroups);
+      traineesRef.current = prevTrainees;
+      setTrainees(prevTrainees);
+      void forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה במחיקת הקבוצה') };
     }
     return {};
@@ -3644,13 +4160,16 @@ export default function HomePage() {
     traineeId: string
   ): Promise<{ error?: string }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
+    const prevTrainees = traineesRef.current;
     setTrainees((prev) => prev.filter((t) => t.id !== traineeId));
     const res = await postDataAction({
       action: 'coach-delete-trainee',
       deleteTraineeId: traineeId,
     });
     if (!res || !res.ok) {
-      await fetchAuthorizedData();
+      traineesRef.current = prevTrainees;
+      setTrainees(prevTrainees);
+      void forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה במחיקת המתאמן') };
     }
     return {};
@@ -3673,14 +4192,15 @@ export default function HomePage() {
     if (!res || !res.ok) {
       return { error: await extractApiError(res, 'שגיאה ביצירת מאמן') };
     }
-    const json = await res.json();
+    const json = await res.json().catch(() => null);
+    if (!json) return { error: 'תגובה לא תקינה מהשרת' };
     if (json.coach) {
       setCoaches((prev) => [...prev, json.coach as CoachProfile]);
     }
     if (Array.isArray(json.coachDirectory)) {
       setCoachDirectory(json.coachDirectory);
     }
-    await fetchAuthorizedData();
+    await forceRollbackRefresh();
     return {};
   };
 
@@ -3689,6 +4209,7 @@ export default function HomePage() {
     status: 'active' | 'paused'
   ): Promise<{ error?: string }> => {
     if (currentUser?.role !== 'admin') return {};
+    const prevCoaches = coaches;
     setCoaches((prev) =>
       prev.map((c) => (c.id === coachId ? { ...c, status } : c))
     );
@@ -3698,10 +4219,11 @@ export default function HomePage() {
       status,
     });
     if (!res || !res.ok) {
-      await fetchAuthorizedData();
+      setCoaches(prevCoaches);
+      void forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה בעדכון סטטוס המאמן') };
     }
-    await fetchAuthorizedData();
+    await forceRollbackRefresh();
     return {};
   };
 
@@ -4010,7 +4532,121 @@ export default function HomePage() {
           }}
         >
           <WifiOff size={15} />
-          <span>אין חיבור לאינטרנט – שינויים חדשים לא יישמרו עד לחזרת החיבור</span>
+          <span>
+            {pendingOutboxCount > 0
+              ? `אין חיבור לאינטרנט – ${pendingOutboxCount} שינויים נשמרו בתור אופליין ויסתנכרנו אוטומטית בחזרת הרשת`
+              : 'אין חיבור לאינטרנט – שינויים חדשים לא יישמרו עד לחזרת החיבור'}
+          </span>
+        </div>
+      )}
+
+      {!isOffline && pendingOutboxCount > 0 && (
+        <div
+          role="status"
+          style={{
+            background: 'rgba(214, 125, 9, 0.16)',
+            borderBottom: '1px solid rgba(214, 125, 9, 0.4)',
+            color: '#f59e0b',
+            padding: '8px 16px',
+            fontSize: 12,
+            fontWeight: 700,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 10,
+            zIndex: 119,
+            position: 'relative',
+          }}
+        >
+          <RefreshCw size={14} />
+          <span>{pendingOutboxCount} עדכונים מקומיים ממתינים לסנכרון לענן</span>
+          <button
+            type="button"
+            onClick={() =>
+              void flushPendingOutboxNow({ ignoreBackoff: true }).then((synced) => {
+                if (synced > 0) void fetchAuthorizedData({ force: true });
+              })
+            }
+            style={{
+              background: 'var(--btn-primary)',
+              color: '#ffffff',
+              border: 'none',
+              padding: '3px 10px',
+              borderRadius: 999,
+              fontSize: 11,
+              fontWeight: 800,
+              cursor: 'pointer',
+            }}
+          >
+            סנכרן עכשיו
+          </button>
+        </div>
+      )}
+
+      {!isOffline && deadLetterOutboxCount > 0 && currentUser && (
+        <div
+          role="alert"
+          style={{
+            background: 'rgba(239, 68, 68, 0.16)',
+            borderBottom: '1px solid rgba(239, 68, 68, 0.45)',
+            color: 'var(--danger-text)',
+            padding: '8px 16px',
+            fontSize: 12,
+            fontWeight: 700,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 10,
+            flexWrap: 'wrap',
+            zIndex: 118,
+            position: 'relative',
+          }}
+        >
+          <AlertTriangle size={14} />
+          <span>{deadLetterOutboxCount} עדכוני אופליין נתקעו לאחר ניסיונות חוזרים</span>
+          <button
+            type="button"
+            onClick={() =>
+              void retryDeadLetterOutboxItems(currentUser.id).then(async () => {
+                await refreshOutboxCount(currentUser.id);
+                const synced = await flushPendingOutboxNow({ ignoreBackoff: true });
+                if (synced > 0) void fetchAuthorizedData({ force: true });
+              })
+            }
+            style={{
+              background: 'var(--btn-primary)',
+              color: '#ffffff',
+              border: 'none',
+              padding: '3px 10px',
+              borderRadius: 999,
+              fontSize: 11,
+              fontWeight: 800,
+              cursor: 'pointer',
+            }}
+          >
+            נסה שוב
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              void discardDeadLetterOutboxItems(currentUser.id).then(async () => {
+                await refreshOutboxCount(currentUser.id);
+                void fetchAuthorizedData({ force: true });
+              })
+            }
+            style={{
+              background: 'transparent',
+              color: 'var(--danger-text)',
+              border: '1px solid rgba(239, 68, 68, 0.5)',
+              padding: '3px 10px',
+              borderRadius: 999,
+              fontSize: 11,
+              fontWeight: 800,
+              cursor: 'pointer',
+            }}
+          >
+            בטל עדכונים תקולים
+          </button>
         </div>
       )}
 

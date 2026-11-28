@@ -126,7 +126,12 @@ export const POST = withTelemetryHandler('/api/steps/sync', async (request, ctx)
     ctx.setActor({ id: authorizedTraineeId, role: 'trainee' });
     ctx.setActionName(syncOrigin);
 
-    const body = (await request.json()) as { entries?: unknown };
+    let body: { entries?: unknown };
+    try {
+      body = (await request.json()) as { entries?: unknown };
+    } catch {
+      return NextResponse.json({ error: 'גוף בקשה לא תקין' }, { status: 400 });
+    }
     const rawEntries = Array.isArray(body?.entries)
       ? (body.entries as IncomingStepEntry[]).slice(0, 14)
       : [];
@@ -153,7 +158,10 @@ export const POST = withTelemetryHandler('/api/steps/sync', async (request, ctx)
       .filter((e): e is NonNullable<typeof e> => Boolean(e));
 
     if (cleanedEntries.length === 0) {
-      return NextResponse.json({ ok: true, synced: {} });
+      return NextResponse.json(
+        { error: 'לא נמצאו רשומות צעדים תקינות לעדכון' },
+        { status: 400 }
+      );
     }
 
     const syncedResult: Record<

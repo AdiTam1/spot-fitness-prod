@@ -91,13 +91,26 @@ export function AdminScrapersPanel({
     };
   }, []);
 
-  const callScraperApi = async (payload: Record<string, unknown>) => {
+  const callScraperApi = async (
+    payload: Record<string, unknown>,
+    options?: { allowRateLimitPayload?: boolean }
+  ) => {
     const res = await fetch('/api/admin/scrapers', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 429 && options?.allowRateLimitPayload) {
+      const headerRetry = Number(res.headers.get('retry-after') || 0);
+      return {
+        ...data,
+        ok: false,
+        rateLimited: true,
+        errorStatus: 429,
+        retryAfterSec: Number(data?.retryAfterSec) || headerRetry || 22,
+      };
+    }
     if (!res.ok) {
       throw new Error(data.error || 'שגיאה בפעולת הסקרייפרים');
     }
@@ -365,10 +378,13 @@ export function AdminScrapersPanel({
         }
 
         batchNum += 1;
-        const data = await callScraperApi({
-          action: 'backfill_embeddings',
-          pages: 50,
-        });
+        const data = await callScraperApi(
+          {
+            action: 'backfill_embeddings',
+            pages: 50,
+          },
+          { allowRateLimitPayload: true }
+        );
         if (data.report) onReportUpdate(data.report);
 
         const embeddedNow = Number(data.embedded || 0);

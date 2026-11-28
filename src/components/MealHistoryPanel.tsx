@@ -30,8 +30,8 @@ interface MealHistoryPanelProps {
     noticeId?: string;
     historyEventId?: string;
     itemId?: string;
-  }) => Promise<void>;
-  onRollbackToEntry?: (historyEntryId: string) => Promise<void>;
+  }) => Promise<{ error?: string } | void>;
+  onRollbackToEntry?: (historyEntryId: string) => Promise<{ error?: string } | void>;
 }
 
 const KIND_LABELS: Record<MealHistoryEntry['kind'], string> = {

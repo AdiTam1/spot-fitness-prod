@@ -554,7 +554,9 @@ export function SavedMealsLibraryTab({
       }
       onAddItemsToMeal(data.items, preset.photoDataUrl);
       if (onSavedMealAction) {
-        await onSavedMealAction({ op: 'increment-use', presetId: preset.id });
+        await onSavedMealAction({ op: 'increment-use', presetId: preset.id }).catch(
+          () => {}
+        );
       }
       setAdjustingPresetId(null);
       setAdjustPrompt('');
@@ -562,6 +564,11 @@ export function SavedMealsLibraryTab({
         msg: `הארוחה הותאמה והוספה לארוחה הנוכחית (${data.items.length} מרכיבים)`,
         engine: data.engine,
         isFallback: Boolean(data.isAiFallback),
+      });
+    } catch {
+      setFeedbackBanner({
+        msg: 'שגיאת תקשורת בהתאמת הארוחה ב-AI — נסה שוב בעוד רגע',
+        isError: true,
       });
     } finally {
       setAdjustLoading(false);
@@ -1377,8 +1384,20 @@ export function SavedMealsLibraryTab({
                     <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
                       <button
                         type="button"
+                        disabled={busyId === preset.id}
                         title={preset.isPinned ? 'בטל נעיצה' : 'נעץ לראש הרשימה'}
-                        onClick={() => onSavedMealAction?.({ op: 'toggle-pin', presetId: preset.id })}
+                        onClick={async () => {
+                          if (!onSavedMealAction || busyId === preset.id) return;
+                          setBusyId(preset.id);
+                          try {
+                            const res = await onSavedMealAction({ op: 'toggle-pin', presetId: preset.id });
+                            if (res?.error) setFeedbackBanner({ msg: res.error, isError: true });
+                          } catch {
+                            setFeedbackBanner({ msg: 'שגיאה בעדכון נעיצת המנה', isError: true });
+                          } finally {
+                            setBusyId(null);
+                          }
+                        }}
                         className="btn-surface"
                         style={{
                           width: 28,
@@ -1395,8 +1414,20 @@ export function SavedMealsLibraryTab({
                       </button>
                       <button
                         type="button"
+                        disabled={busyId === preset.id}
                         title="מועדף"
-                        onClick={() => onSavedMealAction?.({ op: 'toggle-favorite', presetId: preset.id })}
+                        onClick={async () => {
+                          if (!onSavedMealAction || busyId === preset.id) return;
+                          setBusyId(preset.id);
+                          try {
+                            const res = await onSavedMealAction({ op: 'toggle-favorite', presetId: preset.id });
+                            if (res?.error) setFeedbackBanner({ msg: res.error, isError: true });
+                          } catch {
+                            setFeedbackBanner({ msg: 'שגיאה בעדכון מועדף', isError: true });
+                          } finally {
+                            setBusyId(null);
+                          }
+                        }}
                         className="btn-surface"
                         style={{
                           width: 28,
@@ -1455,8 +1486,20 @@ export function SavedMealsLibraryTab({
                       </button>
                       <button
                         type="button"
+                        disabled={busyId === preset.id}
                         title="מחק מהספרייה"
-                        onClick={() => onSavedMealAction?.({ op: 'delete', presetId: preset.id })}
+                        onClick={async () => {
+                          if (!onSavedMealAction || busyId === preset.id) return;
+                          setBusyId(preset.id);
+                          try {
+                            const res = await onSavedMealAction({ op: 'delete', presetId: preset.id });
+                            if (res?.error) setFeedbackBanner({ msg: res.error, isError: true });
+                          } catch {
+                            setFeedbackBanner({ msg: 'שגיאה במחיקת המנה השמורה', isError: true });
+                          } finally {
+                            setBusyId(null);
+                          }
+                        }}
                         className="btn-surface"
                         style={{
                           width: 28,

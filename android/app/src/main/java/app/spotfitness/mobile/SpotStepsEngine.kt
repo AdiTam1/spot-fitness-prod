@@ -157,7 +157,7 @@ object SpotStepsEngine {
 
     fun recordForegroundHardwareSensorValue(context: Context, cumulativeSinceBoot: Int) {
         if (cumulativeSinceBoot < 0) return
-        val today = LocalDate.now().toString()
+        val today = LocalDate.now(ZoneId.of("Asia/Jerusalem")).toString()
         val p = prefs(context)
         val savedDate = p.getString(KEY_SENSOR_DATE, null)
         val lastRaw = p.getInt(KEY_SENSOR_LAST_RAW, -1)
@@ -189,7 +189,7 @@ object SpotStepsEngine {
     }
 
     private fun readHardwareSensorStepsForToday(context: Context): Int {
-        val today = LocalDate.now().toString()
+        val today = LocalDate.now(ZoneId.of("Asia/Jerusalem")).toString()
         val p = prefs(context)
         return if (p.getString(KEY_SENSOR_DATE, null) == today) {
             p.getInt(KEY_SENSOR_TODAY_STEPS, 0)
@@ -277,9 +277,10 @@ object SpotStepsEngine {
         if (validDates.isEmpty()) return emptyList()
 
         val resultMap = linkedMapOf<String, DailyStepReading>()
+        val israelZone = ZoneId.of("Asia/Jerusalem")
         val minDate = validDates.first()
         val maxDate = validDates.last()
-        val today = LocalDate.now()
+        val today = LocalDate.now(israelZone)
 
         // שכבה 1: Health Connect (שעונים חכמים / Samsung Health / Google Fit)
         if (getHealthConnectAvailability(context) == "installed") {
@@ -287,7 +288,7 @@ object SpotStepsEngine {
                 val client = HealthConnectClient.getOrCreate(context)
                 val granted = client.permissionController.getGrantedPermissions()
                 if (granted.contains(stepsReadPermission)) {
-                    val nowLdt = LocalDateTime.now()
+                    val nowLdt = LocalDateTime.now(israelZone)
                     val startLdt = minDate.atStartOfDay()
                     val candidateEnd = maxDate.plusDays(1).atStartOfDay()
                     val endLdt = if (candidateEnd.isAfter(nowLdt)) nowLdt else candidateEnd
@@ -324,7 +325,7 @@ object SpotStepsEngine {
         ) {
             try {
                 ensureLocalRecordingSubscribed(context)
-                val zone = ZoneId.systemDefault()
+                val zone = ZoneId.of("Asia/Jerusalem")
                 val startSec = minDate.atStartOfDay(zone).toEpochSecond()
                 val candidateEndSec = maxDate.plusDays(1).atStartOfDay(zone).toEpochSecond()
                 val nowSec = Instant.now().epochSecond

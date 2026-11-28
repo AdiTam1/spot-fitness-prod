@@ -12,7 +12,7 @@ import {
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import {
   canCoachAccessTrainee,
-  getSingleTraineeFromServer,
+  getSingleTraineeOutcomeFromServer,
   updateTraineeAtomic,
 } from '@/lib/serverStore';
 import {
@@ -63,7 +63,14 @@ export const POST = withTelemetryHandler('/api/push/send', async (request, ctx) 
       return NextResponse.json({ error: 'חסר מזהה מתאמן' }, { status: 400 });
     }
 
-    const targetTrainee = await getSingleTraineeFromServer(traineeId);
+    const targetOutcome = await getSingleTraineeOutcomeFromServer(traineeId);
+    if (targetOutcome.dbUnavailable) {
+      return NextResponse.json(
+        { error: 'תקלה זמנית בחיבור למסד הנתונים — נסה שוב בעוד רגע', transient: true },
+        { status: 503 }
+      );
+    }
+    const targetTrainee = targetOutcome.trainee;
     if (!targetTrainee || !canCoachAccessTrainee(session, targetTrainee)) {
       return NextResponse.json(
         { error: 'אין הרשאה לשלוח הודעה למתאמן זה' },

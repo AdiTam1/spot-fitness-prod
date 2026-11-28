@@ -10,6 +10,7 @@ import {
   AiClarificationQuestion,
   AiContextParams,
   AiTraceStepItem,
+  AuthSessionUser,
   FoodCatalogItem,
   FoodComponentRole,
   FoodInputConfidence,
@@ -80,6 +81,11 @@ import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 import { finalizeAiRouteResponse } from '@/lib/telemetry/aiTelemetry';
 import { resolveVisibleCustomCatalogForActor } from '@/lib/customFoodsServer';
 import { buildCompactAnalyzeContext } from '@/lib/aiTraineeContext';
+import {
+  canSessionAccessMediaPath,
+  downloadMealMediaFromStorage,
+  extractMediaPathFromUrl,
+} from '@/lib/mediaServer';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -266,12 +272,76 @@ interface ValidatedAiImage {
   labelProductName?: string;
 }
 
-function extractValidatedImages(
+function stripBase64FromResponseJob(
+  job?: PendingAiMealJob
+): PendingAiMealJob | undefined {
+  if (!job) return undefined;
+  return {
+    ...job,
+    ...(job.photoDataUrls
+      ? { photoDataUrls: job.photoDataUrls.filter((u) => !u.startsWith('data:')) }
+      : {}),
+    ...(job.retryPayload
+      ? {
+          retryPayload: {
+            ...job.retryPayload,
+            photos: (job.retryPayload.photos || []).filter(
+              (p) => !p.dataUrl.startsWith('data:')
+            ),
+          },
+        }
+      : {}),
+  };
+}
+
+async function resolveSingleMediaUrlToInline(
+  sessionUser: AuthSessionUser,
+  rawUrl: string,
+  authCache: Map<string, boolean>
+): Promise<{ mimeType: string; data: string } | null> {
+  if (!rawUrl || typeof rawUrl !== 'string' || rawUrl.endsWith(',DEMO')) {
+    return null;
+  }
+  if (rawUrl.startsWith('data:image/')) {
+    if (rawUrl.length < 100 || rawUrl.length > 3_500_000) return null;
+    const match = rawUrl.match(
+      /^data:(image\/(?:jpeg|jpg|png|webp|heic|heif));base64,(.+)$/i
+    );
+    if (!match) return null;
+    const normMime =
+      match[1].toLowerCase() === 'image/jpg'
+        ? 'image/jpeg'
+        : match[1].toLowerCase();
+    return { mimeType: normMime, data: match[2] };
+  }
+  const objectPath = extractMediaPathFromUrl(rawUrl);
+  if (!objectPath) return null;
+  const allowed = await canSessionAccessMediaPath(
+    sessionUser,
+    objectPath,
+    async (tid) => {
+      if (authCache.has(tid)) return Boolean(authCache.get(tid));
+      const check = await authorizeTraineeAiTargetOnServer(sessionUser, tid);
+      authCache.set(tid, check.ok);
+      return check.ok;
+    }
+  );
+  if (!allowed) return null;
+  const dl = await downloadMealMediaFromStorage(objectPath);
+  if (!dl.ok || !dl.buffer || dl.buffer.byteLength > 3_500_000) return null;
+  return {
+    mimeType: dl.mimeType || 'image/jpeg',
+    data: dl.buffer.toString('base64'),
+  };
+}
+
+async function resolveValidatedImages(
+  sessionUser: AuthSessionUser,
   imageDataUrl?: string,
   imageDataUrls?: string[],
   imageAngles?: ('top-down' | 'side-45' | 'label' | 'other' | 'unset')[],
   imageLabelProducts?: (string | undefined)[]
-): ValidatedAiImage[] {
+): Promise<ValidatedAiImage[]> {
   const rawList =
     Array.isArray(imageDataUrls) && imageDataUrls.length > 0
       ? imageDataUrls
@@ -287,47 +357,40 @@ function extractValidatedImages(
     unset: 'זווית כללית (סווג אוטומטית האם צלחת, מוצר או טבלת ערכים)',
   };
 
-  const out: ValidatedAiImage[] = [];
-  for (let i = 0; i < Math.min(rawList.length, 8); i++) {
-    const url = rawList[i];
-    if (
-      typeof url !== 'string' ||
-      !url.startsWith('data:image/') ||
-      url.endsWith(',DEMO') ||
-      url.length < 100 ||
-      url.length > 3_500_000
-    ) {
-      continue;
-    }
-    const match = url.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-    if (!match) continue;
-    const rawAngle = imageAngles?.[i];
-    const angle: PhotoAngleKind =
-      rawAngle === 'label' ||
-      rawAngle === 'top-down' ||
-      rawAngle === 'side-45' ||
-      rawAngle === 'other' ||
-      rawAngle === 'unset'
-        ? rawAngle
-        : 'unset';
-    const rawProduct = sanitizeText(imageLabelProducts?.[i], 80);
-    const labelProductName =
-      angle === 'label' && rawProduct ? rawProduct : undefined;
-    const baseLabel = angleMap[angle] || `תמונה ${i + 1}`;
-    const fullLabel = labelProductName
-      ? `${baseLabel} — שייך למוצר שהזין המתאמן: "${labelProductName}"`
-      : baseLabel;
-    out.push({
-      mimeType: match[1],
-      data: match[2],
-      rawDataUrl: url,
-      hash: computeShortPhotoHash(url),
-      angle,
-      angleLabel: fullLabel,
-      labelProductName,
-    });
-  }
-  return out;
+  const authCache = new Map<string, boolean>();
+  const resolved = await Promise.all(
+    rawList.slice(0, 8).map(async (url, i): Promise<ValidatedAiImage | null> => {
+      if (typeof url !== 'string') return null;
+      const inline = await resolveSingleMediaUrlToInline(sessionUser, url, authCache);
+      if (!inline) return null;
+      const rawAngle = imageAngles?.[i];
+      const angle: PhotoAngleKind =
+        rawAngle === 'label' ||
+        rawAngle === 'top-down' ||
+        rawAngle === 'side-45' ||
+        rawAngle === 'other' ||
+        rawAngle === 'unset'
+          ? rawAngle
+          : 'unset';
+      const rawProduct = sanitizeText(imageLabelProducts?.[i], 80);
+      const labelProductName =
+        angle === 'label' && rawProduct ? rawProduct : undefined;
+      const baseLabel = angleMap[angle] || `תמונה ${i + 1}`;
+      const fullLabel = labelProductName
+        ? `${baseLabel} — שייך למוצר שהזין המתאמן: "${labelProductName}"`
+        : baseLabel;
+      return {
+        mimeType: inline.mimeType,
+        data: inline.data,
+        rawDataUrl: url,
+        hash: computeShortPhotoHash(url),
+        angle,
+        angleLabel: fullLabel,
+        labelProductName,
+      };
+    })
+  );
+  return resolved.filter((x): x is ValidatedAiImage => Boolean(x));
 }
 
 async function callGeminiStructured(
@@ -666,7 +729,15 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       });
     }
 
-    const body = await request.json();
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return NextResponse.json(
+        { error: 'מבנה הבקשה אינו תקין (JSON)' },
+        { status: 400 }
+      );
+    }
     const {
       mode = 'analyze',
       imageDataUrl,
@@ -727,16 +798,48 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
         summaryHint?: string;
       };
     };
+    const ALLOWED_AI_MODES = new Set([
+      'analyze',
+      'adjust-meal',
+      'clarify-meal',
+      'measure-tool',
+      'transcribe-audio',
+    ]);
+    if (!ALLOWED_AI_MODES.has(mode)) {
+      return NextResponse.json(
+        { error: 'מצב פעולת AI אינו נתמך' },
+        { status: 400 }
+      );
+    }
+
     const isDryRun = Boolean(bodyDryRun && sessionUser.role === 'admin');
     const resolvedDate = sanitizeText(backgroundJob?.date || bodyDate || '', 20);
     const resolvedSlotId = sanitizeText(
       backgroundJob?.mealSlotId || bodyMealSlotId || '',
       60
     );
-    telemetryMode = mode;
-    if (backgroundJob?.traineeId || bodyTraineeId) {
-      telemetryTargetTraineeId = backgroundJob?.traineeId || bodyTraineeId;
+    const requestedTargetTraineeId = sanitizeText(
+      backgroundJob?.traineeId || bodyTraineeId || '',
+      80
+    );
+    if (
+      sessionUser.role === 'trainee' &&
+      requestedTargetTraineeId &&
+      requestedTargetTraineeId !== sessionUser.id
+    ) {
+      ctx.setErrorCode('FORBIDDEN', 'אין הרשאה לבצע פעולת AI עבור מתאמן אחר');
+      return NextResponse.json(
+        { error: 'אין הרשאה לבצע פעולת AI עבור מתאמן אחר' },
+        { status: 403 }
+      );
     }
+    telemetryMode = mode;
+    telemetryTargetTraineeId =
+      sessionUser.role === 'trainee'
+        ? requestedTargetTraineeId
+          ? sessionUser.id
+          : undefined
+        : requestedTargetTraineeId || undefined;
 
     const aiTraceId = `aitrace-${Date.now().toString(36)}-${Math.random()
       .toString(36)
@@ -800,18 +903,25 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       const mimeType = rawMime === 'video/mp4' ? 'audio/mp4' : rawMime;
       const cleanB64 = audioMatch[2].replace(/\s+/g, '');
 
-      const transcribeRes = await callGeminiStructured(apiKey, [
-        {
-          text:
-            'תמלל לעברית מדויקת, טבעית ונקייה בלבד את מה שנאמר בהקלטה (תיאור ארוחה או שם מוצר מזון שהמשתמש מחפש). החזר JSON בלבד במבנה {"transcript": "..."}. אם אין דיבור ברור החזר {"transcript": ""}.',
-        },
-        {
-          inlineData: {
-            mimeType,
-            data: cleanB64,
+      const transcribeRes = await callGeminiStructured(
+        apiKey,
+        [
+          {
+            text:
+              'תמלל לעברית מדויקת, טבעית ונקייה בלבד את מה שנאמר בהקלטה (תיאור ארוחה או שם מוצר מזון שהמשתמש מחפש). החזר JSON בלבד במבנה {"transcript": "..."}. אם אין דיבור ברור החזר {"transcript": ""}.',
           },
-        },
-      ]);
+          {
+            inlineData: {
+              mimeType,
+              data: cleanB64,
+            },
+          },
+        ],
+        {
+          perAttemptTimeoutMs: 18_000,
+          totalBudgetMs: 45_000,
+        }
+      );
 
       if (!transcribeRes.parsed) {
         return NextResponse.json(
@@ -829,7 +939,8 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       });
     }
 
-    const validatedImages = extractValidatedImages(
+    const validatedImages = await resolveValidatedImages(
+      sessionUser,
       imageDataUrl,
       imageDataUrls,
       contextParams?.imageAngles,
@@ -838,8 +949,29 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
     const hasRealImage = validatedImages.length > 0;
     const sourceType: 'ai-photo' | 'ai-text' = hasRealImage ? 'ai-photo' : 'ai-text';
     telemetryMode = mode;
-    telemetryTargetTraineeId = backgroundJob?.traineeId || bodyTraineeId || sessionUser.id;
+    telemetryTargetTraineeId =
+      sessionUser.role === 'trainee'
+        ? sessionUser.id
+        : requestedTargetTraineeId || undefined;
     telemetryImageCount = validatedImages.length;
+
+    if (
+      telemetryTargetTraineeId &&
+      mode !== 'measure-tool' &&
+      !(isDryRun && sessionUser.role === 'admin')
+    ) {
+      const targetAuth = await authorizeTraineeAiTargetOnServer(
+        sessionUser,
+        telemetryTargetTraineeId
+      );
+      if (!targetAuth.ok) {
+        ctx.setErrorCode(targetAuth.reasonCode, targetAuth.error);
+        return NextResponse.json(
+          { error: targetAuth.error },
+          { status: targetAuth.status }
+        );
+      }
+    }
     telemetryImageKB = Math.round(
       validatedImages.reduce((acc, im) => acc + ((im.data?.length || 0) * 0.75) / 1024, 0)
     );
@@ -991,11 +1123,16 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       };
 
       let wasPreCancelled = false;
+      let existingCompletedJob: PendingAiMealJob | null = null;
       await updateTraineeAtomic(authorizedBgJob.targetTraineeId, (t) => {
         const cleaned = normalizePendingAiJobs(t.pendingAiJobs).jobs;
         const existingSelf = cleaned.find((j) => j.id === authorizedBgJob!.id);
         if (existingSelf?.acknowledged) {
           wasPreCancelled = true;
+          return { ...t, pendingAiJobs: cleaned };
+        }
+        if (existingSelf?.status === 'completed') {
+          existingCompletedJob = existingSelf;
           return { ...t, pendingAiJobs: cleaned };
         }
         const prevJobs = cleaned.filter(
@@ -1009,6 +1146,13 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
 
       if (wasPreCancelled) {
         return NextResponse.json({ cancelled: true, items: [] });
+      }
+      if (existingCompletedJob) {
+        return NextResponse.json({
+          alreadyCompleted: true,
+          syncedJob: stripBase64FromResponseJob(existingCompletedJob),
+          items: [],
+        });
       }
     }
 
@@ -1073,6 +1217,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       const nowTime = new Date().toLocaleTimeString('he-IL', {
         hour: '2-digit',
         minute: '2-digit',
+        timeZone: 'Asia/Jerusalem',
       });
 
       const validPhotosForStore = validatedImages
@@ -1502,7 +1647,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
         }
       }
 
-      return cancelledBeforeSave ? undefined : finishedJob;
+      return cancelledBeforeSave ? undefined : stripBase64FromResponseJob(finishedJob);
     };
 
     // הגנת waitUntil: ממשיכה להריץ את הפענוח, השמירה והפוש ב-Vercel גם אם המשתמש סגר את האפליקציה
@@ -1567,7 +1712,10 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
         parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
       });
 
-      const res = await callGeminiStructured(apiKey, parts);
+      const res = await callGeminiStructured(apiKey, parts, {
+        perAttemptTimeoutMs: 18_000,
+        totalBudgetMs: 45_000,
+      });
       if (res.parsed) {
         return NextResponse.json({
           mode: 'measure-tool',
@@ -2148,7 +2296,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
             .filter(
               (u) =>
                 typeof u === 'string' &&
-                u.startsWith('data:image/') &&
+                (u.startsWith('data:image/') || Boolean(extractMediaPathFromUrl(u))) &&
                 !validatedImages.some((v) => v.rawDataUrl === u)
             )
             .slice(0, Math.max(0, 8 - validatedImages.length))
@@ -2157,6 +2305,18 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
     const contextBlock = formatContextParamsPrompt(contextParams);
     const hasUserText = Boolean(textPrompt && textPrompt.trim().length >= 2);
     const strictUserList = Boolean(contextParams?.strictUserList);
+    const hasAnyInputForAnalyze =
+      hasRealImage ||
+      hasUserText ||
+      Boolean(contextBlock.trim()) ||
+      prevPhotosForComparison.length > 0;
+    if (!hasAnyInputForAnalyze) {
+      return NextResponse.json(
+        { error: 'יש לצרף תמונה או להזין תיאור טקסטואלי של הארוחה' },
+        { status: 400 }
+      );
+    }
+
     let geminiErrorMsg = '';
     if (apiKey) {
       const systemInstruction = `אתה תזונאי קליני וספורט מומחה בישראל עם התמחות בניתוח נפח, זיהוי מנות ישראליות ושמירה קפדנית על דברי המתאמן.
@@ -2331,15 +2491,22 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
         parts.push({ text: `תמונה ${idx + 1}: ${img.angleLabel}` });
         parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
       });
-      prevPhotosForComparison.forEach((pUrl, idx) => {
-        const m = pUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-        if (m) {
+      const prevAuthCache = new Map<string, boolean>();
+      for (let idx = 0; idx < prevPhotosForComparison.length; idx++) {
+        const resolvedPrev = await resolveSingleMediaUrlToInline(
+          sessionUser,
+          prevPhotosForComparison[idx],
+          prevAuthCache
+        );
+        if (resolvedPrev) {
           parts.push({
             text: `תמונה קודמת מהארוחה #${idx + 1} להשוואה בלבד (כבר נספרה ביומן — אין להוסיף שוב אלא רק אם נדרש לתקן):`,
           });
-          parts.push({ inlineData: { mimeType: m[1], data: m[2] } });
+          parts.push({
+            inlineData: { mimeType: resolvedPrev.mimeType, data: resolvedPrev.data },
+          });
         }
-      });
+      }
 
       const res = await callGeminiStructured(apiKey, parts, {
         perAttemptTimeoutMs: 28_000,

@@ -127,23 +127,29 @@ export async function openAndroidNotificationSettings(): Promise<boolean> {
   }
 }
 
-async function uploadFcmTokenToServer(token: string) {
-  if (!token) return;
-  setStoredToken(token);
-  const stepsInfo = await getNativeStepsStatus().catch(() => null);
-  const deviceLabel = stepsInfo?.deviceManufacturer
-    ? `${stepsInfo.deviceManufacturer} Android ${stepsInfo.androidSdkInt || ''}`.trim()
-    : 'Android APK';
+async function uploadFcmTokenToServer(token: string): Promise<boolean> {
+  if (!token) return false;
+  try {
+    const stepsInfo = await getNativeStepsStatus().catch(() => null);
+    const deviceLabel = stepsInfo?.deviceManufacturer
+      ? `${stepsInfo.deviceManufacturer} Android ${stepsInfo.androidSdkInt || ''}`.trim()
+      : 'Android APK';
 
-  await fetch('/api/push/register', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      op: 'register-token',
-      token,
-      deviceLabel,
-    }),
-  }).catch(() => {});
+    const res = await fetch('/api/push/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        op: 'register-token',
+        token,
+        deviceLabel,
+      }),
+    });
+    if (!res.ok) return false;
+    setStoredToken(token);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function requestAndRegisterAndroidPush(): Promise<{
@@ -192,48 +198,53 @@ export async function requestAndRegisterAndroidPush(): Promise<{
       }).catch(() => {}),
     ]);
 
+    let regHandle: PluginListenerHandle | null = null;
+    let errHandle: PluginListenerHandle | null = null;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      void regHandle?.remove().catch(() => {});
+      void errHandle?.remove().catch(() => {});
+    };
+
     const tokenPromise = new Promise<string | null>((resolve) => {
-      let settled = false;
-      let regHandle: PluginListenerHandle | null = null;
-      let errHandle: PluginListenerHandle | null = null;
-      const cleanup = () => {
-        void regHandle?.remove().catch(() => {});
-        void errHandle?.remove().catch(() => {});
-      };
       const finish = (val: string | null) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         cleanup();
         resolve(val);
       };
 
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         finish(getStoredToken() || null);
       }, 6000);
 
-      void PushNotifications.addListener('registration', (t) => {
-        finish(t.value);
-      }).then((h) => {
-        if (settled) void h.remove().catch(() => {});
-        else regHandle = h;
-      });
-
-      void PushNotifications.addListener('registrationError', () => {
-        finish(null);
-      }).then((h) => {
-        if (settled) void h.remove().catch(() => {});
-        else errHandle = h;
-      });
+      void (async () => {
+        regHandle = await PushNotifications.addListener('registration', (t) => {
+          finish(t.value);
+        });
+        if (settled) {
+          void regHandle.remove().catch(() => {});
+        }
+        errHandle = await PushNotifications.addListener('registrationError', () => {
+          finish(null);
+        });
+        if (settled) {
+          void errHandle.remove().catch(() => {});
+        }
+        await PushNotifications.register();
+      })().catch(() => finish(null));
     });
-
-    await PushNotifications.register();
     const token = await tokenPromise;
     if (!token) {
       return { ok: false, reason: 'error' };
     }
 
-    await uploadFcmTokenToServer(token);
+    const uploaded = await uploadFcmTokenToServer(token);
+    if (!uploaded) {
+      return { ok: false, reason: 'error' };
+    }
     return { ok: true, token };
   } catch {
     return { ok: false, reason: 'error' };
@@ -291,6 +302,7 @@ function normalizeTargetFromData(
     rawScreen === 'journal' ||
     rawScreen === 'metrics' ||
     rawScreen === 'profile' ||
+    rawScreen === 'inspector' ||
     rawScreen === 'app-update'
       ? rawScreen
       : 'journal';
@@ -301,6 +313,7 @@ function normalizeTargetFromData(
     pushId,
     screen,
     mealSlotId: data.spotMealSlotId ? String(data.spotMealSlotId) : undefined,
+    traineeId: data.spotTraineeId ? String(data.spotTraineeId) : undefined,
     date: data.spotDate ? String(data.spotDate) : undefined,
     kind: data.spotKind ? String(data.spotKind) : undefined,
   };
@@ -337,10 +350,12 @@ export function subscribeAndroidPushLifecycle(options: {
             pending.screen === 'journal' ||
             pending.screen === 'metrics' ||
             pending.screen === 'profile' ||
+            pending.screen === 'inspector' ||
             pending.screen === 'app-update'
               ? pending.screen
               : 'journal',
           mealSlotId: pending.mealSlotId || undefined,
+          traineeId: (pending as { traineeId?: string }).traineeId || undefined,
           date: pending.date || undefined,
           kind: pending.kind || undefined,
         });
@@ -353,48 +368,65 @@ export function subscribeAndroidPushLifecycle(options: {
   void checkNativePendingTarget();
 
   const handles: Array<{ remove: () => Promise<void> }> = [];
-
-  void PushNotifications.addListener('registration', (tok) => {
-    if (!disposed && tok?.value) {
-      void uploadFcmTokenToServer(tok.value);
-    }
-  }).then((h) => handles.push(h));
-
-  void PushNotifications.addListener(
-    'pushNotificationActionPerformed',
-    (action: ActionPerformed) => {
-      const data = action.notification?.data as Record<string, unknown> | undefined;
-      dispatchTarget(normalizeTargetFromData(data, action.notification?.id));
-    }
-  ).then((h) => handles.push(h));
-
-  void PushNotifications.addListener(
-    'pushNotificationReceived',
-    (notif: PushNotificationSchema) => {
-      if (disposed) return;
-      const data = notif.data as Record<string, unknown> | undefined;
-      const target = normalizeTargetFromData(data, notif.id);
-      // אם הגיעה הודעה אישית מהמאמן או עדכון אפליקציה בזמן שהמשתמש בתוך האפליקציה -> נציג באנר נקי בתוך המסך
-      if (
-        (target?.kind === 'coach' || target?.kind === 'app-update') &&
-        options.onForegroundCoachPush
-      ) {
-        options.onForegroundCoachPush({
-          title: notif.title,
-          body: notif.body,
-          target,
-        });
+  const trackHandle = (p: Promise<{ remove: () => Promise<void> }>) => {
+    void p.then((h) => {
+      if (disposed) {
+        void h.remove().catch(() => {});
+      } else {
+        handles.push(h);
       }
-    }
-  ).then((h) => handles.push(h));
+    }).catch(() => {});
+  };
 
-  void CapacitorApp.addListener('appStateChange', ({ isActive }) => {
-    if (disposed) return;
-    sendPushForegroundHeartbeat(isActive);
-    if (isActive) {
-      void checkNativePendingTarget();
-    }
-  }).then((h) => handles.push(h));
+  trackHandle(
+    PushNotifications.addListener('registration', (tok) => {
+      if (!disposed && tok?.value) {
+        void uploadFcmTokenToServer(tok.value);
+      }
+    })
+  );
+
+  trackHandle(
+    PushNotifications.addListener(
+      'pushNotificationActionPerformed',
+      (action: ActionPerformed) => {
+        const data = action.notification?.data as Record<string, unknown> | undefined;
+        dispatchTarget(normalizeTargetFromData(data, action.notification?.id));
+      }
+    )
+  );
+
+  trackHandle(
+    PushNotifications.addListener(
+      'pushNotificationReceived',
+      (notif: PushNotificationSchema) => {
+        if (disposed) return;
+        const data = notif.data as Record<string, unknown> | undefined;
+        const target = normalizeTargetFromData(data, notif.id);
+        // אם הגיעה הודעה אישית מהמאמן או עדכון אפליקציה בזמן שהמשתמש בתוך האפליקציה -> נציג באנר נקי בתוך המסך
+        if (
+          (target?.kind === 'coach' || target?.kind === 'app-update') &&
+          options.onForegroundCoachPush
+        ) {
+          options.onForegroundCoachPush({
+            title: notif.title,
+            body: notif.body,
+            target,
+          });
+        }
+      }
+    )
+  );
+
+  trackHandle(
+    CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+      if (disposed) return;
+      sendPushForegroundHeartbeat(isActive);
+      if (isActive) {
+        void checkNativePendingTarget();
+      }
+    })
+  );
 
   return () => {
     disposed = true;

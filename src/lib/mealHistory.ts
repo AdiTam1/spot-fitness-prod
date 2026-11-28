@@ -346,9 +346,16 @@ export function applyCoachDiffToMeal(params: {
     (nextMeal.mealTime || '') !== (prevMeal?.mealTime || '');
 
   if (itemChanges.length === 0 && !feedbackChanged && !mealTimeChanged) {
+    const explicitEmptyPhotos =
+      Array.isArray(nextMeal.photoDataUrls) &&
+      nextMeal.photoDataUrls.length === 0 &&
+      !nextMeal.photoDataUrl;
     const preservedPhotos = resolveMealPhotos(nextMeal);
-    const fallbackPhotos =
-      preservedPhotos.length > 0 ? preservedPhotos : resolveMealPhotos(prevMeal);
+    const fallbackPhotos = explicitEmptyPhotos
+      ? []
+      : preservedPhotos.length > 0
+      ? preservedPhotos
+      : resolveMealPhotos(prevMeal);
     return {
       meal: {
         ...nextMeal,
@@ -360,7 +367,7 @@ export function applyCoachDiffToMeal(params: {
                   ? nextMeal.photoDataUrls
                   : fallbackPhotos,
             }
-          : {}),
+          : { photoDataUrl: undefined, photoDataUrls: [] }),
         history: nextMeal.history?.length ? nextMeal.history : prevMeal?.history,
         photoStore: nextMeal.photoStore || prevMeal?.photoStore,
         photoMetas: nextMeal.photoMetas || prevMeal?.photoMetas,
@@ -426,9 +433,16 @@ export function applyCoachDiffToMeal(params: {
 
   const summaryText = histRes.entry?.summary || `המאמן ${coachName} ערך את הארוחה`;
 
+  const explicitEmptyPhotosAfterEdit =
+    Array.isArray(nextMeal.photoDataUrls) &&
+    nextMeal.photoDataUrls.length === 0 &&
+    !nextMeal.photoDataUrl;
   const preservedAfterEdit = resolveMealPhotos(nextMeal);
-  const fallbackAfterEdit =
-    preservedAfterEdit.length > 0 ? preservedAfterEdit : resolveMealPhotos(prevMeal);
+  const fallbackAfterEdit = explicitEmptyPhotosAfterEdit
+    ? []
+    : preservedAfterEdit.length > 0
+    ? preservedAfterEdit
+    : resolveMealPhotos(prevMeal);
 
   return {
     meal: {
@@ -441,7 +455,7 @@ export function applyCoachDiffToMeal(params: {
                 ? nextMeal.photoDataUrls
                 : fallbackAfterEdit,
           }
-        : {}),
+        : { photoDataUrl: undefined, photoDataUrls: [] }),
       items: badgedItems,
       photoStore: nextMeal.photoStore || prevMeal?.photoStore,
       photoMetas: nextMeal.photoMetas || prevMeal?.photoMetas,

@@ -254,6 +254,7 @@ export function TraineeOnboardingWizard({
     existing?.scheduleAndNotes || ''
   );
   const [isFinishing, setIsFinishing] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   useSpotUnsavedEditing('trainee-onboarding-wizard', true);
 
   const toggleMultiOption = (
@@ -269,6 +270,7 @@ export function TraineeOnboardingWizard({
   const handleFinish = async () => {
     if (isFinishing) return;
     setIsFinishing(true);
+    setSubmitError(null);
     try {
       const safeHeightCm = resolveNumericValue(heightCm, existing?.heightCm || 174, {
         min: 120,
@@ -350,6 +352,12 @@ export function TraineeOnboardingWizard({
         onboarding: onboardingData,
         measurement: measurementEntry,
       });
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'לא ניתן לשמור את השאלון כרגע — בדוק חיבור ונסה שוב.'
+      );
     } finally {
       setIsFinishing(false);
     }
@@ -1372,6 +1380,24 @@ export function TraineeOnboardingWizard({
                 onChange={(e) => setScheduleAndNotes(e.currentTarget.value)}
               />
             </div>
+
+            {submitError && (
+              <div
+                role="alert"
+                style={{
+                  marginTop: 12,
+                  padding: '10px 14px',
+                  borderRadius: 14,
+                  background: 'rgba(239, 68, 68, 0.14)',
+                  border: '1px solid rgba(239, 68, 68, 0.35)',
+                  color: '#fca5a5',
+                  fontSize: 13.5,
+                  fontWeight: 700,
+                }}
+              >
+                {submitError}
+              </div>
+            )}
 
             <div className="wizard-nav">
               <button

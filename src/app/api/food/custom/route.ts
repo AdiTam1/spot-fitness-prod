@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateActiveSession } from '@/lib/liveAuth';
+import { extractMediaPathFromUrl } from '@/lib/mediaServer';
 import {
   checkRateLimit,
   generateSecureId,
@@ -12,6 +13,7 @@ import {
   getCustomFoodsContextForUser,
   getServerMetaAndCoachesState,
   getSingleTraineeFromServer,
+  getSingleTraineeOutcomeFromServer,
   isSuperAdmin,
   updateServerMetaState,
   updateTraineeAtomic,
@@ -143,9 +145,11 @@ function buildSanitizedCustomFood(
       imageDataUrl = undefined;
     } else if (typeof rawImg === 'string') {
       const cleaned = rawImg.trim();
+      const isStorageViewUrl = Boolean(extractMediaPathFromUrl(cleaned));
       if (
-        cleaned.length > 260_000 ||
-        !/^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(cleaned)
+        !isStorageViewUrl &&
+        (cleaned.length > 260_000 ||
+          !/^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(cleaned))
       ) {
         return { error: 'תמונת המוצר אינה תקינה או גדולה מדי (עד ~190KB)' };
       }
@@ -190,7 +194,14 @@ export const GET = withTelemetryHandler(
     ctx.setActionName('custom_foods_list');
 
     if (session.role === 'trainee') {
-      const trainee = await getSingleTraineeFromServer(session.id);
+      const traineeOutcome = await getSingleTraineeOutcomeFromServer(session.id);
+      if (traineeOutcome.dbUnavailable) {
+        return NextResponse.json(
+          { error: 'תקלה זמנית בחיבור למסד הנתונים — נסה שוב בעוד רגע', transient: true },
+          { status: 503 }
+        );
+      }
+      const trainee = traineeOutcome.trainee;
       if (!trainee || trainee.status !== 'active') {
         return NextResponse.json({ error: 'חשבון מתאמן אינו פעיל' }, { status: 403 });
       }
@@ -211,10 +222,17 @@ export const GET = withTelemetryHandler(
     const traineeId = sanitizeText(searchParams.get('traineeId') || '', 60);
 
     if (traineeId) {
-      const [trainee, metaState] = await Promise.all([
-        getSingleTraineeFromServer(traineeId),
+      const [traineeOutcome, metaState] = await Promise.all([
+        getSingleTraineeOutcomeFromServer(traineeId),
         getServerMetaAndCoachesState(),
       ]);
+      if (traineeOutcome.dbUnavailable) {
+        return NextResponse.json(
+          { error: 'תקלה זמנית בחיבור למסד הנתונים — נסה שוב בעוד רגע', transient: true },
+          { status: 503 }
+        );
+      }
+      const trainee = traineeOutcome.trainee;
       if (!trainee || !canCoachAccessTrainee(session, trainee)) {
         return NextResponse.json({ error: 'אין הרשאה למתאמן זה' }, { status: 403 });
       }
@@ -606,7 +624,14 @@ export const POST = withTelemetryHandler(
       if (!targetTraineeId) {
         return NextResponse.json({ error: 'יש לבחור מתאמן למוצר האישי' }, { status: 400 });
       }
-      const trainee = await getSingleTraineeFromServer(targetTraineeId);
+      const traineeOutcome = await getSingleTraineeOutcomeFromServer(targetTraineeId);
+      if (traineeOutcome.dbUnavailable) {
+        return NextResponse.json(
+          { error: 'תקלה זמנית בחיבור למסד הנתונים — נסה שוב בעוד רגע', transient: true },
+          { status: 503 }
+        );
+      }
+      const trainee = traineeOutcome.trainee;
       if (
         !trainee ||
         (session.role === 'trainee'

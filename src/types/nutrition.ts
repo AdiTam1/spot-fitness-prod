@@ -918,6 +918,7 @@ export interface TraineeProfile {
   sessionVersion?: number;
   lastSeenAt?: string;
   lastClientInfo?: UserClientVersionInfo;
+  recentIdempotencyKeys?: { key: string; action: string; at: string }[];
   createdAt?: string;
 }
 

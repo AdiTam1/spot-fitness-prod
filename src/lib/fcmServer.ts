@@ -150,6 +150,8 @@ export function getFcmConfigErrorMessage(): string | null {
   return 'המשתנה FIREBASE_SERVICE_ACCOUNT_JSON לא נטען בגרסת השרת הפעילה כרגע — אם הוספת אותו עכשיו ב-Vercel (Production), יש לבצע Redeploy כדי שהשינוי ייכנס לתוקף.';
 }
 
+let pendingFcmTokenPromise: Promise<string | null> | null = null;
+
 async function getFcmAccessToken(
   cfg: ServiceAccountConfig
 ): Promise<string | null> {
@@ -162,53 +164,65 @@ async function getFcmAccessToken(
     return cachedToken.accessToken;
   }
 
-  const nowSec = Math.floor(nowMs / 1000);
-  const header = Buffer.from(
-    JSON.stringify({ alg: 'RS256', typ: 'JWT' })
-  ).toString('base64url');
-  const payload = Buffer.from(
-    JSON.stringify({
-      iss: cfg.clientEmail,
-      scope: 'https://www.googleapis.com/auth/firebase.messaging',
-      aud: 'https://oauth2.googleapis.com/token',
-      iat: nowSec,
-      exp: nowSec + 3600,
-    })
-  ).toString('base64url');
-
-  const unsignedJwt = `${header}.${payload}`;
-  const signer = crypto.createSign('RSA-SHA256');
-  signer.update(unsignedJwt);
-  const signature = signer.sign(cfg.privateKey, 'base64url');
-  const jwt = `${unsignedJwt}.${signature}`;
-
-  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-      assertion: jwt,
-    }),
-  });
-
-  if (!tokenRes.ok) {
-    const errText = await tokenRes.text().catch(() => '');
-    console.error('FCM OAuth token exchange failed:', tokenRes.status, errText);
-    return null;
+  if (pendingFcmTokenPromise) {
+    return pendingFcmTokenPromise;
   }
 
-  const tokenData = (await tokenRes.json()) as {
-    access_token?: string;
-    expires_in?: number;
-  };
-  if (!tokenData.access_token) return null;
+  pendingFcmTokenPromise = (async () => {
+    const reqNowMs = Date.now();
+    const nowSec = Math.floor(reqNowMs / 1000);
+    const header = Buffer.from(
+      JSON.stringify({ alg: 'RS256', typ: 'JWT' })
+    ).toString('base64url');
+    const payload = Buffer.from(
+      JSON.stringify({
+        iss: cfg.clientEmail,
+        scope: 'https://www.googleapis.com/auth/firebase.messaging',
+        aud: 'https://oauth2.googleapis.com/token',
+        iat: nowSec,
+        exp: nowSec + 3600,
+      })
+    ).toString('base64url');
 
-  cachedToken = {
-    accessToken: tokenData.access_token,
-    expiresAtMs: nowMs + (Number(tokenData.expires_in) || 3600) * 1000,
-    projectId: cfg.projectId,
-  };
-  return tokenData.access_token;
+    const unsignedJwt = `${header}.${payload}`;
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(unsignedJwt);
+    const signature = signer.sign(cfg.privateKey, 'base64url');
+    const jwt = `${unsignedJwt}.${signature}`;
+
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion: jwt,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    if (!tokenRes.ok) {
+      const errText = await tokenRes.text().catch(() => '');
+      console.error('FCM OAuth token exchange failed:', tokenRes.status, errText);
+      return null;
+    }
+
+    const tokenData = (await tokenRes.json()) as {
+      access_token?: string;
+      expires_in?: number;
+    };
+    if (!tokenData.access_token) return null;
+
+    cachedToken = {
+      accessToken: tokenData.access_token,
+      expiresAtMs: reqNowMs + (Number(tokenData.expires_in) || 3600) * 1000,
+      projectId: cfg.projectId,
+    };
+    return tokenData.access_token;
+  })().finally(() => {
+    pendingFcmTokenPromise = null;
+  });
+
+  return pendingFcmTokenPromise;
 }
 
 export interface FcmSendPayload {
@@ -292,6 +306,7 @@ export async function sendFcmNotificationToTokens(
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json',
         },
+        signal: AbortSignal.timeout(12_000),
         body: JSON.stringify({
           message: {
             token,

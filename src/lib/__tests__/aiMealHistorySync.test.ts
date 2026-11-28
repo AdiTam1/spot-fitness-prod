@@ -29,6 +29,7 @@ import {
 import { shouldPersistApiLogToDb } from '../telemetry/filterRules';
 import {
   buildTraineeUpdateDeltaPayload,
+  extractGranularTraineeMutation,
   mergeHydratedTraineeFieldsForRoster,
   sanitizeTraineeForRosterList,
   serializeSyncTimestampRows,
@@ -40,6 +41,20 @@ import {
 } from '../compositeDishes';
 import { evaluateTraineeAiTargetAuthorization } from '../traineeAccess';
 import { classifyAiFailureReason } from '../telemetry/aiTelemetry';
+import { sanitizeTelemetryMetadata } from '../telemetry/redact';
+import { addDaysIso, diffDaysIso } from '../dateUtils';
+import {
+  applyPendingOutboxOverlayToTrainees,
+  clearOfflineOutbox,
+  discardDeadLetterOutboxItems,
+  enqueueOfflineOutboxItem,
+  flushOfflineOutbox,
+  getOfflineOutboxItems,
+  pruneOutboxItemsNotOwnedBy,
+  retryDeadLetterOutboxItems,
+} from '../offlineOutbox';
+import { sanitizeTraineeForClient } from '../traineeSanitize';
+import { detectTraineeActivityEvents } from '../coachAlertDetector';
 import type {
   AiConversationTraceRecord,
   AuthSessionUser,
@@ -1087,5 +1102,620 @@ describe('buildTraineeUpdateDeltaPayload & save failure diagnostics', () => {
     assert.ok(summary.timeline[0].subtitle.includes('5919 KB'));
     assert.ok(summary.timeline[0].subtitle.includes('ארוחת צהריים'));
     assert.ok(summary.timeline[0].subtitle.includes('חזה עוף'));
+  });
+});
+
+describe('2026-11-28 hardening regressions (granular mutations, photo deletion, hydration, telemetry, dates, alerts)', () => {
+  it('extracts ultra-slim patch-day-metrics for scalar day edits and upsert-meal-slot for single meal edits', () => {
+    const sharedPhotoStore = { h1: 'data:image/jpeg;base64,' + 'A'.repeat(20_000) };
+    const sharedHistory = [
+      {
+        id: 'ev-old',
+        timestamp: '2026-11-28T08:00:00Z',
+        timeLabel: '08:00',
+        kind: 'manual_add' as const,
+        actorId: 't1',
+        actorName: 'עדי',
+        actorRole: 'trainee' as const,
+        summary: 'הוספה',
+        itemsSnapshot: [makeFood('f1', 'ביצה', 60, 90, 7)],
+        totalCalories: 90,
+        totalProtein: 7,
+      },
+    ];
+    const breakfastMeal: LoggedMealEntry = {
+      mealSlotId: 'breakfast',
+      items: [makeFood('f1', 'ביצה', 60, 90, 7)],
+      photoStore: sharedPhotoStore,
+      history: sharedHistory,
+      updatedAt: '08:00',
+    };
+    const dayMeals = { breakfast: breakfastMeal };
+    const baseTrainee: TraineeProfile = {
+      id: 't-gran-1',
+      email: 'g@example.com',
+      name: 'גיא',
+      avatar: 'ג',
+      phone: '050-0000000',
+      goal: 'שמירה',
+      status: 'active',
+      primaryCoachId: 'coach-admin',
+      sharedCoachIds: [],
+      currentWeight: 75,
+      targetWeight: 74,
+      tolerancePercent: 10,
+      workoutTemplate: { id: 'tpl', name: 'A', description: '', dayType: 'workout', tolerancePercent: 10, meals: [] },
+      restTemplate: { id: 'tpl2', name: 'B', description: '', dayType: 'rest', tolerancePercent: 10, meals: [] },
+      favoriteFoodIds: [],
+      weightHistory: [],
+      logs: {
+        '2026-11-28': {
+          date: '2026-11-28',
+          dayType: 'workout',
+          waterCups: 3,
+          waterGoal: 12,
+          meals: dayMeals,
+        },
+      },
+    };
+
+    // 1. Scalar metric edit (water tap) -> patch-day-metrics (~150B, no meals!)
+    const waterUpdated: TraineeProfile = {
+      ...baseTrainee,
+      logs: {
+        ...baseTrainee.logs,
+        '2026-11-28': {
+          ...baseTrainee.logs['2026-11-28'],
+          waterCups: 4,
+        },
+      },
+    };
+    const waterGranular = extractGranularTraineeMutation(baseTrainee, waterUpdated);
+    assert.equal(waterGranular.kind, 'patch-day-metrics');
+    if (waterGranular.kind === 'patch-day-metrics') {
+      assert.equal(waterGranular.date, '2026-11-28');
+      assert.deepEqual(waterGranular.patch, { waterCups: 4 });
+    }
+
+    // 2. Single meal edit -> upsert-meal-slot without duplicating unchanged photoStore/history
+    const mealUpdated: TraineeProfile = {
+      ...baseTrainee,
+      logs: {
+        ...baseTrainee.logs,
+        '2026-11-28': {
+          ...baseTrainee.logs['2026-11-28'],
+          meals: {
+            ...dayMeals,
+            breakfast: {
+              ...breakfastMeal,
+              items: [makeFood('f1', 'ביצה', 60, 90, 7), makeFood('f2', 'אבוקדו', 50, 80, 1)],
+              updatedAt: '09:00',
+            },
+          },
+        },
+      },
+    };
+    const mealGranular = extractGranularTraineeMutation(baseTrainee, mealUpdated);
+    assert.equal(mealGranular.kind, 'upsert-meal-slot');
+    if (mealGranular.kind === 'upsert-meal-slot') {
+      assert.equal(mealGranular.mealSlotId, 'breakfast');
+      assert.equal(mealGranular.meal.items.length, 2);
+      assert.equal(mealGranular.meal.photoStore, undefined);
+      assert.equal(mealGranular.meal.history, undefined);
+    }
+
+    // 3. Profile top-level edit -> falls back safely to full-delta
+    const favUpdated: TraineeProfile = {
+      ...baseTrainee,
+      favoriteFoodIds: ['f1'],
+    };
+    const favGranular = extractGranularTraineeMutation(baseTrainee, favUpdated);
+    assert.equal(favGranular.kind, 'full-delta');
+  });
+
+  it('prevents deleted meal photos from resurrecting in applyCoachDiffToMeal when photoDataUrls is explicitly empty', () => {
+    const prevMeal: LoggedMealEntry = {
+      mealSlotId: 'lunch',
+      items: [makeFood('f1', 'סלט', 200, 180, 5)],
+      photoDataUrl: '/api/media/view?path=trainees/t1/meal/old.jpg',
+      photoDataUrls: ['/api/media/view?path=trainees/t1/meal/old.jpg'],
+      updatedAt: '12:00',
+    };
+    const clearedNext: LoggedMealEntry = {
+      mealSlotId: 'lunch',
+      items: [makeFood('f1', 'סלט', 200, 180, 5)],
+      photoDataUrl: undefined,
+      photoDataUrls: [],
+      updatedAt: '12:05',
+    };
+    const res = applyCoachDiffToMeal({
+      prevMeal,
+      nextMeal: clearedNext,
+      coachId: 'coach-1',
+      coachName: 'מאמן',
+      nowIso: '2026-11-28T12:05:00.000Z',
+    });
+    assert.equal(res.meal.photoDataUrl, undefined);
+    assert.deepEqual(res.meal.photoDataUrls, []);
+  });
+
+  it('preserves already-hydrated log photos and pendingAiJobs photos across roster poll merges', () => {
+    const imgUrl = 'data:image/jpeg;base64,' + 'Z'.repeat(500);
+    const hydratedLocal: TraineeProfile = {
+      id: 't-hy-1',
+      email: 'h@example.com',
+      name: 'הילה',
+      avatar: 'ה',
+      phone: '',
+      goal: 'חיטוב',
+      status: 'active',
+      primaryCoachId: 'coach-admin',
+      sharedCoachIds: [],
+      currentWeight: 62,
+      targetWeight: 58,
+      tolerancePercent: 10,
+      workoutTemplate: { id: 'tpl', name: 'A', description: '', dayType: 'workout', tolerancePercent: 10, meals: [] },
+      restTemplate: { id: 'tpl2', name: 'B', description: '', dayType: 'rest', tolerancePercent: 10, meals: [] },
+      favoriteFoodIds: [],
+      weightHistory: [],
+      pendingAiJobs: [
+        {
+          id: 'job-1',
+          targetTraineeId: 't-hy-1',
+          date: '2026-11-28',
+          mealSlotId: 'lunch',
+          mealSlotName: 'צהריים',
+          mode: 'photo',
+          status: 'completed',
+          startedAt: '2026-11-28T12:00:00Z',
+          photoDataUrls: [imgUrl],
+        },
+      ],
+      logs: {
+        '2026-11-28': {
+          date: '2026-11-28',
+          dayType: 'workout',
+          waterCups: 5,
+          waterGoal: 12,
+          meals: {
+            lunch: {
+              mealSlotId: 'lunch',
+              items: [makeFood('f1', 'עוף', 150, 220, 40)],
+              photoDataUrl: imgUrl,
+              photoDataUrls: [imgUrl],
+              photoStore: { abc: imgUrl },
+              updatedAt: '12:00',
+            },
+          },
+        },
+      },
+    };
+    const slimFromRoster = sanitizeTraineeForRosterList(hydratedLocal);
+    const merged = mergeHydratedTraineeFieldsForRoster([slimFromRoster], [hydratedLocal])[0];
+    assert.equal(merged.logs['2026-11-28'].meals.lunch.photoDataUrl, imgUrl);
+    assert.equal(merged.logs['2026-11-28'].meals.lunch.photoStore?.abc, imgUrl);
+    assert.equal(merged.pendingAiJobs?.[0].photoDataUrls?.[0], imgUrl);
+  });
+
+  it('redacts base64 media/audio strings and preserves short diagnostic keys when metadata exceeds budget', () => {
+    const meta = sanitizeTelemetryMetadata(
+      {
+        audioDataUrl: 'data:audio/webm;base64,AAAA1234',
+        inlineNote: 'note data:audio/mp4;base64,BBBB5678 end',
+        role: 'trainee',
+        platform: 'pwa-ios',
+        hugeField: 'x'.repeat(2000),
+      },
+      260
+    );
+    assert.equal(meta.audioDataUrl, '[REDACTED]');
+    assert.equal(meta.role, 'trainee');
+    assert.equal(meta.platform, 'pwa-ios');
+    assert.equal(meta._truncated, true);
+    assert.ok(String(meta.inlineNote).includes('[MEDIA_DATA_REDACTED]'));
+  });
+
+  it('does not triple-count startup data fetch duration across client and server telemetry rows', () => {
+    const summary = buildUserDiagnosticsSummary({
+      actorFilter: 'u1',
+      traineeHealth: null,
+      clientRows: [
+        {
+          id: 1,
+          created_at: '2026-11-28T10:00:00Z',
+          session_id: 's1',
+          user_id: 'u1',
+          event_type: 'perf',
+          event_name: 'app_startup_profile',
+          details: { totalReadyMs: 1200, sessionMs: 200, dataMs: 900, dataPayloadKB: 120 },
+        },
+        {
+          id: 2,
+          created_at: '2026-11-28T10:00:01Z',
+          session_id: 's1',
+          user_id: 'u1',
+          event_type: 'perf',
+          event_name: 'api_data_profile',
+          details: { durationMs: 3000, payloadKB: 180 },
+        },
+      ],
+      apiRows: [
+        {
+          id: 3,
+          created_at: '2026-11-28T10:00:00Z',
+          request_id: 'req-1',
+          method: 'GET',
+          route_pattern: '/api/data',
+          status_code: 200,
+          duration_ms: 300,
+          ai_usage: { diag: { payloadKB: 120 } },
+        },
+      ],
+      auditRows: [],
+    });
+    assert.equal(summary.startup.avgDataMs, 900);
+    assert.equal(summary.startup.maxDataKB, 180);
+  });
+
+  it('handles DST/invalid dates safely in dateUtils and skips coach alerts on meal item deletion', () => {
+    assert.equal(addDaysIso('2026-03-27', 3), '2026-03-30'); // Israel spring-forward weekend
+    assert.equal(diffDaysIso('2026-10-27', '2026-10-24'), 3); // Israel fall-back weekend
+    assert.match(addDaysIso('bad-date', 1), /^\d{4}-\d{2}-\d{2}$/);
+
+    const itemA = makeFood('a', 'חזה עוף', 150, 240, 45);
+    const itemB = makeFood('b', 'אורז', 150, 195, 4);
+    const base: TraineeProfile = {
+      id: 't-al-1',
+      email: 'a@example.com',
+      name: 'אבי',
+      avatar: 'א',
+      phone: '',
+      goal: 'חיטוב',
+      status: 'active',
+      primaryCoachId: 'coach-admin',
+      sharedCoachIds: [],
+      currentWeight: 80,
+      targetWeight: 75,
+      tolerancePercent: 10,
+      workoutTemplate: { id: 'tpl', name: 'A', description: '', dayType: 'workout', tolerancePercent: 10, meals: [] },
+      restTemplate: { id: 'tpl2', name: 'B', description: '', dayType: 'rest', tolerancePercent: 10, meals: [] },
+      favoriteFoodIds: [],
+      weightHistory: [],
+      logs: {
+        '2026-11-28': {
+          date: '2026-11-28',
+          dayType: 'workout',
+          waterCups: 1,
+          waterGoal: 12,
+          meals: {
+            lunch: { mealSlotId: 'lunch', items: [itemA, itemB], updatedAt: '12:00' },
+          },
+        },
+      },
+    };
+    const deletedOne: TraineeProfile = {
+      ...base,
+      logs: {
+        '2026-11-28': {
+          ...base.logs['2026-11-28'],
+          waterCups: 2, // non-milestone water cup
+          meals: {
+            lunch: { mealSlotId: 'lunch', items: [itemA], updatedAt: '12:05' },
+          },
+        },
+      },
+    };
+    const events = detectTraineeActivityEvents(base, deletedOne);
+    assert.equal(events.length, 0);
+  });
+});
+
+function createMockWindowForOutbox(online = true) {
+  const lsStore = new Map<string, string>();
+  const mockWin = {
+    navigator: { onLine: online },
+    localStorage: {
+      getItem: (k: string) => (lsStore.has(k) ? lsStore.get(k)! : null),
+      setItem: (k: string, v: string) => {
+        lsStore.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        lsStore.delete(k);
+      },
+    },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  return mockWin;
+}
+
+describe('offlineOutbox reliability, coalescing, auth isolation & recovery', () => {
+  it('coalesces repeated same-lane patches/meals with fresh idempotency keys while isolating different actors', async () => {
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    (globalThis as Record<string, unknown>).window = createMockWindowForOutbox(true);
+    try {
+      await clearOfflineOutbox();
+      assert.equal(
+        await enqueueOfflineOutboxItem({
+          id: 'ob-water-1',
+          actorUserId: 't-1',
+          actorRole: 'trainee',
+          traineeId: 't-1',
+          date: '2026-11-28',
+          action: 'patch-day-metrics',
+          payload: { action: 'patch-day-metrics', traineeId: 't-1', date: '2026-11-28', patch: { waterCups: 3 } },
+          label: 'מים',
+        }),
+        true
+      );
+      assert.equal(
+        await enqueueOfflineOutboxItem({
+          id: 'ob-water-2',
+          actorUserId: 't-1',
+          actorRole: 'trainee',
+          traineeId: 't-1',
+          date: '2026-11-28',
+          action: 'patch-day-metrics',
+          payload: {
+            action: 'patch-day-metrics',
+            traineeId: 't-1',
+            date: '2026-11-28',
+            patch: { waterCups: 4, sleepHours: 8 },
+          },
+          label: 'שינה',
+        }),
+        true
+      );
+      assert.equal(
+        await enqueueOfflineOutboxItem({
+          id: 'ob-meal-b1',
+          actorUserId: 't-1',
+          actorRole: 'trainee',
+          traineeId: 't-1',
+          date: '2026-11-28',
+          mealSlotId: 'breakfast',
+          action: 'upsert-meal-slot',
+          payload: { action: 'upsert-meal-slot', traineeId: 't-1', date: '2026-11-28', mealSlotId: 'breakfast', meal: { mealSlotId: 'breakfast', items: [], updatedAt: '08:00' } },
+        }),
+        true
+      );
+      assert.equal(
+        await enqueueOfflineOutboxItem({
+          id: 'ob-meal-b2',
+          actorUserId: 't-1',
+          actorRole: 'trainee',
+          traineeId: 't-1',
+          date: '2026-11-28',
+          mealSlotId: 'breakfast',
+          action: 'upsert-meal-slot',
+          payload: { action: 'upsert-meal-slot', traineeId: 't-1', date: '2026-11-28', mealSlotId: 'breakfast', meal: { mealSlotId: 'breakfast', items: [makeFood('x', 'ביצה', 100, 140, 12)], updatedAt: '08:05' } },
+        }),
+        true
+      );
+      assert.equal(
+        await enqueueOfflineOutboxItem({
+          id: 'ob-coach-1',
+          actorUserId: 'coach-2',
+          actorRole: 'coach',
+          traineeId: 't-1',
+          date: '2026-11-28',
+          action: 'patch-day-metrics',
+          payload: { action: 'patch-day-metrics', traineeId: 't-1', date: '2026-11-28', patch: { waterGoal: 14 } },
+        }),
+        true
+      );
+
+      const t1Items = await getOfflineOutboxItems({ actorUserId: 't-1' });
+      assert.equal(t1Items.length, 2);
+      const coalescedPatch = t1Items.find((i) => i.action === 'patch-day-metrics')!;
+      assert.equal(coalescedPatch.id, 'ob-water-2');
+      assert.deepEqual(coalescedPatch.payload.patch, { waterCups: 4, sleepHours: 8 });
+      const coalescedMeal = t1Items.find((i) => i.action === 'upsert-meal-slot')!;
+      assert.equal(coalescedMeal.id, 'ob-meal-b2');
+
+      const pruned = await pruneOutboxItemsNotOwnedBy('t-1');
+      assert.equal(pruned, 1);
+      assert.equal((await getOfflineOutboxItems({ actorUserId: 'coach-2' })).length, 0);
+      assert.equal((await getOfflineOutboxItems({ actorUserId: 't-1' })).length, 2);
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  });
+
+  it('preserves queue on 401/network failure, retries 409 without blocking unrelated lanes, and supports dead-letter retry/discard', async () => {
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    (globalThis as Record<string, unknown>).window = createMockWindowForOutbox(true);
+    try {
+      await clearOfflineOutbox();
+      await enqueueOfflineOutboxItem({
+        id: 'ob-409-b',
+        actorUserId: 'u-1',
+        actorRole: 'trainee',
+        traineeId: 'u-1',
+        date: '2026-11-28',
+        mealSlotId: 'breakfast',
+        action: 'upsert-meal-slot',
+        payload: { action: 'upsert-meal-slot', traineeId: 'u-1', date: '2026-11-28', mealSlotId: 'breakfast', meal: { mealSlotId: 'breakfast', items: [], updatedAt: '09:00' } },
+      });
+      await enqueueOfflineOutboxItem({
+        id: 'ob-ok-l',
+        actorUserId: 'u-1',
+        actorRole: 'trainee',
+        traineeId: 'u-1',
+        date: '2026-11-28',
+        mealSlotId: 'lunch',
+        action: 'upsert-meal-slot',
+        payload: { action: 'upsert-meal-slot', traineeId: 'u-1', date: '2026-11-28', mealSlotId: 'lunch', meal: { mealSlotId: 'lunch', items: [], updatedAt: '12:00' } },
+      });
+
+      // Pass 1: breakfast returns 409 conflict (retryable), lunch succeeds without HOL blocking!
+      const res1 = await flushOfflineOutbox({
+        actorUserId: 'u-1',
+        ignoreBackoff: true,
+        fetchFn: (async (_url, init) => {
+          const idem = (init?.headers as Record<string, string>)['X-Idempotency-Key'];
+          if (idem === 'ob-409-b') {
+            return new Response(JSON.stringify({ error: 'התנגשות זמנית' }), { status: 409 });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }) as typeof fetch,
+      });
+      assert.equal(res1.synced, 1);
+      assert.equal(res1.remaining, 1);
+      assert.equal(res1.deadLetterCount, 0);
+
+      // Network throw increments attempts without burning serverFailures budget
+      await flushOfflineOutbox({
+        actorUserId: 'u-1',
+        ignoreBackoff: true,
+        fetchFn: (async () => {
+          throw new TypeError('Failed to fetch');
+        }) as typeof fetch,
+      });
+      const afterNet = (await getOfflineOutboxItems({ actorUserId: 'u-1' }))[0];
+      assert.equal(afterNet.attempts, 2);
+      assert.equal(afterNet.serverFailures, 1);
+
+      // 401 session expired preserves queued item cleanly
+      let authCalled = false;
+      const resAuth = await flushOfflineOutbox({
+        actorUserId: 'u-1',
+        ignoreBackoff: true,
+        onAuthRejected: () => {
+          authCalled = true;
+        },
+        fetchFn: (async () =>
+          new Response(JSON.stringify({ code: 'SESSION_REVOKED', error: 'פג תוקף' }), {
+            status: 401,
+          })) as typeof fetch,
+      });
+      assert.equal(authCalled, true);
+      assert.equal(resAuth.remaining, 1);
+
+      // Remaining 5 server 409 failures move item into dead_letter (serverFailures === 6)
+      for (let i = 0; i < 5; i++) {
+        await flushOfflineOutbox({
+          actorUserId: 'u-1',
+          ignoreBackoff: true,
+          fetchFn: (async () =>
+            new Response(JSON.stringify({ error: 'CAS conflict' }), { status: 409 })) as typeof fetch,
+        });
+      }
+      const afterDead = await getOfflineOutboxItems({ actorUserId: 'u-1', includeDeadLetter: true });
+      assert.equal(afterDead.length, 1);
+      assert.equal(afterDead[0].status, 'dead_letter');
+
+      // Retry dead_letter assigns fresh idempotency key and succeeds
+      const revived = await retryDeadLetterOutboxItems('u-1');
+      assert.equal(revived, 1);
+      const revivedItems = await getOfflineOutboxItems({ actorUserId: 'u-1', includeDeadLetter: false });
+      assert.equal(revivedItems.length, 1);
+      assert.notEqual(revivedItems[0].id, 'ob-409-b');
+
+      // Permanent 403 date block removes item & sets reconcileNeeded
+      let permRejected = false;
+      const resPerm = await flushOfflineOutbox({
+        actorUserId: 'u-1',
+        ignoreBackoff: true,
+        onPermanentReject: () => {
+          permRejected = true;
+        },
+        fetchFn: (async () =>
+          new Response(JSON.stringify({ error: 'תאריך נחסם' }), { status: 403 })) as typeof fetch,
+      });
+      assert.equal(permRejected, true);
+      assert.equal(resPerm.reconcileNeeded, true);
+      assert.equal((await getOfflineOutboxItems({ actorUserId: 'u-1', includeDeadLetter: true })).length, 0);
+
+      // Explicit dead-letter discard works
+      await enqueueOfflineOutboxItem({
+        id: 'ob-dl-discard',
+        actorUserId: 'u-1',
+        actorRole: 'trainee',
+        traineeId: 'u-1',
+        date: '2026-11-28',
+        action: 'patch-day-metrics',
+        payload: { action: 'patch-day-metrics', traineeId: 'u-1', date: '2026-11-28', patch: { waterCups: 2 } },
+      });
+      for (let i = 0; i < 6; i++) {
+        await flushOfflineOutbox({
+          actorUserId: 'u-1',
+          ignoreBackoff: true,
+          fetchFn: (async () => new Response('err', { status: 500 })) as typeof fetch,
+        });
+      }
+      assert.equal(await discardDeadLetterOutboxItems('u-1'), 1);
+      assert.equal((await getOfflineOutboxItems({ actorUserId: 'u-1', includeDeadLetter: true })).length, 0);
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  });
+
+  it('overlays pending outbox changes onto fetched trainee profiles and strips server recentIdempotencyKeys', () => {
+    const serverTrainee: TraineeProfile = {
+      id: 't-ov-1',
+      email: 'ov@example.com',
+      name: 'תמר',
+      avatar: 'ת',
+      phone: '',
+      goal: 'חיטוב',
+      status: 'active',
+      primaryCoachId: 'coach-admin',
+      sharedCoachIds: [],
+      currentWeight: 60,
+      targetWeight: 56,
+      tolerancePercent: 10,
+      workoutTemplate: { id: 'tpl', name: 'A', description: '', dayType: 'workout', tolerancePercent: 10, meals: [] },
+      restTemplate: { id: 'tpl2', name: 'B', description: '', dayType: 'rest', tolerancePercent: 10, meals: [] },
+      favoriteFoodIds: [],
+      weightHistory: [],
+      recentIdempotencyKeys: [{ key: 'u:patch-day-metrics:ob-1', action: 'patch-day-metrics', at: '2026-11-28T10:00:00Z' }],
+      logs: {
+        '2026-11-28': {
+          date: '2026-11-28',
+          dayType: 'workout',
+          waterCups: 2,
+          waterGoal: 12,
+          meals: {},
+        },
+      },
+    };
+
+    const sanitized = sanitizeTraineeForClient(serverTrainee);
+    assert.equal('recentIdempotencyKeys' in sanitized, false);
+
+    const pendingItems = [
+      {
+        id: 'ob-1',
+        actorUserId: 't-ov-1',
+        actorRole: 'trainee' as const,
+        traineeId: 't-ov-1',
+        date: '2026-11-28',
+        action: 'patch-day-metrics' as const,
+        payload: { patch: { waterCups: 7, sleepHours: 8 } },
+        queuedAt: 100,
+        status: 'pending' as const,
+        attempts: 0,
+        serverFailures: 0,
+      },
+      {
+        id: 'ob-dead-ignored',
+        actorUserId: 't-ov-1',
+        actorRole: 'trainee' as const,
+        traineeId: 't-ov-1',
+        date: '2026-11-28',
+        action: 'patch-day-metrics' as const,
+        payload: { patch: { waterCups: 99 } },
+        queuedAt: 200,
+        status: 'dead_letter' as const,
+        attempts: 6,
+        serverFailures: 6,
+      },
+    ];
+
+    const overlaid = applyPendingOutboxOverlayToTrainees([sanitized], pendingItems, 't-ov-1');
+    assert.equal(overlaid[0].logs['2026-11-28'].waterCups, 7);
+    assert.equal(overlaid[0].logs['2026-11-28'].sleepHours, 8);
+    assert.equal(sanitized.logs['2026-11-28'].waterCups, 2); // source untouched
   });
 });

@@ -296,6 +296,7 @@ export function TraineeProfileView({
   };
 
   const handleUpdatePushPrefs = async (next: TraineePushPreferences) => {
+    const prev = prefs;
     setPrefs(next);
     if (isCoachPreview) return;
     try {
@@ -307,11 +308,24 @@ export function TraineeProfileView({
           ...next,
         }),
       });
-      if (res.ok && onPushPreferencesUpdated) {
+      if (!res.ok) {
+        setPrefs(prev);
+        const json = (await res.json().catch(() => null)) as { error?: string } | null;
+        setPushFeedback({
+          ok: false,
+          text: json?.error || 'שגיאה בשמירת העדפות ההתראות',
+        });
+        return;
+      }
+      if (onPushPreferencesUpdated) {
         onPushPreferencesUpdated(next);
       }
     } catch {
-      // ignore
+      setPrefs(prev);
+      setPushFeedback({
+        ok: false,
+        text: 'תקלת תקשורת בעדכון העדפות ההתראות — השינוי בוטל.',
+      });
     }
   };
 
@@ -372,6 +386,11 @@ export function TraineeProfileView({
           text: 'נשלחה התראת בדיקה למכשיר שלך!',
         });
       }
+    } catch {
+      setPushFeedback({
+        ok: false,
+        text: 'תקלת תקשורת בשליחת התראת הבדיקה — נסה שוב בעוד רגע.',
+      });
     } finally {
       setPushBusy(false);
     }
@@ -1313,7 +1332,7 @@ export function TraineeProfileView({
                       : current.length >= 2
                       ? [current[current.length - 1], opt.id]
                       : [...current, opt.id];
-                    void onUpdateMealShortcuts(trainee.id, next);
+                    void Promise.resolve(onUpdateMealShortcuts(trainee.id, next)).catch(() => {});
                   }}
                 >
                   {opt.label}

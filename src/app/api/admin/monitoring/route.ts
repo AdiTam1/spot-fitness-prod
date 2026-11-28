@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
-  getSessionFromRequest,
   sanitizeNumber,
   sanitizeText,
   verifyCsrfOrigin,
 } from '@/lib/serverAuth';
+import { authenticateActiveSession } from '@/lib/liveAuth';
 import { isSupabaseConfigured, loadSingleTraineeFromSupabase, supabase } from '@/lib/supabase';
 import {
   buildUserDiagnosticsSummary,
@@ -305,8 +305,10 @@ function buildAiStatsFromRows(rows: RawAiLogRow[], windowHours: number) {
  * מחזירה מדדי KPI אגרגטיביים, סטטיסטיקות AI מורחבות פר-משתמש וגלובליות + עד 50 שורות לדף.
  */
 export async function GET(request: NextRequest) {
-  const session = getSessionFromRequest(request);
-  if (!session || session.role !== 'admin') {
+  const auth = await authenticateActiveSession(request, { touchLastSeen: false });
+  if (!auth.ok) return auth.response;
+  const session = auth.session;
+  if (session.role !== 'admin') {
     return NextResponse.json(
       { error: 'גישה מותרת למנהל מערכת ראשי בלבד' },
       { status: 403 }
@@ -569,7 +571,7 @@ export async function GET(request: NextRequest) {
       )
       .gte('created_at', sinceIso)
       .order('created_at', { ascending: false })
-      .range(0, PAGE_SIZE - 1);
+      .range(fromIdx, toIdx);
 
     if (actorId) {
       clientQuery = clientQuery.or(
@@ -640,7 +642,7 @@ export async function GET(request: NextRequest) {
             supabase
               .from('nutrition_templates')
               .select('meals')
-              .eq('id', '__spot_system_meta__')
+              .eq('id', '__spot_system_coaches_and_groups__')
               .maybeSingle(),
           ]).then(([profile, metaRow]) => {
             if (!profile) return null;
@@ -792,27 +794,46 @@ export async function POST(request: NextRequest) {
   if (!verifyCsrfOrigin(request)) {
     return NextResponse.json({ error: 'בקשה אינה מורשית' }, { status: 403 });
   }
-  const session = getSessionFromRequest(request);
-  if (!session || session.role !== 'admin') {
+  const auth = await authenticateActiveSession(request, { touchLastSeen: false });
+  if (!auth.ok) return auth.response;
+  const session = auth.session;
+  if (session.role !== 'admin') {
     return NextResponse.json(
       { error: 'גישה מותרת למנהל מערכת ראשי בלבד' },
       { status: 403 }
     );
   }
 
-  const body = (await request.json().catch(() => ({}))) as {
+  let body: {
     action?: string;
     traceId?: string;
     isSaved?: boolean;
     reviewStatus?: 'new' | 'resolved';
-  };
+  } = {};
+  const rawText = await request.text().catch(() => '');
+  if (rawText.trim()) {
+    try {
+      body = JSON.parse(rawText);
+    } catch {
+      return NextResponse.json(
+        { error: 'מבנה הבקשה אינו תקין (JSON)' },
+        { status: 400 }
+      );
+    }
+  }
 
   if (body?.action === 'toggle-trace-saved' && body.traceId) {
     const res = await updateAdminAiTraceFlags({
       traceId: sanitizeIdentifier(body.traceId, 80),
       isSaved: Boolean(body.isSaved),
     });
-    return NextResponse.json({ ok: res.ok });
+    if (!res.ok) {
+      return NextResponse.json(
+        { ok: false, error: 'שגיאה בעדכון מצב שיחת ה-AI' },
+        { status: 503 }
+      );
+    }
+    return NextResponse.json({ ok: true });
   }
 
   if (body?.action === 'update-trace-review' && body.traceId) {
@@ -820,7 +841,20 @@ export async function POST(request: NextRequest) {
       traceId: sanitizeIdentifier(body.traceId, 80),
       reviewStatus: body.reviewStatus === 'resolved' ? 'resolved' : 'new',
     });
-    return NextResponse.json({ ok: res.ok });
+    if (!res.ok) {
+      return NextResponse.json(
+        { ok: false, error: 'שגיאה בעדכון סטטוס הבדיקה' },
+        { status: 503 }
+      );
+    }
+    return NextResponse.json({ ok: true });
+  }
+
+  if (body?.action && body.action !== 'rollup_and_prune') {
+    return NextResponse.json(
+      { error: 'פעולת ניטור אינה חוקית' },
+      { status: 400 }
+    );
   }
 
   if (
@@ -830,7 +864,7 @@ export async function POST(request: NextRequest) {
   ) {
     return NextResponse.json(
       { error: 'חסר SUPABASE_SERVICE_ROLE_KEY בהגדרות השרת' },
-      { status: 400 }
+      { status: 503 }
     );
   }
 

@@ -149,26 +149,36 @@ export async function sendWebPushToSubscriptions(
 
   await Promise.all(
     Array.from(uniqueSubs.values()).map(async (sub) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await sendNotification(
-          {
-            endpoint: sub.endpoint,
-            keys: {
-              p256dh: sub.keys.p256dh,
-              auth: sub.keys.auth,
+        await Promise.race([
+          sendNotification(
+            {
+              endpoint: sub.endpoint,
+              keys: {
+                p256dh: sub.keys.p256dh,
+                auth: sub.keys.auth,
+              },
             },
-          },
-          wirePayload,
-          {
-            TTL: 60 * 60 * 12,
-            urgency: 'high',
-            vapidDetails: {
-              subject: vapid.subject,
-              publicKey: vapid.publicKey,
-              privateKey: vapid.privateKey,
-            },
-          }
-        );
+            wirePayload,
+            {
+              TTL: 60 * 60 * 12,
+              urgency: 'high',
+              timeout: 11_000,
+              vapidDetails: {
+                subject: vapid.subject,
+                publicKey: vapid.publicKey,
+                privateKey: vapid.privateKey,
+              },
+            }
+          ),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error('Web Push request timeout (12s)')),
+              12_000
+            );
+          }),
+        ]);
         sentCount += 1;
       } catch (err) {
         const statusCode =
@@ -185,6 +195,8 @@ export async function sendWebPushToSubscriptions(
             statusCode ? `HTTP ${statusCode}: ${message}` : message
           );
         }
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     })
   );

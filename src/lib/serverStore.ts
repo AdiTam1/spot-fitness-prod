@@ -65,14 +65,18 @@ import {
   loadSemanticSearchEnabledFromSupabase,
   loadSingleCoachFromSupabase,
   loadSingleTraineeFromSupabase,
+  loadSingleTraineeOutcomeFromSupabase,
   loadSingleTraineeWithVersionFromSupabase,
   loadStateFromSupabase,
   loadTraineeAccessStateFromSupabase,
+  loadTraineeIdsForCoachFromSupabase,
+  loadTraineeIdsInGroupFromSupabase,
   loadTraineeLiveAuthState,
   loadTraineePendingAiJobsFromSupabase,
   loadTraineeSyncBundleFromSupabase,
   saveAppReleasePolicyToSupabase,
   saveCoachCustomFoodsToSupabase,
+  saveCoachInviteCodeToSupabase,
   saveCoachPushSettingsToSupabase,
   saveCoachesToSupabase,
   saveGlobalCustomFoodsToSupabase,
@@ -299,7 +303,7 @@ async function loadServerStateInternal(
     return {
       coachEmail,
       coachPasswordHash,
-      coachInviteCode,
+      coachInviteCode: remote.coachInviteCode || coachInviteCode,
       coaches: remote.coaches,
       groups,
       templates: cleanedTemplates,
@@ -582,20 +586,37 @@ export async function appendAppUpdatePushHistoryOnServer(
   return nextList;
 }
 
-export async function getSingleTraineeFromServer(
+export async function getSingleTraineeOutcomeFromServer(
   traineeId: string
-): Promise<TraineeProfile | null> {
+): Promise<{
+  trainee: TraineeProfile | null;
+  dbUnavailable?: boolean;
+  dbError?: string;
+}> {
   if (isSupabaseConfigured) {
-    const found = await loadSingleTraineeFromSupabase(traineeId);
-    return found
-      ? stripLegacySeededRecommendedOptionsFromTrainee(found).trainee
-      : null;
+    const res = await loadSingleTraineeOutcomeFromSupabase(traineeId);
+    return {
+      trainee: res.trainee
+        ? stripLegacySeededRecommendedOptionsFromTrainee(res.trainee).trainee
+        : null,
+      dbUnavailable: res.dbUnavailable,
+      dbError: res.dbError,
+    };
   }
   const state = await getServerDbState();
   const found = state.trainees.find((t) => t.id === traineeId);
-  return found
-    ? stripLegacySeededRecommendedOptionsFromTrainee(found).trainee
-    : null;
+  return {
+    trainee: found
+      ? stripLegacySeededRecommendedOptionsFromTrainee(found).trainee
+      : null,
+  };
+}
+
+export async function getSingleTraineeFromServer(
+  traineeId: string
+): Promise<TraineeProfile | null> {
+  const res = await getSingleTraineeOutcomeFromServer(traineeId);
+  return res.trainee;
 }
 
 /**
@@ -770,6 +791,9 @@ async function persistUpdatedStateDiff(
     if (next.coaches !== current.coaches) {
       tasks.push(saveCoachesToSupabase(next.coaches));
     }
+    if (next.coachInviteCode !== current.coachInviteCode) {
+      tasks.push(saveCoachInviteCodeToSupabase(next.coachInviteCode));
+    }
     if (next.groups !== current.groups) {
       tasks.push(saveGroupsToSupabase(next.groups));
     }
@@ -854,13 +878,52 @@ export async function updateServerDbState(
  * עדכון אטומי מוגן-מקביליות עבור מתאמן בודד (Per-Trainee Lock + Optimistic CAS Retry).
  * מונע דריסות בין בקשות AI ברקע, שמירת ארוחה מהטלפון, עריכת מאמן וסנכרון צעדים.
  */
+export async function getTraineeIdsInGroupOnServer(
+  groupId: string
+): Promise<string[]> {
+  if (isSupabaseConfigured) {
+    const res = await loadTraineeIdsInGroupFromSupabase(groupId);
+    if (res.error) {
+      throw new Error(res.error);
+    }
+    return res.ids;
+  }
+  const state = await getServerDbState();
+  return state.trainees.filter((t) => t.groupId === groupId).map((t) => t.id);
+}
+
+export async function getTraineeIdsForCoachOnServer(
+  coachId: string,
+  includeAll = false
+): Promise<string[]> {
+  if (isSupabaseConfigured) {
+    const res = await loadTraineeIdsForCoachFromSupabase(coachId, includeAll);
+    if (res.error) {
+      throw new Error(res.error);
+    }
+    return res.ids;
+  }
+  const state = await getServerDbState();
+  if (includeAll) {
+    return state.trainees.map((t) => t.id);
+  }
+  return state.trainees
+    .filter(
+      (t) =>
+        t.primaryCoachId === coachId ||
+        (Array.isArray(t.sharedCoachIds) && t.sharedCoachIds.includes(coachId))
+    )
+    .map((t) => t.id);
+}
+
 export async function updateTraineeAtomic(
   traineeId: string,
   updater: (prev: TraineeProfile) => TraineeProfile | null,
-  maxCasAttempts = 5
+  maxCasAttempts = 6
 ): Promise<{ prev: TraineeProfile | null; next: TraineeProfile | null }> {
   return runWithTraineeLock(traineeId, async () => {
     if (isSupabaseConfigured) {
+      let lastDbError: string | undefined;
       for (let attempt = 0; attempt < maxCasAttempts; attempt++) {
         const loaded = await loadSingleTraineeWithVersionFromSupabase(traineeId);
         if (!loaded) return { prev: null, next: null };
@@ -868,24 +931,22 @@ export async function updateTraineeAtomic(
         if (!updated || updated === loaded.trainee) {
           return { prev: loaded.trainee, next: loaded.trainee };
         }
-        const { conflicted } = await saveSingleTraineeCasToSupabase(
+        const { conflicted, dbError } = await saveSingleTraineeCasToSupabase(
           updated,
           loaded.updatedAt
         );
         if (!conflicted) {
           return { prev: loaded.trainee, next: updated };
         }
-        await new Promise((r) => setTimeout(r, 30 + Math.floor(Math.random() * 60)));
+        if (dbError) {
+          lastDbError = dbError;
+        }
+        await new Promise((r) => setTimeout(r, 35 + Math.floor(Math.random() * 65)));
       }
-      // ניסיון אחרון מובטח אחרי התנגשויות מרובות
-      const fresh = await loadSingleTraineeFromSupabase(traineeId);
-      if (!fresh) return { prev: null, next: null };
-      const finalUpdated = updater(fresh);
-      if (!finalUpdated || finalUpdated === fresh) {
-        return { prev: fresh, next: fresh };
-      }
-      await saveTraineesToSupabase([finalUpdated]);
-      return { prev: fresh, next: finalUpdated };
+      throw new Error(
+        lastDbError ||
+          'CONCURRENT_CONFLICT: התקבלו מספר עדכונים במקביל — אנא נסה לשמור שוב בעוד רגע'
+      );
     }
 
     const current = await getServerDbState();
@@ -911,6 +972,32 @@ export async function updateTraineeAtomic(
 export async function deleteCoachWithOrphanProtection(
   coachId: string
 ): Promise<ServerDatabaseState> {
+  if (isSupabaseConfigured) {
+    const [affectedRes, metaState] = await Promise.all([
+      loadTraineeIdsForCoachFromSupabase(coachId),
+      getServerMetaAndCoachesState(),
+    ]);
+    await deleteCoachFromSupabase(coachId);
+    for (const tid of affectedRes.ids) {
+      await updateTraineeAtomic(tid, (t) => {
+        if (t.primaryCoachId !== coachId && !(t.sharedCoachIds || []).includes(coachId)) {
+          return t;
+        }
+        return {
+          ...t,
+          primaryCoachId:
+            t.primaryCoachId === coachId ? 'coach-admin' : t.primaryCoachId,
+          sharedCoachIds: (t.sharedCoachIds || []).filter((id) => id !== coachId),
+        };
+      }).catch(() => {});
+    }
+    return {
+      ...metaState,
+      coaches: metaState.coaches.filter((c) => c.id !== coachId),
+      trainees: [],
+    };
+  }
+
   const current = await getServerDbState();
   const next: ServerDatabaseState = {
     ...current,
@@ -922,22 +1009,31 @@ export async function deleteCoachWithOrphanProtection(
       sharedCoachIds: (t.sharedCoachIds || []).filter((id) => id !== coachId),
     })),
   };
-
-  if (isSupabaseConfigured) {
-    await Promise.all([
-      deleteCoachFromSupabase(coachId),
-      saveTraineesToSupabase(next.trainees),
-    ]);
-  } else {
-    saveLocalServerFile(next);
-  }
-
+  saveLocalServerFile(next);
   return next;
 }
 
 export async function deleteGroupOnServer(
   groupId: string
 ): Promise<ServerDatabaseState> {
+  if (isSupabaseConfigured) {
+    const [groupIdsRes, metaState] = await Promise.all([
+      loadTraineeIdsInGroupFromSupabase(groupId),
+      getServerMetaAndCoachesState(),
+    ]);
+    await deleteGroupFromSupabase(groupId);
+    for (const tid of groupIdsRes.ids) {
+      await updateTraineeAtomic(tid, (t) =>
+        t.groupId === groupId ? { ...t, groupId: undefined } : t
+      ).catch(() => {});
+    }
+    return {
+      ...metaState,
+      groups: metaState.groups.filter((g) => g.id !== groupId),
+      trainees: [],
+    };
+  }
+
   const current = await getServerDbState();
   const next: ServerDatabaseState = {
     ...current,
@@ -947,34 +1043,29 @@ export async function deleteGroupOnServer(
       t.groupId === groupId ? { ...t, groupId: undefined } : t
     ),
   };
-
-  if (isSupabaseConfigured) {
-    await Promise.all([
-      deleteGroupFromSupabase(groupId),
-      saveTraineesToSupabase(next.trainees),
-    ]);
-  } else {
-    saveLocalServerFile(next);
-  }
-
+  saveLocalServerFile(next);
   return next;
 }
 
 export async function deleteTemplateOnServer(
   templateId: string
 ): Promise<ServerDatabaseState> {
+  if (isSupabaseConfigured) {
+    const current = await getServerMetaAndCoachesState();
+    await deleteTemplateFromSupabase(templateId);
+    return {
+      ...current,
+      templates: current.templates.filter((t) => t.id !== templateId),
+      trainees: [],
+    };
+  }
+
   const current = await getServerDbState();
   const next: ServerDatabaseState = {
     ...current,
     templates: current.templates.filter((t) => t.id !== templateId),
   };
-
-  if (isSupabaseConfigured) {
-    await deleteTemplateFromSupabase(templateId);
-  } else {
-    saveLocalServerFile(next);
-  }
-
+  saveLocalServerFile(next);
   return next;
 }
 

@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const fetchCache = 'force-no-store';
+export const maxDuration = 60;
 import {
   sanitizeNumber,
   sanitizeText,
@@ -15,7 +17,7 @@ import {
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import {
   canCoachAccessTrainee,
-  getSingleTraineeFromServer,
+  getSingleTraineeOutcomeFromServer,
   updateTraineeAtomic,
 } from '@/lib/serverStore';
 import {
@@ -578,9 +580,17 @@ export const POST = withTelemetryHandler('/api/ai/recommend-meal', async (reques
   }
 
   try {
-    const body = await request.json();
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return NextResponse.json(
+        { error: 'מבנה הבקשה אינו תקין (JSON)' },
+        { status: 400 }
+      );
+    }
     const {
-      action,
+      action = 'recommend',
       traineeId,
       targetMacros,
       remainingMacros,
@@ -589,7 +599,7 @@ export const POST = withTelemetryHandler('/api/ai/recommend-meal', async (reques
       feedbackText,
       customApiKey,
     } = body as {
-      action: 'recommend' | 'learn-preference';
+      action?: 'recommend' | 'learn-preference';
       traineeId: string;
       targetMacros?: MacroTargets;
       remainingMacros?: MacroTargets;
@@ -599,11 +609,25 @@ export const POST = withTelemetryHandler('/api/ai/recommend-meal', async (reques
       customApiKey?: string;
     };
 
+    if (action !== 'recommend' && action !== 'learn-preference') {
+      return NextResponse.json(
+        { error: 'פעולת המלצה אינה חוקית' },
+        { status: 400 }
+      );
+    }
+
     const targetTraineeId =
       session.role === 'trainee' ? session.id : String(traineeId || '');
     telemetryMode = action || 'recommend';
     telemetryTargetTraineeId = targetTraineeId;
-    const trainee = await getSingleTraineeFromServer(targetTraineeId);
+    const traineeOutcome = await getSingleTraineeOutcomeFromServer(targetTraineeId);
+    if (traineeOutcome.dbUnavailable) {
+      return NextResponse.json(
+        { error: 'תקלה זמנית בחיבור למסד הנתונים — נסה שוב בעוד רגע', transient: true },
+        { status: 503 }
+      );
+    }
+    const trainee = traineeOutcome.trainee;
 
     if (!trainee) {
       return NextResponse.json({ error: 'מתאמן לא נמצא' }, { status: 404 });
@@ -714,7 +738,10 @@ ${contextLines.join('\n') || 'ללא מגבלות מיוחדות'}
   ]
 }`;
 
-      const geminiRes = await callGeminiJson(apiKey, prompt, GEMINI_TEXT_MODELS);
+      const geminiRes = await callGeminiJson(apiKey, prompt, GEMINI_TEXT_MODELS, {
+        perAttemptTimeoutMs: 14_000,
+        totalBudgetMs: 36_000,
+      });
       if (
         geminiRes.parsed &&
         Array.isArray(geminiRes.parsed.options) &&

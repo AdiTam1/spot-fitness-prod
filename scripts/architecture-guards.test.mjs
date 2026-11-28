@@ -118,24 +118,33 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
       'mergeLogsPreservingPendingAi must keep omitted historical server dates intact'
     );
 
-    const coachPostStart = code.indexOf("action === 'coach-complete-onboarding'");
-    assert.ok(coachPostStart > 0);
-    const beforeCoachPost = code.slice(0, coachPostStart);
-
-    // Inside manage-quick-chips, getServerDbState is allowed ONLY inside scope === 'coach-trainees'
-    const firstGetDbBeforeCoach = beforeCoachPost.indexOf('getServerDbState(');
-    const coachChipsScopeIdx = beforeCoachPost.indexOf("scope === 'coach-trainees'");
-    assert.ok(
-      firstGetDbBeforeCoach > 0 && coachChipsScopeIdx > 0,
-      'expected bounded getServerDbState check in data route'
-    );
-    const getTraineeBlock = beforeCoachPost.slice(0, beforeCoachPost.indexOf('async function handleDataPost'));
+    const postIdx = code.indexOf('async function handleDataPost');
+    assert.ok(postIdx > 0);
+    const getTraineeBlock = code.slice(0, postIdx);
     const traineeIfIdx = getTraineeBlock.indexOf("session.role === 'trainee'");
     const previewIdx = getTraineeBlock.indexOf('if (requestedTraineeId)');
     const rosterLoadIdx = getTraineeBlock.indexOf('getServerDbState(');
     assert.ok(
       traineeIfIdx < previewIdx && previewIdx < rosterLoadIdx,
       'GET /api/data must handle trainee sync and ?traineeId preview before roster getServerDbState()'
+    );
+
+    const postBlock = code.slice(postIdx);
+    assert.equal(
+      /\bgetServerDbState\s*\(/.test(postBlock),
+      false,
+      'handleDataPost must never call getServerDbState()'
+    );
+    assert.equal(
+      /\bupdateServerDbState\s*\(/.test(postBlock),
+      false,
+      'handleDataPost must never call updateServerDbState()'
+    );
+    assert.ok(code.includes("action === 'patch-day-metrics'"));
+    assert.ok(code.includes("action === 'upsert-meal-slot'"));
+    assert.ok(
+      code.includes('hasTraineeDbIdempotencyKey('),
+      '/api/data must enforce persistent DB idempotency on granular offline retries'
     );
   });
 
@@ -145,6 +154,8 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
     assert.ok(code.includes('lastSyncVersionRef'));
     assert.ok(code.includes('&windowDays=14'));
     assert.ok(code.includes("currentUser?.role === 'trainee' ? 30000 : 60000"));
+    assert.ok(code.includes('applyPendingOutboxOverlayToTrainees('));
+    assert.ok(code.includes('pruneOutboxItemsNotOwnedBy('));
   });
 
   it('analyze-meal uses lightweight backgroundJob auth and cancellation checks instead of SELECT *', () => {
@@ -181,18 +192,43 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
       'expected mergeHydratedTraineeFieldsForRoster in src/lib/traineeSanitize.ts'
     );
     assert.ok(
-      sanitizeCode.includes('buildTraineeUpdateDeltaPayload'),
-      'expected buildTraineeUpdateDeltaPayload in src/lib/traineeSanitize.ts'
+      sanitizeCode.includes('buildTraineeUpdateDeltaPayload') &&
+        sanitizeCode.includes('extractGranularTraineeMutation'),
+      'expected buildTraineeUpdateDeltaPayload and extractGranularTraineeMutation in src/lib/traineeSanitize.ts'
     );
 
     const pageCode = stripComments(readRepoFile('src/app/page.tsx'));
     assert.ok(
-      pageCode.includes('buildTraineeUpdateDeltaPayload('),
-      'HomePage must send delta trainee updates instead of full 5MB profiles'
+      pageCode.includes('extractGranularTraineeMutation('),
+      'HomePage must send granular or delta trainee updates instead of full 5MB profiles'
     );
     assert.ok(
       pageCode.includes('trainee_save_failed'),
       'HomePage must emit rich trainee_save_failed telemetry on mutation errors'
     );
+  });
+
+  it('media proxy, CAS error propagation, push timeouts, and telemetry caps stay hardened', () => {
+    const viewCode = stripComments(readRepoFile('src/app/api/media/view/route.ts'));
+    assert.ok(viewCode.includes("Vary: 'Cookie'") || viewCode.includes("Vary', 'Cookie'"));
+    assert.ok(viewCode.includes("'X-Content-Type-Options': 'nosniff'"));
+    assert.ok(viewCode.includes("'Cache-Control': 'private, max-age=31536000, immutable'"));
+
+    const mediaCode = stripComments(readRepoFile('src/lib/mediaServer.ts'));
+    assert.ok(mediaCode.includes('detectSafeImageMimeFromBuffer('));
+    assert.ok(mediaCode.includes("kind === 'custom_food' || kind === 'tool'"));
+
+    const customFoodCode = stripComments(readRepoFile('src/app/api/food/custom/route.ts'));
+    assert.ok(customFoodCode.includes('extractMediaPathFromUrl('));
+
+    const sbCode = stripComments(readRepoFile('src/lib/supabase.ts'));
+    assert.ok(sbCode.includes("error.code === 'PGRST116'"));
+    assert.ok(sbCode.includes('legacyCas'));
+
+    const wpCode = stripComments(readRepoFile('src/lib/webPushServer.ts'));
+    assert.ok(wpCode.includes('timeout: 11_000'));
+
+    const trackerCode = stripComments(readRepoFile('src/lib/telemetry/clientTracker.ts'));
+    assert.ok(trackerCode.includes('MAX_TELEMETRY_BATCH_CHARS'));
   });
 });

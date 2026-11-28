@@ -684,6 +684,7 @@ export type SupabaseLoadedState = {
   groups: TraineeGroup[];
   templates: NutritionTemplate[];
   trainees: TraineeProfile[];
+  coachInviteCode?: string;
   globalQuickChips: QuickContextChip[];
   globalCustomFoods: CustomFoodItem[];
   coachCustomFoods: Record<string, CustomFoodItem[]>;
@@ -761,6 +762,7 @@ async function loadSupabaseStateInternal(
   );
   let fallbackCoaches: CoachProfile[] = [];
   let fallbackGroups: TraineeGroup[] = [];
+  let coachInviteCode: string | undefined;
   let globalQuickChips: QuickContextChip[] = [];
   let globalCustomFoods: CustomFoodItem[] = [];
   let coachCustomFoods: Record<string, CustomFoodItem[]> = {};
@@ -779,6 +781,7 @@ async function loadSupabaseStateInternal(
     const metaObj = systemMetaRow.meals as {
       coaches?: CoachProfile[];
       groups?: TraineeGroup[];
+      coachInviteCode?: string;
       globalQuickChips?: QuickContextChip[];
       globalCustomFoods?: CustomFoodItem[];
       coachCustomFoods?: Record<string, CustomFoodItem[]>;
@@ -789,6 +792,9 @@ async function loadSupabaseStateInternal(
       userClientVersions?: Record<string, UserClientVersionInfo>;
       appUpdatePushHistory?: AppUpdatePushHistoryEntry[];
     };
+    if (typeof metaObj.coachInviteCode === 'string' && metaObj.coachInviteCode.trim()) {
+      coachInviteCode = metaObj.coachInviteCode.trim().toUpperCase();
+    }
     if (Array.isArray(metaObj.coaches)) {
       fallbackCoaches = metaObj.coaches;
     }
@@ -910,6 +916,7 @@ async function loadSupabaseStateInternal(
     groups,
     templates,
     trainees,
+    coachInviteCode,
     globalQuickChips,
     globalCustomFoods,
     coachCustomFoods,
@@ -1296,10 +1303,10 @@ export async function loadSingleTraineeWithVersionFromSupabase(
     .eq('id', traineeId)
     .maybeSingle();
   if (error) {
-    console.warn(
-      `[loadSingleTraineeWithVersionFromSupabase] DB error for ${traineeId}: ${formatSupabaseError('trainees', error)}`
-    );
-    return null;
+    if (error.code === 'PGRST116') return null;
+    const msg = formatSupabaseError('trainees', error);
+    console.warn(`[loadSingleTraineeWithVersionFromSupabase] DB error for ${traineeId}: ${msg}`);
+    throw new Error(msg);
   }
   if (!data) return null;
   return {
@@ -1653,6 +1660,7 @@ export async function loadTraineeSyncBundleFromSupabase(opts: {
 export interface SystemMetaShape {
   coaches?: CoachProfile[];
   groups?: TraineeGroup[];
+  coachInviteCode?: string;
   globalQuickChips?: QuickContextChip[];
   globalCustomFoods?: CustomFoodItem[];
   coachCustomFoods?: Record<string, CustomFoodItem[]>;
@@ -1699,6 +1707,10 @@ async function mutateSystemMetaBackup(
         partial.groups !== undefined
           ? partial.groups
           : currentMeta.groups || [],
+      coachInviteCode:
+        partial.coachInviteCode !== undefined
+          ? partial.coachInviteCode
+          : currentMeta.coachInviteCode,
       globalQuickChips:
         partial.globalQuickChips !== undefined
           ? partial.globalQuickChips
@@ -1838,6 +1850,15 @@ export async function appendAppUpdatePushHistoryInSupabase(
     };
   });
   return res.meta?.appUpdatePushHistory || [entry];
+}
+
+export async function saveCoachInviteCodeToSupabase(
+  coachInviteCode: string
+) {
+  const res = await saveSystemMetaBackup({ coachInviteCode });
+  if (!res.ok) {
+    throw new Error(res.error || 'Supabase coach invite code save failed');
+  }
 }
 
 export async function saveGlobalQuickChipsToSupabase(
@@ -2019,12 +2040,59 @@ export async function saveCoachesToSupabase(
   }
 }
 
+export async function loadTraineeIdsInGroupFromSupabase(
+  groupId: string
+): Promise<{ ids: string[]; error?: string }> {
+  if (!supabase || !groupId) return { ids: [] };
+  const { data, error } = await supabase
+    .from('trainees')
+    .select('id')
+    .eq('group_id', groupId);
+  if (error) {
+    return { ids: [], error: formatSupabaseError('trainees', error) };
+  }
+  return {
+    ids: Array.isArray(data) ? data.map((r) => String(r.id)).filter(Boolean) : [],
+  };
+}
+
+export async function loadTraineeIdsForCoachFromSupabase(
+  coachId: string,
+  includeAll = false
+): Promise<{ ids: string[]; error?: string }> {
+  if (!supabase || (!coachId && !includeAll)) return { ids: [] };
+  if (includeAll) {
+    const { data, error } = await supabase.from('trainees').select('id');
+    if (error) {
+      return { ids: [], error: formatSupabaseError('trainees', error) };
+    }
+    return {
+      ids: Array.isArray(data) ? data.map((r) => String(r.id)).filter(Boolean) : [],
+    };
+  }
+  const { data, error } = await supabase
+    .from('trainees')
+    .select('id, primary_coach_id, shared_coach_ids');
+  if (error) {
+    return { ids: [], error: formatSupabaseError('trainees', error) };
+  }
+  const ids = (Array.isArray(data) ? data : [])
+    .filter((r) => {
+      const primary = String(r.primary_coach_id || '');
+      const shared = Array.isArray(r.shared_coach_ids) ? r.shared_coach_ids : [];
+      return primary === coachId || shared.includes(coachId);
+    })
+    .map((r) => String(r.id))
+    .filter(Boolean);
+  return { ids };
+}
+
 export async function deleteCoachFromSupabase(coachId: string) {
   if (!supabase) return;
   await supabase.from('coaches').delete().eq('id', coachId);
-  const fullState = await loadStateFromSupabase();
-  const remaining = fullState.coaches.filter((c) => c.id !== coachId);
-  await saveSystemMetaBackup({ coaches: remaining });
+  await mutateSystemMetaBackup((cur) => ({
+    coaches: (cur.coaches || []).filter((c) => c.id !== coachId),
+  }));
 }
 
 export async function saveGroupsToSupabase(
@@ -2091,9 +2159,9 @@ export async function saveGroupsToSupabase(
 export async function deleteGroupFromSupabase(groupId: string) {
   if (!supabase) return;
   await supabase.from('trainee_groups').delete().eq('id', groupId);
-  const fullState = await loadStateFromSupabase();
-  const remaining = fullState.groups.filter((g) => g.id !== groupId);
-  await saveSystemMetaBackup({ groups: remaining });
+  await mutateSystemMetaBackup((cur) => ({
+    groups: (cur.groups || []).filter((g) => g.id !== groupId),
+  }));
 }
 
 export async function saveTemplatesToSupabase(templates: NutritionTemplate[]) {
@@ -2236,9 +2304,13 @@ function buildTraineeSessionAwareRow(t: TraineeProfile, updatedAtIso: string) {
 export async function saveSingleTraineeCasToSupabase(
   trainee: TraineeProfile,
   expectedUpdatedAt: string | null
-): Promise<{ conflicted: boolean }> {
+): Promise<{ conflicted: boolean; dbError?: string }> {
   if (!supabase) return { conflicted: false };
-  const nextUpdatedAt = new Date().toISOString();
+  const parsedExpectedMs = expectedUpdatedAt ? new Date(expectedUpdatedAt).getTime() : 0;
+  const nextMs = Number.isFinite(parsedExpectedMs)
+    ? Math.max(Date.now(), parsedExpectedMs + 1)
+    : Date.now();
+  const nextUpdatedAt = new Date(nextMs).toISOString();
   if (expectedUpdatedAt) {
     const row = buildTraineeSessionAwareRow(trainee, nextUpdatedAt);
     const { data, error } = await supabase
@@ -2250,7 +2322,25 @@ export async function saveSingleTraineeCasToSupabase(
     if (!error) {
       return { conflicted: !data || data.length === 0 };
     }
-    // אם חסרה עמודה ישנה בסכמה, נפילה חזרה ל-upsert הגמיש הרגיל
+    if (!isMissingColumnOrSchemaError(error)) {
+      return {
+        conflicted: true,
+        dbError: formatSupabaseError('trainees', error),
+      };
+    }
+    // אם עמודה משנית חסרה בסכמה ישנה, שמירה אטומית עם הגנת updated_at על עמודות הבסיס לפני fallback
+    const legacyCas = await supabase
+      .from('trainees')
+      .update({
+        logs: packTraineeLogsWithMeta(trainee),
+        updated_at: nextUpdatedAt,
+      })
+      .eq('id', trainee.id)
+      .eq('updated_at', expectedUpdatedAt)
+      .select('id');
+    if (!legacyCas.error) {
+      return { conflicted: !legacyCas.data || legacyCas.data.length === 0 };
+    }
   }
   await saveTraineesToSupabase([trainee]);
   return { conflicted: false };
@@ -2512,7 +2602,7 @@ export async function saveScraperSuiteCatalogToSupabase(
 // =====================================================================
 
 const FOOD_CATALOG_SELECT_COLS =
-  'id, name, brand, category, barcode, calories, protein, carbs, fat, units, source, source_site_id, source_site_name, source_url, updated_at';
+  'id, name, brand, category, barcode, calories, protein, carbs, fat, units, source, source_site_id, source_site_name, source_url, pick_count, updated_at';
 
 function isMissingFoodTableError(err: SbErrorLike): boolean {
   if (!err) return false;

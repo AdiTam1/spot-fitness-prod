@@ -21,6 +21,7 @@ import {
   TraineeServingTool,
 } from '@/types/nutrition';
 import { compressMealImage } from '@/utils/imageCompression';
+import { uploadCompressedDataUrlToStorage } from '@/lib/mediaUploadClient';
 import { parseOptionalDecimal } from '@/lib/numericInput';
 
 interface ServingToolsManagerModalProps {
@@ -116,8 +117,12 @@ export function ServingToolsManagerModal({
       const next: { dataUrl: string; angle: 'top-down' | 'side-45'; sizeKB: number }[] = [];
       for (let i = 0; i < files.length; i++) {
         const compressed = await compressMealImage(files[i], 900, 0.78);
+        const uploadedUrl = await uploadCompressedDataUrlToStorage(
+          compressed.dataUrl,
+          { kind: 'tool' }
+        );
         next.push({
-          dataUrl: compressed.dataUrl,
+          dataUrl: uploadedUrl,
           angle: toolImages.length + i === 0 ? defaultAngle : 'side-45',
           sizeKB: compressed.sizeKB,
         });
@@ -189,6 +194,7 @@ export function ServingToolsManagerModal({
   };
 
   const handleAddTool = async () => {
+    if (saving) return;
     const cleanName = toolName.trim();
     if (!cleanName) {
       setErrorBanner('יש להזין שם לכלי (למשל: צלחת לבנה גדולה)');
@@ -222,12 +228,15 @@ export function ServingToolsManagerModal({
       setToolImages([]);
       setMeasuredByAiFlag(false);
       setAiResultNote(null);
+    } catch {
+      setErrorBanner('שגיאת תקשורת בשמירת הכלי — נסה שוב.');
     } finally {
       setSaving(false);
     }
   };
 
   const handleDeleteTool = async (toolId: string) => {
+    if (saving) return;
     setSaving(true);
     setErrorBanner(null);
     try {
@@ -235,12 +244,15 @@ export function ServingToolsManagerModal({
         customServingTools: tools.filter((t) => t.id !== toolId),
       });
       if (res.error) setErrorBanner(res.error);
+    } catch {
+      setErrorBanner('שגיאת תקשורת במחיקת הכלי — נסה שוב.');
     } finally {
       setSaving(false);
     }
   };
 
   const handleAddUnit = async () => {
+    if (saving) return;
     const cleanName = unitName.trim();
     const parsedGrams = parseOptionalDecimal(unitGrams);
     if (!cleanName) {
@@ -270,12 +282,15 @@ export function ServingToolsManagerModal({
       setUnitName('');
       setUnitKeyword('');
       setUnitGrams(180);
+    } catch {
+      setErrorBanner('שגיאת תקשורת בשמירת היחידה — נסה שוב.');
     } finally {
       setSaving(false);
     }
   };
 
   const handleDeleteUnit = async (unitId: string) => {
+    if (saving) return;
     setSaving(true);
     setErrorBanner(null);
     try {
@@ -283,6 +298,8 @@ export function ServingToolsManagerModal({
         customFoodUnits: customUnits.filter((u) => u.id !== unitId),
       });
       if (res.error) setErrorBanner(res.error);
+    } catch {
+      setErrorBanner('שגיאת תקשורת במחיקת היחידה — נסה שוב.');
     } finally {
       setSaving(false);
     }

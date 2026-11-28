@@ -5,7 +5,7 @@ export const AI_TRACE_CRASHED_CAP = 100;
 
 /**
  * שומר על תקרת התור (250 היסטוריה / 100 קריסות) לפי FIFO:
- * פריטים עם isSaved=true אינם נמחקים לעולם, אך נספרים כחלק מהמכסה הכוללת של התור.
+ * פריטים עם isSaved=true אינם נמחקים, נספרים בתקרה עד רצפת מינימום של 25 רשומות רגילות כדי שהיסטוריה חדשה לא תורעב.
  */
 export function pruneQueueInMemory(
   traces: AiConversationTraceRecord[],
@@ -17,17 +17,11 @@ export function pruneQueueInMemory(
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const others = traces.filter((t) => t.queueType !== queueType);
 
-  if (inQueue.length <= cap) return traces;
-
-  let toDrop = inQueue.length - cap;
-  const keptReversed: AiConversationTraceRecord[] = [];
-  for (let i = inQueue.length - 1; i >= 0; i--) {
-    const row = inQueue[i];
-    if (toDrop > 0 && !row.isSaved) {
-      toDrop--;
-      continue;
-    }
-    keptReversed.push(row);
-  }
-  return [...others, ...keptReversed.reverse()];
+  const pinned = inQueue.filter((t) => t.isSaved);
+  const unpinnedBudget = Math.max(25, cap - pinned.length);
+  const unpinned = inQueue.filter((t) => !t.isSaved).slice(0, unpinnedBudget);
+  const kept = [...pinned, ...unpinned].sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt)
+  );
+  return [...others, ...kept];
 }

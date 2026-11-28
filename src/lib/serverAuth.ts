@@ -11,12 +11,12 @@ function getSessionTtlSeconds(role: AuthSessionUser['role']): number {
 }
 
 function getServerSecret(): string {
-  return (
+  const secret =
     process.env.AUTH_SECRET ||
     process.env.GEMINI_API_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    'spot-fitness-server-hmac-secret-key-2026-secure'
-  );
+    process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (secret) return secret;
+  return 'spot-fitness-server-hmac-secret-key-2026-dev-only';
 }
 
 /**
@@ -344,6 +344,15 @@ export function getRateLimitStatusInMemory(
  * אימות כותרת Origin / Host להגנה מפני CSRF בבקשות POST / DELETE
  */
 export function verifyCsrfOrigin(request: NextRequest): boolean {
+  const secFetchSite = request.headers.get('sec-fetch-site')?.trim().toLowerCase();
+  if (
+    secFetchSite &&
+    secFetchSite !== 'same-origin' &&
+    secFetchSite !== 'same-site' &&
+    secFetchSite !== 'none'
+  ) {
+    return false;
+  }
   const origin = request.headers.get('origin');
   const host = request.headers.get('host');
   if (!origin || !host) return true; // בקשות מאותו מקור ללא כותרת חיצונית

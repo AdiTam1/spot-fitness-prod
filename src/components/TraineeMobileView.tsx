@@ -224,20 +224,20 @@ interface TraineeMobileViewProps {
     alertId?: string;
     date?: string;
     mealSlotId?: string;
-  }) => Promise<void>;
+  }) => Promise<{ error?: string } | void>;
   onRestoreCoachDeletedItem?: (params: {
     date: string;
     mealSlotId: string;
     noticeId?: string;
     historyEventId?: string;
     itemId?: string;
-  }) => Promise<void>;
+  }) => Promise<{ error?: string } | void>;
   onRollbackMealHistory?: (params: {
     traineeId: string;
     date: string;
     mealSlotId: string;
     historyEntryId: string;
-  }) => Promise<void>;
+  }) => Promise<{ error?: string } | void>;
   onRefreshDataFromServer?: () => void;
   externalOpenMealRequest?: {
     traineeId: string;
@@ -467,12 +467,15 @@ export function TraineeMobileView({
     }
   }, [trainee.id, trainee.currentWeight]);
 
+  const lastWeeklyCheckInId =
+    trainee.weeklyCheckIns?.[trainee.weeklyCheckIns.length - 1]?.id || '';
   useEffect(() => {
     const chk = trainee.weeklyCheckIns?.[trainee.weeklyCheckIns.length - 1];
     setEnergyLevel(chk?.energyLevel || 4);
     setHungerLevel(chk?.hungerLevel || 3);
     setSleepQuality(chk?.sleepQuality || 4);
-  }, [trainee.id, trainee.weeklyCheckIns]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trainee.id, lastWeeklyCheckInId]);
 
   useEffect(() => {
     if (
@@ -610,8 +613,12 @@ export function TraineeMobileView({
             : undefined
         }
         onCompleteOnboarding={async (data) => {
-          await onCompleteOnboarding(trainee.id, data);
-          setEditingOnboarding(false);
+          try {
+            await onCompleteOnboarding(trainee.id, data);
+            setEditingOnboarding(false);
+          } catch (err) {
+            throw err;
+          }
         }}
       />
     );
@@ -1355,12 +1362,26 @@ export function TraineeMobileView({
                             onClick={() => {
                               setDismissedCoachAlertIds((prev) => [...prev, alert.id]);
                               if (actorRole === 'trainee' && !isCoachPreview) {
-                                void onMarkCoachMealEditsRead?.({
-                                  mode: 'banner',
-                                  alertId: alert.id,
-                                  date: alert.date,
-                                  mealSlotId: alert.mealSlotId,
-                                });
+                                void Promise.resolve(
+                                  onMarkCoachMealEditsRead?.({
+                                    mode: 'banner',
+                                    alertId: alert.id,
+                                    date: alert.date,
+                                    mealSlotId: alert.mealSlotId,
+                                  })
+                                )
+                                  .then((res) => {
+                                    if (res && typeof res === 'object' && 'error' in res && res.error) {
+                                      setDismissedCoachAlertIds((prev) =>
+                                        prev.filter((x) => x !== alert.id)
+                                      );
+                                    }
+                                  })
+                                  .catch(() => {
+                                    setDismissedCoachAlertIds((prev) =>
+                                      prev.filter((x) => x !== alert.id)
+                                    );
+                                  });
                               }
                               setSelectedDate(alert.date);
                               const targetSlot = findTraineeMealSlotById(
@@ -1389,12 +1410,26 @@ export function TraineeMobileView({
                             onClick={() => {
                               setDismissedCoachAlertIds((prev) => [...prev, alert.id]);
                               if (actorRole === 'trainee' && !isCoachPreview) {
-                                void onMarkCoachMealEditsRead?.({
-                                  mode: 'banner',
-                                  alertId: alert.id,
-                                  date: alert.date,
-                                  mealSlotId: alert.mealSlotId,
-                                });
+                                void Promise.resolve(
+                                  onMarkCoachMealEditsRead?.({
+                                    mode: 'banner',
+                                    alertId: alert.id,
+                                    date: alert.date,
+                                    mealSlotId: alert.mealSlotId,
+                                  })
+                                )
+                                  .then((res) => {
+                                    if (res && typeof res === 'object' && 'error' in res && res.error) {
+                                      setDismissedCoachAlertIds((prev) =>
+                                        prev.filter((x) => x !== alert.id)
+                                      );
+                                    }
+                                  })
+                                  .catch(() => {
+                                    setDismissedCoachAlertIds((prev) =>
+                                      prev.filter((x) => x !== alert.id)
+                                    );
+                                  });
                               }
                             }}
                             className="hit-44"
@@ -1847,7 +1882,9 @@ export function TraineeMobileView({
                 if (isBlockedDay) return;
                 const base = todaySleep ?? actTargets.dailySleepTargetHours;
                 const next = Math.min(14, Math.max(0, Math.round((base + delta) * 2) / 2));
-                onUpdateDailyActivity(trainee.id, selectedDate, { sleepHours: next });
+                void Promise.resolve(
+                  onUpdateDailyActivity(trainee.id, selectedDate, { sleepHours: next })
+                ).catch(() => {});
               };
               const stepsSubtitle =
                 currentSteps > 0 ? (
@@ -1941,13 +1978,17 @@ export function TraineeMobileView({
                               onClick={() => {
                                 if (isBlockedDay) return;
                                 const nextCompleted = !isSelected;
-                                onUpdateDailyActivity(trainee.id, selectedDate, {
-                                  workoutLog: isSelected
-                                    ? { completed: false }
-                                    : { completed: true, workoutType: wType, durationMinutes: 50 },
-                                });
+                                void Promise.resolve(
+                                  onUpdateDailyActivity(trainee.id, selectedDate, {
+                                    workoutLog: isSelected
+                                      ? { completed: false }
+                                      : { completed: true, workoutType: wType, durationMinutes: 50 },
+                                  })
+                                ).catch(() => {});
                                 if (nextCompleted && Boolean(trainee.enableWorkoutRestSplit)) {
-                                  onUpdateDayType(trainee.id, selectedDate, 'workout');
+                                  void Promise.resolve(
+                                    onUpdateDayType(trainee.id, selectedDate, 'workout')
+                                  ).catch(() => {});
                                 }
                               }}
                             >
@@ -1997,11 +2038,13 @@ export function TraineeMobileView({
                               }}
                               onClick={() => {
                                 if (isBlockedDay) return;
-                                onUpdateDailyActivity(trainee.id, selectedDate, {
-                                  cardioLog: isSelected
-                                    ? { completed: false }
-                                    : { completed: true, mode: cOpt.mode, label: cOpt.label, durationMinutes: cOpt.mins },
-                                });
+                                void Promise.resolve(
+                                  onUpdateDailyActivity(trainee.id, selectedDate, {
+                                    cardioLog: isSelected
+                                      ? { completed: false }
+                                      : { completed: true, mode: cOpt.mode, label: cOpt.label, durationMinutes: cOpt.mins },
+                                  })
+                                ).catch(() => {});
                               }}
                             >
                               {isSelected && <Check size={14} strokeWidth={2.6} />}
@@ -3237,6 +3280,8 @@ export function TraineeMobileView({
                       setCheckInNote('');
                       setCheckInSavedBanner(true);
                       setTimeout(() => setCheckInSavedBanner(false), 3000);
+                    } catch {
+                      // השגיאה מוצגת למשתמש דרך notifications.show והטיוטה נשמרת
                     } finally {
                       checkInLockRef.current = false;
                       setSavingCheckIn(false);
@@ -3394,6 +3439,8 @@ export function TraineeMobileView({
                 weightKg: trainee.currentWeight,
               });
               setMeasurementModalOpen(false);
+            } catch {
+              // השגיאה מוצגת למשתמש והמודאל נשאר פתוח
             } finally {
               setSavingMeasurements(false);
             }

@@ -82,7 +82,7 @@ const nextConfig = {
           },
           {
             key: 'Permissions-Policy',
-            value: 'camera=(self), microphone=(), geolocation=()', // מתיר מצלמה רק לאפליקציה שלנו (לצילום אוכל וברקוד) וחוסם מיקרופון ומיקום
+            value: 'camera=(self), microphone=(self), geolocation=()', // מתיר מצלמה ומיקרופון רק לאפליקציה שלנו וחוסם מיקום
           },
         ],
       },

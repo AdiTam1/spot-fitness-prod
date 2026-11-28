@@ -108,6 +108,7 @@ import {
   matchesBrandSelection,
 } from '@/lib/foodBrands';
 import { compressMealImage } from '@/utils/imageCompression';
+import { uploadCompressedDataUrlToStorage } from '@/lib/mediaUploadClient';
 import {
   compressDataUrlToThumbnail,
   HEBREW_MONTH_NAMES,
@@ -246,11 +247,11 @@ interface AddMealDrawerProps {
     noticeId?: string;
     historyEventId?: string;
     itemId?: string;
-  }) => Promise<void>;
+  }) => Promise<{ error?: string } | void>;
   onRollbackMealHistory?: (payload: {
     mealSlotId: string;
     historyEntryId: string;
-  }) => Promise<void>;
+  }) => Promise<{ error?: string } | void>;
   onRefreshDataFromServer?: () => void;
   showScraperSources?: boolean;
   semanticSearchEnabled?: boolean;
@@ -513,6 +514,7 @@ export function AddMealDrawer({
   const recLockRef = useRef(false);
   const prefLockRef = useRef(false);
   const saveLockRef = useRef(false);
+  const deletedLocalIdsRef = useRef<Set<string>>(new Set());
   const activeSearchAbortRef = useRef<AbortController | null>(null);
   const liveExpandAbortRef = useRef<AbortController | null>(null);
   const searchAbortedByUserRef = useRef(false);
@@ -712,6 +714,7 @@ export function AddMealDrawer({
         setDismissedFailedJobId(null);
         setAiSummary(null);
         setSaveErrorMsg(null);
+        deletedLocalIdsRef.current.clear();
         setSavedMealsInitialFilter('all');
         pendingAdjustReplaceRef.current = false;
         if (initialTab === 'barcode') {
@@ -774,10 +777,12 @@ export function AddMealDrawer({
               fallbackReason: unackedCompletedAdjust?.fallbackReason,
             });
           } else {
-            // מיזוג אוטומטי כשמשימת AI ברקע מסתיימת בזמן שהחלונית נשארה פתוחה
+            // מיזוג אוטומטי כשמשימת AI ברקע מסתיימת בזמן שהחלונית נשארה פתוחה (ללא החזרת פריטים שנמחקו מקומית)
             setItems((prev) => {
               const existingIds = new Set(prev.map((p) => p.id));
-              const incomingNew = existingEntry.items.filter((i) => !existingIds.has(i.id));
+              const incomingNew = existingEntry.items.filter(
+                (i) => !existingIds.has(i.id) && !deletedLocalIdsRef.current.has(i.id)
+              );
               return incomingNew.length > 0 ? [...prev, ...incomingNew] : prev;
             });
           }
@@ -957,12 +962,18 @@ export function AddMealDrawer({
       saveLocalFoodHistory(traineeId, next);
       return next;
     });
+    const slimHistoryItem = {
+      ...food,
+      ...(food.imageDataUrl && food.imageDataUrl.startsWith('data:')
+        ? { imageDataUrl: undefined }
+        : {}),
+    };
     fetch('/api/food/history', {
       method: 'POST',
       keepalive: true,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        item: food,
+        item: slimHistoryItem,
         actionKind,
         lastUnitLabel,
         lastGrams,
@@ -1486,6 +1497,7 @@ export function AddMealDrawer({
         void handlePossibleAuthRejection(res);
       }
       if (!res.ok) {
+        setSearchError('הרחבת החיפוש ברשת נכשלה זמנית — נסה שוב בעוד רגע.');
         trackClientEvent('client_error', 'food_search_trace', {
           screen: 'catalog',
           flushNow: true,
@@ -1545,6 +1557,7 @@ export function AddMealDrawer({
         });
       }
     } catch {
+      setSearchError('תקלת תקשורת בהרחבת החיפוש — נסה שוב בעוד רגע.');
       trackClientEvent('client_error', 'food_search_trace', {
         screen: 'catalog',
         flushNow: true,
@@ -1658,10 +1671,21 @@ export function AddMealDrawer({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: enrichCtrl.signal,
-          body: JSON.stringify({ item: food }),
+          body: JSON.stringify({
+            itemId: food.id,
+            name: food.name,
+            sourceUrl: food.sourceUrl,
+            sourceSiteId: food.sourceSiteId,
+          }),
         });
+        if (enrichCtrl.signal.aborted) return;
+        if (res.status === 401 || res.status === 403) {
+          void handlePossibleAuthRejection(res);
+          return;
+        }
         if (res.ok) {
-          const data = (await res.json()) as { item?: FoodCatalogItem };
+          const data = (await res.json().catch(() => null)) as { item?: FoodCatalogItem } | null;
+          if (enrichCtrl.signal.aborted || !data?.item) return;
           if (data.item) {
             const enriched = data.item;
             setRemoteResults((prev) =>
@@ -1709,7 +1733,13 @@ export function AddMealDrawer({
       };
       const updatedList = [...customFoodUnits, nextUnit];
       const res = await onManageToolsAndUnits({ customFoodUnits: updatedList });
-      if (!res?.error) {
+      if (res?.error) {
+        notifications.show({
+          title: 'שגיאה בשמירת היחידה',
+          message: res.error,
+          color: 'red',
+        });
+      } else {
         const newLabel = `★ ${nextUnit.unitName} (${nextUnit.grams} גרם)`;
         setSelectedUnitLabel(newLabel);
         setQuantity(1);
@@ -1717,6 +1747,12 @@ export function AddMealDrawer({
         setInlineUnitName('');
         setInlineUnitOpen(false);
       }
+    } catch {
+      notifications.show({
+        title: 'שגיאה בשמירת היחידה',
+        message: 'לא ניתן לשמור את היחידה כרגע, נסה שוב.',
+        color: 'red',
+      });
     } finally {
       setSavingInlineUnit(false);
     }
@@ -1956,12 +1992,6 @@ export function AddMealDrawer({
         mealSlotId: mealSlot.id,
         mealSlotName: mealSlot.name,
         mode: retryMode,
-        imageDataUrl:
-          retryMode === 'photo'
-            ? resolvedPhotos[0]?.dataUrl
-            : retryMode === 'adjust'
-            ? allMealPhotos[0]
-            : undefined,
         imageDataUrls:
           retryMode === 'photo' && resolvedPhotos.length > 0
             ? resolvedPhotos.map((p) => p.dataUrl)
@@ -2069,18 +2099,22 @@ export function AddMealDrawer({
           maxDim,
           perImageTargetBytes
         );
-        if (cumulativeBytes + thumbUrl.length > 2_500_000) {
+        const storedUrl = await uploadCompressedDataUrlToStorage(thumbUrl, {
+          kind: 'meal',
+          traineeId,
+        });
+        if (cumulativeBytes + storedUrl.length > 2_500_000) {
           setAiSummary({
             msg: 'הגעת לתקרת המשקל לשליחה (עד ~2.5MB) — לחץ שלח או הסר תמונה ישנה.',
             isError: true,
           });
           break;
         }
-        cumulativeBytes += thumbUrl.length;
+        cumulativeBytes += storedUrl.length;
         const approxKB = Math.max(1, Math.round((thumbUrl.length * 3) / 4 / 1024));
         const angle: PhotoAngleKind = preferredAngle || 'unset';
         newEntries.push({
-          dataUrl: thumbUrl,
+          dataUrl: storedUrl,
           sizeKB: approxKB,
           formatLabel: compressed.formatLabel,
           angle,
@@ -2234,7 +2268,6 @@ export function AddMealDrawer({
         headers: { 'Content-Type': 'application/json' },
         signal: fgCtrl.signal,
         body: JSON.stringify({
-          imageDataUrl: mode === 'photo' ? activeImages[0]?.dataUrl || undefined : undefined,
           imageDataUrls:
             mode === 'photo' && activeImages.length > 0
               ? activeImages.map((im) => im.dataUrl)
@@ -2660,13 +2693,26 @@ export function AddMealDrawer({
           message: `"${data.learnedRule}"`,
           color: 'teal',
         });
+      } else {
+        notifications.show({
+          title: 'שמירת ההעדפה נכשלה',
+          message: data?.error || 'לא הצלחנו לשמור את ההעדפה כרגע.',
+          color: 'red',
+        });
       }
+    } catch {
+      notifications.show({
+        title: 'שגיאת תקשורת',
+        message: 'לא הצלחנו לשמור את ההעדפה כרגע — בדוק חיבור ונסה שוב.',
+        color: 'red',
+      });
     } finally {
       setSavingRuleHint(false);
     }
   };
 
   const removeItem = (id: string) => {
+    deletedLocalIdsRef.current.add(id);
     setItems((prev) => prev.filter((i) => i.id !== id));
     delete itemScaleBaseRef.current[id];
     setItemFieldDrafts((prev) => {
@@ -2939,6 +2985,7 @@ export function AddMealDrawer({
   };
 
   const handleDismissSuggestedExtras = (targetExtra?: LoggedFoodItem) => {
+    const prevExtras = suggestedExtras;
     const toDismiss = targetExtra ? [targetExtra] : suggestedExtras;
     markSuggestedExtrasDismissed(toDismiss);
     const nextExtras = targetExtra
@@ -2957,6 +3004,12 @@ export function AddMealDrawer({
           nextExtras
         )
       ).catch((err) => {
+        for (const ex of toDismiss) {
+          if (ex.id) dismissedExtrasKeysRef.current.delete(`id:${ex.id}`);
+          const norm = normalizeSuggestedExtraName(ex.name);
+          if (norm) dismissedExtrasKeysRef.current.delete(`name:${norm}`);
+        }
+        setSuggestedExtras(prevExtras);
         const msg =
           err instanceof Error && err.message
             ? err.message
@@ -3036,7 +3089,6 @@ export function AddMealDrawer({
         correctionHistory: nextHistory,
         adjustmentPrompt: cleanPrompt,
         contextParams: { ...contextParams, customUnits: customFoodUnits },
-        imageDataUrl: allMealPhotos[0],
         imageDataUrls: allMealPhotos.length > 0 ? allMealPhotos : undefined,
       });
       return;
@@ -3076,11 +3128,11 @@ export function AddMealDrawer({
           traineeId,
           date: selectedDate,
           mealSlotId: mealSlot?.id,
-          imageDataUrl: allMealPhotos[0],
           imageDataUrls: allMealPhotos.length > 0 ? allMealPhotos : undefined,
         }),
       });
       if (adjCtrl.signal.aborted) return;
+      if (await handlePossibleAuthRejection(res)) return;
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !Array.isArray(data.items) || (data.items.length === 0 && !scopedIds)) {
         const errMsg =
@@ -9152,7 +9204,13 @@ export function AddMealDrawer({
                         useCount: 1,
                       },
                     });
-                    if (!res?.error) {
+                    if (res?.error) {
+                      notifications.show({
+                        color: 'red',
+                        title: 'שמירת המנה הקבועה נכשלה',
+                        message: res.error,
+                      });
+                    } else {
                       notifications.show({
                         color: 'teal',
                         title: 'נשמר בארוחות שמורות ✨',
@@ -9162,6 +9220,12 @@ export function AddMealDrawer({
                       setSelectionMode(false);
                       setSelectedIds(new Set());
                     }
+                  } catch {
+                    notifications.show({
+                      color: 'red',
+                      title: 'שמירת המנה הקבועה נכשלה',
+                      message: 'תקלת תקשורת בשמירת המנה — נסה שוב.',
+                    });
                   } finally {
                     setSavingSelectedPreset(false);
                   }

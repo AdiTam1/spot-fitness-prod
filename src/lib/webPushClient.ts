@@ -370,6 +370,7 @@ function normalizeWebDeepLink(
 
 export function subscribeWebPushLifecycle(options: {
   onDeepLinkTarget: (target: PushDeepLinkTarget) => void;
+  enableHeartbeat?: boolean;
 }): () => void {
   if (typeof window === 'undefined' || isNativeAndroidApp()) return () => {};
   let disposed = false;
@@ -421,34 +422,47 @@ export function subscribeWebPushLifecycle(options: {
     navigator.serviceWorker.addEventListener('message', onSwMessage);
   }
 
-  // 3. ניקוי Badge ודיווח נוכחות (כדי ש-AI ברקע ישלח פוש רק ביציאה מהאפליקציה)
+  // 3. ניקוי Badge ודיווח נוכחות (למתאמנים בלבד — מונע 403 ושכתובי DB מיותרים למאמנים)
   clearWebPushAppBadge();
-  sendWebForegroundHeartbeat(!document.hidden);
+  const shouldHeartbeat = options.enableHeartbeat !== false;
+  if (shouldHeartbeat) {
+    sendWebForegroundHeartbeat(!document.hidden);
+  }
 
-  const heartbeatTimer = window.setInterval(() => {
-    if (!document.hidden) {
-      sendWebForegroundHeartbeat(true);
-    }
-  }, 25000);
+  const heartbeatTimer = shouldHeartbeat
+    ? window.setInterval(() => {
+        if (!document.hidden) {
+          sendWebForegroundHeartbeat(true);
+        }
+      }, 25000)
+    : 0;
 
   const onVisibilityChange = () => {
     const visible = document.visibilityState === 'visible';
     if (visible) clearWebPushAppBadge();
-    sendWebForegroundHeartbeat(visible);
+    if (shouldHeartbeat) {
+      sendWebForegroundHeartbeat(visible);
+    }
   };
 
   const onPageHide = () => {
-    sendWebForegroundHeartbeat(false);
+    if (shouldHeartbeat) {
+      sendWebForegroundHeartbeat(false);
+    }
   };
 
   document.addEventListener('visibilitychange', onVisibilityChange);
-  window.addEventListener('pagehide', onPageHide);
+  if (shouldHeartbeat) {
+    window.addEventListener('pagehide', onPageHide);
+  }
 
   return () => {
     disposed = true;
-    window.clearInterval(heartbeatTimer);
+    if (heartbeatTimer) window.clearInterval(heartbeatTimer);
     document.removeEventListener('visibilitychange', onVisibilityChange);
-    window.removeEventListener('pagehide', onPageHide);
+    if (shouldHeartbeat) {
+      window.removeEventListener('pagehide', onPageHide);
+    }
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.removeEventListener('message', onSwMessage);
     }

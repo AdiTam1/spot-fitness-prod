@@ -239,7 +239,10 @@ export async function listAdminAiTraces(params: {
   if (isSupabaseConfigured && supabase) {
     let q = supabase
       .from('ai_trace_conversations')
-      .select('*', { count: 'exact' })
+      .select(
+        'id, created_at, user_id, user_name, user_role, meal_slot_id, meal_slot_name, meal_date, mode, queue_type, is_saved, review_status, crash_stage, error_code, error_message, duration_ms, model, image_count, total_image_kb, is_sandbox_replay, prompt_text:payload->>promptText',
+        { count: 'exact' }
+      )
       .eq('queue_type', params.queueType)
       .order('created_at', { ascending: false })
       .range(offset, offset + limit - 1);
@@ -276,48 +279,34 @@ export async function listAdminAiTraces(params: {
     }
 
     const traces: AiConversationTraceRecord[] = (rowsRes.data || []).map((r) => {
-      const payload = (r.payload || {}) as Record<string, unknown>;
+      const row = r as unknown as Record<string, unknown>;
+      const promptText =
+        typeof row.prompt_text === 'string' && row.prompt_text
+          ? row.prompt_text
+          : undefined;
       return {
-        id: String(r.id),
-        createdAt: String(r.created_at),
-        userId: String(r.user_id),
-        userName: String(r.user_name || 'משתמש'),
-        userRole: (r.user_role as UserRole) || 'trainee',
-        mealSlotId: r.meal_slot_id ? String(r.meal_slot_id) : undefined,
-        mealSlotName: r.meal_slot_name ? String(r.meal_slot_name) : undefined,
-        mealDate: r.meal_date ? String(r.meal_date) : undefined,
-        mode: String(r.mode || 'analyze'),
-        queueType: r.queue_type === 'crashed' ? 'crashed' : 'history',
-        isSaved: Boolean(r.is_saved),
-        reviewStatus: r.review_status === 'resolved' ? 'resolved' : 'new',
-        crashStage: r.crash_stage as AiConversationTraceRecord['crashStage'],
-        errorCode: r.error_code ? String(r.error_code) : null,
-        errorMessage: r.error_message ? String(r.error_message) : null,
-        durationMs: typeof r.duration_ms === 'number' ? r.duration_ms : undefined,
-        model: r.model ? String(r.model) : undefined,
-        imageCount: typeof r.image_count === 'number' ? r.image_count : 0,
-        totalImageKB: typeof r.total_image_kb === 'number' ? r.total_image_kb : 0,
-        isSandboxReplay: Boolean(r.is_sandbox_replay),
-        promptText: typeof payload.promptText === 'string' ? payload.promptText : undefined,
-        activeChips: Array.isArray(payload.activeChips)
-          ? (payload.activeChips as string[])
-          : undefined,
-        clarificationQuestions: Array.isArray(payload.clarificationQuestions)
-          ? (payload.clarificationQuestions as AiClarificationQuestion[])
-          : undefined,
-        clarificationAnswers: Array.isArray(payload.clarificationAnswers)
-          ? (payload.clarificationAnswers as AiClarificationAnswer[])
-          : undefined,
-        parsedItems: Array.isArray(payload.parsedItems)
-          ? (payload.parsedItems as LoggedFoodItem[])
-          : undefined,
-        stepsTimeline: Array.isArray(payload.stepsTimeline)
-          ? (payload.stepsTimeline as AiTraceStepItem[])
-          : [],
-        rawResponseSummary:
-          typeof payload.rawResponseSummary === 'string'
-            ? payload.rawResponseSummary
-            : undefined,
+        id: String(row.id),
+        createdAt: String(row.created_at),
+        userId: String(row.user_id),
+        userName: String(row.user_name || 'משתמש'),
+        userRole: (row.user_role as UserRole) || 'trainee',
+        mealSlotId: row.meal_slot_id ? String(row.meal_slot_id) : undefined,
+        mealSlotName: row.meal_slot_name ? String(row.meal_slot_name) : undefined,
+        mealDate: row.meal_date ? String(row.meal_date) : undefined,
+        mode: String(row.mode || 'analyze'),
+        queueType: row.queue_type === 'crashed' ? 'crashed' : 'history',
+        isSaved: Boolean(row.is_saved),
+        reviewStatus: row.review_status === 'resolved' ? 'resolved' : 'new',
+        crashStage: row.crash_stage as AiConversationTraceRecord['crashStage'],
+        errorCode: row.error_code ? String(row.error_code) : null,
+        errorMessage: row.error_message ? String(row.error_message) : null,
+        durationMs: typeof row.duration_ms === 'number' ? row.duration_ms : undefined,
+        model: row.model ? String(row.model) : undefined,
+        imageCount: typeof row.image_count === 'number' ? row.image_count : 0,
+        totalImageKB: typeof row.total_image_kb === 'number' ? row.total_image_kb : 0,
+        isSandboxReplay: Boolean(row.is_sandbox_replay),
+        promptText,
+        stepsTimeline: [],
       };
     });
 

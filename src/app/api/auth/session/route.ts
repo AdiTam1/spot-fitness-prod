@@ -110,15 +110,41 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
       );
     }
 
-    const body = await request.json();
-    const { action } = body as { action: 'login' | 'register' };
-    ctx.setActionName(action || 'login');
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return NextResponse.json(
+        { error: 'מבנה הבקשה אינו תקין (JSON)' },
+        { status: 400 }
+      );
+    }
+    const action = (body.action || 'login') as string;
+    if (action !== 'login' && action !== 'register') {
+      return NextResponse.json(
+        { error: 'פעולת אימות אינה חוקית' },
+        { status: 400 }
+      );
+    }
+    ctx.setActionName(action);
     const dbState = await getServerMetaAndCoachesState();
+    const hasMetaDbReadError =
+      Array.isArray(dbState.readErrors) && dbState.readErrors.length > 0;
 
     // =========================================================================
     // מסלול א': הרשמת מתאמן חדש עם ניתוב חכם לפי קוד הזמנה אישי של מאמן
     // =========================================================================
     if (action === 'register') {
+      if (hasMetaDbReadError) {
+        ctx.setErrorCode('DB_UNAVAILABLE', dbState.readErrors!.join('; '));
+        return NextResponse.json(
+          {
+            error: 'תקלה זמנית בחיבור למסד הנתונים — נסה שוב בעוד רגע',
+            transient: true,
+          },
+          { status: 503 }
+        );
+      }
       const name = sanitizeText(body.name, 80);
       const email = sanitizeText(body.email, 120).toLowerCase();
       const rawPassword =
@@ -128,7 +154,7 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
       const currentWeight = sanitizeNumber(body.currentWeight, 35, 250, 75);
       const inviteCode = sanitizeText(body.inviteCode, 40).toUpperCase();
 
-      if (!name || !email || !email.includes('@') || rawPassword.length < 4) {
+      if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || rawPassword.length < 4) {
         return NextResponse.json(
           { error: 'נא להזין שם מלא, אימייל תקין וסיסמה (לפחות 4 תווים)' },
           { status: 400 }
@@ -340,6 +366,17 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
         c.email.toLowerCase() === cleanEmail &&
         verifyPassword(cleanPass, c.password || '')
     );
+
+    if (!matchedCoach && hasMetaDbReadError) {
+      ctx.setErrorCode('DB_UNAVAILABLE', dbState.readErrors!.join('; '));
+      return NextResponse.json(
+        {
+          error: 'תקלה זמנית בחיבור למסד הנתונים — נסה שוב בעוד רגע',
+          transient: true,
+        },
+        { status: 503 }
+      );
+    }
 
     if (matchedCoach) {
       ctx.setActor({ id: matchedCoach.id, role: 'coach' });

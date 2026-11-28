@@ -1,0 +1,173 @@
+import {
+  CoachAlertEventKey,
+  LoggedFoodItem,
+  TraineeProfile,
+} from '@/types/nutrition';
+
+export interface DetectedCoachAlertEvent {
+  type: CoachAlertEventKey;
+  emoji: string;
+  text: string;
+  date: string;
+}
+
+function buildMealItemsSignature(items?: LoggedFoodItem[]): string {
+  if (!Array.isArray(items) || items.length === 0) return '';
+  return items
+    .map(
+      (i) =>
+        `${i.id}:${i.name}:${Number(i.grams) || 0}:${Math.round(Number(i.macros?.calories) || 0)}`
+    )
+    .join('|');
+}
+
+function formatDishLabel(items: LoggedFoodItem[]): string {
+  const names = items.map((i) => i.name).filter(Boolean);
+  if (names.length === 0) return 'ארוחה';
+  if (names.length === 1) return names[0];
+  if (names.length === 2) return `${names[0]} ו${names[1]}`;
+  return `${names[0]}, ${names[1]} ועוד ${names.length - 2}`;
+}
+
+export function buildMealAlertEvent(params: {
+  slotName: string;
+  items: LoggedFoodItem[];
+  date: string;
+}): DetectedCoachAlertEvent {
+  const totalCal = Math.round(
+    params.items.reduce((s, i) => s + (Number(i.macros?.calories) || 0), 0)
+  );
+  return {
+    type: 'meals',
+    emoji: '🍽️',
+    text: `${params.slotName}: ${formatDishLabel(params.items)} (${totalCal} קק״ל)`,
+    date: params.date,
+  };
+}
+
+/**
+ * משווה בין מצב המתאמן לפני השמירה למצב אחרי השמירה ומזהה אילו סוגי פעילות הוזנו הרגע
+ */
+export function detectTraineeActivityEvents(
+  prevTrainee: TraineeProfile,
+  nextTrainee: TraineeProfile
+): DetectedCoachAlertEvent[] {
+  const events: DetectedCoachAlertEvent[] = [];
+
+  const slotNames = new Map<string, string>();
+  for (const s of nextTrainee.workoutTemplate?.meals || []) {
+    slotNames.set(s.id, s.name);
+  }
+  for (const s of nextTrainee.restTemplate?.meals || []) {
+    if (!slotNames.has(s.id)) slotNames.set(s.id, s.name);
+  }
+
+  const nextLogs = nextTrainee.logs || {};
+  const prevLogs = prevTrainee.logs || {};
+
+  // 1. משקל (בדיקה לפי currentWeight או weightHistory)
+  const prevHistLen = prevTrainee.weightHistory?.length || 0;
+  const nextHist = nextTrainee.weightHistory || [];
+  if (
+    nextTrainee.currentWeight !== prevTrainee.currentWeight ||
+    nextHist.length > prevHistLen
+  ) {
+    const latest = nextHist[nextHist.length - 1];
+    const displayWeight = latest?.weight ?? nextTrainee.currentWeight;
+    events.push({
+      type: 'weight',
+      emoji: '⚖️',
+      text: `עדכון משקל: ${displayWeight} ק״ג`,
+      date: latest?.date || '',
+    });
+  }
+
+  for (const [dateKey, newDay] of Object.entries(nextLogs)) {
+    if (!newDay || dateKey === '__profile_meta') continue;
+    const prevDay = prevLogs[dateKey];
+
+    // 2. ארוחות חדשות / שהשתנו (לא מתריע כשהמתאמן רק מחק פריט מהארוחה)
+    for (const [slotId, newMeal] of Object.entries(newDay.meals || {})) {
+      const items = newMeal?.items || [];
+      if (items.length === 0) continue;
+      const prevItems = prevDay?.meals?.[slotId]?.items || [];
+      if (buildMealItemsSignature(items) !== buildMealItemsSignature(prevItems)) {
+        const prevById = new Map(prevItems.map((x) => [x.id, x]));
+        const changedOrAdded = items.filter((x) => {
+          const p = prevById.get(x.id);
+          if (!p) return true;
+          return (
+            Math.round(p.macros?.calories || 0) !== Math.round(x.macros?.calories || 0) ||
+            Math.round(p.grams || 0) !== Math.round(x.grams || 0)
+          );
+        });
+        if (changedOrAdded.length === 0) continue;
+        const slotName = slotNames.get(slotId) || slotId;
+        events.push(
+          buildMealAlertEvent({
+            slotName,
+            items: changedOrAdded,
+            date: dateKey,
+          })
+        );
+      }
+    }
+
+    // 3. אימון כוח / פעילות אימון
+    const wPrev = prevDay?.workoutLog;
+    const wNext = newDay.workoutLog;
+    if (
+      wNext?.completed &&
+      (!wPrev?.completed ||
+        wNext.workoutType !== wPrev.workoutType ||
+        wNext.durationMinutes !== wPrev.durationMinutes)
+    ) {
+      events.push({
+        type: 'workouts',
+        emoji: '🏋️',
+        text: `אימון הושלם: ${wNext.workoutType || 'אימון כוח'}${
+          wNext.durationMinutes ? ` (${wNext.durationMinutes} דק׳)` : ''
+        }`,
+        date: dateKey,
+      });
+    }
+
+    // אימון אירובי
+    const cPrev = prevDay?.cardioLog;
+    const cNext = newDay.cardioLog;
+    if (
+      cNext?.completed &&
+      (!cPrev?.completed ||
+        cNext.label !== cPrev.label ||
+        cNext.durationMinutes !== cPrev.durationMinutes)
+    ) {
+      events.push({
+        type: 'workouts',
+        emoji: '🏃',
+        text: `אירובי הושלם: ${cNext.label || 'פעילות אירובית'}${
+          cNext.durationMinutes ? ` (${cNext.durationMinutes} דק׳)` : ''
+        }`,
+        date: dateKey,
+      });
+    }
+
+    // 4. שתייה (כוסות מים) — מתריע רק בעלייה משמעותית (יעד יומי או כפולה של 4) כדי למנוע ספאם על כל כוס בודדת
+    const prevWater = prevDay?.waterCups || 0;
+    const nextWater = newDay.waterCups || 0;
+    const waterGoal = Math.max(4, newDay.waterGoal || 12);
+    if (
+      nextWater > prevWater &&
+      ((prevWater < waterGoal && nextWater >= waterGoal) ||
+        (nextWater >= 4 && nextWater % 4 === 0))
+    ) {
+      events.push({
+        type: 'water',
+        emoji: '💧',
+        text: `שתייה: ${nextWater}/${waterGoal} כוסות מים`,
+        date: dateKey,
+      });
+    }
+  }
+
+  return events;
+}

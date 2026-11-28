@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { waitUntil } from '@vercel/functions';
 import { authenticateActiveSession } from '@/lib/liveAuth';
-import { checkRateLimit, verifyCsrfOrigin } from '@/lib/serverAuth';
+import { checkRateLimit, sanitizeText, verifyCsrfOrigin } from '@/lib/serverAuth';
 import { enrichCatalogItemFromSourceUrl } from '@/lib/scrapers/israeliScrapers';
 import { persistCatalogItemsToDb } from '@/lib/scrapers/scraperStore';
 import { fetchFoodCatalogItemByIdSql } from '@/lib/supabase';
@@ -39,17 +39,40 @@ export const POST = withTelemetryHandler('/api/food/enrich', async (request: Nex
   }
 
   try {
-    const body = (await request.json()) as { item?: FoodCatalogItem };
-    const clientItem = body?.item;
-    if (!clientItem || !clientItem.id || !clientItem.name) {
-      return NextResponse.json({ item: clientItem });
+    const body = (await request.json()) as {
+      item?: FoodCatalogItem;
+      itemId?: string;
+      name?: string;
+      sourceUrl?: string;
+      sourceSiteId?: FoodCatalogItem['sourceSiteId'];
+    };
+    const rawId = sanitizeText(body?.itemId || body?.item?.id || '', 120);
+    const rawName = sanitizeText(body?.name || body?.item?.name || '', 180);
+    if (!rawId || (!rawName && !body?.itemId)) {
+      return NextResponse.json({ item: body?.item || null, improved: false });
     }
 
-    // עדיפות לשליפת המוצר וה-source_url האמין מה-DB במקום לסמוך על הלקוח
-    const dbItem = await fetchFoodCatalogItemByIdSql(clientItem.id);
-    const targetItem: FoodCatalogItem = dbItem?.sourceUrl ? dbItem : clientItem;
+    // עדיפות לשליפת המוצר וה-source_url האמין מה-DB במקום לסמוך על הלקוח (וגם חוסך שליחת אובייקט מלא מהלקוח!)
+    const dbItem = await fetchFoodCatalogItemByIdSql(rawId);
+    const clientFallback: FoodCatalogItem | null =
+      body?.item ||
+      (rawName
+        ? {
+            id: rawId,
+            name: rawName,
+            category: 'מאגר מוצרים',
+            per100g: { calories: 0, protein: 0, carbs: 0, fat: 0 },
+            units: [{ label: '100 גרם', grams: 100 }],
+            source: 'local',
+            sourceUrl: body?.sourceUrl,
+            sourceSiteId: body?.sourceSiteId,
+          }
+        : null);
+    const targetItem: FoodCatalogItem | null = dbItem?.sourceUrl
+      ? dbItem
+      : clientFallback || dbItem;
 
-    if (!targetItem.sourceUrl) {
+    if (!targetItem || !targetItem.sourceUrl) {
       return NextResponse.json({ item: targetItem, improved: false });
     }
 
@@ -64,7 +87,7 @@ export const POST = withTelemetryHandler('/api/food/enrich', async (request: Nex
         action: 'food_enrich_ssrf_blocked',
         status: 'denied',
         metadata: {
-          itemId: String(clientItem.id).slice(0, 100),
+          itemId: rawId.slice(0, 100),
           reason,
         },
       });

@@ -658,10 +658,21 @@ export function CoachDashboardView({
     selectedTrainee?.activeDateRange?.futureDays ?? 0
   );
   const [numericDrafts, setNumericDrafts] = useState<Record<string, string | number>>({});
+  const draftCommitTimersRef = React.useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   useEffect(() => {
+    draftCommitTimersRef.current.forEach((t) => clearTimeout(t));
+    draftCommitTimersRef.current.clear();
     setNumericDrafts({});
   }, [selectedTrainee?.id, editingDayType, selectedTemplateId]);
+
+  useEffect(() => {
+    const timers = draftCommitTimersRef.current;
+    return () => {
+      timers.forEach((t) => clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
 
   const getNumDraft = (key: string, currentValue: number): string | number =>
     numericDrafts[key] !== undefined ? numericDrafts[key] : currentValue;
@@ -684,7 +695,15 @@ export function CoachDashboardView({
     }
     if (opts?.min !== undefined && num < opts.min) return;
     if (opts?.max !== undefined && num > opts.max) return;
-    onValidCommit(num);
+    const prevTimer = draftCommitTimersRef.current.get(key);
+    if (prevTimer) clearTimeout(prevTimer);
+    draftCommitTimersRef.current.set(
+      key,
+      setTimeout(() => {
+        draftCommitTimersRef.current.delete(key);
+        onValidCommit(num);
+      }, 450)
+    );
   };
 
   useEffect(() => {
@@ -1135,7 +1154,7 @@ export function CoachDashboardView({
       : selectedTrainee.restTemplate
     : currentTemplate;
 
-  const updateTraineeDirectMeal = (
+  const updateTraineeDirectMeal = async (
     mealId: string,
     field:
       | 'name'
@@ -1145,8 +1164,8 @@ export function CoachDashboardView({
       | 'fat'
       | 'recommendedOptions',
     value: string | number
-  ) => {
-    if (!selectedTrainee) return;
+  ): Promise<{ error?: string }> => {
+    if (!selectedTrainee) return {};
     const effectiveDayType: DayType = selectedTrainee.enableWorkoutRestSplit
       ? editingDayType
       : 'workout';
@@ -1171,16 +1190,20 @@ export function CoachDashboardView({
         };
       }),
     };
-    onUpdateTraineePlan(
+    const res = await onUpdateTraineePlan(
       selectedTrainee.id,
       effectiveDayType,
       updatedTpl,
       selectedTrainee.tolerancePercent
     );
+    return res || {};
   };
 
   const addMealToTraineePlan = () => {
     if (!selectedTrainee) return;
+    const effectiveDayType: DayType = selectedTrainee.enableWorkoutRestSplit
+      ? editingDayType
+      : 'workout';
     const updatedTpl: NutritionTemplate = {
       ...activeTraineePlan,
       meals: [
@@ -1193,9 +1216,9 @@ export function CoachDashboardView({
         },
       ],
     };
-    onUpdateTraineePlan(
+    void onUpdateTraineePlan(
       selectedTrainee.id,
-      editingDayType,
+      effectiveDayType,
       updatedTpl,
       selectedTrainee.tolerancePercent
     );
@@ -1203,13 +1226,16 @@ export function CoachDashboardView({
 
   const removeMealFromTraineePlan = (mealId: string) => {
     if (!selectedTrainee || activeTraineePlan.meals.length <= 1) return;
+    const effectiveDayType: DayType = selectedTrainee.enableWorkoutRestSplit
+      ? editingDayType
+      : 'workout';
     const updatedTpl: NutritionTemplate = {
       ...activeTraineePlan,
       meals: activeTraineePlan.meals.filter((m) => m.id !== mealId),
     };
-    onUpdateTraineePlan(
+    void onUpdateTraineePlan(
       selectedTrainee.id,
-      editingDayType,
+      effectiveDayType,
       updatedTpl,
       selectedTrainee.tolerancePercent
     );
@@ -5186,12 +5212,16 @@ export function CoachDashboardView({
                 color="orange"
                 label="הפעל למתאמן זה תפריט נפרד ליום אימון וליום מנוחה (אם כבוי – למתאמן יוצג תפריט יומי אחיד ללא מתג אימון/מנוחה)"
                 checked={Boolean(selectedTrainee.enableWorkoutRestSplit)}
-                onChange={(e) => {
+                onChange={async (e) => {
                   const nextSplit = e.currentTarget.checked;
                   if (onUpdateAiNotesAndSplit) {
-                    onUpdateAiNotesAndSplit(selectedTrainee.id, {
+                    const res = await onUpdateAiNotesAndSplit(selectedTrainee.id, {
                       enableWorkoutRestSplit: nextSplit,
                     });
+                    if (res?.error) {
+                      showToast(res.error, true);
+                      return;
+                    }
                     if (!nextSplit) {
                       setEditingDayType('workout');
                     }
@@ -5431,12 +5461,16 @@ export function CoachDashboardView({
                           <button
                             type="button"
                             disabled={!isRecDirty}
-                            onClick={() => {
-                              updateTraineeDirectMeal(
+                            onClick={async () => {
+                              const res = await updateTraineeDirectMeal(
                                 meal.id,
                                 'recommendedOptions',
                                 draftStr
                               );
+                              if (res?.error) {
+                                showToast(res.error, true);
+                                return;
+                              }
                               setRecOptionDrafts((prev) => {
                                 const next = { ...prev };
                                 delete next[meal.id];
@@ -7172,9 +7206,14 @@ export function CoachDashboardView({
                         typeof window !== 'undefined'
                           ? `${window.location.origin}/download`
                           : '/download';
-                      void navigator.clipboard?.writeText(shareUrl).then(() => {
-                        showToast('קישור דף ההורדה הועתק לשליחה למשתמשים');
-                      });
+                      void navigator.clipboard
+                        ?.writeText(shareUrl)
+                        .then(() => {
+                          showToast('קישור דף ההורדה הועתק לשליחה למשתמשים');
+                        })
+                        .catch(() => {
+                          showToast('לא ניתן להעתיק ללוח במכשיר זה', true);
+                        });
                     }}
                     style={{
                       padding: '6px 12px',
@@ -7200,9 +7239,14 @@ export function CoachDashboardView({
                         : typeof window !== 'undefined'
                         ? `${window.location.origin}${rawPath.startsWith('/') ? rawPath : `/${rawPath}`}`
                         : rawPath;
-                      void navigator.clipboard?.writeText(directUrl).then(() => {
-                        showToast('הלינק הישיר לקובץ ה-APK הועתק');
-                      });
+                      void navigator.clipboard
+                        ?.writeText(directUrl)
+                        .then(() => {
+                          showToast('הלינק הישיר לקובץ ה-APK הועתק');
+                        })
+                        .catch(() => {
+                          showToast('לא ניתן להעתיק ללוח במכשיר זה', true);
+                        });
                     }}
                     style={{
                       padding: '6px 12px',

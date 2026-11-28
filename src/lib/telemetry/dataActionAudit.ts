@@ -11,6 +11,8 @@ const DATA_ACTION_MAP: Record<
   string,
   { category: AuditCategory; auditAction: string }
 > = {
+  'patch-day-metrics': { category: 'meal', auditAction: 'day_metrics_patched' },
+  'upsert-meal-slot': { category: 'meal', auditAction: 'meal_slot_upserted' },
   'trainee-self-update': { category: 'meal', auditAction: 'trainee_self_update' },
   'mark-coach-meal-edits-read': {
     category: 'meal',

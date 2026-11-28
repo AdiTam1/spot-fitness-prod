@@ -154,7 +154,7 @@ async function loadTelemetryFallbackMap(): Promise<
 
   try {
     const { data, error } = await supabase
-      .from('telemetry_api_logs')
+      .from('api_request_logs')
       .select('actor_id, platform, app_version_code, created_at')
       .not('actor_id', 'is', null)
       .order('created_at', { ascending: false })
@@ -538,14 +538,19 @@ export async function broadcastAppUpdatePush(params: {
     if (audience === 'single-user') {
       return row.userId === params.targetUserId;
     }
+    if (row.accountStatus === 'paused') {
+      return false;
+    }
     if (audience === 'trainees') {
-      return row.role === 'trainee' && row.accountStatus !== 'paused';
+      return row.role === 'trainee';
     }
     if (audience === 'coaches') {
       return row.role === 'coach' || row.role === 'admin';
     }
     if (audience === 'android-outdated') {
-      if (row.androidTokenCount <= 0) return false;
+      if (row.androidTokenCount <= 0 && row.platform !== 'android-apk' && !row.appVersionCode) {
+        return false;
+      }
       if (row.versionStatus === 'blocked' || row.versionStatus === 'update_available') {
         return true;
       }
@@ -559,7 +564,7 @@ export async function broadcastAppUpdatePush(params: {
       return row.versionStatus !== 'up_to_date';
     }
     // 'all'
-    return row.accountStatus !== 'paused';
+    return true;
   });
 
   const pushTargets = matchingRows.filter((row) => row.hasAnyPushTarget);

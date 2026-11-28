@@ -185,7 +185,8 @@ export function buildUserDiagnosticsSummary(params: {
 
   const startupTotals: number[] = [];
   const startupSessions: number[] = [];
-  const startupDatas: number[] = [];
+  const startupClientDatas: number[] = [];
+  const startupServerDatas: number[] = [];
   let maxDataKB = 0;
 
   const searchClientMs: number[] = [];
@@ -241,7 +242,7 @@ export function buildUserDiagnosticsSummary(params: {
       const dataKB = asNum(d.dataPayloadKB);
       if (totalMs > 0) startupTotals.push(totalMs);
       if (sessMs > 0) startupSessions.push(sessMs);
-      if (dataMs > 0) startupDatas.push(dataMs);
+      if (dataMs > 0) startupClientDatas.push(dataMs);
       if (dataKB > maxDataKB) maxDataKB = dataKB;
 
       timeline.push({
@@ -260,7 +261,6 @@ export function buildUserDiagnosticsSummary(params: {
     } else if (ev.event_name === 'api_data_profile') {
       const dur = asNum(d.durationMs);
       const kb = asNum(d.payloadKB);
-      if (dur > 0) startupDatas.push(dur);
       if (kb > maxDataKB) maxDataKB = kb;
       timeline.push({
         id: `cli-${ev.id}`,
@@ -365,7 +365,7 @@ export function buildUserDiagnosticsSummary(params: {
     if (isDataRoute && row.method === 'GET' && row.status_code === 200) {
       const kb = asNum(diag.payloadKB);
       if (kb > maxDataKB) maxDataKB = kb;
-      startupDatas.push(asNum(row.duration_ms));
+      startupServerDatas.push(asNum(row.duration_ms));
     }
 
     if (isSearchRoute) {
@@ -497,6 +497,9 @@ export function buildUserDiagnosticsSummary(params: {
     });
   }
 
+  const effectiveStartupDataSamples =
+    startupClientDatas.length > 0 ? startupClientDatas : startupServerDatas;
+
   return {
     actorFilter,
     traineeHealth,
@@ -508,11 +511,11 @@ export function buildUserDiagnosticsSummary(params: {
       dbUnavailable,
     },
     startup: {
-      samples: startupTotals.length || startupDatas.length,
+      samples: startupTotals.length || effectiveStartupDataSamples.length,
       avgTotalMs: avgRounded(startupTotals),
       maxTotalMs: startupTotals.length > 0 ? Math.max(...startupTotals) : 0,
       avgSessionMs: avgRounded(startupSessions),
-      avgDataMs: avgRounded(startupDatas),
+      avgDataMs: avgRounded(effectiveStartupDataSamples),
       maxDataKB,
     },
     search: {

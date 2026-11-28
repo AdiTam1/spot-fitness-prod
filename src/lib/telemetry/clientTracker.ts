@@ -183,21 +183,52 @@ function saveOfflineErrors(errors: ClientTelemetryPayloadEvent[]): void {
   }
 }
 
+const MAX_TELEMETRY_BATCH_CHARS = 22_000;
+
 export function flushClientTelemetry(useBeacon = false): void {
   if (typeof window === 'undefined' || !window.navigator.onLine) return;
 
-  const offlineErrors = loadOfflineErrors();
-  const batch = [...offlineErrors, ...queue].slice(0, 20);
-  if (batch.length === 0) return;
+  const offlineErrors = useBeacon ? [] : loadOfflineErrors();
+  const candidates = [...offlineErrors, ...queue].slice(0, 20);
+  if (candidates.length === 0) return;
 
-  queue = queue.slice(Math.max(0, batch.length - offlineErrors.length));
-  if (offlineErrors.length > 0) saveOfflineErrors([]);
-
-  const payload = JSON.stringify({
+  const metaEnvelope = {
     sessionId: getSessionId(),
     platform: detectClientPlatform(),
     appVersionCode: cachedAppCode,
     webBuildId: CLIENT_WEB_BUILD_ID,
+  };
+  const envelopeOverhead = JSON.stringify({ ...metaEnvelope, events: [] }).length;
+  const batch: ClientTelemetryPayloadEvent[] = [];
+  let totalChars = envelopeOverhead;
+  let queueTakenCount = 0;
+
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const ev = candidates[idx];
+    const fromQueue = idx >= offlineErrors.length;
+    const evJsonLen = JSON.stringify(ev).length + 2;
+    if (batch.length > 0 && totalChars + evJsonLen > MAX_TELEMETRY_BATCH_CHARS) {
+      break;
+    }
+    if (evJsonLen > MAX_TELEMETRY_BATCH_CHARS) {
+      const compactEv: ClientTelemetryPayloadEvent = {
+        ...ev,
+        details: { truncated: true, message: String(ev.details?.message || '').slice(0, 400) },
+      };
+      batch.push(compactEv);
+      totalChars += JSON.stringify(compactEv).length + 2;
+    } else {
+      batch.push(ev);
+      totalChars += evJsonLen;
+    }
+    if (fromQueue) queueTakenCount += 1;
+  }
+
+  if (batch.length === 0) return;
+  queue = queue.slice(queueTakenCount);
+
+  const payload = JSON.stringify({
+    ...metaEnvelope,
     events: batch,
   });
 
@@ -219,14 +250,22 @@ export function flushClientTelemetry(useBeacon = false): void {
     keepalive: true,
   })
     .then((res) => {
-      if (!res.ok) {
-        const errorsOnly = batch.filter((e) => e.eventType === 'client_error');
-        if (errorsOnly.length > 0) saveOfflineErrors(errorsOnly);
+      if (res.ok) {
+        if (offlineErrors.length > 0) saveOfflineErrors([]);
+        return;
+      }
+      const errorsOnly = batch.filter((e) => e.eventType === 'client_error');
+      if (errorsOnly.length > 0) {
+        const cur = loadOfflineErrors();
+        saveOfflineErrors([...cur, ...errorsOnly].slice(-10));
       }
     })
     .catch(() => {
       const errorsOnly = batch.filter((e) => e.eventType === 'client_error');
-      if (errorsOnly.length > 0) saveOfflineErrors(errorsOnly);
+      if (errorsOnly.length > 0) {
+        const cur = loadOfflineErrors();
+        saveOfflineErrors([...cur, ...errorsOnly].slice(-10));
+      }
     });
 }
 
@@ -237,8 +276,8 @@ export function trackClientEvent(
 ): void {
   if (typeof window === 'undefined') return;
 
-  if (eventType === 'client_error' || opts?.flushNow) {
-    const now = Date.now();
+  const now = Date.now();
+  if (eventType === 'client_error') {
     if (now - errorWindowStart > 60_000) {
       errorWindowStart = now;
       errorCountMinute = 0;
@@ -259,13 +298,20 @@ export function trackClientEvent(
     ...(opts?.details || {}),
   };
 
-  queue.push({
+  const eventRecord: ClientTelemetryPayloadEvent = {
     eventType,
     eventName: eventName.slice(0, 80),
     screen: opts?.screen?.slice(0, 80),
     details: mergedDetails,
-    clientTs: Date.now(),
-  });
+    clientTs: now,
+  };
+
+  if (eventType === 'client_error' && !window.navigator.onLine) {
+    saveOfflineErrors([...loadOfflineErrors(), eventRecord]);
+    return;
+  }
+
+  queue.push(eventRecord);
 
   if (queue.length > MAX_QUEUE_LEN) {
     queue = queue.slice(-MAX_QUEUE_LEN);

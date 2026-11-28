@@ -72,6 +72,60 @@ export const ALL_MEAL_SHORTCUT_OPTIONS: Array<{
   },
 ];
 
+const ISRAEL_TZ = 'Asia/Jerusalem';
+
+function getIsraelTodayParts(now: Date = new Date()): {
+  year: number;
+  month: number;
+  day: number;
+  iso: string;
+} {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: ISRAEL_TZ,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(now);
+    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+    const year = Number(map.year);
+    const month = Number(map.month);
+    const day = Number(map.day);
+    if (Number.isFinite(year) && Number.isFinite(month) && Number.isFinite(day)) {
+      return {
+        year,
+        month,
+        day,
+        iso: `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+      };
+    }
+  } catch {
+    // fallback below
+  }
+  const iso = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(now.getUTCDate()).padStart(2, '0')}`;
+  return {
+    year: now.getUTCFullYear(),
+    month: now.getUTCMonth() + 1,
+    day: now.getUTCDate(),
+    iso,
+  };
+}
+
+function parseIsoUtcNoon(iso: string): Date | null {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso.trim())) return null;
+  const [y, m, d] = iso.trim().split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  if (
+    !Number.isFinite(dt.getTime()) ||
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() + 1 !== m ||
+    dt.getUTCDate() !== d
+  ) {
+    return null;
+  }
+  return dt;
+}
+
 /**
  * חישוב גיל אוטומטי ועדכני מתאריך לידה (YYYY-MM-DD), עם גיבוי לגיל מספרי היסטורי.
  */
@@ -81,10 +135,10 @@ export function computeAgeFromBirthDate(
 ): number {
   if (birthDate && /^\d{4}-\d{2}-\d{2}$/.test(birthDate.trim())) {
     const [y, m, d] = birthDate.trim().split('-').map(Number);
-    const now = new Date();
-    let age = now.getFullYear() - y;
-    const monthDiff = now.getMonth() + 1 - m;
-    if (monthDiff < 0 || (monthDiff === 0 && now.getDate() < d)) {
+    const now = getIsraelTodayParts();
+    let age = now.year - y;
+    const monthDiff = now.month - m;
+    if (monthDiff < 0 || (monthDiff === 0 && now.day < d)) {
       age -= 1;
     }
     if (Number.isFinite(age) && age >= 10 && age <= 110) {
@@ -98,21 +152,32 @@ export function computeAgeFromBirthDate(
 }
 
 export function formatLocalIso(d: Date): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
-    d.getDate()
+  if (!Number.isFinite(d.getTime())) {
+    return getIsraelTodayParts().iso;
+  }
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(
+    d.getUTCDate()
   ).padStart(2, '0')}`;
 }
 
 export function addDaysIso(baseIso: string, deltaDays: number): string {
-  const d = new Date(`${baseIso}T12:00:00`);
-  d.setDate(d.getDate() + deltaDays);
-  return formatLocalIso(d);
+  const parsed = parseIsoUtcNoon(baseIso) || new Date(Date.UTC(
+    getIsraelTodayParts().year,
+    getIsraelTodayParts().month - 1,
+    getIsraelTodayParts().day,
+    12,
+    0,
+    0
+  ));
+  const safeDelta = Number.isFinite(deltaDays) ? Math.round(deltaDays) : 0;
+  parsed.setUTCDate(parsed.getUTCDate() + safeDelta);
+  return formatLocalIso(parsed);
 }
 
 export function diffDaysIso(targetIso: string, baseIso: string): number {
-  const t = Date.parse(`${targetIso}T12:00:00`);
-  const b = Date.parse(`${baseIso}T12:00:00`);
-  if (!Number.isFinite(t) || !Number.isFinite(b)) return 0;
+  const t = parseIsoUtcNoon(targetIso)?.getTime();
+  const b = parseIsoUtcNoon(baseIso)?.getTime();
+  if (t === undefined || b === undefined) return 0;
   return Math.round((t - b) / 86400000);
 }
 
@@ -120,8 +185,15 @@ export function diffDaysIso(targetIso: string, baseIso: string): number {
  * מחזיר 7 ימי שבוע (א'-ש') סביב התאריך הנתון.
  */
 export function getWeekDaysAroundDate(anchorIso: string, todayIso: string) {
-  const anchor = new Date(`${anchorIso}T12:00:00`);
-  const dayOfWeek = anchor.getDay();
+  const anchor = parseIsoUtcNoon(anchorIso) || parseIsoUtcNoon(todayIso) || new Date(Date.UTC(
+    getIsraelTodayParts().year,
+    getIsraelTodayParts().month - 1,
+    getIsraelTodayParts().day,
+    12,
+    0,
+    0
+  ));
+  const dayOfWeek = anchor.getUTCDay();
   const result: Array<{
     iso: string;
     dayLetter: string;
@@ -130,13 +202,13 @@ export function getWeekDaysAroundDate(anchorIso: string, todayIso: string) {
   }> = [];
 
   for (let i = 0; i < 7; i++) {
-    const d = new Date(anchor);
-    d.setDate(anchor.getDate() - dayOfWeek + i);
+    const d = new Date(anchor.getTime());
+    d.setUTCDate(anchor.getUTCDate() - dayOfWeek + i);
     const iso = formatLocalIso(d);
     result.push({
       iso,
       dayLetter: HEBREW_WEEKDAY_LETTERS[i],
-      dayNumber: d.getDate(),
+      dayNumber: d.getUTCDate(),
       isToday: iso === todayIso,
     });
   }
@@ -337,7 +409,7 @@ export function isMetricScheduledForDate(
   if (sched.mode === 'hidden') return false;
   if (sched.mode === 'weekdays') {
     const [y, m, d] = targetIso.split('-').map(Number);
-    const dow = new Date(y, m - 1, d, 12, 0, 0).getDay();
+    const dow = new Date(Date.UTC(y, m - 1, d, 12, 0, 0)).getUTCDay();
     return Boolean(sched.weekdays?.length && sched.weekdays.includes(dow));
   }
   const every = Math.max(1, Math.min(90, Math.round(Number(sched.everyDays) || 1)));

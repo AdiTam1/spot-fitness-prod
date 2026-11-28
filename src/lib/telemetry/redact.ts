@@ -3,13 +3,13 @@ import type { NextRequest } from 'next/server';
 import type { TelemetryPlatform } from './types';
 
 const SENSITIVE_KEY_RE =
-  /(password|pass|secret|token|cookie|authorization|apikey|api_key|vapid|photoDataUrl|photoDataUrls|base64|jwt|privateKey|credential)/i;
+  /(password|pass|secret|token|cookie|authorization|apikey|api_key|vapid|photoDataUrl|photoDataUrls|imageDataUrl|imageDataUrls|audioDataUrl|base64|jwt|privateKey|credential)/i;
 
-const DATA_IMAGE_RE = /data:image\/[a-z0-9+.-]+;base64,[a-z0-9+/=]+/gi;
+const DATA_IMAGE_RE = /data:(?:image|audio|video)\/[a-z0-9+.-]+;base64,[a-z0-9+/=]+/gi;
 
 function sanitizeStringValue(val: string, maxLen = 240): string {
   const cleaned = val
-    .replace(DATA_IMAGE_RE, '[IMAGE_DATA_REDACTED]')
+    .replace(DATA_IMAGE_RE, '[MEDIA_DATA_REDACTED]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
     .replace(/[<>]/g, '')
     .trim();
@@ -52,7 +52,7 @@ function redactRecursive(
 }
 
 /**
- * מנקה אובייקט מטא-דאטה מפרטי אימות, סודות ותמונות Base64 ומגביל נפח לשמירה רזה ב-DB.
+ * מנקה אובייקט מטא-דאטה מפרטי אימות, סודות, תמונות/שמע Base64 ומגביל נפח לשמירה רזה ב-DB תוך שימור שדות חשובים.
  */
 export function sanitizeTelemetryMetadata(
   raw?: Record<string, unknown>,
@@ -61,14 +61,40 @@ export function sanitizeTelemetryMetadata(
   if (!raw || typeof raw !== 'object') return {};
   const cleaned = (redactRecursive(raw, 0) as Record<string, unknown>) || {};
   try {
-    const serialized = JSON.stringify(cleaned);
+    let serialized = JSON.stringify(cleaned);
     if (serialized.length <= maxJsonChars) {
       return cleaned;
     }
-    return {
-      _truncated: true,
-      summaryKeys: Object.keys(cleaned).slice(0, 10),
-    };
+    // כיווץ הדרגתי ברמת השדה הארוך לפני השלכה — שומר שדות דיאגנוסטיקה קצרים (role, platform, message קצר וכו')
+    const trimmed: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(cleaned)) {
+      if (typeof v === 'string' && v.length > 90) {
+        trimmed[k] = `${v.slice(0, 90)}…`;
+      } else if (Array.isArray(v)) {
+        trimmed[k] = v.slice(0, 5);
+      } else if (v && typeof v === 'object') {
+        const s = JSON.stringify(v);
+        trimmed[k] = s.length > 180 ? '[OBJECT_TRUNCATED]' : v;
+      } else {
+        trimmed[k] = v;
+      }
+    }
+    serialized = JSON.stringify(trimmed);
+    if (serialized.length <= maxJsonChars) {
+      return { ...trimmed, _truncated: true };
+    }
+    // דיאטה סופית: שמירת המפתחות לפי אורך קצר תחילה עד למכסת התווים
+    const compact: Record<string, unknown> = { _truncated: true };
+    const entries = Object.entries(trimmed).sort(
+      (a, b) => JSON.stringify(a[1]).length - JSON.stringify(b[1]).length
+    );
+    for (const [k, v] of entries) {
+      const candidate = { ...compact, [k]: v };
+      if (JSON.stringify(candidate).length <= maxJsonChars) {
+        compact[k] = v;
+      }
+    }
+    return compact;
   } catch {
     return {};
   }
