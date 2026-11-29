@@ -1,10 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { waitUntil } from '@vercel/functions';
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import { authorizeTraineeAiTargetOnServer } from '@/lib/serverStore';
 import {
   canSessionAccessMediaPath,
   downloadMealMediaFromStorage,
   isValidMediaObjectPath,
+  mirrorPrivateMediaBufferToR2,
+  resolveDirectR2MediaViewRedirectUrl,
 } from '@/lib/mediaServer';
 
 export const runtime = 'nodejs';
@@ -38,6 +41,18 @@ export async function GET(request: NextRequest) {
     );
   }
 
+  const directRedirect = await resolveDirectR2MediaViewRedirectUrl(rawPath);
+  if (directRedirect) {
+    return NextResponse.redirect(directRedirect.url, {
+      status: 307,
+      headers: {
+        'Cache-Control': 'private, max-age=600',
+        Vary: 'Cookie',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
   const etag = `"spot-media:${rawPath}"`;
   if (request.headers.get('if-none-match') === etag) {
     return new NextResponse(null, {
@@ -63,6 +78,19 @@ export async function GET(request: NextRequest) {
       { error: dl.error || (dl.notFound ? 'התמונה לא נמצאה' : 'שגיאה בטעינת התמונה') },
       { status: errStatus }
     );
+  }
+
+  if (dl.storageBackend === 'minio') {
+    const mirrorTask = mirrorPrivateMediaBufferToR2(
+      rawPath,
+      dl.buffer,
+      dl.mimeType || 'image/jpeg'
+    );
+    try {
+      waitUntil(mirrorTask);
+    } catch {
+      void mirrorTask.catch(() => {});
+    }
   }
 
   return new NextResponse(new Uint8Array(dl.buffer), {

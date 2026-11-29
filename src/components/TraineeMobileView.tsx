@@ -384,6 +384,9 @@ export function TraineeMobileView({
   const [dismissedCoachAlertIds, setDismissedCoachAlertIds] = useState<string[]>([]);
   const [sessionPinnedCoachAlertIds, setSessionPinnedCoachAlertIds] = useState<string[]>([]);
   const coachAlertVisitSentIdsRef = useRef<Set<string>>(new Set());
+  const coachAlertDismissedAttemptSigRef = useRef<string>('');
+  const onMarkCoachMealEditsReadRef = useRef(onMarkCoachMealEditsRead);
+  onMarkCoachMealEditsReadRef.current = onMarkCoachMealEditsRead;
   const [externalOpenAdjustNonce, setExternalOpenAdjustNonce] = useState<number>(0);
   const [externalClarifyJobId, setExternalClarifyJobId] = useState<string | undefined>(undefined);
   const [calendarModalOpen, setCalendarModalOpen] = useState(false);
@@ -519,7 +522,7 @@ export function TraineeMobileView({
     const activeForVisit = alerts.filter(
       (a) => !a.dismissed && !a.shownOnJournalVisit
     );
-    const hasAlreadyShownOld = alerts.some(
+    const oldShownAlerts = alerts.filter(
       (a) => !a.dismissed && a.shownOnJournalVisit && !sessionPinnedCoachAlertIds.includes(a.id)
     );
     if (activeForVisit.length > 0) {
@@ -531,10 +534,17 @@ export function TraineeMobileView({
         setSessionPinnedCoachAlertIds((prev) =>
           Array.from(new Set([...prev, ...newlyVisibleIds]))
         );
-        void onMarkCoachMealEditsRead?.({ mode: 'alert-visit' });
+        void onMarkCoachMealEditsReadRef.current?.({ mode: 'alert-visit' });
       }
-    } else if (hasAlreadyShownOld) {
-      void onMarkCoachMealEditsRead?.({ mode: 'alert-visit' });
+    } else if (oldShownAlerts.length > 0) {
+      const oldSig = oldShownAlerts
+        .map((a) => a.id)
+        .sort()
+        .join(',');
+      if (oldSig && coachAlertDismissedAttemptSigRef.current !== oldSig) {
+        coachAlertDismissedAttemptSigRef.current = oldSig;
+        void onMarkCoachMealEditsReadRef.current?.({ mode: 'alert-visit' });
+      }
     }
   }, [
     actorRole,
@@ -542,7 +552,6 @@ export function TraineeMobileView({
     mobileSection,
     trainee.coachMealAlerts,
     sessionPinnedCoachAlertIds,
-    onMarkCoachMealEditsRead,
   ]);
 
   useEffect(() => {

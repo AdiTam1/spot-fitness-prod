@@ -174,6 +174,7 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
       force?: boolean;
       runnerHost?: string;
       enabled?: boolean;
+      includeReport?: boolean;
       items?: FoodCatalogItem[];
       title?: string;
       normalizedTitle?: string;
@@ -309,6 +310,9 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
         const res = await backfillFoodCatalogEmbeddingsBatch(batchSize, {
           bypassCooldown: !secretAuthed,
         });
+        if (body.includeReport === false) {
+          return NextResponse.json(res);
+        }
         const { report } = await getScraperState(true);
         return NextResponse.json({
           ...res,
@@ -342,6 +346,10 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
           force: Boolean(body.force),
           runnerHost: sanitizeText(body.runnerHost || (secretAuthed ? 'external-worker' : 'vercel-admin'), 40),
         });
+        if (body.includeReport === false) {
+          const { report: _omitReport, ...compactRes } = res;
+          return NextResponse.json({ ok: true, ...compactRes });
+        }
         return NextResponse.json({ ok: true, ...res });
       }
       case 'backfill_images': {
@@ -381,6 +389,9 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
             }),
           }).catch(() => {});
         }
+        if (body.includeReport === false) {
+          return NextResponse.json(res);
+        }
         const { report } = await getScraperState(true);
         return NextResponse.json({ ...res, report });
       }
@@ -389,6 +400,9 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
           return NextResponse.json({ error: 'חסר מזהה סקרייפר' }, { status: 400 });
         }
         const res = await disableSourceCatalogImages(body.scraperId);
+        if (body.includeReport === false) {
+          return NextResponse.json(res);
+        }
         const { report } = await getScraperState(true);
         return NextResponse.json({ ...res, report });
       }
@@ -402,6 +416,15 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
             isValidMacroSet(roundMacros(it.per100g))
         );
         const saved = await persistCatalogItemsToDb(validItems);
+        if (body.includeReport === false) {
+          return NextResponse.json({
+            ok: saved.ok,
+            tableReady: saved.tableReady,
+            savedCount: saved.savedCount,
+            ignoredSkippedCount: saved.ignoredSkippedCount || 0,
+            error: saved.error,
+          });
+        }
         const { report } = await getScraperState(true);
         return NextResponse.json({
           ok: saved.ok,

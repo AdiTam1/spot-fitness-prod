@@ -1795,6 +1795,8 @@ export default function HomePage() {
     const out = await postDataActionDetailed(payload);
     return out.res;
   };
+  const postDataActionRef = useRef(postDataAction);
+  postDataActionRef.current = postDataAction;
 
   const parseApiErrorDetails = async (
     res: Response | null,
@@ -3490,35 +3492,72 @@ export default function HomePage() {
     });
   };
 
-  const handleMarkCoachMealEditsRead = async (params: {
-    mode: 'alert-visit' | 'banner' | 'badges';
-    alertId?: string;
-    date?: string;
-    mealSlotId?: string;
-  }): Promise<{ error?: string }> => {
-    // לעולם לא מאפסים צפייה כשמאמן או מנהל פותחים את תצוגת המתאמן
-    if (currentUserRef.current?.role !== 'trainee' || coachPreviewTraineeId) {
+  const handleMarkCoachMealEditsRead = useCallback(
+    async (params: {
+      mode: 'alert-visit' | 'banner' | 'badges';
+      alertId?: string;
+      date?: string;
+      mealSlotId?: string;
+    }): Promise<{ error?: string }> => {
+      // לעולם לא מאפסים צפייה כשמאמן או מנהל פותחים את תצוגת המתאמן
+      const actorId = currentUserRef.current?.id;
+      if (currentUserRef.current?.role !== 'trainee' || coachPreviewTraineeId || !actorId) {
+        return {};
+      }
+      const res = await postDataActionRef.current({
+        action: 'mark-coach-meal-edits-read',
+        ...params,
+      });
+      if (!res || !res.ok) {
+        const errMsg = await extractApiError(res, 'שגיאה בעדכון סימון הצפייה');
+        void forceRollbackRefresh();
+        return { error: errMsg };
+      }
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        noop?: boolean;
+        trainee?: TraineeProfile;
+        coachMealAlerts?: TraineeProfile['coachMealAlerts'];
+        updatedMeal?: LoggedMealEntry;
+      } | null;
+      if (json?.trainee) {
+        setTrainees((prev) =>
+          prev.map((t) => (t.id === json.trainee!.id ? json.trainee! : t))
+        );
+      } else if (json?.ok && !json.noop) {
+        setTrainees((prev) =>
+          prev.map((t) => {
+            if (t.id !== actorId) return t;
+            let nextLogs = t.logs;
+            if (params.date && params.mealSlotId && json.updatedMeal) {
+              const curDay = t.logs[params.date];
+              if (curDay) {
+                nextLogs = {
+                  ...t.logs,
+                  [params.date]: {
+                    ...curDay,
+                    meals: {
+                      ...curDay.meals,
+                      [params.mealSlotId]: json.updatedMeal,
+                    },
+                  },
+                };
+              }
+            }
+            return {
+              ...t,
+              ...(Array.isArray(json.coachMealAlerts)
+                ? { coachMealAlerts: json.coachMealAlerts }
+                : {}),
+              logs: nextLogs,
+            };
+          })
+        );
+      }
       return {};
-    }
-    const res = await postDataAction({
-      action: 'mark-coach-meal-edits-read',
-      ...params,
-    });
-    if (!res || !res.ok) {
-      const errMsg = await extractApiError(res, 'שגיאה בעדכון סימון הצפייה');
-      void forceRollbackRefresh();
-      return { error: errMsg };
-    }
-    const json = await res.json().catch(() => null);
-    if (json?.trainee) {
-      setTrainees((prev) =>
-        prev.map((t) => (t.id === json.trainee.id ? json.trainee : t))
-      );
-    } else {
-      await forceRollbackRefresh();
-    }
-    return {};
-  };
+    },
+    [coachPreviewTraineeId, forceRollbackRefresh]
+  );
 
   const handleRestoreCoachDeletedItem = async (params: {
     date: string;

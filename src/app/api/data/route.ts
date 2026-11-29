@@ -69,6 +69,12 @@ import { filterUnacceptedSuggestedExtras, recalculateParentDish } from '@/lib/co
 import { sanitizeMetricsScheduleConfig } from '@/lib/dateUtils';
 import { normalizePendingAiJobs } from '@/lib/aiJobs';
 import {
+  hasTraineeInlineBase64,
+  isInlineBase64ImageUrl,
+  scheduleSystemMetaCustomFoodsOffloadToR2,
+  scheduleTraineeBase64OffloadToR2,
+} from '@/lib/mediaOffload';
+import {
   appendMealHistoryEntry,
   applyCoachDiffToMeal,
   clearCoachEditBadgesOnMeal,
@@ -1006,6 +1012,18 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       ? `${preStampRes.stamp}:${windowScope}`
       : null;
 
+    if (hasTraineeInlineBase64(myProfile)) {
+      scheduleTraineeBase64OffloadToR2(myProfile.id, 15);
+    }
+    if (
+      (bundle.globalCustomFoods || []).some((cf) => isInlineBase64ImageUrl(cf?.imageDataUrl)) ||
+      Object.values(sharedCoachCustomFoods).some((arr) =>
+        arr.some((cf) => isInlineBase64ImageUrl(cf?.imageDataUrl))
+      )
+    ) {
+      scheduleSystemMetaCustomFoodsOffloadToR2();
+    }
+
     const responseBody = JSON.stringify({
       trainees: [clientProfile],
       templates: [],
@@ -1070,6 +1088,9 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
         { error: 'אין הרשאה לצפות במתאמן זה' },
         { status: 403, headers: { 'Cache-Control': 'no-store, max-age=0' } }
       );
+    }
+    if (hasTraineeInlineBase64(singleTrainee)) {
+      scheduleTraineeBase64OffloadToR2(singleTrainee.id, 15);
     }
     const singleBody = JSON.stringify({
       trainee: sanitizeTraineeForClient(singleTrainee),
@@ -1248,6 +1269,24 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
     dbError,
   });
   const payloadKB = Math.round(Buffer.byteLength(adminResponseBody, 'utf8') / 1024);
+  if (payloadKB >= 500) {
+    let scheduledTrainees = 0;
+    for (const tr of state.trainees) {
+      if (scheduledTrainees >= 2) break;
+      if (hasTraineeInlineBase64(tr)) {
+        scheduleTraineeBase64OffloadToR2(tr.id, 15);
+        scheduledTrainees += 1;
+      }
+    }
+    if (
+      (state.globalCustomFoods || []).some((cf) => isInlineBase64ImageUrl(cf?.imageDataUrl)) ||
+      Object.values(state.coachCustomFoods || {}).some((arr) =>
+        arr.some((cf) => isInlineBase64ImageUrl(cf?.imageDataUrl))
+      )
+    ) {
+      scheduleSystemMetaCustomFoodsOffloadToR2();
+    }
+  }
   ctx.setActionName('admin_sync');
   ctx.setAiUsage({
     diag: {
@@ -2015,42 +2054,56 @@ async function handleDataPost(
         if (t.status !== 'active') return null;
 
         if (mode === 'alert-visit') {
+          let changed = false;
           const alerts = (t.coachMealAlerts || []).map((a) => {
             if (a.dismissed) return a;
             if (a.shownOnJournalVisit) {
+              changed = true;
               return { ...a, dismissed: true };
             }
+            changed = true;
             return { ...a, shownOnJournalVisit: true };
           });
-          return { ...t, coachMealAlerts: alerts };
+          return changed ? { ...t, coachMealAlerts: alerts } : null;
         }
 
         if (mode === 'banner') {
-          const alerts = (t.coachMealAlerts || []).map((a) =>
-            !alertId || a.id === alertId || (dateKey && mealSlotId && a.date === dateKey && a.mealSlotId === mealSlotId)
-              ? { ...a, dismissed: true, shownOnJournalVisit: true }
-              : a
-          );
+          let changed = false;
+          const alerts = (t.coachMealAlerts || []).map((a) => {
+            const match =
+              !alertId ||
+              a.id === alertId ||
+              (dateKey && mealSlotId && a.date === dateKey && a.mealSlotId === mealSlotId);
+            if (match && (!a.dismissed || !a.shownOnJournalVisit)) {
+              changed = true;
+              return { ...a, dismissed: true, shownOnJournalVisit: true };
+            }
+            return a;
+          });
           let nextLogs = t.logs;
           if (dateKey && mealSlotId && t.logs[dateKey]?.meals?.[mealSlotId]) {
             const targetMeal = t.logs[dateKey].meals[mealSlotId];
-            nextLogs = {
-              ...t.logs,
-              [dateKey]: {
-                ...t.logs[dateKey],
-                meals: {
-                  ...t.logs[dateKey].meals,
-                  [mealSlotId]: {
-                    ...targetMeal,
-                    coachEditState: targetMeal.coachEditState
-                      ? { ...targetMeal.coachEditState, unreadBanner: false }
-                      : undefined,
+            if (targetMeal.coachEditState?.unreadBanner) {
+              changed = true;
+              nextLogs = {
+                ...t.logs,
+                [dateKey]: {
+                  ...t.logs[dateKey],
+                  meals: {
+                    ...t.logs[dateKey].meals,
+                    [mealSlotId]: {
+                      ...targetMeal,
+                      coachEditState: {
+                        ...targetMeal.coachEditState,
+                        unreadBanner: false,
+                      },
+                    },
                   },
                 },
-              },
-            };
+              };
+            }
           }
-          return { ...t, coachMealAlerts: alerts, logs: nextLogs };
+          return changed ? { ...t, coachMealAlerts: alerts, logs: nextLogs } : null;
         }
 
         if (mode === 'badges' && dateKey && mealSlotId && t.logs[dateKey]?.meals?.[mealSlotId]) {
@@ -2081,7 +2134,13 @@ async function handleDataPost(
 
       return NextResponse.json({
         ok: true,
-        trainee: updated ? sanitizeTraineeForClient(updated) : undefined,
+        noop: !updated,
+        mode,
+        coachMealAlerts: updated?.coachMealAlerts,
+        updatedMeal:
+          updated && dateKey && mealSlotId
+            ? updated.logs?.[dateKey]?.meals?.[mealSlotId]
+            : undefined,
       });
     }
 
