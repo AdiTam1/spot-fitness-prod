@@ -22,11 +22,13 @@ SPOT Fitness: a Hebrew (RTL) nutrition and performance tracking system for coach
 ```bash
 npm run dev        # local dev
 npm run build      # Next build
-npm test           # architecture guards only (node --test)
+npm test           # architecture guards + unit tests (tsx --test)
+npm run test:guards  # guards only
+npm run test:unit    # src/lib/__tests__ only
 npm run cap:sync   # sync Capacitor to Android
 ```
 - `npm run lint` exists but there is no ESLint config — do not rely on it (see GAPS).
-- Tests in `src/lib/__tests__/*.test.ts` are **not** run by `npm test` (see GAPS).
+- Unit tests in `src/lib/__tests__/*.test.ts` run via `tsx` (supports the `@/` alias). Add new tests there; they use `node:test`.
 
 ## Iron rules (enforced by `scripts/architecture-guards.test.mjs`)
 1. **Never** call `getServerDbState()` / `updateServerDbState()` in hot routes (list in the test). They scan the whole `trainees` table and caused 57014 timeouts and heavy egress. Use `getSingleTraineeFromServer`, `updateTraineeAtomic`, `updateServerMetaState`, `getServerMetaAndCoachesState`.

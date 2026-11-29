@@ -10,7 +10,9 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test": "node --test scripts/architecture-guards.test.mjs",
+    "test": "npm run test:guards && npm run test:unit",
+    "test:guards": "node --test scripts/architecture-guards.test.mjs",
+    "test:unit": "tsx --test \"src/lib/__tests__/*.test.ts\"",
     "cap:sync": "npx cap sync android"
   },
   "dependencies": {
@@ -45,6 +47,7 @@
     "postcss": "^8.4.47",
     "postcss-preset-mantine": "^1.17.0",
     "postcss-simple-vars": "^7.0.1",
+    "tsx": "^4.23.15",
     "typescript": "^5.6.3"
   }
 }
