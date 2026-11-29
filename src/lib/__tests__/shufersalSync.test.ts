@@ -92,8 +92,8 @@ describe('Shufersal probe + fast bailout', () => {
     assert.equal(res.softBlocked, true);
     assert.equal(res.done, false);
     assert.equal(res.items.length, 0);
-    assert.equal(res.diagnostics?.reasonCounts.waf_blocked, 1);
-    assert.equal(res.diagnostics?.samples[0].reason, 'waf_blocked');
+    assert.equal(res.skipReasonCounts?.waf_blocked, 1);
+    assert.equal(res.skippedSamples?.[0].reason, 'waf_blocked');
     assert.match(res.softBlockedMessage || '', /חסום לשרת חו״ל/);
     assert.equal(typeof res.nextCursor.blockedAt, 'string');
   });
@@ -129,7 +129,7 @@ describe('Shufersal probe + fast bailout', () => {
     ]);
     const res = await syncShufersalCatalogPage(
       {},
-      { terms: ['קוטג'], maxRequests: 4, maxItems: 20, ignoredTitleSet: ignored }
+      { terms: ['קוטג'], maxRequests: 4, maxItems: 20, ignoredSet: ignored }
     );
     assert.equal(res.softBlocked, undefined);
     assert.equal(res.items.length, 1);
@@ -155,7 +155,7 @@ describe('Shufersal probe + fast bailout', () => {
     );
     const res = await syncShufersalCatalogPage({}, { terms: ['x'], maxRequests: 1 });
     assert.equal(res.items.length, 0);
-    assert.equal(res.diagnostics?.reasonCounts.no_nutrition_block, 1);
+    assert.equal(res.skipReasonCounts?.no_nutrition_block, 1);
   });
 
   it('checkpoint step + batch: blocked Shufersal is an expected block and the other sources still run', async () => {

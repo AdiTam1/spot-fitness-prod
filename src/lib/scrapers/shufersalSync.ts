@@ -59,7 +59,6 @@ export const SHUFERSAL_BLOCKED_MESSAGE =
   'שופרסל חסום לשרת חו״ל כרגע (WAF) — ינוסה שוב אוטומטית בסבב הבא / זמין דרך הסקריפט הביתי';
 
 export interface ShufersalSyncOptions extends ScraperPageSyncOptions {
-  ignoredTitleSet?: ReadonlySet<string>;
   /** Test hooks */
   terms?: readonly string[];
   probeAttempts?: number;
@@ -194,7 +193,8 @@ function blockedResult(
     softBlocked: true,
     softBlockedMessage: SHUFERSAL_BLOCKED_MESSAGE,
     totalEstimatedInSource: total,
-    diagnostics: { reasonCounts: { waf_blocked: 1 }, samples: [sample] },
+    skipReasonCounts: { waf_blocked: 1 },
+    skippedSamples: [sample],
     ignoredSkippedCount: 0,
   };
 }
@@ -237,7 +237,7 @@ export async function syncShufersalCatalogPage(
   const terms = opts.terms && opts.terms.length > 0 ? opts.terms : SHUFERSAL_SEARCH_TERMS;
   const nowMs = opts.nowMs ?? Date.now();
   const cooldownMs = opts.blockCooldownMs ?? SHUFERSAL_BLOCK_RETRY_MS;
-  const ignoredSet = opts.ignoredTitleSet || new Set<string>();
+  const ignoredSet = opts.ignoredSet || new Set<string>();
   const state = parseCursor(cursorState);
   const total = terms.length;
 
@@ -516,10 +516,8 @@ export async function syncShufersalCatalogPage(
       blockedMidway ? 'חסימה באמצע סבב (בקשת חיפוש נחסמה)' : 'כל דפי המוצר נחסמו (WAF)',
       total
     );
-    res.diagnostics = {
-      reasonCounts: { ...reasonCounts, waf_blocked: Math.max(1, reasonCounts.waf_blocked || 0) },
-      samples: [...(res.diagnostics?.samples || []), ...samples],
-    };
+    res.skipReasonCounts = { ...reasonCounts, waf_blocked: Math.max(1, reasonCounts.waf_blocked || 0) };
+    res.skippedSamples = [...(res.skippedSamples || []), ...samples];
     return res;
   }
 
@@ -530,6 +528,7 @@ export async function syncShufersalCatalogPage(
     skippedPreFetch,
     totalEstimatedInSource: total,
     ignoredSkippedCount: ignoredSkipped,
-    diagnostics: { reasonCounts, samples },
+    skipReasonCounts: reasonCounts,
+    skippedSamples: samples,
   };
 }

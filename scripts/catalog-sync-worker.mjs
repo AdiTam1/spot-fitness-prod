@@ -16,8 +16,9 @@
  *   --skip-catalog               Skip catalog scraping (run image/embedding queues only)
  *   --skip-images                Skip R2 WebP thumbnail sync
  *   --skip-embeddings            Skip Gemini embedding queue
- *   --max-rounds=35              Max checkpoint pages per source in one run
- *   --max-image-batches=80       Max batches of 40 images per run
+ *   --max-rounds=60              Max checkpoint rounds across sources in one run
+ *   --max-image-batches=160      Max batches of 30 images per run
+ *   --max-embed-batches=40       Max batches of 80 embeddings per run
  *
  * Env (direct mode):
  *   SUPABASE_URL                 Public HTTPS URL (https://fitness-db.spot-base.com) — no /rest/v1 suffix
@@ -68,8 +69,9 @@ function parseArgs(argv) {
     skipCatalog: false,
     skipImages: false,
     skipEmbeddings: false,
-    maxRounds: 35,
-    maxImageBatches: 80,
+    maxRounds: 60,
+    maxImageBatches: 160,
+    maxEmbedBatches: 40,
   };
   for (const arg of argv.slice(2)) {
     if (arg === '--direct') opts.direct = true;
@@ -81,9 +83,11 @@ function parseArgs(argv) {
     else if (arg.startsWith('--source=')) {
       opts.sources = arg.slice(9).split(',').map((s) => s.trim()).filter(Boolean);
     } else if (arg.startsWith('--max-rounds=')) {
-      opts.maxRounds = Math.max(1, Number(arg.slice(13)) || 35);
+      opts.maxRounds = Math.max(1, Number(arg.slice(13)) || 60);
     } else if (arg.startsWith('--max-image-batches=')) {
-      opts.maxImageBatches = Math.max(1, Number(arg.slice(20)) || 80);
+      opts.maxImageBatches = Math.max(1, Number(arg.slice(20)) || 160);
+    } else if (arg.startsWith('--max-embed-batches=')) {
+      opts.maxEmbedBatches = Math.max(1, Number(arg.slice(20)) || 40);
     }
   }
   return opts;
@@ -144,26 +148,63 @@ async function runHttpApiBatchLoop(opts) {
     return json;
   };
 
-  const totals = { inserted: 0, updated: 0, skipped: 0, imagesSynced: 0, imagesRecovered: 0 };
+  const totals = {
+    catalogRounds: 0,
+    inserted: 0,
+    updated: 0,
+    skipped: 0,
+    imagesSynced: 0,
+    imagesRecovered: 0,
+    imagesFailed: 0,
+    embedded: 0,
+  };
 
   if (!opts.skipCatalog) {
+    const cycleCutoffIso = opts.force
+      ? new Date().toISOString()
+      : new Date(Date.now() - 12 * 3600_000).toISOString();
+    const skipSet = new Set();
+
     for (let round = 1; round <= opts.maxRounds; round++) {
       const step = await callApi({
         action: 'sync_catalog_step',
         sourceIds: opts.sources.length > 0 ? opts.sources : undefined,
+        skipSourceIds: Array.from(skipSet),
+        cycleCutoffIso,
+        timeBudgetMs: 26_000,
         maxRequestsPerSource: 4,
         maxItemsPerSource: 100,
-        force: opts.force,
+        force: opts.force && round === 1,
         runnerHost: process.env.GITHUB_ACTIONS ? 'github-actions' : 'cli-http-worker',
       });
+      totals.catalogRounds = round;
       totals.inserted += Number(step.insertedTotal || 0);
       totals.updated += Number(step.updatedTotal || 0);
       totals.skipped += Number(step.skippedTotal || 0);
+
+      for (const blockedSid of Array.isArray(step.blockedOrErroredSourceIds)
+        ? step.blockedOrErroredSourceIds
+        : []) {
+        if (blockedSid) skipSet.add(blockedSid);
+      }
+
       console.log(
-        `[http-worker] catalog round=${round} ins=${step.insertedTotal} upd=${step.updatedTotal} skip=${step.skippedTotal}`
+        `[http-worker] catalog round=${round} done=${step.completedSourcesCount ?? 0}/${step.totalSourcesCount ?? 13} remaining=${step.remainingSourcesCount ?? 0} ins=${step.insertedTotal ?? 0} upd=${step.updatedTotal ?? 0} skip=${step.skippedTotal ?? 0}`
       );
-      const anyActive = Array.isArray(step.steps) && step.steps.some((s) => !s.done && !s.blocked && !s.error);
-      if (!anyActive) break;
+
+      const stepCount = Array.isArray(step.steps) ? step.steps.length : 0;
+      if (step.allSourcesDone || Number(step.remainingSourcesCount ?? 0) === 0 || stepCount === 0) {
+        break;
+      }
+    }
+
+    try {
+      const metaRes = await callApi({ action: 'backfill_catalog_meta' });
+      console.log(
+        `[http-worker] meta-backfill scanned=${metaRes.scanned ?? 0} barcodes=${metaRes.updatedBarcodes ?? 0} units=${metaRes.updatedUnits ?? 0}`
+      );
+    } catch (err) {
+      console.warn(`[http-worker] meta-backfill skipped: ${err?.message || err}`);
     }
   }
 
@@ -179,10 +220,43 @@ async function runHttpApiBatchLoop(opts) {
       }
       totals.imagesSynced += Number(img.synced || 0);
       totals.imagesRecovered += Number(img.recovered || 0);
+      totals.imagesFailed += Number(img.failed || 0);
       console.log(
-        `[http-worker] images batch=${b} synced=${img.synced} recovered=${img.recovered} remaining=${img.remainingPending}`
+        `[http-worker] images batch=${b} synced=${img.synced ?? 0} recovered=${img.recovered ?? 0} failed=${img.failed ?? 0} remaining=${img.remainingPending ?? 0}`
       );
       if (!img.ok || Number(img.processed || 0) === 0 || Number(img.remainingPending || 0) === 0) {
+        break;
+      }
+    }
+  }
+
+  if (!opts.skipEmbeddings) {
+    let rateWaits = 0;
+    for (let e = 1; e <= opts.maxEmbedBatches; e++) {
+      const emb = await callApi({
+        action: 'backfill_embeddings',
+        pages: 80,
+      });
+      totals.embedded += Number(emb.embedded || 0);
+      if (emb.isDailyQuota) {
+        console.log(`[http-worker] embeddings daily quota reached (${emb.error || 'quota'}), stopping cleanly.`);
+        break;
+      }
+      if (emb.rateLimited) {
+        if (rateWaits < 2 && Number(emb.retryAfterSec || 0) <= 65) {
+          const waitSec = Math.max(5, Number(emb.retryAfterSec || 20));
+          rateWaits++;
+          console.log(`[http-worker] embeddings rate-limited, waiting ${waitSec}s before continuing...`);
+          await new Promise((r) => setTimeout(r, waitSec * 1000));
+          continue;
+        }
+        console.log(`[http-worker] embeddings rate-limited (${emb.error || '429'}), stopping cleanly.`);
+        break;
+      }
+      console.log(
+        `[http-worker] embeddings batch=${e} embedded=${emb.embedded ?? 0} remaining=${emb.remainingEstimate ?? 0}`
+      );
+      if (!emb.ok || Number(emb.processed || 0) === 0 || Number(emb.remainingEstimate || 0) === 0) {
         break;
       }
     }
@@ -241,6 +315,7 @@ async function main() {
       skipEmbeddings: opts.skipEmbeddings,
       maxRoundsPerSource: opts.maxRounds,
       maxImageBatches: opts.maxImageBatches,
+      maxEmbedBatches: opts.maxEmbedBatches,
       runnerHost: resolveRunnerHost(),
     });
     console.log('[direct-worker] Complete:', JSON.stringify(summary, null, 2));

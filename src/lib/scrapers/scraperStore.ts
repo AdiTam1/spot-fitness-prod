@@ -567,7 +567,7 @@ export async function syncScraperSourceCheckpointStep(opts: {
       maxItems: opts.maxItems,
       force: opts.force,
       loadCompareMap: loadCatalogCompareMapFromSupabase,
-      ignoredTitleSet: ignoredSet,
+      ignoredSet,
     };
 
     if (opts.sourceId === 'openfoodfacts') {
@@ -602,9 +602,9 @@ export async function syncScraperSourceCheckpointStep(opts: {
       }
     }
 
-    const { allowed: allowedItems, skippedCount: postFilterIgnoredCount } =
+    const { allowed: allowedItems, skippedCount: postIgnoredCount } =
       filterItemsAgainstIgnoredTitles(pageRes.items, ignoredSet);
-    const skippedIgnoredCount = postFilterIgnoredCount + (pageRes.ignoredSkippedCount || 0);
+    const skippedIgnoredCount = (pageRes.ignoredSkippedCount || 0) + postIgnoredCount;
 
     // Nothing to persist (e.g. blocked / fully skipped page): don't hit the DB or report a bogus save failure.
     const dbRes =
@@ -623,48 +623,43 @@ export async function syncScraperSourceCheckpointStep(opts: {
       runError = dbRes.error || 'כשל בשמירה לטבלת food_catalog_items';
     }
 
-    if (pageRes.softBlocked) {
-      // Expected block: one clean diagnostics entry, no error noise.
-      void recordScraperSkippedDiagnostics({
-        sourceSiteId: opts.sourceId,
-        samples: pageRes.diagnostics?.samples,
-        reasonCounts: pageRes.diagnostics?.reasonCounts,
-        ignoredSkippedCount: skippedIgnoredCount,
-      }).catch(() => {});
-    } else if (pageRes.blocked || pageRes.error || runError) {
+    const mergedSamples: ScraperSkippedSampleEntry[] = [...(pageRes.skippedSamples || [])];
+    const mergedCounts: Record<string, number> = { ...(pageRes.skipReasonCounts || {}) };
+    // Soft (expected) blocks already carry their own clean diagnostics sample from the page sync.
+    if (!pageRes.softBlocked && (pageRes.blocked || pageRes.error || runError)) {
       const reason = pageRes.blocked ? 'waf_blocked' : pageRes.error ? 'parse_error' : 'http_error';
       const detail = runError || pageRes.error || 'WAF / Anti-Bot block detected';
+      mergedSamples.push({
+        sampleKey: buildSkippedSampleKey(opts.sourceId, reason, opts.sourceId),
+        sourceSiteId: opts.sourceId,
+        sourceSiteName:
+          opts.sourceId === 'openfoodfacts'
+            ? 'Open Food Facts ישראל'
+            : opts.sourceId === SHUFERSAL_SOURCE_ID
+              ? SHUFERSAL_SOURCE_NAME
+              : getScraperById(opts.sourceId)?.meta.name || opts.sourceId,
+        reason,
+        reasonLabelHe: SCRAPER_SKIPPED_REASON_LABELS[reason],
+        title: `${opts.sourceId} — ${detail.slice(0, 90)}`,
+        normalizedTitle: normalizeIgnoredProductTitle(`${opts.sourceId} ${detail.slice(0, 90)}`),
+        detailError: detail.slice(0, 300),
+        firstSeenAt: new Date().toISOString(),
+        lastSeenAt: new Date().toISOString(),
+        seenCount: 1,
+      });
+      mergedCounts[reason] = (mergedCounts[reason] || 0) + 1;
+    }
+
+    if (
+      mergedSamples.length > 0 ||
+      Object.keys(mergedCounts).length > 0 ||
+      skippedIgnoredCount > 0
+    ) {
       void recordScraperSkippedDiagnostics({
         sourceSiteId: opts.sourceId,
-        samples: [
-          {
-            sampleKey: buildSkippedSampleKey(opts.sourceId, reason, opts.sourceId),
-            sourceSiteId: opts.sourceId,
-            sourceSiteName:
-              opts.sourceId === 'openfoodfacts'
-                ? 'Open Food Facts ישראל'
-                : opts.sourceId === SHUFERSAL_SOURCE_ID
-                  ? SHUFERSAL_SOURCE_NAME
-                  : getScraperById(opts.sourceId)?.meta.name || opts.sourceId,
-            reason,
-            reasonLabelHe: SCRAPER_SKIPPED_REASON_LABELS[reason],
-            title: `${opts.sourceId} — ${detail.slice(0, 90)}`,
-            normalizedTitle: normalizeIgnoredProductTitle(`${opts.sourceId} ${detail.slice(0, 90)}`),
-            detailError: detail.slice(0, 300),
-            firstSeenAt: new Date().toISOString(),
-            lastSeenAt: new Date().toISOString(),
-            seenCount: 1,
-          },
-        ],
-        reasonCounts: { [reason]: 1 },
+        samples: mergedSamples,
+        reasonCounts: mergedCounts,
         ignoredSkippedCount: skippedIgnoredCount,
-      }).catch(() => {});
-    } else if (skippedIgnoredCount > 0 || pageRes.diagnostics) {
-      void recordScraperSkippedDiagnostics({
-        sourceSiteId: opts.sourceId,
-        ignoredSkippedCount: skippedIgnoredCount,
-        samples: pageRes.diagnostics?.samples,
-        reasonCounts: pageRes.diagnostics?.reasonCounts,
       }).catch(() => {});
     }
 
