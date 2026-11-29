@@ -3544,16 +3544,63 @@ export const offRetryConfig = {
   delaysMs: [4_000, 10_000, 20_000] as number[],
   /** OFF documents ~10 search requests/minute per IP; stay under it across pages AND rounds. */
   minIntervalMs: 6_500,
+  /**
+   * Page sizes, largest first. Verified from the Hetzner worker: OFF rejects 100 and 50 with an immediate 503
+   * (HTML error page) while 25 returns 200, so 25 is the default and 10 is the fallback.
+   * On fallback the same item offset is kept (floor division may re-read a few items; upserts are idempotent).
+   */
+  pageSizes: [25, 10] as number[],
 };
 let lastOffRequestAt = 0;
 
-async function fetchOffSearchWithBackoff(url: string): Promise<Awaited<ReturnType<typeof fetchWithTimeout>>> {
+const OFF_SEARCH_FIELDS =
+  'code,product_name_he,product_name,brands,stores,serving_quantity,product_quantity,quantity,nutriments,image_front_small_url,image_front_url,last_modified_t';
+
+function buildOffSearchUrl(page: number, pageSize: number): string {
+  return `https://world.openfoodfacts.org/api/v2/search?countries_tags_en=israel&sort_by=unique_scans_n&page_size=${pageSize}&page=${page}&fields=${OFF_SEARCH_FIELDS}`;
+}
+
+/**
+ * Fetches one OFF search page. If the current page size keeps failing (transient 503/401/429 after backoff),
+ * falls back to smaller page sizes at the SAME item offset. The (possibly reduced) size and the converted page
+ * index are returned so the caller continues consistently and persists them in the cursor.
+ */
+async function fetchOffSearchAdaptive(
+  page: number,
+  pageSize: number
+): Promise<{ res: Awaited<ReturnType<typeof fetchWithTimeout>>; page: number; pageSize: number }> {
+  const sizes = offRetryConfig.pageSizes;
+  const startIdx = Math.max(0, sizes.indexOf(pageSize));
+  const offset = (page - 1) * pageSize;
+  let last: Awaited<ReturnType<typeof fetchWithTimeout>> | undefined;
+  let usedPage = page;
+  let usedSize = pageSize;
+  for (let idx = startIdx; idx < sizes.length; idx++) {
+    usedSize = sizes[idx];
+    usedPage = Math.floor(offset / usedSize) + 1;
+    const isLast = idx === sizes.length - 1;
+    // Don't burn the whole backoff ladder on every size; the last size gets the full one.
+    const delays = isLast ? offRetryConfig.delaysMs : offRetryConfig.delaysMs.slice(0, 2);
+    last = await fetchOffSearchWithBackoff(buildOffSearchUrl(usedPage, usedSize), delays);
+    if (last.ok) break;
+    const transient = isOffTransientStatus(last.status);
+    if (!transient) break;
+  }
+  return { res: last as Awaited<ReturnType<typeof fetchWithTimeout>>, page: usedPage, pageSize: usedSize };
+}
+
+function isOffTransientStatus(status: number): boolean {
+  // OFF signals throttling with 503/429 and (observed) 401 on search; treat all as transient.
+  return status === 0 || status === 401 || status === 429 || (status >= 500 && status < 600);
+}
+
+async function fetchOffSearchWithBackoff(
+  url: string,
+  delays: number[] = offRetryConfig.delaysMs
+): Promise<Awaited<ReturnType<typeof fetchWithTimeout>>> {
   let res = await offSearchOnce(url);
-  for (const delay of offRetryConfig.delaysMs) {
-    // OFF signals throttling with 503/429 and (observed) 401 on search; treat all as transient.
-    const transient =
-      res.status === 0 || res.status === 401 || res.status === 429 || (res.status >= 500 && res.status < 600);
-    if (res.ok || !transient) break;
+  for (const delay of delays) {
+    if (res.ok || !isOffTransientStatus(res.status)) break;
     await sleepMs(delay);
     res = await offSearchOnce(url);
   }
@@ -3578,8 +3625,14 @@ export async function syncOpenFoodFactsIsraelPage(
   cursorState: Record<string, unknown> = {},
   opts: ScraperPageSyncOptions = {}
 ): Promise<ScraperPageSyncResult> {
-  const startPage = Math.max(1, Number(cursorState?.page) || 1);
-  const pageSize = 100;
+  let startPage = Math.max(1, Number(cursorState?.page) || 1);
+  const cursorSize = Number(cursorState?.pageSize);
+  // A cursor saved before adaptive sizing (page only) meant 100 items per page: keep its item offset.
+  let pageSize = offRetryConfig.pageSizes.includes(cursorSize)
+    ? cursorSize
+    : cursorState?.page !== undefined && !Number.isFinite(cursorSize)
+      ? 100
+      : offRetryConfig.pageSizes[0];
   const maxPages = Math.max(1, Math.min(10, opts.maxRequests ?? 5));
   const collector = new SkippedSampleCollector(opts.ignoredSet);
   const collected: FoodCatalogItem[] = [];
@@ -3588,15 +3641,21 @@ export async function syncOpenFoodFactsIsraelPage(
   let done = false;
 
   for (let i = 0; i < maxPages; i++) {
-    const url = `https://world.openfoodfacts.org/api/v2/search?countries_tags_en=israel&sort_by=unique_scans_n&page_size=${pageSize}&page=${page}&fields=code,product_name_he,product_name,brands,stores,serving_quantity,product_quantity,quantity,nutriments,image_front_small_url,image_front_url,last_modified_t`;
-    const res = await fetchOffSearchWithBackoff(url);
+    const fetched = await fetchOffSearchAdaptive(page, pageSize);
+    const res = fetched.res;
+    if (fetched.pageSize !== pageSize) {
+      // fell back to a smaller page size: keep the converted offset and stay on the reduced size
+      if (i === 0) startPage = fetched.page;
+      page = fetched.page;
+      pageSize = fetched.pageSize;
+    }
     if (!res.ok) {
       // Nothing fetched yet in this step: report the failure (e.g. OFF 503/429 for this IP) instead of
       // returning an empty "success" that makes the worker loop through dozens of useless rounds.
       if (collected.length === 0 && i === 0) {
         return {
           items: [],
-          nextCursor: { page: startPage },
+          nextCursor: { page: startPage, pageSize },
           done: false,
           skippedPreFetch: 0,
           error: `Open Food Facts HTTP ${res.status || 0}${res.error ? ` (${res.error})` : ''}`,
@@ -3787,7 +3846,7 @@ export async function syncOpenFoodFactsIsraelPage(
 
   return {
     items: collected,
-    nextCursor: { page: done ? 1 : page },
+    nextCursor: done ? { page: 1 } : { page, pageSize },
     done,
     skippedPreFetch: 0,
     totalEstimatedInSource: totalCount || undefined,

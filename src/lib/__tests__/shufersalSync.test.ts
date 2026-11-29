@@ -7,7 +7,7 @@ import {
   syncShufersalCatalogPage,
 } from '../scrapers/shufersalSync';
 import { buildIgnoredTitleSet } from '../scrapers/titleFilter';
-import { offRetryConfig } from '../scrapers/israeliScrapers';
+import { offRetryConfig, syncOpenFoodFactsIsraelPage } from '../scrapers/israeliScrapers';
 import { syncCatalogStepBatch, syncScraperSourceCheckpointStep } from '../scrapers/scraperStore';
 
 const realFetch = globalThis.fetch;
@@ -201,7 +201,8 @@ describe('Open Food Facts failure handling', () => {
     const step = await syncScraperSourceCheckpointStep({ sourceId: 'openfoodfacts', runnerHost: 'test' });
     assert.match(step.error || '', /Open Food Facts HTTP 503/);
     assert.equal(step.done, false);
-    assert.equal(calls.length, 1 + offRetryConfig.delaysMs.length, 'initial try + every backoff retry');
+    // size 25: first try + 2 retries; fallback size 10 (last): first try + every retry
+    assert.equal(calls.length, 3 + 1 + offRetryConfig.delaysMs.length);
   });
 });
 
@@ -308,5 +309,59 @@ describe('Open Food Facts pacing and 401 handling', () => {
     await syncScraperSourceCheckpointStep({ sourceId: 'openfoodfacts', runnerHost: 'test', force: true });
     assert.equal(stamps.length, 2);
     assert.ok(stamps[1] - stamps[0] >= 280, `gap was ${stamps[1] - stamps[0]}ms`);
+  });
+});
+
+describe('Open Food Facts adaptive page size', () => {
+  const savedDelays = offRetryConfig.delaysMs;
+  const savedInterval = offRetryConfig.minIntervalMs;
+  beforeEach(() => {
+    offRetryConfig.delaysMs = [1, 1, 1];
+    offRetryConfig.minIntervalMs = 0;
+  });
+  afterEach(() => {
+    offRetryConfig.delaysMs = savedDelays;
+    offRetryConfig.minIntervalMs = savedInterval;
+    globalThis.fetch = realFetch;
+  });
+
+  const sizeOf = (url: string) => Number(new URL(url).searchParams.get('page_size'));
+  const pageOf = (url: string) => Number(new URL(url).searchParams.get('page'));
+  const okBody = () => new Response(JSON.stringify({ count: 100, products: [] }), { status: 200 });
+
+  it('starts at 25 (sizes 100/50 are rejected by OFF)', async () => {
+    const sizes: number[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      sizes.push(sizeOf(String(input)));
+      return okBody();
+    }) as typeof fetch;
+    await syncScraperSourceCheckpointStep({ sourceId: 'openfoodfacts', runnerHost: 'test' });
+    assert.deepEqual(sizes, [25]);
+  });
+
+  it('falls back to a smaller page size at the same offset and persists it in the cursor', async () => {
+    const seen: Array<{ size: number; page: number }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      seen.push({ size: sizeOf(url), page: pageOf(url) });
+      return sizeOf(url) > 10 ? new Response('<html>503</html>', { status: 503 }) : okBody();
+    }) as typeof fetch;
+    const res = await syncOpenFoodFactsIsraelPage({ page: 3, pageSize: 25 }, { maxRequests: 1 });
+    assert.equal(res.error, undefined);
+    assert.ok(seen.some((s) => s.size === 25 && s.page === 3));
+    const fallback = seen.find((s) => s.size === 10);
+    assert.ok(fallback, 'fell back to 10');
+    assert.equal(fallback!.page, Math.floor((2 * 25) / 10) + 1, 'same item offset (50) at the smaller size');
+  });
+
+  it('legacy cursor ({page} saved when pages had 100 items) keeps its item offset at the new size', async () => {
+    let seen = { size: 0, page: 0 };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      seen = { size: sizeOf(String(input)), page: pageOf(String(input)) };
+      return okBody();
+    }) as typeof fetch;
+    await syncOpenFoodFactsIsraelPage({ page: 2 }, { maxRequests: 1 });
+    assert.equal(seen.size, 25);
+    assert.equal(seen.page, 5, 'offset 100 => page 5 of 25');
   });
 });
