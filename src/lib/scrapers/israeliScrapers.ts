@@ -3071,7 +3071,20 @@ export async function syncOpenFoodFactsIsraelPage(
         Accept: 'application/json',
       },
     });
-    if (!res.ok) break;
+    if (!res.ok) {
+      // Nothing fetched yet in this step: report the failure (e.g. OFF 503/429 for this IP) instead of
+      // returning an empty "success" that makes the worker loop through dozens of useless rounds.
+      if (collected.length === 0 && i === 0) {
+        return {
+          items: [],
+          nextCursor: { page: startPage },
+          done: false,
+          skippedPreFetch: 0,
+          error: `Open Food Facts HTTP ${res.status || 0}${res.error ? ` (${res.error})` : ''}`,
+        };
+      }
+      break;
+    }
 
     try {
       const data = JSON.parse(res.text) as {

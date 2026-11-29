@@ -181,3 +181,17 @@ describe('Shufersal probe + fast bailout', () => {
     assert.equal(batch.report.totalBroken >= 0, true);
   });
 });
+
+describe('Open Food Facts failure handling', () => {
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  it('OFF 503 is reported as a step error (worker stops looping) and is not marked completed', async () => {
+    mockFetch(() => new Response('<html>503</html>', { status: 503 }));
+    const step = await syncScraperSourceCheckpointStep({ sourceId: 'openfoodfacts', runnerHost: 'test' });
+    assert.match(step.error || '', /Open Food Facts HTTP 503/);
+    assert.equal(step.done, false);
+    assert.equal(calls.length >= 1, true);
+  });
+});

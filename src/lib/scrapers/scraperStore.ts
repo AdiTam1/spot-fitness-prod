@@ -672,13 +672,18 @@ export async function syncScraperSourceCheckpointStep(opts: {
       sourceId: opts.sourceId,
       lockOwner,
       cursorState: pageRes.nextCursor || {},
-      status: runError || pageRes.blocked ? 'error' : pageRes.done ? 'completed' : 'in_progress',
+      status:
+        runError || pageRes.blocked || pageRes.error
+          ? 'error'
+          : pageRes.done
+            ? 'completed'
+            : 'in_progress',
       insertedCount: dbRes.insertedCount ?? 0,
       updatedCount: dbRes.updatedCount ?? dbRes.savedCount ?? 0,
       skippedCount:
         (dbRes.skippedUnchangedCount ?? 0) + (pageRes.skippedPreFetch || 0) + skippedIgnoredCount,
       totalInSource: pageRes.totalEstimatedInSource,
-      completedFullCycle: pageRes.done && !runError && !pageRes.blocked,
+      completedFullCycle: pageRes.done && !runError && !pageRes.blocked && !pageRes.error,
       lastError:
         runError ||
         (pageRes.softBlocked
@@ -709,7 +714,7 @@ export async function syncScraperSourceCheckpointStep(opts: {
       skippedDbUnchanged: (dbRes.skippedUnchangedCount ?? 0) + skippedIgnoredCount,
       skippedPreFetch: pageRes.skippedPreFetch || 0,
       queuedImagesCount: dbRes.queuedImagesCount ?? 0,
-      ...(runError ? { error: runError } : {}),
+      ...(runError || pageRes.error ? { error: runError || pageRes.error } : {}),
     };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
