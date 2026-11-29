@@ -11,7 +11,7 @@ Loaded at the start of every session. Kept short on purpose. Details: [`docs/ARC
 SPOT Fitness: a Hebrew (RTL) nutrition and performance tracking system for coaches and trainees. PWA + Android app (Capacitor wrapping the live website). AI meal analysis from photo/text/voice via Gemini, an Israeli food catalog (scrapers + Open Food Facts), push notifications, step counter.
 
 ## Stack
-- Next.js 14 (App Router), React 18, TypeScript strict, Mantine 7. No Tailwind, no ESLint config.
+- Next.js 15 (App Router), React 19, TypeScript strict, Mantine 7. `headers()`/`cookies()`/route `params` are async in Next 15 — always `await` them. No Tailwind, no ESLint config.
 - DB: **self-hosted** Supabase on Hetzner (Coolify). Postgres 17 + pgvector + pg_trgm.
 - Media: Cloudflare R2 (public catalog + private media), fallback to MinIO/Supabase Storage.
 - Hosting: Vercel (UI + API + Cron). Heavy worker (scrapers/images/embeddings): `Dockerfile.worker` on Hetzner.

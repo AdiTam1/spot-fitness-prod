@@ -6,7 +6,7 @@
 
 ```
 Android (Capacitor WebView) ─┐
-PWA (browser / iPhone)      ─┼─► Vercel: Next.js 14 (UI + /api/*) ──► Self-hosted Supabase (Hetzner/Coolify)
+PWA (browser / iPhone)      ─┼─► Vercel: Next.js 15 (UI + /api/*) ──► Self-hosted Supabase (Hetzner/Coolify)
                              │                │                        Kong → PostgREST → Postgres 17
                              │                ├──► Gemini API (AI)       + Storage (MinIO)
                              │                ├──► Cloudflare R2 (media)

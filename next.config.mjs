@@ -12,9 +12,10 @@ const nextConfig = {
   env: {
     NEXT_PUBLIC_WEB_BUILD_ID: RESOLVED_WEB_BUILD_ID,
   },
+  // Next 15: moved out of `experimental` (was serverComponentsExternalPackages).
+  serverExternalPackages: ['web-push', 'sharp'],
   experimental: {
     optimizePackageImports: ['@mantine/core', '@mantine/hooks', 'lucide-react'],
-    serverComponentsExternalPackages: ['web-push', 'sharp'],
   },
   async headers() {
     const apkDownloadHeaders = [
