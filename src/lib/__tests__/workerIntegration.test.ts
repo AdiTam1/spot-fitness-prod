@@ -227,7 +227,9 @@ describe('Open Food Facts bulk-dump import (real DB, mocked dump download)', opt
   });
 
   it('the dashboard health evaluation reads the real checkpoint rows as healthy', async () => {
-    const cps = await supa.loadScraperCheckpointsSql();
+    // only the rows this file creates: a developer database may hold unrelated checkpoint rows
+    const own = ['openfoodfacts_dump', 'openfoodfacts', 'shufersal'];
+    const cps = (await supa.loadScraperCheckpointsSql()).filter((c) => own.includes(c.sourceId));
     const d = health.evaluateOffDumpHealth(cps);
     assert.equal(d.state, 'ok');
     assert.equal(d.savedCount, 2);
@@ -280,5 +282,33 @@ describe('Open Food Facts bulk-dump import (real DB, mocked dump download)', opt
     }
     const d = health.evaluateOffDumpHealth(await supa.loadScraperCheckpointsSql());
     assert.equal(d.state, 'error');
+  });
+});
+
+describe("worker writes never invalidate the trainees' ?since= stamp (Vercel Fast Origin Transfer)", opts, () => {
+  it('diagnostics, scraper meta/catalog rows, checkpoints and dump imports leave the roster stamp unchanged', async () => {
+    const before = await supa.getRosterSyncStampFromSupabase();
+    assert.ok(before, 'stamp available');
+
+    // 1) skipped-items diagnostics + scraper meta/catalog rows (nutrition_templates `__spot_system_food_*`)
+    mockNet({ shufersal: 'blocked', offApi: 'one-product' });
+    await store.recordScraperSkippedDiagnostics({
+      sourceSiteId: 'shufersal',
+      samples: [
+        {
+          sampleKey: 'stamp:test:1', sourceSiteId: 'shufersal', sourceSiteName: 'x', reason: 'waf_blocked',
+          reasonLabelHe: 'x', title: 'stamp test', normalizedTitle: 'stamp test',
+          firstSeenAt: new Date().toISOString(), lastSeenAt: new Date().toISOString(), seenCount: 1,
+        },
+      ],
+      reasonCounts: { waf_blocked: 1 },
+    });
+    await store.syncCatalogStepBatch({ sourceIds: ['shufersal', 'openfoodfacts'], force: true, timeBudgetMs: 30_000, runnerHost: 'it-worker' });
+    // 2) checkpoint rows + a bulk-dump import (writes food rows, checkpoints, diagnostics)
+    mockNet({ dump: [israeli(CODE(31)), israeli(CODE(32), { nutriments: {} })] });
+    await dump.runOffDumpImport({ runnerHost: 'it-worker' });
+
+    const after_ = await supa.getRosterSyncStampFromSupabase();
+    assert.equal(after_, before, 'no worker/scraper write may change the roster stamp');
   });
 });

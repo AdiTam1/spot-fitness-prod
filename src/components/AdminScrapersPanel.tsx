@@ -613,6 +613,8 @@ export function AdminScrapersPanel({
         const data = await callScraperApi({
           action: 'backfill_images',
           limit: 25,
+          // intermediate reports are ignored by this loop: ask for the report only on the last batch
+          includeReport: 'when_done',
         });
         if (data.report) onReportUpdate(data.report);
 
@@ -703,6 +705,7 @@ export function AdminScrapersPanel({
 
         const data = await callScraperApi({
           action: 'sync_catalog_step',
+          includeReport: 'when_done',
           cycleCutoffIso,
           skipSourceIds: Array.from(skipSet),
           timeBudgetMs: 26_000,

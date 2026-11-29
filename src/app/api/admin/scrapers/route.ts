@@ -1,3 +1,4 @@
+import { isLastCatalogBatch, isLastImageBatch, parseIncludeParam, wantsReport } from '@/lib/scrapers/reportPayload';
 import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionFromRequest, sanitizeText, verifyCsrfOrigin } from '@/lib/serverAuth';
@@ -87,12 +88,15 @@ export async function GET(request: NextRequest) {
 
   const { searchParams } = new URL(request.url);
   const autoCheck = searchParams.get('autoCheck') === '1';
+  // The dashboard only needs the report and the flags. Diagnostics (up to ~400 KB with 150 samples) are loaded by
+  // the scrapers panel itself (`get_scraper_diagnostics`), so they are opt-in here: ?include=diagnostics,preview
+  const include = parseIncludeParam(searchParams.get('include'));
 
   const [{ report: initialReport, catalog: initialCatalog }, serverState, diagnostics] =
     await Promise.all([
       getScraperState(),
       getServerMetaAndCoachesState(),
-      getScraperDiagnosticsState(),
+      include.has('diagnostics') ? getScraperDiagnosticsState() : Promise.resolve(null),
     ]);
   let report = initialReport;
   let catalog = initialCatalog;
@@ -114,23 +118,27 @@ export async function GET(request: NextRequest) {
 
   return NextResponse.json({
     report,
-    diagnostics,
+    ...(include.has('diagnostics') ? { diagnostics } : {}),
     showScraperSourcesToAdmin: Boolean(serverState.showScraperSourcesToAdmin),
     semanticSearchEnabled: Boolean(serverState.semanticSearchEnabled),
     embeddingConfigured: isEmbeddingConfigured(),
     isStale: isScraperReportStale(report),
     ranAutoCheck,
     ranInitialSync,
-    previewItems: catalog.slice(0, 12).map((i) => ({
-      id: i.id,
-      name: i.name,
-      sourceSiteId: i.sourceSiteId,
-      sourceSiteName: i.sourceSiteName,
-      calories: i.per100g.calories,
-      protein: i.per100g.protein,
-      carbs: i.per100g.carbs,
-      fat: i.per100g.fat,
-    })),
+    ...(include.has('preview')
+      ? {
+          previewItems: catalog.slice(0, 12).map((i) => ({
+            id: i.id,
+            name: i.name,
+            sourceSiteId: i.sourceSiteId,
+            sourceSiteName: i.sourceSiteName,
+            calories: i.per100g.calories,
+            protein: i.per100g.protein,
+            carbs: i.per100g.carbs,
+            fat: i.per100g.fat,
+          })),
+        }
+      : {}),
   });
 }
 
@@ -174,7 +182,7 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
       force?: boolean;
       runnerHost?: string;
       enabled?: boolean;
-      includeReport?: boolean;
+      includeReport?: boolean | 'when_done';
       items?: FoodCatalogItem[];
       title?: string;
       normalizedTitle?: string;
@@ -346,7 +354,7 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
           force: Boolean(body.force),
           runnerHost: sanitizeText(body.runnerHost || (secretAuthed ? 'external-worker' : 'vercel-admin'), 40),
         });
-        if (body.includeReport === false) {
+        if (!wantsReport(body.includeReport, isLastCatalogBatch(res))) {
           const { report: _omitReport, ...compactRes } = res;
           return NextResponse.json({ ok: true, ...compactRes });
         }
@@ -389,7 +397,7 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
             }),
           }).catch(() => {});
         }
-        if (body.includeReport === false) {
+        if (!wantsReport(body.includeReport, isLastImageBatch(res))) {
           return NextResponse.json(res);
         }
         const { report } = await getScraperState(true);
