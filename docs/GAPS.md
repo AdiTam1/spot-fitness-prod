@@ -1,0 +1,74 @@
+# Gaps, bugs and risks
+
+Found during the first full documentation scan (Nov 2026). Nothing here was fixed — this is a backlog. Severity: **H** high, **M** medium, **L** low. Status: `open` unless noted. Add new findings at the bottom of the right section; mark fixed items instead of deleting them.
+
+Not scanned by design: `.gitignore`d files, `*.bat`, `.env.example`, `android/app/google-services.json`, binary assets (APK/PNG), `package-lock.json`, and the contents of `design/*.dc.html` (listed only). Large source files were reviewed at structure level only.
+
+## A. Security
+
+| # | Sev | Finding | Where | Suggested fix |
+|---|---|---|---|---|
+| A1 | H | **Hardcoded fallback HMAC secret** `spot-fitness-server-hmac-secret-key-2026-dev-only` used if `AUTH_SECRET`, `GEMINI_API_KEY` and `SUPABASE_SERVICE_ROLE_KEY` are all unset. Anyone reading the repo can forge session cookies in that case. | `src/lib/serverAuth.ts` `getServerSecret` | Throw in production when `AUTH_SECRET` is missing; remove the literal. |
+| A2 | H | Session secret falls back to `GEMINI_API_KEY` / service-role key. Rotating those keys silently logs everyone out, and one key serves two purposes. | same | Require a dedicated `AUTH_SECRET`. |
+| A3 | H | **Weak password hashing**: single HMAC-SHA256 with a constant salt in source (`spot-nutrition-os-salt-v1`); no per-user salt, no work factor. A DB leak makes offline cracking fast. | `serverAuth.hashPassword` | Migrate to scrypt/argon2id with per-user salt; rehash on successful login. |
+| A4 | H | `verifyPassword` accepts **plaintext** stored passwords (legacy path) — if a value isn't a 64-char hex it's compared as plain text. Schema comment says `password text`. | `serverAuth.verifyPassword` | Audit `coaches`/`trainees.password` for non-hash values, force rehash, remove the plaintext branch. |
+| A5 | H | **Insecure bootstrap defaults**: `COACH_PASSWORD` defaults to `123456`, `COACH_EMAIL` to `coach@spot.co.il`, `COACH_INVITE_CODE` to `SPOT2026` when env vars are unset. | `src/lib/serverStore.ts` (~lines 178–184, 257–263) | Fail closed in production; verify the production values are overridden (owner question). |
+| A6 | H | **RLS is effectively off**: `schema.sql` creates `for all using (true) with check (true)` policies on `coaches`, `trainees`, `trainee_groups`, `nutrition_templates`. Combined with the server falling back to `SUPABASE_ANON_KEY` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` (`src/lib/supabase.ts` ~L98), anyone holding the anon key (it is public by design on the self-hosted Kong endpoint) could read/write all tables including password hashes. | `supabase/schema.sql` §8, `src/lib/supabase.ts` | Drop the permissive policies (service role bypasses RLS anyway); remove the anon fallback for server access; verify live policies in the DB (the repo may not match production). |
+| A7 | M | Login rate limit is **per-process memory** (`checkRateLimit`) keyed on the first `x-forwarded-for` value. On serverless it resets per instance and the header is client-spoofable unless the platform overwrites it. | `serverAuth.ts`, `api/auth/session/route.ts` | Use the persistent `consume_api_rate_limits` RPC for login too; key on the platform-trusted client IP. |
+| A8 | M | Session cookie payload carries the full user object and is only invalidated via `session_version` checks; steps-sync token lives 30 days and is not individually revocable except by bumping `sv`. | `serverAuth.ts` | Document/accept, or shorten TTL. |
+| A9 | M | CSP allows `'unsafe-inline'` and `'unsafe-eval'` for scripts, and `connect-src` only lists `*.supabase.co/.in` (the DB host is now `fitness-db.spot-base.com`; R2 host not listed). Either the CSP is not protecting much or some client calls are not covered. | `src/middleware.ts` | Verify which origins the browser actually calls; tighten; use nonces if feasible. |
+| A10 | M | `android:allowBackup="true"` and `REQUEST_INSTALL_PACKAGES` permission in the manifest. Backup can export app data; install-packages is a Play Store policy risk. | `android/app/src/main/AndroidManifest.xml` | Set `allowBackup=false` (or rules); confirm the self-update flow needs the permission. |
+| A11 | M | `middleware.ts` filters `union select`, `<script`, `..` in URLs — a heuristic that gives false confidence and can block legitimate queries (e.g. food search text containing "..."). | `src/middleware.ts` | Keep only if intended; real protection must be parameterized queries/validation. |
+| A12 | L | `sanitizeText` strips `<` `>` and `javascript:` — lossy and not a substitute for output encoding. | `serverAuth.ts` | Fine for hygiene; ensure React escaping everywhere (no `dangerouslySetInnerHTML`; not verified). |
+| A13 | L | `android/app/google-services.json` is tracked in git (contains Firebase API keys; not strictly secret, but should be restricted by package/SHA in Google Cloud). | repo | Confirm key restrictions in Firebase/GCP console. |
+| A14 | L | `HETZNER_INFRA_GUIDE.md` publishes the server IPv4/IPv6, SSH user (`root`), Docker container names and Coolify project path. No secrets, but useful recon if the repo is ever public. | `HETZNER_INFRA_GUIDE.md` | Keep repo private, or move infra detail out of git. Disable root SSH login if possible. |
+
+## B. Repository hygiene
+
+| # | Sev | Finding | Suggested fix |
+|---|---|---|---|
+| B1 | M | **Five APK binaries (~6.8 MB each, ~34 MB) are committed**: `spot-fitness-release.apk`, `(1)`, `(2)`, `(3)` in the repo root plus `public/downloads/spot-fitness-release.apk`. `.gitignore` does not exclude `*.apk`. Bloats clones and every deploy. | Delete root copies; ignore `*.apk`; serve APKs from R2/Storage/GitHub Releases. Note that `next.config.mjs` and `hostedApkMeta.json` reference `public/downloads/spot-fitness-release.apk` — decide on one hosting source first. |
+| B2 | L | `.vscode/settings.json` points to an ArcGIS Python interpreter on a Windows user path — unrelated to this project. | Delete the file or ignore `.vscode/`. |
+| B3 | L | `android/gradlew.bat` is the only tracked `.bat` file visible in git (user-created `.bat` files with secrets, if any, are untracked/ignored or absent from this checkout). | Confirm that no secret-bearing `.bat` is tracked (owner question). `.gitignore` has no `*.bat` rule. |
+| B4 | L | `design-new/` (8 HTML files) vs `design/` (~110 files): unclear which is current; `design/README.md` is a tool-generated export note, not project docs. | Decide the source of truth; document or delete. |
+| B5 | L | Repo root contains `logo.jpg` (30 KB) used by nothing found in code. | Verify and remove if unused. |
+| B6 | L | `.gitignore` has no rule for `*.apk` or `*.dump` (DB backups from the Hetzner guide), nor `*.bat`. | Add `*.apk`, `*.dump`. |
+
+## C. Documentation drift
+
+| # | Sev | Finding | Where |
+|---|---|---|---|
+| C1 | M | `DEPLOYMENT_GUIDE.md` describes the **old** setup (Supabase Cloud, 3 env vars `NEXT_PUBLIC_SUPABASE_*` + `GEMINI_API_KEY`, free tier, `/schema.sql` only). The app now needs ~40 env vars, self-hosted Supabase, R2, Hetzner worker. Contains `file:///c:/Users/adit/...` absolute local links. | `DEPLOYMENT_GUIDE.md` |
+| C2 | M | `HETZNER_INFRA_GUIDE.md` §5 lists 7 migrations; the repo has 9 — `20261128_catalog_images_and_sync.sql` and `20261128_hardening_and_cas.sql` are missing from the order list. It also states media lives in MinIO only, while the code now supports R2 (`MEDIA_PRIVATE_DRIVER`). Contains `file:///c:/Users/adit/...` links. | `HETZNER_INFRA_GUIDE.md` |
+| C3 | M | `docs/redesign/MAPPING.md` references `docs/redesign/TODO-ai-correction.md`, which does not exist. The AI "correct" action is UI-only (no backend). | `docs/redesign/` |
+| C4 | L | `docs/redesign/README.md` says "this branch / main" for screenshots without naming branches. | `docs/redesign/README.md` |
+| C5 | L | `vercel.json` comment in code says "Vercel Hobby" crons; the scrapers cron does heavy work within a 60 s limit while the real sync runs in the Hetzner worker — roles of the two paths are not documented anywhere except `scripts/catalog-sync-worker.mjs`. | now covered in ARCHITECTURE §7 |
+| C6 | L | No document describes how the Hetzner worker is scheduled (Coolify scheduled task? cron?). | Ask owner (see questions). |
+
+## D. Tooling and quality
+
+| # | Sev | Finding | Suggested fix |
+|---|---|---|---|
+| D1 | M | `npm run lint` runs `next lint` but there is **no ESLint config**; it will prompt interactively / do nothing useful. | Add ESLint config or remove the script. |
+| D2 | M | `npm test` runs only `scripts/architecture-guards.test.mjs` (19 tests, all passing at scan time). The three real unit-test files in `src/lib/__tests__/` (`aiGroundingAndTrace`, `aiMealHistorySync`, `catalogR2Sync`) are TypeScript with `@/` aliases and are **not executed** by any script or CI. | Add a TS runner (e.g. `tsx --test` with tsconfig paths) and a script/CI step. |
+| D3 | M | **No CI for the web app**: workflows only build the Android APK. No type-check (`tsc --noEmit`), no tests, no build on PRs. | Add a GitHub Actions workflow: `npm ci`, `tsc --noEmit`, `npm test`, `next build`. |
+| D4 | L | `node_modules` was not installed in the scan environment, so `tsc`/`next build` were **not run**; type health is unverified. | Run once locally/CI. |
+| D5 | L | The architecture guard test is string/regex based on source text (comments stripped). Renames or refactors can silently bypass it. | Acceptable; keep guard list updated (see WORKFLOWS §9). |
+| D6 | L | Giant files hurt maintainability: `supabase.ts` ~4.2K lines, `api/data/route.ts` ~4.8K, `analyze-meal/route.ts` ~3.1K, `israeliScrapers.ts` ~3K, plus very large components. | Split by domain over time; not urgent. |
+| D7 | L | `src/app/page.tsx` starts with a UTF-8 BOM (`﻿'use client'`). Harmless in most toolchains but inconsistent. | Strip BOM. |
+| D8 | L | `Dockerfile.worker` runs `npm ci` (dev deps included) and compiles at build; it copies `src` but the worker at runtime also depends on `sharp` native binaries and env. Image has no HEALTHCHECK or non-root user. | Add `USER node`; document required env. |
+| D9 | L | `.github/workflows/android-apk.yml` triggers on `main` pushes, but the working branch convention for this repo is unknown (owner question). | Confirm default branch name. |
+
+## E. Product / behavior risks (unverified, need owner input)
+
+| # | Sev | Finding |
+|---|---|---|
+| E1 | M | `geminiClient.ts` lists model IDs such as `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`. These could not be verified from the repo; an invalid ID just falls through the chain (costing latency) rather than failing loudly. Add a startup/admin check that lists available models. |
+| E2 | M | AI daily limits per role (`roleRateLimit.ts`: trainee 35 analyses/day etc.) and Gemini free-tier quotas are independent; if free-tier quota is lower than the sum of users × limits, users hit 429 regardless of local limits. |
+| E3 | L | Scrapers target third-party sites (Shufersal, Victory, Fuder, ...). ToS/robots compliance and breakage risk are not documented; user-agent in `scrapers/helpers.ts` is a custom string while `seed-shufersal.mjs` uses a Chrome UA. |
+| E4 | L | `/api/data` GET windowed logs to 14 days — older history must be fetched on demand; behavior for coaches viewing older dates was not verified. |
+
+## F. Scan limitations
+- Did not execute the app, `tsc`, `next build`, or the unit tests in `src/lib/__tests__`.
+- UI components (`src/components/**`) and most of `supabase.ts` / `data/route.ts` / `analyze-meal/route.ts` were not read line by line, so logic bugs there are not covered by this list.
+- Android Kotlin sources were inspected only at file-header level.
