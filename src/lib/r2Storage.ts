@@ -164,6 +164,38 @@ export async function createR2PresignedPutUrl(opts: {
   }
 }
 
+export async function createR2PresignedGetUrl(opts: {
+  bucket: string;
+  key: string;
+  expiresSeconds?: number;
+}): Promise<{ ok: boolean; url?: string; expiresSeconds?: number; error?: string }> {
+  const cfg = getR2Config();
+  const objectUrl = buildS3ObjectUrl(cfg, opts.bucket, opts.key);
+  if (!objectUrl) {
+    return { ok: false, error: 'Cloudflare R2 אינו מוגדר בשרת' };
+  }
+
+  const expires = Math.min(3600, Math.max(60, Math.round(opts.expiresSeconds ?? 900)));
+  const client = getAwsClient(cfg);
+
+  try {
+    const req = new Request(`${objectUrl}?X-Amz-Expires=${expires}`, {
+      method: 'GET',
+    });
+    const signed = await client.sign(req, {
+      aws: {
+        signQuery: true,
+      },
+    });
+    return { ok: true, url: signed.url.toString(), expiresSeconds: expires };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'שגיאה בחתימת כתובת צפייה ב-R2',
+    };
+  }
+}
+
 export async function uploadR2Object(opts: {
   bucket: string;
   key: string;

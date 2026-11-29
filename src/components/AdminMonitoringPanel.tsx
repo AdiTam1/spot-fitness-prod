@@ -373,7 +373,7 @@ export function AdminMonitoringPanel({
       if (document.visibilityState === 'visible') {
         void loadSnapshot();
       }
-    }, 15000);
+    }, 60000);
     return () => clearInterval(t);
   }, [liveRefresh, loadSnapshot]);
 

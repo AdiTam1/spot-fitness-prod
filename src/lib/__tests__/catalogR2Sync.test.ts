@@ -17,11 +17,18 @@ import {
   isPrivateOrReservedIp,
 } from '../catalogImageSync';
 import {
+  createR2PresignedGetUrl,
   createR2PresignedPutUrl,
   extractCatalogKeyFromPublicUrl,
   getR2Config,
   sanitizeAndEncodeR2Key,
 } from '../r2Storage';
+import type { TraineeProfile } from '../../types/nutrition';
+import {
+  collectTraineeInlineBase64Urls,
+  hasTraineeInlineBase64,
+  replaceInlineBase64InTrainee,
+} from '../mediaOffload';
 import { MAX_MEAL_MEDIA_BYTES, detectSafeImageMimeFromBuffer } from '../mediaServer';
 import {
   addIgnoredTitleRuleToDiagnostics,
@@ -516,5 +523,146 @@ describe('R2 Storage Security, SSRF Protection, Magic Bytes & Cache Busting', ()
     const zeroSample = diagFields.skippedSamples!.find((s) => s.reason === 'zero_calories_product')!;
     assert.equal(zeroSample.rawNutritionRows?.length, 4);
     assert.deepEqual(zeroSample.extractedMacros, { calories: 0, protein: 0, carbs: 0, fat: 0 });
+  });
+
+  it('signs R2 Presigned GET cleanly for direct browser image redirects', async () => {
+    const prevEnv = { ...process.env };
+    try {
+      process.env.CLOUDFLARE_ACCOUNT_ID = 'acc1234567890';
+      process.env.R2_ACCESS_KEY_ID = 'ak_test_123';
+      process.env.R2_SECRET_ACCESS_KEY = 'sk_test_secret_456';
+      process.env.R2_PRIVATE_BUCKET = 'fitness-private-media';
+
+      const presignedGet = await createR2PresignedGetUrl({
+        bucket: 'fitness-private-media',
+        key: 'trainees/tr-1/meal/sample.webp',
+        expiresSeconds: 900,
+      });
+      assert.equal(presignedGet.ok, true);
+      assert.ok(presignedGet.url);
+      const parsed = new URL(presignedGet.url!);
+      assert.equal(parsed.hostname, 'acc1234567890.r2.cloudflarestorage.com');
+      assert.equal(parsed.searchParams.get('X-Amz-Expires'), '900');
+      assert.ok(parsed.searchParams.get('X-Amz-Signature'));
+      assert.equal(parsed.searchParams.get('X-Amz-SignedHeaders'), 'host');
+    } finally {
+      process.env = prevEnv;
+    }
+  });
+
+  it('collectTraineeInlineBase64Urls & replaceInlineBase64InTrainee offload inline photos and strip completed job drafts', () => {
+    const imgA = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/';
+    const imgB = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAY=';
+    const baseTpl = {
+      id: 'tpl-1',
+      name: 'בסיס',
+      description: '',
+      dayType: 'workout' as const,
+      tolerancePercent: 10,
+      ownerCoachId: 'coach-1',
+      meals: [],
+    };
+    const trainee: TraineeProfile = {
+      id: 'tr-test',
+      name: 'טסט',
+      email: 't@example.com',
+      password: '',
+      avatar: '🏋️',
+      phone: '0500000000',
+      tolerancePercent: 10,
+      sharedCoachIds: [],
+      workoutTemplate: baseTpl,
+      restTemplate: { ...baseTpl, id: 'tpl-2', dayType: 'rest' },
+      favoriteFoodIds: [],
+      status: 'active',
+      sessionVersion: 1,
+      primaryCoachId: 'coach-1',
+      goal: 'חיטוב',
+      currentWeight: 70,
+      targetWeight: 68,
+      weightHistory: [],
+      logs: {
+        '2026-11-29': {
+          date: '2026-11-29',
+          dayType: 'workout' as const,
+          waterCups: 4,
+          waterGoal: 12,
+          meals: {
+            lunch: {
+              mealSlotId: 'lunch',
+              items: [],
+              photoDataUrl: imgA,
+              photoDataUrls: [imgA, '/api/media/view?path=trainees/tr-test/meal/existing.jpg'],
+              photoStore: { h1: imgA, h2: imgB },
+              updatedAt: '2026-11-29T12:00:00.000Z',
+            },
+          },
+        },
+      },
+      savedMeals: [
+        {
+          id: 'sm-1',
+          title: 'ארוחת בוקר',
+          items: [],
+          totalCalories: 400,
+          totalProtein: 30,
+          totalCarbs: 40,
+          totalFat: 10,
+          photoDataUrl: imgB,
+          isFavorite: false,
+          isPinned: false,
+          useCount: 1,
+          createdAt: '2026-11-29T10:00:00.000Z',
+          updatedAt: '2026-11-29T10:00:00.000Z',
+        },
+      ],
+      pendingAiJobs: [
+        {
+          id: 'job-1',
+          targetTraineeId: 'tr-test',
+          date: '2026-11-29',
+          mealSlotId: 'lunch',
+          mealSlotName: 'צהריים',
+          mode: 'photo' as const,
+          photoDataUrls: [imgA],
+          status: 'completed' as const,
+          startedAt: '2026-11-29T11:00:00.000Z',
+          retryPayload: {
+            traineeId: 'tr-test',
+            date: '2026-11-29',
+            mealSlotId: 'lunch',
+            mode: 'photo' as const,
+            photos: [{ dataUrl: imgA, angle: 'unset' as const }],
+            failedAt: '2026-11-29T11:00:00.000Z',
+          },
+        },
+      ],
+    };
+
+    assert.equal(hasTraineeInlineBase64(trainee), true);
+    const collected = collectTraineeInlineBase64Urls(trainee);
+    assert.deepEqual(collected, [imgA, imgB]);
+
+    const replacedMap = new Map<string, string>([
+      [imgA, '/api/media/view?path=trainees/tr-test/meal/aaa1112223334445.jpg'],
+      [imgB, '/api/media/view?path=trainees/tr-test/meal/bbb1112223334445.png'],
+    ]);
+    const res = replaceInlineBase64InTrainee(trainee, replacedMap);
+    assert.ok(res.replacedCount >= 5);
+    assert.equal(res.cleanedCompletedJobRetry, true);
+    assert.equal(hasTraineeInlineBase64(res.trainee), false);
+    assert.equal(
+      res.trainee.logs['2026-11-29'].meals.lunch.photoDataUrl,
+      '/api/media/view?path=trainees/tr-test/meal/aaa1112223334445.jpg'
+    );
+    assert.equal(
+      res.trainee.logs['2026-11-29'].meals.lunch.photoStore?.h2,
+      '/api/media/view?path=trainees/tr-test/meal/bbb1112223334445.png'
+    );
+    assert.equal(
+      res.trainee.savedMeals?.[0].photoDataUrl,
+      '/api/media/view?path=trainees/tr-test/meal/bbb1112223334445.png'
+    );
+    assert.equal(res.trainee.pendingAiJobs?.[0].retryPayload, undefined);
   });
 });

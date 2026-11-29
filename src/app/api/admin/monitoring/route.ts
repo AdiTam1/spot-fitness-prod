@@ -641,19 +641,29 @@ export async function GET(request: NextRequest) {
             loadSingleTraineeFromSupabase(actorId).catch(() => null),
             supabase
               .from('nutrition_templates')
-              .select('meals')
-              .eq('id', '__spot_system_coaches_and_groups__')
-              .maybeSingle(),
-          ]).then(([profile, metaRow]) => {
+              .select('id, meals')
+              .in('id', ['__spot_system_client_versions__', '__spot_system_coaches_and_groups__']),
+          ]).then(([profile, metaRows]) => {
             if (!profile) return null;
-            const versions = (
-              metaRow?.data?.meals as {
-                userClientVersions?: Record<string, import('@/types/nutrition').UserClientVersionInfo>;
-              } | undefined
-            )?.userClientVersions;
+            const rows = Array.isArray(metaRows?.data) ? metaRows.data : [];
+            const dedicated = rows.find((r) => r.id === '__spot_system_client_versions__');
+            const legacy = rows.find((r) => r.id === '__spot_system_coaches_and_groups__');
+            const legacyVersions =
+              (
+                legacy?.meals as {
+                  userClientVersions?: Record<string, import('@/types/nutrition').UserClientVersionInfo>;
+                } | undefined
+              )?.userClientVersions || {};
+            const dedicatedVersions =
+              (
+                dedicated?.meals as {
+                  userClientVersions?: Record<string, import('@/types/nutrition').UserClientVersionInfo>;
+                } | undefined
+              )?.userClientVersions || {};
+            const versions = { ...legacyVersions, ...dedicatedVersions };
             return measureTraineeHealthSnapshot(
               profile,
-              versions?.[`trainee:${actorId}`] || null
+              versions[`trainee:${actorId}`] || null
             );
           })
         : Promise.resolve(null);

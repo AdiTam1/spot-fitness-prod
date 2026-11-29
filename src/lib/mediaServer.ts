@@ -1,6 +1,13 @@
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { AuthSessionUser } from '@/types/nutrition';
-import { deleteR2Object, getR2Config, getR2ObjectWithLimit } from '@/lib/r2Storage';
+import {
+  createR2PresignedGetUrl,
+  deleteR2Object,
+  getR2Config,
+  getR2ObjectWithLimit,
+  headR2Object,
+  uploadR2Object,
+} from '@/lib/r2Storage';
 
 export const MEAL_MEDIA_BUCKET = 'meal-media';
 export const MAX_MEAL_MEDIA_BYTES = 3_500_000; // 3.5 MB (תואם לתקרת 4.5MB ב-Vercel ולקלט AI Vision)
@@ -302,4 +309,53 @@ export async function downloadMealMediaFromStorage(objectPath: string): Promise<
     mimeType: sniffedMime || mimeTypeFromMediaPath(objectPath),
     storageBackend: 'minio',
   };
+}
+
+/**
+ * מחזיר URL חתום ישירות מ-Cloudflare R2 לצפייה בתמונה פרטית (Redirect קל במקום להזרים MB דרך Vercel).
+ */
+export async function resolveDirectR2MediaViewRedirectUrl(
+  objectPath: string
+): Promise<{ url: string; expiresSeconds: number } | null> {
+  if (!isValidMediaObjectPath(objectPath)) return null;
+  const cfg = getR2Config();
+  if (!cfg.privateConfigured || cfg.privateDriver === 'minio') {
+    return null;
+  }
+
+  if (cfg.privateDriver === 'dual') {
+    const probe = await headR2Object(cfg.privateBucket, objectPath, 2500);
+    if (!probe.ok || !probe.exists) {
+      return null;
+    }
+  }
+
+  const signed = await createR2PresignedGetUrl({
+    bucket: cfg.privateBucket,
+    key: objectPath,
+    expiresSeconds: 900,
+  });
+  if (!signed.ok || !signed.url) return null;
+  return {
+    url: signed.url,
+    expiresSeconds: signed.expiresSeconds || 900,
+  };
+}
+
+export async function mirrorPrivateMediaBufferToR2(
+  objectPath: string,
+  buffer: Buffer,
+  mimeType: string
+): Promise<void> {
+  if (!isValidMediaObjectPath(objectPath)) return;
+  const cfg = getR2Config();
+  if (!cfg.privateConfigured || cfg.privateDriver === 'minio') return;
+  await uploadR2Object({
+    bucket: cfg.privateBucket,
+    key: objectPath,
+    body: buffer,
+    contentType: mimeType || mimeTypeFromMediaPath(objectPath),
+    cacheControl: 'private, max-age=31536000, immutable',
+    timeoutMs: 10_000,
+  }).catch(() => {});
 }

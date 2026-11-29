@@ -394,6 +394,7 @@ function mapRowToTrainee(row: Record<string, unknown>): TraineeProfile {
 }
 
 const SYSTEM_META_TEMPLATE_ID = '__spot_system_coaches_and_groups__';
+const SYSTEM_CLIENT_VERSIONS_TEMPLATE_ID = '__spot_system_client_versions__';
 const SCRAPER_META_TEMPLATE_ID = '__spot_system_food_scrapers_meta__';
 const SCRAPER_CATALOG_TEMPLATE_ID = '__spot_system_food_scrapers_catalog__';
 const SCRAPER_SKIPPED_DIAGNOSTICS_TEMPLATE_ID = '__spot_system_food_scrapers_diagnostics__';
@@ -848,6 +849,24 @@ async function loadSupabaseStateInternal(
     }
     if (Array.isArray(metaObj.appUpdatePushHistory)) {
       appUpdatePushHistory = metaObj.appUpdatePushHistory;
+    }
+  }
+
+  const clientVersionsRow = rawTemplates.find(
+    (r) => r.id === SYSTEM_CLIENT_VERSIONS_TEMPLATE_ID
+  );
+  if (
+    clientVersionsRow &&
+    clientVersionsRow.meals &&
+    typeof clientVersionsRow.meals === 'object'
+  ) {
+    const dedicated = (
+      clientVersionsRow.meals as {
+        userClientVersions?: Record<string, UserClientVersionInfo>;
+      }
+    ).userClientVersions;
+    if (dedicated && typeof dedicated === 'object') {
+      userClientVersions = { ...userClientVersions, ...dedicated };
     }
   }
 
@@ -1530,7 +1549,8 @@ export async function getRosterSyncStampFromSupabase(
       supabase
         .from('nutrition_templates')
         .select('id, updated_at')
-        .not('id', 'like', '__spot_system_food_%'),
+        .not('id', 'like', '__spot_system_food_%')
+        .neq('id', SYSTEM_CLIENT_VERSIONS_TEMPLATE_ID),
     ]);
 
     if (trRes.error || coachRes.error || grpRes.error || tplRes.error) {
@@ -1681,7 +1701,7 @@ export interface SystemMetaShape {
   appUpdatePushHistory?: AppUpdatePushHistoryEntry[];
 }
 
-async function mutateSystemMetaBackup(
+export async function mutateSystemMetaBackup(
   buildPartial: (currentMeta: SystemMetaShape) => SystemMetaShape | null
 ): Promise<{ ok: boolean; error?: string; meta?: SystemMetaShape }> {
   const run = async (): Promise<{
@@ -1819,13 +1839,44 @@ export async function saveSystemMetaBackup(
   return { ok: res.ok, error: res.error };
 }
 
+let clientVersionsWriteQueue: Promise<void> = Promise.resolve();
+
 export async function recordUserClientVersionInSupabase(
   key: string,
   info: UserClientVersionInfo
 ): Promise<void> {
   if (!supabase) return;
-  await mutateSystemMetaBackup((current) => {
-    const existingMap = current.userClientVersions || {};
+  const run = async (): Promise<void> => {
+    if (!supabase) return;
+    const { data: dedicatedRow } = await supabase
+      .from('nutrition_templates')
+      .select('meals')
+      .eq('id', SYSTEM_CLIENT_VERSIONS_TEMPLATE_ID)
+      .maybeSingle();
+
+    let existingMap: Record<string, UserClientVersionInfo> =
+      (
+        dedicatedRow?.meals as
+          | { userClientVersions?: Record<string, UserClientVersionInfo> }
+          | undefined
+      )?.userClientVersions || {};
+
+    if (!dedicatedRow && Object.keys(existingMap).length === 0) {
+      const { data: legacyRow } = await supabase
+        .from('nutrition_templates')
+        .select('meals')
+        .eq('id', SYSTEM_META_TEMPLATE_ID)
+        .maybeSingle();
+      const legacyMap = (
+        legacyRow?.meals as
+          | { userClientVersions?: Record<string, UserClientVersionInfo> }
+          | undefined
+      )?.userClientVersions;
+      if (legacyMap && typeof legacyMap === 'object') {
+        existingMap = legacyMap;
+      }
+    }
+
     const prev = existingMap[key];
     if (prev) {
       const prevTs = Date.parse(prev.updatedAt || '');
@@ -1835,16 +1886,39 @@ export async function recordUserClientVersionInSupabase(
         (prev.appVersionName ?? null) === (info.appVersionName ?? null) &&
         (prev.webBuildId ?? null) === (info.webBuildId ?? null);
       if (sameVersion && Number.isFinite(prevTs) && Date.now() - prevTs < 30 * 60_000) {
-        return null;
+        return;
       }
     }
-    return {
+
+    const payload = {
       userClientVersions: {
         ...existingMap,
         [key]: info,
       },
     };
-  });
+    await supabase.from('nutrition_templates').upsert(
+      [
+        {
+          id: SYSTEM_CLIENT_VERSIONS_TEMPLATE_ID,
+          name: '__CLIENT_VERSIONS__',
+          description: 'Client versions telemetry (isolated from system meta stamp)',
+          day_type: 'workout',
+          tolerance_percent: 10,
+          owner_coach_id: 'coach-admin',
+          meals: payload,
+          updated_at: new Date().toISOString(),
+        },
+      ],
+      { onConflict: 'id' }
+    );
+  };
+
+  const queued = clientVersionsWriteQueue.then(run, run);
+  clientVersionsWriteQueue = queued.then(
+    () => undefined,
+    () => undefined
+  );
+  await queued;
 }
 
 export async function appendAppUpdatePushHistoryInSupabase(

@@ -165,6 +165,7 @@ async function runHttpApiBatchLoop(opts) {
         maxRequestsPerSource: 4,
         maxItemsPerSource: 100,
         force: opts.force && round === 1,
+        includeReport: false,
         runnerHost: process.env.GITHUB_ACTIONS ? 'github-actions' : 'cli-http-worker',
       });
       totals.catalogRounds = round;
@@ -203,6 +204,7 @@ async function runHttpApiBatchLoop(opts) {
       const img = await callApi({
         action: 'backfill_images',
         limit: 30,
+        includeReport: false,
       });
       if (!img.r2Configured) {
         console.log('[http-worker] R2 not configured on target API.');
@@ -226,6 +228,7 @@ async function runHttpApiBatchLoop(opts) {
       const emb = await callApi({
         action: 'backfill_embeddings',
         pages: 80,
+        includeReport: false,
       });
       totals.embedded += Number(emb.embedded || 0);
       if (emb.isDailyQuota) {
