@@ -15,16 +15,17 @@ Worker (Dockerfile.worker, Hetzner) ──► same DB + R2 (scrapers, catalog im
 ```
 
 - The Android app is a **WebView loading the live site** (`capacitor.config.ts` → `server.url`, default `https://fitness.spot-base.com`). `capacitor-shell/` is only an offline shell. UI/server changes ship to everyone without a new APK; an APK is needed only for native changes (Kotlin, permissions, plugins).
-- There is no client-side DB layer. All DB access goes through the API (server uses `SUPABASE_SERVICE_ROLE_KEY`; see GAPS about the anon-key fallback).
+- There is no client-side DB layer. All DB access goes through the API (server uses `SUPABASE_SERVICE_ROLE_KEY`; the anon-key fallback exists only outside production, and sensitive tables have no RLS policies).
 
 ## 2. Roles and permissions
 - `trainee`, `coach`, `admin` (super admin, `isSuperAdmin` in `serverStore.ts`).
 - A trainee belongs to a `primary_coach_id`, may be shared (`shared_coach_ids`) and grouped (`group_id`).
 - New accounts start pending until a coach approves (`PendingApprovalView`). Statuses: `AccountStatus`.
-- Coach registration uses `COACH_INVITE_CODE`. The bootstrap coach/admin comes from `COACH_EMAIL`/`COACH_PASSWORD` (unsafe defaults exist — see GAPS).
+- Coach registration uses `COACH_INVITE_CODE`. The bootstrap super-admin comes from `COACH_EMAIL`/`COACH_PASSWORD`; insecure dev defaults apply only when `NODE_ENV !== production` (in production a missing value disables that credential).
 
 ## 3. Auth and session (`src/lib/serverAuth.ts`, `liveAuth.ts`, `/api/auth/*`)
-- Cookie `spot_session_token`: base64url JSON payload + HMAC-SHA256 signature. httpOnly, sameSite=lax, secure in production. TTL: 7 days coach/admin, 30 days trainee.
+- Cookie `spot_session_token`: base64url JSON payload + HMAC-SHA256 signature, keyed by `AUTH_SECRET` (**required in production**; no fallback).
+- Passwords: scrypt with per-password salt (`scrypt$N$r$p$salt$key`). Legacy HMAC/plaintext values still verify and are upgraded to scrypt on the next successful login. httpOnly, sameSite=lax, secure in production. TTL: 7 days coach/admin, 30 days trainee.
 - `authenticateActiveSession` also checks **against the DB**: account status, `session_version` (session revocation); returns 503 (not 403) on transient DB failure.
 - `verifyCsrfOrigin` (Sec-Fetch-Site + Origin/Host) on POST/DELETE.
 - Dedicated `steps-sync` token (30 days) for background step sync from WorkManager — scoped to one trainee's steps only.

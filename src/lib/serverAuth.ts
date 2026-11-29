@@ -11,35 +11,98 @@ function getSessionTtlSeconds(role: AuthSessionUser['role']): number {
 }
 
 function getServerSecret(): string {
-  const secret =
-    process.env.AUTH_SECRET ||
-    process.env.GEMINI_API_KEY ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const secret = process.env.AUTH_SECRET?.trim();
   if (secret) return secret;
-  return 'spot-fitness-server-hmac-secret-key-2026-dev-only';
+  if (process.env.NODE_ENV === 'production') {
+    // Fail closed: never sign or verify sessions with a guessable secret in production.
+    throw new Error('AUTH_SECRET is required in production');
+  }
+  return 'spot-fitness-local-dev-only-secret';
 }
 
+const SCRYPT_PREFIX = 'scrypt$';
+const SCRYPT_N = 16384;
+const SCRYPT_R = 8;
+const SCRYPT_P = 1;
+const SCRYPT_KEYLEN = 64;
+
 /**
- * גיבוב סיסמה בצד השרת (SHA-256 עם Salt קבוע של המערכת)
+ * Legacy password hash (HMAC-SHA256 with a constant salt). Kept ONLY to verify
+ * hashes created before the scrypt migration; never use it for new passwords.
  */
-export function hashPassword(plainPassword: string): string {
-  const salt = 'spot-nutrition-os-salt-v1';
+function legacyHashPassword(plainPassword: string): string {
   return crypto
-    .createHmac('sha256', salt)
+    .createHmac('sha256', 'spot-nutrition-os-salt-v1')
     .update(plainPassword.trim())
     .digest('hex');
 }
 
+/**
+ * Hash a password with scrypt and a random per-password salt.
+ * Format: scrypt$N$r$p$<saltHex>$<keyHex>
+ */
+export function hashPassword(plainPassword: string): string {
+  const salt = crypto.randomBytes(16);
+  const key = crypto.scryptSync(plainPassword.trim(), salt, SCRYPT_KEYLEN, {
+    N: SCRYPT_N,
+    r: SCRYPT_R,
+    p: SCRYPT_P,
+  });
+  return `${SCRYPT_PREFIX}${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString('hex')}$${key.toString('hex')}`;
+}
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Verifies a password against a stored value. Supports:
+ *  1. scrypt hashes (current format)
+ *  2. legacy HMAC-SHA256 hex hashes (64 hex chars)
+ *  3. legacy plaintext values (to be upgraded on login via passwordNeedsRehash)
+ */
 export function verifyPassword(plainInput: string, storedPasswordOrHash: string): boolean {
   const cleanInput = plainInput.trim();
-  const hashedInput = hashPassword(cleanInput);
-  // תמיכה גם בסיסמה שכבר גובבה וגם בסיסמת התחלה לפני גיבוב
-  if (storedPasswordOrHash.length === 64 && /^[0-9a-f]+$/.test(storedPasswordOrHash)) {
-    const a = Buffer.from(hashedInput);
-    const b = Buffer.from(storedPasswordOrHash);
-    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  const stored = storedPasswordOrHash || '';
+  if (!cleanInput || !stored) return false;
+
+  if (stored.startsWith(SCRYPT_PREFIX)) {
+    const parts = stored.slice(SCRYPT_PREFIX.length).split('$');
+    if (parts.length !== 5) return false;
+    const [nStr, rStr, pStr, saltHex, keyHex] = parts;
+    const N = Number(nStr);
+    const r = Number(rStr);
+    const p = Number(pStr);
+    if (!Number.isInteger(N) || !Number.isInteger(r) || !Number.isInteger(p)) return false;
+    if (N > 1 << 20 || r > 32 || p > 16) return false; // guard against hostile parameters
+    try {
+      const expected = Buffer.from(keyHex, 'hex');
+      if (expected.length === 0) return false;
+      const derived = crypto.scryptSync(cleanInput, Buffer.from(saltHex, 'hex'), expected.length, {
+        N,
+        r,
+        p,
+        maxmem: 256 * N * r,
+      });
+      return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
   }
-  return cleanInput === storedPasswordOrHash;
+
+  if (stored.length === 64 && /^[0-9a-f]+$/.test(stored)) {
+    return safeEqualStrings(legacyHashPassword(cleanInput), stored);
+  }
+
+  // Legacy plaintext fallback (upgraded to scrypt on the next successful login).
+  return safeEqualStrings(cleanInput, stored);
+}
+
+/** True when the stored value is not in the current scrypt format. */
+export function passwordNeedsRehash(storedPasswordOrHash: string): boolean {
+  return Boolean(storedPasswordOrHash) && !storedPasswordOrHash.startsWith(SCRYPT_PREFIX);
 }
 
 interface SignedPayload {

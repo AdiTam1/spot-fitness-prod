@@ -24,7 +24,7 @@ import {
   UserClientVersionInfo,
   UserRole,
 } from '@/types/nutrition';
-import { hashPassword } from '@/lib/serverAuth';
+import { hashPassword, passwordNeedsRehash } from '@/lib/serverAuth';
 import {
   OlderLogsInfo,
   redactFcmTokens,
@@ -91,6 +91,7 @@ import {
   TraineeLoginLookupResult,
   recordUserClientVersionInSupabase,
   appendAppUpdatePushHistoryInSupabase,
+  replacePasswordHashInSupabase,
 } from '@/lib/supabase';
 
 export interface ServerDatabaseState {
@@ -173,15 +174,42 @@ const DEFAULT_GROUPS: TraineeGroup[] = [
   },
 ];
 
+interface BootstrapCoachConfig {
+  email: string;
+  passwordHash: string;
+  inviteCode: string;
+}
+
+let cachedBootstrapCoach: BootstrapCoachConfig | null = null;
+
+/**
+ * Bootstrap super-admin credentials come ONLY from COACH_EMAIL / COACH_PASSWORD /
+ * COACH_INVITE_CODE. Insecure defaults exist for local development only; in
+ * production a missing value disables that credential (fail closed).
+ * Memoized because scrypt hashing is intentionally slow.
+ */
+function getBootstrapCoachConfig(): BootstrapCoachConfig {
+  if (cachedBootstrapCoach) return cachedBootstrapCoach;
+  const isProd = process.env.NODE_ENV === 'production';
+  const email = (process.env.COACH_EMAIL || (isProd ? '' : 'coach@spot.co.il'))
+    .trim()
+    .toLowerCase();
+  const password = (process.env.COACH_PASSWORD || (isProd ? '' : '123456')).trim();
+  const inviteCode = (process.env.COACH_INVITE_CODE || (isProd ? '' : 'SPOT2026')).trim();
+  cachedBootstrapCoach = {
+    email,
+    passwordHash: password ? hashPassword(password) : '',
+    inviteCode,
+  };
+  return cachedBootstrapCoach;
+}
+
 function createCleanInitialState(): ServerDatabaseState {
+  const bootstrap = getBootstrapCoachConfig();
   return {
-    coachEmail: (process.env.COACH_EMAIL || 'coach@spot.co.il')
-      .trim()
-      .toLowerCase(),
-    coachPasswordHash: hashPassword(
-      (process.env.COACH_PASSWORD || '123456').trim()
-    ),
-    coachInviteCode: (process.env.COACH_INVITE_CODE || 'SPOT2026').trim(),
+    coachEmail: bootstrap.email,
+    coachPasswordHash: bootstrap.passwordHash,
+    coachInviteCode: bootstrap.inviteCode,
     coaches: [],
     groups: DEFAULT_GROUPS,
     templates: DEFAULT_TEMPLATES,
@@ -254,13 +282,10 @@ function saveLocalServerFile(state: ServerDatabaseState) {
 async function loadServerStateInternal(
   includeTrainees: boolean
 ): Promise<ServerDatabaseState> {
-  const coachEmail = (process.env.COACH_EMAIL || 'coach@spot.co.il')
-    .trim()
-    .toLowerCase();
-  const coachPasswordHash = hashPassword(
-    (process.env.COACH_PASSWORD || '123456').trim()
-  );
-  const coachInviteCode = (process.env.COACH_INVITE_CODE || 'SPOT2026').trim();
+  const bootstrap = getBootstrapCoachConfig();
+  const coachEmail = bootstrap.email;
+  const coachPasswordHash = bootstrap.passwordHash;
+  const coachInviteCode = bootstrap.inviteCode;
 
   if (isSupabaseConfigured) {
     const remote = includeTrainees
@@ -1204,4 +1229,27 @@ export function buildCoachDirectory(
     }
   }
   return list;
+}
+
+/**
+ * Best-effort, non-fatal upgrade of a legacy (HMAC/plaintext) password to scrypt
+ * after a successful login. Never throws; login must not fail because of it.
+ */
+export async function upgradeLegacyPasswordOnLogin(
+  table: 'coaches' | 'trainees',
+  id: string,
+  plainPassword: string,
+  storedPassword: string
+): Promise<void> {
+  try {
+    if (!id || !passwordNeedsRehash(storedPassword)) return;
+    await replacePasswordHashInSupabase(
+      table,
+      id,
+      storedPassword,
+      hashPassword(plainPassword)
+    );
+  } catch {
+    // ignore: the legacy hash keeps working and is retried on the next login
+  }
 }

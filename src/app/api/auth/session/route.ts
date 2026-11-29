@@ -19,6 +19,7 @@ import {
   createSingleTraineeOnServer,
   findTraineeLoginCandidateOnServer,
   getServerMetaAndCoachesState,
+  upgradeLegacyPasswordOnLogin,
 } from '@/lib/serverStore';
 import {
   AccountStatus,
@@ -379,6 +380,12 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
     }
 
     if (matchedCoach) {
+      await upgradeLegacyPasswordOnLogin(
+        'coaches',
+        matchedCoach.id,
+        cleanPass,
+        matchedCoach.password || ''
+      );
       ctx.setActor({ id: matchedCoach.id, role: 'coach' });
       if (matchedCoach.status === 'paused') {
         ctx.setErrorCode('ACCOUNT_BLOCKED', 'חשבון המאמן מושהה');
@@ -434,6 +441,12 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
       );
     }
 
+    await upgradeLegacyPasswordOnLogin(
+      'trainees',
+      matchedTrainee.id,
+      cleanPass,
+      matchedTrainee.password || ''
+    );
     ctx.setActor({ id: matchedTrainee.id, role: 'trainee' });
     if (matchedTrainee.status === 'pending') {
       ctx.setErrorCode('ACCOUNT_PENDING', 'חשבון ממתין לאישור מאמן');
