@@ -4,6 +4,7 @@ import {
   FoodUnit,
   MacroTargets,
   ScraperHealthResult,
+  ScraperSkippedSampleEntry,
   ScraperSourceId,
 } from '@/types/nutrition';
 import {
@@ -33,6 +34,11 @@ import {
   parseXmlSitemapEntries,
   shouldSkipProductDetailFetch,
 } from './catalogHash';
+import {
+  classifyRejectedMacrosReason,
+  SkippedHtmlFailureMeta,
+  SkippedSampleCollector,
+} from './skippedSampleBuilder';
 import { extractRealBrandFromProduct } from '@/lib/foodBrands';
 
 export type CatalogCompareMap = Map<string, ExistingCatalogCompareEntry>;
@@ -45,16 +51,71 @@ export interface ScraperPageSyncResult {
   blocked?: boolean;
   totalEstimatedInSource?: number;
   error?: string;
+  skippedSamples?: ScraperSkippedSampleEntry[];
+  skipReasonCounts?: Record<string, number>;
+  ignoredSkippedCount?: number;
 }
 
 export interface ScraperPageSyncOptions {
   maxItems?: number;
   maxRequests?: number;
   force?: boolean;
+  ignoredSet?: ReadonlySet<string>;
   loadCompareMap?: (keys: {
     ids?: string[];
     sourceUrls?: string[];
   }) => Promise<CatalogCompareMap>;
+}
+
+interface HtmlScrapeOutcome {
+  item: FoodCatalogItem | null;
+  status: number;
+  latencyMs: number;
+  blocked: boolean;
+  skipMeta?: SkippedHtmlFailureMeta;
+}
+
+function finishHtmlScrape(
+  item: FoodCatalogItem | null,
+  res: { status: number; latencyMs: number; text: string; error?: string },
+  url: string,
+  blocked: boolean,
+  extras?: Partial<SkippedHtmlFailureMeta>
+): HtmlScrapeOutcome {
+  if (item) {
+    return { item, status: res.status, latencyMs: res.latencyMs, blocked: false };
+  }
+  return {
+    item: null,
+    status: res.status,
+    latencyMs: res.latencyMs,
+    blocked,
+    skipMeta: {
+      url,
+      html: res.text,
+      httpStatus: res.status,
+      blocked,
+      detailError: res.error,
+      ...extras,
+    },
+  };
+}
+
+function collectHtmlScraperFailure(
+  collector: SkippedSampleCollector,
+  sourceSiteId: string,
+  sourceSiteName: string,
+  outcome: HtmlScrapeOutcome,
+  searchTerm?: string
+): FoodCatalogItem | null {
+  if (outcome.item) return outcome.item;
+  if (outcome.skipMeta) {
+    collector.recordFromHtmlFailure(sourceSiteId, sourceSiteName, {
+      ...outcome.skipMeta,
+      ...(searchTerm ? { searchTerm } : {}),
+    });
+  }
+  return null;
 }
 
 const HEBREW_EXPANDED_CATALOG_TERMS: readonly string[] = [
@@ -293,7 +354,7 @@ function buildBrokenHealth(
 async function scrapeFoodsDictionaryProduct(
   pathOrUrl: string,
   opts?: { lastmod?: string }
-): Promise<{ item: FoodCatalogItem | null; status: number; latencyMs: number; blocked: boolean }> {
+): Promise<HtmlScrapeOutcome> {
   const rawUrl = pathOrUrl.startsWith('http')
     ? pathOrUrl
     : `https://www.foodsdictionary.co.il/${pathOrUrl.replace(/^\/+/, '')}`;
@@ -301,7 +362,7 @@ async function scrapeFoodsDictionaryProduct(
   const res = await fetchWithTimeout(url, { encoding: 'windows-1255', timeoutMs: 8500 });
   const blocked = isAntiBotBlocked(res.status, res.text);
   if (!res.ok || blocked) {
-    return { item: null, status: res.status, latencyMs: res.latencyMs, blocked };
+    return finishHtmlScrape(null, res, url, blocked);
   }
 
   const h1Match = res.text.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
@@ -326,8 +387,18 @@ async function scrapeFoodsDictionaryProduct(
   const carbs = val(2);
   const fat = val(4);
 
+  const partialMacros = {
+    calories: Number.isFinite(calories) ? calories : null,
+    protein: Number.isFinite(protein) ? protein : null,
+    carbs: Number.isFinite(carbs) ? carbs : null,
+    fat: Number.isFinite(fat) ? fat : null,
+  };
+
   if (!Number.isFinite(calories) || !Number.isFinite(protein) || !Number.isFinite(carbs) || !Number.isFinite(fat)) {
-    return { item: null, status: res.status, latencyMs: res.latencyMs, blocked: false };
+    return finishHtmlScrape(null, res, url, false, {
+      titleHint: rawName,
+      extractedMacros: partialMacros,
+    });
   }
 
   const brandMatch = res.text.match(/יצרן\/מותג[\s\S]{0,200}?<a[^>]*>([^<]+)<\/a>/i);
@@ -353,7 +424,11 @@ async function scrapeFoodsDictionaryProduct(
     sourceLastmod: opts?.lastmod,
   });
 
-  return { item, status: res.status, latencyMs: res.latencyMs, blocked: false };
+  return finishHtmlScrape(item, res, url, false, {
+    titleHint: rawName,
+    brandHint: brandMatch ? stripHtmlTags(brandMatch[1]) : undefined,
+    extractedMacros: partialMacros,
+  });
 }
 
 async function searchFoodsDictionary(query: string, limit = 5): Promise<{
@@ -435,6 +510,7 @@ const foodsDictionaryScraper: IsraeliFoodScraper = {
     const termBudget = Math.max(1, Math.min(20, opts.maxRequests ?? 12));
     const maxItems = Math.max(10, opts.maxItems ?? 120);
     const items: FoodCatalogItem[] = [];
+    const collector = new SkippedSampleCollector(opts.ignoredSet);
     let skippedPreFetch = 0;
     let consecutiveBlocked = 0;
     let idx = startIdx;
@@ -452,6 +528,7 @@ const foodsDictionaryScraper: IsraeliFoodScraper = {
             done: false,
             skippedPreFetch,
             blocked: true,
+            ...collector.toPageDiagFields(),
           };
         }
         idx++;
@@ -484,10 +561,18 @@ const foodsDictionaryScraper: IsraeliFoodScraper = {
           return scrapeFoodsDictionaryProduct(href);
         });
         for (const p of parsed) {
-          if (p.blocked) {
-            consecutiveBlocked++;
-          } else if (p.item) {
-            items.push(p.item);
+          if (p.blocked) consecutiveBlocked++;
+          const okItem = collectHtmlScraperFailure(
+            collector,
+            'foodsdictionary',
+            'FoodsDictionary',
+            p,
+            term
+          );
+          if (okItem && !collector.isIgnored(okItem.name, okItem.brand)) {
+            items.push(okItem);
+          } else if (okItem) {
+            collector.noteIgnoredTitle();
           }
         }
       }
@@ -502,6 +587,7 @@ const foodsDictionaryScraper: IsraeliFoodScraper = {
       done,
       skippedPreFetch,
       blocked: consecutiveBlocked >= 2,
+      ...collector.toPageDiagFields(),
     };
   },
 };
@@ -514,24 +600,31 @@ async function scrapeSugatProduct(
   url: string,
   titleHint?: string,
   extra?: { imageHint?: string; lastmod?: string }
-): Promise<{ item: FoodCatalogItem | null; status: number; latencyMs: number; blocked: boolean }> {
+): Promise<HtmlScrapeOutcome> {
   const res = await fetchWithTimeout(url, { timeoutMs: 8500 });
   const blocked = isAntiBotBlocked(res.status, res.text);
   if (blocked || !res.ok) {
-    return { item: null, status: res.status, latencyMs: res.latencyMs, blocked };
+    return finishHtmlScrape(null, res, url, blocked, {
+      titleHint: stripHtmlTags(titleHint || ''),
+      brandHint: 'סוגת',
+      imageHint: extra?.imageHint,
+    });
   }
 
   let calories = NaN;
   let protein = NaN;
   let carbs = NaN;
   let fat = NaN;
+  const rawRows: Array<{ label: string; valueText: string }> = [];
 
   for (const m of matchAllList(
     res.text,
     /<div class="b-calories__td"[^>]*>([\s\S]*?)<\/div>\s*<div class="b-calories__td"[^>]*>([\s\S]*?)<\/div>/gi
   )) {
     const label = stripHtmlTags(m[1]).trim();
-    const rawMain = stripHtmlTags(m[2]).split(/מתוכ/i)[0].trim();
+    const rawCell = stripHtmlTags(m[2]).trim();
+    if (label && rawRows.length < 16) rawRows.push({ label, valueText: rawCell });
+    const rawMain = rawCell.split(/מתוכ/i)[0].trim();
     const val = parseMacroNumber(rawMain);
     if (!Number.isFinite(val)) continue;
     if (label.startsWith('אנרגיה') || label.includes('קלוריות')) calories = val;
@@ -540,8 +633,21 @@ async function scrapeSugatProduct(
     else if (label.startsWith('שומנ') || label === 'שומן') fat = val;
   }
 
+  const partialMacros = {
+    calories: Number.isFinite(calories) ? calories : null,
+    protein: Number.isFinite(protein) ? protein : null,
+    carbs: Number.isFinite(carbs) ? carbs : null,
+    fat: Number.isFinite(fat) ? fat : null,
+  };
+
   if (!Number.isFinite(calories) || !Number.isFinite(protein) || !Number.isFinite(carbs) || !Number.isFinite(fat)) {
-    return { item: null, status: res.status, latencyMs: res.latencyMs, blocked: false };
+    return finishHtmlScrape(null, res, url, false, {
+      titleHint: stripHtmlTags(titleHint || ''),
+      brandHint: 'סוגת',
+      imageHint: extra?.imageHint,
+      extractedMacros: partialMacros,
+      rawNutritionRows: rawRows,
+    });
   }
 
   const h1 = res.text.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
@@ -581,7 +687,13 @@ async function scrapeSugatProduct(
     sourceLastmod: extra?.lastmod,
   });
 
-  return { item, status: res.status, latencyMs: res.latencyMs, blocked: false };
+  return finishHtmlScrape(item, res, url, false, {
+    titleHint: rawName,
+    brandHint: 'סוגת',
+    imageHint: extra?.imageHint,
+    extractedMacros: partialMacros,
+    rawNutritionRows: rawRows,
+  });
 }
 
 async function searchSugat(query: string, limit = 6): Promise<{
@@ -669,6 +781,7 @@ const sugatScraper: IsraeliFoodScraper = {
     const startPage = Math.max(1, Number(cursorState?.page) || 1);
     const maxPages = Math.max(1, Math.min(5, opts.maxRequests ?? 2));
     const items: FoodCatalogItem[] = [];
+    const collector = new SkippedSampleCollector(opts.ignoredSet);
     let skippedPreFetch = 0;
     let page = startPage;
     let done = false;
@@ -702,6 +815,11 @@ const sugatScraper: IsraeliFoodScraper = {
         const targets: typeof posts = [];
         for (const p of posts) {
           if (!p.link) continue;
+          const postTitle = stripHtmlTags(p.title?.rendered || '').trim();
+          if (postTitle && collector.isIgnored(postTitle, 'סוגת')) {
+            collector.noteIgnoredTitle();
+            continue;
+          }
           const existing = compareMap?.get(p.link);
           if (shouldSkipProductDetailFetch(existing, { candidateLastmod: p.modified, force: opts.force })) {
             skippedPreFetch++;
@@ -717,7 +835,12 @@ const sugatScraper: IsraeliFoodScraper = {
           })
         );
         for (const pr of parsed) {
-          if (pr.item) items.push(pr.item);
+          const okItem = collectHtmlScraperFailure(collector, 'sugat', 'סוגת', pr);
+          if (okItem && !collector.isIgnored(okItem.name, okItem.brand)) {
+            items.push(okItem);
+          } else if (okItem) {
+            collector.noteIgnoredTitle();
+          }
         }
 
         if (posts.length < 100) {
@@ -735,6 +858,7 @@ const sugatScraper: IsraeliFoodScraper = {
       nextCursor: { page: done ? 1 : page },
       done,
       skippedPreFetch,
+      ...collector.toPageDiagFields(),
     };
   },
 };
@@ -766,24 +890,23 @@ function extractJsonObjectAt(str: string, braceStartIdx: number): string | null 
   return null;
 }
 
-async function scrapeVictoryProduct(productPath: string): Promise<{
-  item: FoodCatalogItem | null;
-  status: number;
-  latencyMs: number;
-  blocked: boolean;
-}> {
+async function scrapeVictoryProduct(productPath: string): Promise<HtmlScrapeOutcome> {
   const safePath = productPath.startsWith('http')
     ? productPath
     : `https://www.victoryonline.co.il${encodeURI(decodeURIComponent(productPath))}`;
   const res = await fetchWithTimeout(safePath, { timeoutMs: 8500 });
   const blocked = isAntiBotBlocked(res.status, res.text);
   if (blocked || !res.ok) {
-    return { item: null, status: res.status, latencyMs: res.latencyMs, blocked };
+    return finishHtmlScrape(null, res, safePath, blocked);
   }
 
   const unescaped = res.text.replace(/\\"/g, '"');
   let searchFrom = 0;
   let parsedItem: FoodCatalogItem | null = null;
+  let lastPartialMacros:
+    | { calories?: number | null; protein?: number | null; carbs?: number | null; fat?: number | null }
+    | undefined;
+  let lastNutritionRows: Array<{ label: string; valueText: string }> | undefined;
 
   while (searchFrom < unescaped.length) {
     const nfKeyIdx = unescaped.indexOf('"nutritionFacts":{', searchFrom);
@@ -806,6 +929,20 @@ async function scrapeVictoryProduct(productPath: string): Promise<{
       const protein = readMetric('protein');
       const carbs = readMetric('carbs');
       const fat = readMetric('fat');
+
+      lastPartialMacros = {
+        calories: Number.isFinite(calories) ? calories : null,
+        protein: Number.isFinite(protein) ? protein : null,
+        carbs: Number.isFinite(carbs) ? carbs : null,
+        fat: Number.isFinite(fat) ? fat : null,
+      };
+      lastNutritionRows = Object.entries(nf)
+        .filter(([, entry]) => Boolean(entry))
+        .slice(0, 12)
+        .map(([k, entry]) => ({
+          label: entry?.label || k,
+          valueText: String(entry?.per100g || entry?.per100ml || entry?.perServing || entry?.text || '—'),
+        }));
 
       if (!Number.isFinite(calories) || !Number.isFinite(protein) || !Number.isFinite(carbs) || !Number.isFinite(fat)) {
         continue;
@@ -888,7 +1025,10 @@ async function scrapeVictoryProduct(productPath: string): Promise<{
     }
   }
 
-  return { item: parsedItem, status: res.status, latencyMs: res.latencyMs, blocked: false };
+  return finishHtmlScrape(parsedItem, res, safePath, false, {
+    extractedMacros: lastPartialMacros,
+    rawNutritionRows: lastNutritionRows,
+  });
 }
 
 async function searchVictory(query: string, limit = 6): Promise<{
@@ -973,6 +1113,7 @@ const victoryScraper: IsraeliFoodScraper = {
     const termBudget = Math.max(1, Math.min(18, opts.maxRequests ?? 10));
     const maxItems = Math.max(10, opts.maxItems ?? 90);
     const items: FoodCatalogItem[] = [];
+    const collector = new SkippedSampleCollector(opts.ignoredSet);
     let skippedPreFetch = 0;
     let consecutiveBlocked = 0;
     let idx = startIdx;
@@ -990,6 +1131,7 @@ const victoryScraper: IsraeliFoodScraper = {
             done: false,
             skippedPreFetch,
             blocked: true,
+            ...collector.toPageDiagFields(),
           };
         }
         idx++;
@@ -1024,7 +1166,18 @@ const victoryScraper: IsraeliFoodScraper = {
         });
         for (const p of parsed) {
           if (p.blocked) consecutiveBlocked++;
-          else if (p.item) items.push(p.item);
+          const okItem = collectHtmlScraperFailure(
+            collector,
+            'victory',
+            'ויקטורי אונליין',
+            p,
+            term
+          );
+          if (okItem && !collector.isIgnored(okItem.name, okItem.brand)) {
+            items.push(okItem);
+          } else if (okItem) {
+            collector.noteIgnoredTitle();
+          }
         }
       }
       idx++;
@@ -1038,6 +1191,7 @@ const victoryScraper: IsraeliFoodScraper = {
       done,
       skippedPreFetch,
       blocked: consecutiveBlocked >= 2,
+      ...collector.toPageDiagFields(),
     };
   },
 };
@@ -1046,7 +1200,10 @@ const victoryScraper: IsraeliFoodScraper = {
 // 3. משרד הבריאות הצמרת (data.gov.il) — 4,624 פריטי מזון רשמיים
 // =============================================================================
 
-async function queryMohGov(params: { q?: string; limit?: number; offset?: number }) {
+async function queryMohGov(
+  params: { q?: string; limit?: number; offset?: number },
+  collector?: SkippedSampleCollector
+) {
   const sp = new URLSearchParams({
     resource_id: MOH_RESOURCE_ID,
     limit: String(params.limit ?? 30),
@@ -1069,27 +1226,44 @@ async function queryMohGov(params: { q?: string; limit?: number; offset?: number
       result?: { total?: number; records?: Array<Record<string, unknown>> };
     };
     const records = json?.result?.records || [];
-    const items = records
-      .map((rec) => {
-        const name = String(rec.shmmitzrach || '').trim();
-        const code = String(rec.smlmitzrach || rec._id || Math.random());
-        return makeCatalogItem({
-          idSuffix: code,
-          name,
-          category: 'מאגר הצמרת הלאומי',
-          per100g: {
-            calories: Number(rec.food_energy) || 0,
-            protein: Number(rec.protein) || 0,
-            carbs: Number(rec.carbohydrates) || 0,
-            fat: Number(rec.total_fat) || 0,
-          },
+    const items: FoodCatalogItem[] = [];
+    for (const rec of records) {
+      const name = String(rec.shmmitzrach || '').trim();
+      const code = String(rec.smlmitzrach || rec._id || Math.random());
+      const macros = {
+        calories: Number(rec.food_energy) || 0,
+        protein: Number(rec.protein) || 0,
+        carbs: Number(rec.carbohydrates) || 0,
+        fat: Number(rec.total_fat) || 0,
+      };
+      if (collector && name && collector.isIgnored(name, 'משרד הבריאות')) {
+        collector.noteIgnoredTitle();
+        continue;
+      }
+      const item = makeCatalogItem({
+        idSuffix: code,
+        name,
+        category: 'מאגר הצמרת הלאומי',
+        per100g: macros,
+        sourceSiteId: 'moh_gov',
+        sourceSiteName: 'משרד הבריאות',
+        sourceUrl: 'https://data.gov.il/dataset/tzameret',
+        legacySource: 'moh',
+      });
+      if (item) {
+        items.push(item);
+      } else if (collector && (name || code)) {
+        collector.record({
           sourceSiteId: 'moh_gov',
           sourceSiteName: 'משרד הבריאות',
+          reason: name ? classifyRejectedMacrosReason(macros) : 'parse_error',
+          title: name || `רשומה #${code}`,
+          productCode: code,
           sourceUrl: 'https://data.gov.il/dataset/tzameret',
-          legacySource: 'moh',
+          extractedMacros: macros,
         });
-      })
-      .filter((x): x is FoodCatalogItem => Boolean(x));
+      }
+    }
 
     return {
       items,
@@ -1142,12 +1316,13 @@ const mohGovScraper: IsraeliFoodScraper = {
     const maxPages = Math.max(1, Math.min(8, opts.maxRequests ?? 5));
     const pageSize = 1000;
     const items: FoodCatalogItem[] = [];
+    const collector = new SkippedSampleCollector(opts.ignoredSet);
     let offset = startOffset;
     let total = 0;
     let done = false;
 
     for (let i = 0; i < maxPages; i++) {
-      const batch = await queryMohGov({ limit: pageSize, offset });
+      const batch = await queryMohGov({ limit: pageSize, offset }, collector);
       if (batch.status < 200 || batch.status >= 400) break;
       total = batch.total || total;
       items.push(...batch.items);
@@ -1164,6 +1339,7 @@ const mohGovScraper: IsraeliFoodScraper = {
       done,
       skippedPreFetch: 0,
       totalEstimatedInSource: total || undefined,
+      ...collector.toPageDiagFields(),
     };
   },
 };
@@ -1172,7 +1348,10 @@ const mohGovScraper: IsraeliFoodScraper = {
 // 4. Foodik (foodik.co.il) — 4,507 מוצרים ומידות ישראליות (JSON API)
 // =============================================================================
 
-async function queryFoodik(query: string): Promise<{
+async function queryFoodik(
+  query: string,
+  collector?: SkippedSampleCollector
+): Promise<{
   items: FoodCatalogItem[];
   status: number;
   latencyMs: number;
@@ -1206,37 +1385,71 @@ async function queryFoodik(query: string): Promise<{
       }>;
     };
     const list = Array.isArray(json.results) ? json.results : [];
-    const items = list
-      .map((entry) => {
-        const units: FoodUnit[] = (entry.units || [])
-          .filter((u) => u.name && Number(u.grams) > 0)
-          .map((u) => ({
-            label: `${u.name} (${Math.round(Number(u.grams))} גרם)`,
-            grams: Math.round(Number(u.grams)),
-          }));
-        units.push({ label: '100 גרם', grams: 100 });
+    const items: FoodCatalogItem[] = [];
+    for (const entry of list) {
+      const units: FoodUnit[] = (entry.units || [])
+        .filter((u) => u.name && Number(u.grams) > 0)
+        .map((u) => ({
+          label: `${u.name} (${Math.round(Number(u.grams))} גרם)`,
+          grams: Math.round(Number(u.grams)),
+        }));
+      units.push({ label: '100 גרם', grams: 100 });
 
-        const imgCandidate = entry.imageUrl || entry.image || entry.thumbnail;
-        return makeCatalogItem({
-          idSuffix: String(entry.id || entry.slug || Math.random()),
-          name: String(entry.name || ''),
-          category: entry.categorySlug || 'מאגר Foodik',
-          per100g: {
-            calories: Number(entry.nutrients?.energy) || 0,
-            protein: Number(entry.nutrients?.protein) || 0,
-            carbs: Number(entry.nutrients?.carbs) || 0,
-            fat: Number(entry.nutrients?.fat) || 0,
-          },
-          units,
+      const entryName = String(entry.name || '').trim();
+      const entryUrl = entry.slug
+        ? `https://www.foodik.co.il/foods/${entry.slug}/`
+        : 'https://www.foodik.co.il/foods';
+      const imgCandidate = entry.imageUrl || entry.image || entry.thumbnail;
+      const resolvedImg = normalizeHttpImageUrl(imgCandidate, 'https://www.foodik.co.il');
+      const macros = {
+        calories: Number(entry.nutrients?.energy) || 0,
+        protein: Number(entry.nutrients?.protein) || 0,
+        carbs: Number(entry.nutrients?.carbs) || 0,
+        fat: Number(entry.nutrients?.fat) || 0,
+      };
+      if (collector && entryName && collector.isIgnored(entryName)) {
+        collector.noteIgnoredTitle();
+        continue;
+      }
+      const item = makeCatalogItem({
+        idSuffix: String(entry.id || entry.slug || Math.random()),
+        name: entryName,
+        category: entry.categorySlug || 'מאגר Foodik',
+        per100g: macros,
+        units,
+        sourceSiteId: 'foodik',
+        sourceSiteName: 'Foodik',
+        sourceUrl: entryUrl,
+        sourceImageUrl: resolvedImg,
+      });
+      if (item) {
+        items.push(item);
+      } else if (collector && entryName) {
+        const missingNutrients =
+          !entry.nutrients ||
+          (entry.nutrients.energy === undefined &&
+            entry.nutrients.protein === undefined &&
+            entry.nutrients.carbs === undefined &&
+            entry.nutrients.fat === undefined);
+        collector.record({
           sourceSiteId: 'foodik',
           sourceSiteName: 'Foodik',
-          sourceUrl: entry.slug
-            ? `https://www.foodik.co.il/foods/${entry.slug}/`
-            : 'https://www.foodik.co.il/foods',
-          sourceImageUrl: normalizeHttpImageUrl(imgCandidate, 'https://www.foodik.co.il'),
+          reason: missingNutrients ? 'no_nutrition_block' : classifyRejectedMacrosReason(macros),
+          title: entryName,
+          productCode: String(entry.id || entry.slug || ''),
+          categoryText: entry.categorySlug,
+          searchTerm: query,
+          sourceUrl: entryUrl,
+          sourceImageUrl: resolvedImg,
+          extractedMacros: {
+            calories: entry.nutrients?.energy ?? null,
+            protein: entry.nutrients?.protein ?? null,
+            carbs: entry.nutrients?.carbs ?? null,
+            fat: entry.nutrients?.fat ?? null,
+          },
         });
-      })
-      .filter((x): x is FoodCatalogItem => Boolean(x));
+      }
+    }
 
     return { items, status: res.status, latencyMs: res.latencyMs, blocked: false };
   } catch {
@@ -1283,17 +1496,25 @@ const foodikScraper: IsraeliFoodScraper = {
     const startIdx = Math.max(0, Number(cursorState?.termIndex) || 0);
     const termBudget = Math.max(1, Math.min(30, opts.maxRequests ?? 22));
     const items: FoodCatalogItem[] = [];
+    const collector = new SkippedSampleCollector(opts.ignoredSet);
     let consecutiveBlocked = 0;
     let idx = startIdx;
 
     while (idx < HEBREW_EXPANDED_CATALOG_TERMS.length && idx - startIdx < termBudget) {
       const cleanTerm = HEBREW_EXPANDED_CATALOG_TERMS[idx].replace(/['"`׳״]/g, '').trim();
       if (cleanTerm.length >= 2) {
-        const r = await queryFoodik(cleanTerm);
+        const r = await queryFoodik(cleanTerm, collector);
         if (r.blocked) {
           consecutiveBlocked++;
           if (consecutiveBlocked >= 2) {
-            return { items, nextCursor: { termIndex: idx }, done: false, skippedPreFetch: 0, blocked: true };
+            return {
+              items,
+              nextCursor: { termIndex: idx },
+              done: false,
+              skippedPreFetch: 0,
+              blocked: true,
+              ...collector.toPageDiagFields(),
+            };
           }
         } else {
           consecutiveBlocked = 0;
@@ -1311,6 +1532,7 @@ const foodikScraper: IsraeliFoodScraper = {
       done,
       skippedPreFetch: 0,
       blocked: consecutiveBlocked >= 2,
+      ...collector.toPageDiagFields(),
     };
   },
 };
@@ -1321,8 +1543,15 @@ const foodikScraper: IsraeliFoodScraper = {
 
 async function queryNetoGreenFoodMacros(
   foodId: number,
-  name: string
+  name: string,
+  collector?: SkippedSampleCollector,
+  searchTerm?: string
 ): Promise<FoodCatalogItem | null> {
+  if (collector && collector.isIgnored(name)) {
+    collector.noteIgnoredTitle();
+    return null;
+  }
+  const sourceUrl = 'https://www.netogreen.co.il/Calculators/Nutrition-Calories.aspx';
   const res = await fetchWithTimeout(
     'https://www.netogreen.co.il/NutritionUC/Nutrition.asmx/GetFoodsSummeryHTML',
     {
@@ -1349,7 +1578,20 @@ async function queryNetoGreenFoodMacros(
       }),
     }
   );
-  if (!res.ok) return null;
+  if (!res.ok) {
+    collector?.record({
+      sourceSiteId: 'netogreen',
+      sourceSiteName: 'NetoGreen',
+      reason: 'http_error',
+      title: name,
+      productCode: String(foodId),
+      searchTerm,
+      sourceUrl,
+      httpStatus: res.status,
+      detailError: res.error || `HTTP ${res.status}`,
+    });
+    return null;
+  }
 
   try {
     const json = JSON.parse(res.text) as { d?: { SummeryHTML?: string } };
@@ -1358,23 +1600,71 @@ async function queryNetoGreenFoodMacros(
     const numsMatch = html.match(
       /אנרגייה[\s\S]*?<tr[^>]*class=["']odd["'][^>]*>\s*<td[^>]*>([^<]+)<\/td>\s*<td[^>]*>([^<]+)<\/td>\s*<td[^>]*>([^<]+)<\/td>\s*<td[^>]*>([^<]+)<\/td>/i
     );
-    if (!numsMatch) return null;
+    if (!numsMatch) {
+      collector?.record({
+        sourceSiteId: 'netogreen',
+        sourceSiteName: 'NetoGreen',
+        reason: 'no_nutrition_block',
+        title: name,
+        productCode: String(foodId),
+        searchTerm,
+        sourceUrl,
+        httpStatus: res.status,
+        rawPageSnippet: stripHtmlTags(html).slice(0, 400) || undefined,
+      });
+      return null;
+    }
 
     const calories = parseMacroNumber(numsMatch[1]);
     const carbs = parseMacroNumber(numsMatch[2]);
     const protein = parseMacroNumber(numsMatch[3]);
     const fat = parseMacroNumber(numsMatch[4]);
 
-    return makeCatalogItem({
+    const item = makeCatalogItem({
       idSuffix: String(foodId),
       name,
       category: 'מחשבון תזונה ישראלי',
       per100g: { calories, protein, carbs, fat },
       sourceSiteId: 'netogreen',
       sourceSiteName: 'NetoGreen',
-      sourceUrl: 'https://www.netogreen.co.il/Calculators/Nutrition-Calories.aspx',
+      sourceUrl,
     });
+    if (!item && collector) {
+      collector.record({
+        sourceSiteId: 'netogreen',
+        sourceSiteName: 'NetoGreen',
+        reason: classifyRejectedMacrosReason({
+          calories: Number.isFinite(calories) ? calories : null,
+          protein: Number.isFinite(protein) ? protein : null,
+          carbs: Number.isFinite(carbs) ? carbs : null,
+          fat: Number.isFinite(fat) ? fat : null,
+        }),
+        title: name,
+        productCode: String(foodId),
+        searchTerm,
+        sourceUrl,
+        httpStatus: res.status,
+        extractedMacros: {
+          calories: Number.isFinite(calories) ? calories : null,
+          protein: Number.isFinite(protein) ? protein : null,
+          carbs: Number.isFinite(carbs) ? carbs : null,
+          fat: Number.isFinite(fat) ? fat : null,
+        },
+        rawPageSnippet: stripHtmlTags(html).slice(0, 400) || undefined,
+      });
+    }
+    return item;
   } catch {
+    collector?.record({
+      sourceSiteId: 'netogreen',
+      sourceSiteName: 'NetoGreen',
+      reason: 'parse_error',
+      title: name,
+      productCode: String(foodId),
+      searchTerm,
+      sourceUrl,
+      httpStatus: res.status,
+    });
     return null;
   }
 }
@@ -1453,6 +1743,7 @@ const netogreenScraper: IsraeliFoodScraper = {
     const termBudget = Math.max(1, Math.min(25, opts.maxRequests ?? 16));
     const maxItems = Math.max(10, opts.maxItems ?? 120);
     const items: FoodCatalogItem[] = [];
+    const collector = new SkippedSampleCollector(opts.ignoredSet);
     let skippedPreFetch = 0;
     let idx = startIdx;
 
@@ -1476,6 +1767,10 @@ const netogreenScraper: IsraeliFoodScraper = {
             ? await opts.loadCompareMap({ ids: candidateIds })
             : undefined;
           const toFetch = list.filter((e) => {
+            if (collector.isIgnored(e.Name)) {
+              collector.noteIgnoredTitle();
+              return false;
+            }
             if (shouldSkipProductDetailFetch(compareMap?.get(`netogreen-${e.Value}`), { force: opts.force })) {
               skippedPreFetch++;
               return false;
@@ -1483,7 +1778,7 @@ const netogreenScraper: IsraeliFoodScraper = {
             return true;
           });
           const parsed = await mapConcurrent(toFetch, 3, (entry) =>
-            queryNetoGreenFoodMacros(entry.Value, entry.Name)
+            queryNetoGreenFoodMacros(entry.Value, entry.Name, collector, term)
           );
           for (const it of parsed) {
             if (it) items.push(it);
@@ -1502,6 +1797,7 @@ const netogreenScraper: IsraeliFoodScraper = {
       nextCursor: { termIndex: done ? 0 : idx },
       done,
       skippedPreFetch,
+      ...collector.toPageDiagFields(),
     };
   },
 };
@@ -1513,12 +1809,15 @@ const netogreenScraper: IsraeliFoodScraper = {
 async function scrapeNizatProduct(
   prodId: number | string,
   titleHint?: string
-): Promise<{ item: FoodCatalogItem | null; status: number; latencyMs: number; blocked: boolean }> {
+): Promise<HtmlScrapeOutcome> {
   const url = `https://www.nizat.com/productinfo.aspx?prodid=${prodId}`;
   const res = await fetchWithTimeout(url, { timeoutMs: 8500 });
   const blocked = isAntiBotBlocked(res.status, res.text);
   if (blocked || !res.ok) {
-    return { item: null, status: res.status, latencyMs: res.latencyMs, blocked };
+    return finishHtmlScrape(null, res, url, blocked, {
+      titleHint,
+      productCode: String(prodId),
+    });
   }
 
   const specsMatch = res.text.match(/id="ContentPlaceHolder1_specs"[^>]*>([\s\S]*?)<\/span>/i);
@@ -1530,7 +1829,10 @@ async function scrapeNizatProduct(
       })();
 
   if (!rawBlock) {
-    return { item: null, status: res.status, latencyMs: res.latencyMs, blocked: false };
+    return finishHtmlScrape(null, res, url, false, {
+      titleHint,
+      productCode: String(prodId),
+    });
   }
 
   const clean = stripHtmlTags(rawBlock);
@@ -1539,8 +1841,19 @@ async function scrapeNizatProduct(
   const carbMatch = clean.match(/(?:סך\s*ה?פחמימות|פחמימות)\s*(?:\([^)]*\))?\s*[:\-]?\s*(\d+(?:[.,]\d+)?)/i);
   const proMatch = clean.match(/חלבונים?\s*(?:\([^)]*\))?\s*[:\-]?\s*(\d+(?:[.,]\d+)?)/i);
 
+  const partialMacros = {
+    calories: calMatch ? parseMacroNumber(calMatch[1]) : null,
+    protein: proMatch ? parseMacroNumber(proMatch[1]) : null,
+    carbs: carbMatch ? parseMacroNumber(carbMatch[1]) : null,
+    fat: fatMatch ? parseMacroNumber(fatMatch[1]) : null,
+  };
+
   if (!calMatch || !fatMatch || !carbMatch || !proMatch) {
-    return { item: null, status: res.status, latencyMs: res.latencyMs, blocked: false };
+    return finishHtmlScrape(null, res, url, false, {
+      titleHint,
+      productCode: String(prodId),
+      extractedMacros: partialMacros,
+    });
   }
 
   const titleMatch = res.text.match(/<title>([\s\S]*?)<\/title>/i);
@@ -1581,7 +1894,11 @@ async function scrapeNizatProduct(
     sourceImageUrl,
   });
 
-  return { item, status: res.status, latencyMs: res.latencyMs, blocked: false };
+  return finishHtmlScrape(item, res, url, false, {
+    titleHint: name,
+    productCode: String(prodId),
+    extractedMacros: partialMacros,
+  });
 }
 
 async function searchNizat(query: string, limit = 6): Promise<{
@@ -1673,6 +1990,7 @@ const nizatScraper: IsraeliFoodScraper = {
     const termBudget = Math.max(1, Math.min(20, opts.maxRequests ?? 12));
     const maxItems = Math.max(10, opts.maxItems ?? 110);
     const items: FoodCatalogItem[] = [];
+    const collector = new SkippedSampleCollector(opts.ignoredSet);
     let skippedPreFetch = 0;
     let consecutiveBlocked = 0;
     let idx = startIdx;
@@ -1684,7 +2002,14 @@ const nizatScraper: IsraeliFoodScraper = {
       if (isAntiBotBlocked(res.status, res.text)) {
         consecutiveBlocked++;
         if (consecutiveBlocked >= 2) {
-          return { items, nextCursor: { termIndex: idx }, done: false, skippedPreFetch, blocked: true };
+          return {
+            items,
+            nextCursor: { termIndex: idx },
+            done: false,
+            skippedPreFetch,
+            blocked: true,
+            ...collector.toPageDiagFields(),
+          };
         }
         idx++;
         await sleepMs(800);
@@ -1701,6 +2026,10 @@ const nizatScraper: IsraeliFoodScraper = {
             ? await opts.loadCompareMap({ ids: candidates.map((c) => `nizat-${c.id}`) })
             : undefined;
           const toFetch = candidates.filter((c) => {
+            if (collector.isIgnored(c.value, 'ניצת הדובדבן')) {
+              collector.noteIgnoredTitle();
+              return false;
+            }
             if (shouldSkipProductDetailFetch(compareMap?.get(`nizat-${c.id}`), { force: opts.force })) {
               skippedPreFetch++;
               return false;
@@ -1713,7 +2042,18 @@ const nizatScraper: IsraeliFoodScraper = {
           });
           for (const p of parsed) {
             if (p.blocked) consecutiveBlocked++;
-            else if (p.item) items.push(p.item);
+            const okItem = collectHtmlScraperFailure(
+              collector,
+              'nizat',
+              'ניצת הדובדבן',
+              p,
+              term
+            );
+            if (okItem && !collector.isIgnored(okItem.name, okItem.brand)) {
+              items.push(okItem);
+            } else if (okItem) {
+              collector.noteIgnoredTitle();
+            }
           }
         } catch {
           // ignore parse error
@@ -1730,6 +2070,7 @@ const nizatScraper: IsraeliFoodScraper = {
       done,
       skippedPreFetch,
       blocked: consecutiveBlocked >= 2,
+      ...collector.toPageDiagFields(),
     };
   },
 };
@@ -1765,19 +2106,19 @@ async function fetchTevaBariPage(url: string) {
 async function scrapeTevaBariProduct(
   slugOrUrl: string,
   titleHint?: string
-): Promise<{ item: FoodCatalogItem | null; status: number; latencyMs: number; blocked: boolean }> {
+): Promise<HtmlScrapeOutcome> {
   const fullUrl = slugOrUrl.startsWith('http')
     ? slugOrUrl
     : `https://www.tevabari.co.il${slugOrUrl.startsWith('/') ? '' : '/'}${slugOrUrl}`;
   const res = await fetchTevaBariPage(fullUrl);
   const blocked = isAntiBotBlocked(res.status, res.text);
   if (blocked || !res.ok) {
-    return { item: null, status: res.status, latencyMs: res.latencyMs, blocked };
+    return finishHtmlScrape(null, res, fullUrl, blocked, { titleHint });
   }
 
   const descIdx = res.text.indexOf('class="product-description"');
   if (descIdx < 0) {
-    return { item: null, status: res.status, latencyMs: res.latencyMs, blocked: false };
+    return finishHtmlScrape(null, res, fullUrl, false, { titleHint });
   }
 
   const rawSlice = res.text.slice(descIdx, descIdx + 8500);
@@ -1821,8 +2162,18 @@ async function scrapeTevaBariProduct(
     focus.match(/(\d+(?:[.,]\d+)?)\s*(?:גרם|ג'|ג"|ג\b)?\s*(?:שומנים|שומן)/i) ||
     focus.match(/(?:שומנים|שומן)\s*[:\-–]?\s*(\d+(?:[.,]\d+)?)/i);
 
+  const partialMacros = {
+    calories: calMatch ? parseMacroNumber(calMatch[1]) : null,
+    protein: proMatch ? parseMacroNumber(proMatch[1]) : null,
+    carbs: carbMatch ? parseMacroNumber(carbMatch[1]) : null,
+    fat: fatMatch ? parseMacroNumber(fatMatch[1]) : null,
+  };
+
   if (!calMatch || !proMatch || !carbMatch || !fatMatch) {
-    return { item: null, status: res.status, latencyMs: res.latencyMs, blocked: false };
+    return finishHtmlScrape(null, res, fullUrl, false, {
+      titleHint,
+      extractedMacros: partialMacros,
+    });
   }
 
   let calories = parseMacroNumber(calMatch[1]);
@@ -1881,7 +2232,12 @@ async function scrapeTevaBariProduct(
     sourceImageUrl,
   });
 
-  return { item, status: res.status, latencyMs: res.latencyMs, blocked: false };
+  return finishHtmlScrape(item, res, fullUrl, false, {
+    titleHint: name,
+    brandHint: brandMatch || undefined,
+    imageHint: sourceImageUrl,
+    extractedMacros: partialMacros,
+  });
 }
 
 async function searchTevaBari(query: string, limit = 6): Promise<{
@@ -1984,6 +2340,7 @@ const tevabariScraper: IsraeliFoodScraper = {
     const startIdx = Math.max(0, Number(cursorState?.termIndex) || 0);
     const termBudget = Math.max(1, Math.min(16, opts.maxRequests ?? 9));
     const maxItems = Math.max(10, opts.maxItems ?? 70);
+    const collector = new SkippedSampleCollector(opts.ignoredSet);
     const uniqueLinks = new Map<string, string>();
     let consecutiveBlocked = 0;
     let idx = startIdx;
@@ -2030,6 +2387,10 @@ const tevabariScraper: IsraeliFoodScraper = {
       : undefined;
     let skippedPreFetch = 0;
     const toFetch = candidateUrls.filter((u) => {
+      if (collector.isIgnored(uniqueLinks.get(u))) {
+        collector.noteIgnoredTitle();
+        return false;
+      }
       if (shouldSkipProductDetailFetch(compareMap?.get(u), { force: opts.force })) {
         skippedPreFetch++;
         return false;
@@ -2041,7 +2402,15 @@ const tevabariScraper: IsraeliFoodScraper = {
       await sleepMs(250);
       return scrapeTevaBariProduct(u, uniqueLinks.get(u));
     });
-    const items = parsed.map((p) => p.item).filter((x): x is FoodCatalogItem => Boolean(x));
+    const items: FoodCatalogItem[] = [];
+    for (const p of parsed) {
+      const okItem = collectHtmlScraperFailure(collector, 'tevabari', 'טבע בריא', p);
+      if (okItem && !collector.isIgnored(okItem.name, okItem.brand)) {
+        items.push(okItem);
+      } else if (okItem) {
+        collector.noteIgnoredTitle();
+      }
+    }
     const done = idx >= HEBREW_EXPANDED_CATALOG_TERMS.length;
     return {
       items,
@@ -2049,6 +2418,7 @@ const tevabariScraper: IsraeliFoodScraper = {
       done,
       skippedPreFetch,
       blocked: consecutiveBlocked >= 2,
+      ...collector.toPageDiagFields(),
     };
   },
 };
@@ -2432,6 +2802,7 @@ const fuderScraper: IsraeliFoodScraper = {
   async syncCatalogPage(cursorState, opts = {}) {
     const startPage = Math.max(1, Number(cursorState?.page) || 1);
     const maxPages = Math.max(1, Math.min(12, opts.maxRequests ?? 4));
+    const collector = new SkippedSampleCollector(opts.ignoredSet);
     const collected: FoodCatalogItem[] = [];
     let page = startPage;
     let done = false;
@@ -2457,8 +2828,62 @@ const fuderScraper: IsraeliFoodScraper = {
           break;
         }
         for (const p of posts) {
+          const rawTitle = stripHtmlTags(p.title?.rendered || '').trim();
+          if (rawTitle && collector.isIgnored(rawTitle)) {
+            collector.noteIgnoredTitle();
+            continue;
+          }
           const item = parseFuderApiPost(p);
-          if (item) collected.push(item);
+          if (item) {
+            if (collector.isIgnored(item.name, item.brand)) {
+              collector.noteIgnoredTitle();
+            } else {
+              collected.push(item);
+            }
+            continue;
+          }
+
+          const acf = p.acf;
+          const parseField = (raw: string | number | null | undefined) =>
+            hasNumericMacroValue(raw) ? parseMacroNumber(raw) : null;
+          const extractedMacros = {
+            calories: parseField(acf?.calories),
+            protein: parseField(acf?.protein),
+            carbs: parseField(acf?.carbohydrates),
+            fat: parseField(acf?.fat),
+          };
+          const sourceUrl = String(p.link || '').trim() || undefined;
+          const embeddedMedia = p._embedded?.['wp:featuredmedia']?.[0];
+          const rawImage =
+            embeddedMedia?.media_details?.sizes?.medium_large?.source_url ||
+            embeddedMedia?.media_details?.sizes?.medium?.source_url ||
+            embeddedMedia?.source_url;
+          const rawNutritionRows = acf
+            ? [
+                { label: 'קלוריות (ACF)', valueText: String(acf.calories ?? '—') },
+                { label: 'חלבון (ACF)', valueText: String(acf.protein ?? '—') },
+                { label: 'פחמימות (ACF)', valueText: String(acf.carbohydrates ?? '—') },
+                { label: 'שומן (ACF)', valueText: String(acf.fat ?? '—') },
+              ]
+            : undefined;
+          collector.record({
+            sourceSiteId: 'fuder',
+            sourceSiteName: 'Fuder מוצרי סופרים',
+            reason: acf ? classifyRejectedMacrosReason(extractedMacros) : 'no_nutrition_block',
+            title: rawTitle || String(p.slug || p.id || 'פוסט ללא כותרת'),
+            productCode: p.id ? String(p.id) : p.slug || undefined,
+            barcode: extractBarcodeFromText(`${p.excerpt?.rendered || ''} ${p.content?.rendered || ''}`),
+            categoryText: 'מותגי סופרים — Fuder',
+            sourceUrl,
+            sourceImageUrl: normalizeHttpImageUrl(rawImage, sourceUrl || 'https://www.fuder.co.il'),
+            httpStatus: res.status,
+            extractedMacros: acf ? extractedMacros : undefined,
+            rawNutritionRows,
+            rawPageSnippet: stripHtmlTags(p.excerpt?.rendered || p.content?.rendered || '')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 480) || undefined,
+          });
         }
         if (posts.length < 100) {
           done = true;
@@ -2475,6 +2900,7 @@ const fuderScraper: IsraeliFoodScraper = {
       nextCursor: { page: done ? 1 : page },
       done,
       skippedPreFetch: 0,
+      ...collector.toPageDiagFields(),
     };
   },
 };
@@ -2487,11 +2913,14 @@ async function scrapeFoodGroupsProduct(
   url: string,
   titleHint?: string,
   extra?: { imageHint?: string; lastmod?: string }
-): Promise<{ item: FoodCatalogItem | null; status: number; latencyMs: number; blocked: boolean }> {
+): Promise<HtmlScrapeOutcome> {
   const res = await fetchWithTimeout(url, { timeoutMs: 8500 });
   const blocked = isAntiBotBlocked(res.status, res.text);
   if (blocked || !res.ok) {
-    return { item: null, status: res.status, latencyMs: res.latencyMs, blocked };
+    return finishHtmlScrape(null, res, url, blocked, {
+      titleHint,
+      imageHint: extra?.imageHint,
+    });
   }
 
   let calories = NaN;
@@ -2512,8 +2941,19 @@ async function scrapeFoodGroupsProduct(
     else if (label.includes('שומנים')) fat = val;
   }
 
+  const partialMacros = {
+    calories: Number.isFinite(calories) ? calories : null,
+    protein: Number.isFinite(protein) ? protein : null,
+    carbs: Number.isFinite(carbs) ? carbs : null,
+    fat: Number.isFinite(fat) ? fat : null,
+  };
+
   if (!Number.isFinite(calories) || !Number.isFinite(protein) || !Number.isFinite(carbs) || !Number.isFinite(fat)) {
-    return { item: null, status: res.status, latencyMs: res.latencyMs, blocked: false };
+    return finishHtmlScrape(null, res, url, false, {
+      titleHint,
+      imageHint: extra?.imageHint,
+      extractedMacros: partialMacros,
+    });
   }
 
   const h1 = res.text.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
@@ -2557,7 +2997,11 @@ async function scrapeFoodGroupsProduct(
     sourceLastmod: extra?.lastmod,
   });
 
-  return { item, status: res.status, latencyMs: res.latencyMs, blocked: false };
+  return finishHtmlScrape(item, res, url, false, {
+    titleHint: name,
+    imageHint: sourceImageUrl,
+    extractedMacros: partialMacros,
+  });
 }
 
 async function searchFoodGroups(query: string, limit = 6): Promise<{
@@ -2644,6 +3088,7 @@ const foodgroupsScraper: IsraeliFoodScraper = {
   async syncCatalogPage(cursorState, opts = {}) {
     const startPage = Math.max(1, Number(cursorState?.page) || 1);
     const maxPages = Math.max(1, Math.min(6, opts.maxRequests ?? 3));
+    const collector = new SkippedSampleCollector(opts.ignoredSet);
     const items: FoodCatalogItem[] = [];
     let skippedPreFetch = 0;
     let page = startPage;
@@ -2677,6 +3122,11 @@ const foodgroupsScraper: IsraeliFoodScraper = {
         const toFetch: typeof posts = [];
         for (const p of posts) {
           if (!p.link) continue;
+          const cleanTitle = stripHtmlTags(p.title?.rendered || '').trim();
+          if (cleanTitle && collector.isIgnored(cleanTitle)) {
+            collector.noteIgnoredTitle();
+            continue;
+          }
           if (shouldSkipProductDetailFetch(compareMap?.get(p.link), { candidateLastmod: p.modified, force: opts.force })) {
             skippedPreFetch++;
           } else {
@@ -2690,7 +3140,12 @@ const foodgroupsScraper: IsraeliFoodScraper = {
           })
         );
         for (const pr of parsed) {
-          if (pr.item) items.push(pr.item);
+          const okItem = collectHtmlScraperFailure(collector, 'foodgroups', 'FoodGroups', pr);
+          if (okItem && !collector.isIgnored(okItem.name, okItem.brand)) {
+            items.push(okItem);
+          } else if (okItem) {
+            collector.noteIgnoredTitle();
+          }
         }
         if (posts.length < 100) {
           done = true;
@@ -2707,6 +3162,7 @@ const foodgroupsScraper: IsraeliFoodScraper = {
       nextCursor: { page: done ? 1 : page },
       done,
       skippedPreFetch,
+      ...collector.toPageDiagFields(),
     };
   },
 };
@@ -2716,6 +3172,9 @@ const foodgroupsScraper: IsraeliFoodScraper = {
 // =============================================================================
 
 async function runPaginatedSitemapSync(params: {
+  sourceSiteId: string;
+  sourceSiteName: string;
+  brandHint?: string;
   sitemapUrl: string;
   filterUrl: (url: string) => boolean;
   parseHtml: (html: string, url: string, lastmod?: string) => FoodCatalogItem | null;
@@ -2723,6 +3182,7 @@ async function runPaginatedSitemapSync(params: {
   opts?: ScraperPageSyncOptions;
 }): Promise<ScraperPageSyncResult> {
   const opts = params.opts || {};
+  const collector = new SkippedSampleCollector(opts.ignoredSet);
   const headers: Record<string, string> = {};
   const prevEtag = typeof params.cursorState?.sitemapEtag === 'string' ? params.cursorState.sitemapEtag : '';
   const startIdx = Math.max(0, Number(params.cursorState?.index) || 0);
@@ -2776,14 +3236,40 @@ async function runPaginatedSitemapSync(params: {
     });
   }
 
-  const parsed = await mapConcurrent(toFetch, 3, async (entry) => {
+  const outcomes = await mapConcurrent(toFetch, 3, async (entry) => {
     await sleepMs(200);
     const r = await fetchWithTimeout(entry.url, { timeoutMs: 8000 });
-    return r.ok ? params.parseHtml(r.text, entry.url, entry.lastmod) : null;
+    const blocked = isAntiBotBlocked(r.status, r.text);
+    if (blocked || !r.ok) {
+      return finishHtmlScrape(null, r, entry.url, blocked, {
+        brandHint: params.brandHint,
+      });
+    }
+    const item = params.parseHtml(r.text, entry.url, entry.lastmod);
+    return finishHtmlScrape(item, r, entry.url, false, {
+      titleHint: item?.name,
+      brandHint: item?.brand || params.brandHint,
+      imageHint: item?.sourceImageUrl,
+    });
   });
 
+  const items: FoodCatalogItem[] = [];
+  for (const outcome of outcomes) {
+    const okItem = collectHtmlScraperFailure(
+      collector,
+      params.sourceSiteId,
+      params.sourceSiteName,
+      outcome
+    );
+    if (okItem && !collector.isIgnored(okItem.name, okItem.brand)) {
+      items.push(okItem);
+    } else if (okItem) {
+      collector.noteIgnoredTitle();
+    }
+  }
+
   return {
-    items: parsed.filter((x): x is FoodCatalogItem => Boolean(x)),
+    items,
     nextCursor: {
       index: done ? 0 : nextIdx,
       ...(sm.etag ? { sitemapEtag: sm.etag } : {}),
@@ -2791,6 +3277,7 @@ async function runPaginatedSitemapSync(params: {
     done,
     skippedPreFetch,
     totalEstimatedInSource: allEntries.length,
+    ...collector.toPageDiagFields(),
   };
 }
 
@@ -2885,6 +3372,9 @@ const taraScraper: IsraeliFoodScraper = {
   },
   async syncCatalogPage(cursorState, opts = {}) {
     return runPaginatedSitemapSync({
+      sourceSiteId: 'tara',
+      sourceSiteName: 'מחלבות טרה',
+      brandHint: 'טרה',
       sitemapUrl: 'https://www.tara.co.il/sitemap.xml',
       filterUrl: (u) => {
         try {
@@ -2995,6 +3485,9 @@ const bermanScraper: IsraeliFoodScraper = {
   },
   async syncCatalogPage(cursorState, opts = {}) {
     return runPaginatedSitemapSync({
+      sourceSiteId: 'berman',
+      sourceSiteName: 'ברמן',
+      brandHint: 'מאפיית ברמן',
       sitemapUrl: 'https://berman.co.il/product-sitemap.xml',
       filterUrl: (u) => !u.includes('/en/product/'),
       parseHtml: parseBermanProductHtml,
@@ -3046,6 +3539,7 @@ export async function syncOpenFoodFactsIsraelPage(
   const startPage = Math.max(1, Number(cursorState?.page) || 1);
   const pageSize = 100;
   const maxPages = Math.max(1, Math.min(10, opts.maxRequests ?? 5));
+  const collector = new SkippedSampleCollector(opts.ignoredSet);
   const collected: FoodCatalogItem[] = [];
   let page = startPage;
   let totalCount = 0;
@@ -3098,6 +3592,45 @@ export async function syncOpenFoodFactsIsraelPage(
         const carbRaw = nut.carbohydrates_100g;
         const fatRaw = nut.fat_100g;
 
+        const rawBrand = String(p.brands || '').split(',')[0]?.trim();
+        const resolvedOffBrand = rawName
+          ? extractRealBrandFromProduct({
+              explicitBrand: rawBrand,
+              productName: rawName,
+              sourceSiteId: 'openfoodfacts',
+            })
+          : rawBrand || undefined;
+
+        if (rawName && collector.isIgnored(rawName, resolvedOffBrand)) {
+          collector.noteIgnoredTitle();
+          continue;
+        }
+
+        const extractedMacros = {
+          calories: typeof calRaw === 'number' && Number.isFinite(calRaw) ? calRaw : null,
+          protein: typeof proRaw === 'number' && Number.isFinite(proRaw) ? proRaw : null,
+          carbs: typeof carbRaw === 'number' && Number.isFinite(carbRaw) ? carbRaw : null,
+          fat: typeof fatRaw === 'number' && Number.isFinite(fatRaw) ? fatRaw : null,
+        };
+        const offUrl = code ? `https://world.openfoodfacts.org/product/${code}` : undefined;
+        const offImageUrl = normalizeHttpImageUrl(p.image_front_small_url || p.image_front_url);
+        const buildOffRawRows = (): Array<{ label: string; valueText: string }> => {
+          const rows: Array<{ label: string; valueText: string }> = [];
+          const addRow = (label: string, v: unknown, suffix = '') => {
+            if (v !== undefined && v !== null && String(v).trim() !== '') {
+              rows.push({ label, valueText: `${v}${suffix}` });
+            }
+          };
+          addRow('אנרגיה (kcal/100g)', nut['energy-kcal_100g'], ' קק״ל');
+          addRow('אנרגיה (kJ/100g)', nut['energy-kj_100g'], ' kJ');
+          addRow('חלבונים (100g)', nut.proteins_100g, ' גרם');
+          addRow('פחמימות (100g)', nut.carbohydrates_100g, ' גרם');
+          addRow('סוכרים (100g)', nut.sugars_100g, ' גרם');
+          addRow('שומנים (100g)', nut.fat_100g, ' גרם');
+          addRow('נתרן/מלח (100g)', nut.salt_100g, ' גרם');
+          return rows;
+        };
+
         if (
           !code ||
           !rawName ||
@@ -3106,19 +3639,38 @@ export async function syncOpenFoodFactsIsraelPage(
           typeof carbRaw !== 'number' ||
           typeof fatRaw !== 'number'
         ) {
+          const fallbackTitle = rawName || (code ? `ברקוד ${code}` : '');
+          if (fallbackTitle) {
+            collector.record({
+              sourceSiteId: 'openfoodfacts',
+              sourceSiteName: 'Open Food Facts ישראל',
+              reason: !rawName || !code ? 'parse_error' : classifyRejectedMacrosReason(extractedMacros),
+              title: fallbackTitle,
+              productCode: code || undefined,
+              barcode: code || undefined,
+              brand: resolvedOffBrand,
+              categoryText: p.stores ? String(p.stores).slice(0, 140) : 'Open Food Facts ישראל',
+              packageText: p.quantity ? String(p.quantity).slice(0, 140) : undefined,
+              sourceUrl: offUrl,
+              sourceImageUrl: offImageUrl,
+              httpStatus: res.status,
+              extractedMacros,
+              rawNutritionRows: buildOffRawRows(),
+              detailError: !rawName ? 'שם מוצר חסר ב-OpenFoodFacts' : !code ? 'ברקוד חסר' : undefined,
+            });
+          }
           continue;
         }
 
-        const rawBrand = String(p.brands || '').split(',')[0]?.trim();
-        const resolvedOffBrand = extractRealBrandFromProduct({
-          explicitBrand: rawBrand,
-          productName: rawName,
-          sourceSiteId: 'openfoodfacts',
-        });
         const displayName =
           resolvedOffBrand && !rawName.includes(resolvedOffBrand)
             ? `${rawName} — ${resolvedOffBrand}`
             : rawName;
+        if (collector.isIgnored(displayName, resolvedOffBrand)) {
+          collector.noteIgnoredTitle();
+          continue;
+        }
+
         const extraUnits: FoodUnit[] = [];
         const srvG = Number(p.serving_quantity);
         if (Number.isFinite(srvG) && srvG > 5 && srvG < 1000 && srvG !== 100) {
@@ -3147,11 +3699,30 @@ export async function syncOpenFoodFactsIsraelPage(
           sourceSiteId: 'openfoodfacts',
           sourceSiteName: 'Open Food Facts ישראל',
           sourceUrl: `https://world.openfoodfacts.org/product/${code}`,
-          sourceImageUrl: normalizeHttpImageUrl(p.image_front_small_url || p.image_front_url),
+          sourceImageUrl: offImageUrl,
           sourceLastmod: p.last_modified_t ? String(p.last_modified_t) : undefined,
           legacySource: 'openfoodfacts',
         });
-        if (item) collected.push(item);
+        if (item) {
+          collected.push(item);
+        } else {
+          collector.record({
+            sourceSiteId: 'openfoodfacts',
+            sourceSiteName: 'Open Food Facts ישראל',
+            reason: classifyRejectedMacrosReason(extractedMacros),
+            title: displayName,
+            productCode: code,
+            barcode: code,
+            brand: resolvedOffBrand,
+            categoryText: p.stores ? String(p.stores).slice(0, 140) : 'Open Food Facts ישראל',
+            packageText: p.quantity ? String(p.quantity).slice(0, 140) : undefined,
+            sourceUrl: offUrl,
+            sourceImageUrl: offImageUrl,
+            httpStatus: res.status,
+            extractedMacros,
+            rawNutritionRows: buildOffRawRows(),
+          });
+        }
       }
 
       if (list.length < pageSize) {
@@ -3171,6 +3742,7 @@ export async function syncOpenFoodFactsIsraelPage(
     done,
     skippedPreFetch: 0,
     totalEstimatedInSource: totalCount || undefined,
+    ...collector.toPageDiagFields(),
   };
 }
 

@@ -25,6 +25,7 @@ yarn-error.log*
 .env
 .env*.local
 sync-shufersal-*.bat
+sync-all-*.bat
 /.data/
 
 # vercel

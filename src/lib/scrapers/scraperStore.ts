@@ -540,11 +540,14 @@ export async function syncScraperSourceCheckpointStep(opts: {
   let runError: string | undefined;
 
   try {
+    const diag = await getScraperDiagnosticsState().catch(() => createEmptyScraperDiagnosticsState());
+    const ignoredSet = buildIgnoredTitleSet(diag.ignoredTitles);
     const syncOpts = {
       maxRequests: opts.maxRequests,
       maxItems: opts.maxItems,
       force: opts.force,
       loadCompareMap: loadCatalogCompareMapFromSupabase,
+      ignoredSet,
     };
 
     if (opts.sourceId === 'openfoodfacts') {
@@ -577,45 +580,48 @@ export async function syncScraperSourceCheckpointStep(opts: {
       }
     }
 
-    const diag = await getScraperDiagnosticsState().catch(() => createEmptyScraperDiagnosticsState());
-    const ignoredSet = buildIgnoredTitleSet(diag.ignoredTitles);
-    const { allowed: allowedItems, skippedCount: skippedIgnoredCount } =
+    const { allowed: allowedItems, skippedCount: postIgnoredCount } =
       filterItemsAgainstIgnoredTitles(pageRes.items, ignoredSet);
+    const skippedIgnoredCount = (pageRes.ignoredSkippedCount || 0) + postIgnoredCount;
 
     const dbRes = await upsertFoodCatalogItemsToSupabase(allowedItems);
     if (!dbRes.ok) {
       runError = dbRes.error || 'כשל בשמירה לטבלת food_catalog_items';
     }
 
+    const mergedSamples: ScraperSkippedSampleEntry[] = [...(pageRes.skippedSamples || [])];
+    const mergedCounts: Record<string, number> = { ...(pageRes.skipReasonCounts || {}) };
     if (pageRes.blocked || pageRes.error || runError) {
       const reason = pageRes.blocked ? 'waf_blocked' : pageRes.error ? 'parse_error' : 'http_error';
       const detail = runError || pageRes.error || 'WAF / Anti-Bot block detected';
+      mergedSamples.push({
+        sampleKey: buildSkippedSampleKey(opts.sourceId, reason, opts.sourceId),
+        sourceSiteId: opts.sourceId,
+        sourceSiteName:
+          opts.sourceId === 'openfoodfacts'
+            ? 'Open Food Facts ישראל'
+            : getScraperById(opts.sourceId)?.meta.name || opts.sourceId,
+        reason,
+        reasonLabelHe: SCRAPER_SKIPPED_REASON_LABELS[reason],
+        title: `${opts.sourceId} — ${detail.slice(0, 90)}`,
+        normalizedTitle: normalizeIgnoredProductTitle(`${opts.sourceId} ${detail.slice(0, 90)}`),
+        detailError: detail.slice(0, 300),
+        firstSeenAt: new Date().toISOString(),
+        lastSeenAt: new Date().toISOString(),
+        seenCount: 1,
+      });
+      mergedCounts[reason] = (mergedCounts[reason] || 0) + 1;
+    }
+
+    if (
+      mergedSamples.length > 0 ||
+      Object.keys(mergedCounts).length > 0 ||
+      skippedIgnoredCount > 0
+    ) {
       void recordScraperSkippedDiagnostics({
         sourceSiteId: opts.sourceId,
-        samples: [
-          {
-            sampleKey: buildSkippedSampleKey(opts.sourceId, reason, opts.sourceId),
-            sourceSiteId: opts.sourceId,
-            sourceSiteName:
-              opts.sourceId === 'openfoodfacts'
-                ? 'Open Food Facts ישראל'
-                : getScraperById(opts.sourceId)?.meta.name || opts.sourceId,
-            reason,
-            reasonLabelHe: SCRAPER_SKIPPED_REASON_LABELS[reason],
-            title: `${opts.sourceId} — ${detail.slice(0, 90)}`,
-            normalizedTitle: normalizeIgnoredProductTitle(`${opts.sourceId} ${detail.slice(0, 90)}`),
-            detailError: detail.slice(0, 300),
-            firstSeenAt: new Date().toISOString(),
-            lastSeenAt: new Date().toISOString(),
-            seenCount: 1,
-          },
-        ],
-        reasonCounts: { [reason]: 1 },
-        ignoredSkippedCount: skippedIgnoredCount,
-      }).catch(() => {});
-    } else if (skippedIgnoredCount > 0) {
-      void recordScraperSkippedDiagnostics({
-        sourceSiteId: opts.sourceId,
+        samples: mergedSamples,
+        reasonCounts: mergedCounts,
         ignoredSkippedCount: skippedIgnoredCount,
       }).catch(() => {});
     }
