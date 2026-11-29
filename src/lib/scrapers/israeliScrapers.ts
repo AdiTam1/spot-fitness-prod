@@ -3065,7 +3065,10 @@ export async function syncOpenFoodFactsIsraelPage(
   for (let i = 0; i < maxPages; i++) {
     const url = `https://world.openfoodfacts.org/api/v2/search?countries_tags_en=israel&sort_by=unique_scans_n&page_size=${pageSize}&page=${page}&fields=code,product_name_he,product_name,brands,stores,serving_quantity,product_quantity,quantity,nutriments,image_front_small_url,image_front_url,last_modified_t`;
     const res = await fetchWithTimeout(url, {
-      timeoutMs: 11_000,
+      timeoutMs: 15_000,
+      // OFF answers `Cache-Control: no-cache` search requests with 503 (verified from the Hetzner worker).
+      cache: 'default',
+      retries: 2,
       headers: {
         'User-Agent': SPOT_OFF_USER_AGENT,
         Accept: 'application/json',

@@ -195,3 +195,24 @@ describe('Open Food Facts failure handling', () => {
     assert.equal(calls.length >= 1, true);
   });
 });
+
+describe('Open Food Facts cache mode', () => {
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  it('search requests never ask for no-store (OFF rejects no-cache with 503) and recover from a transient 503', async () => {
+    const seen: Array<RequestCache | undefined> = [];
+    let n = 0;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seen.push(init?.cache);
+      n++;
+      if (n === 1) return new Response('busy', { status: 503 });
+      return new Response(JSON.stringify({ count: 0, products: [] }), { status: 200 });
+    }) as typeof fetch;
+    const step = await syncScraperSourceCheckpointStep({ sourceId: 'openfoodfacts', runnerHost: 'test' });
+    assert.equal(step.error, undefined);
+    assert.ok(seen.length >= 2, 'retried after the 503');
+    assert.ok(seen.every((c) => c === 'default'));
+  });
+});
