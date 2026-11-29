@@ -50,7 +50,7 @@ Not scanned by design: `.gitignore`d files, `*.bat`, `.env.example`, `android/ap
 | # | Sev | Finding | Suggested fix |
 |---|---|---|---|
 | D1 | M | `npm run lint` runs `next lint` but there is **no ESLint config**; it will prompt interactively / do nothing useful. | Add ESLint config or remove the script. |
-| D2 | M | **FIXED on branch**: `npm test` now runs the guards plus the 3 TS unit-test files (45 tests, all passing) via `tsx`; scripts `test:guards` / `test:unit` added. Still not run in CI (see D3). | — |
+| D2 | M | **FIXED on branch**: `npm test` runs the guards plus all unit tests via `tsx` (`test:guards` / `test:unit`): 121 unit tests across auth/hashing/tokens, middleware CSP + request filtering, media path/magic-byte validation, numeric/date helpers, food search text + brands, rate-limit helpers, plus the original AI/outbox/R2 suites. Still NOT covered: `/api/*` route handlers, `serverStore`/`supabase.ts` (need a DB or mock), the bootstrap-coach env logic (not exported), the persistent auth limiter against a real DB, and all React components. Not run in CI (see D3). | Add DB-backed integration tests and component tests. |
 | D3 | M | **No CI for the web app**: workflows only build the Android APK. No type-check (`tsc --noEmit`), no tests, no build on PRs. | Add a GitHub Actions workflow: `npm ci`, `tsc --noEmit`, `npm test`, `next build`. |
 | D4 | L | **PARTLY DONE**: `tsc --noEmit` and `next build` pass locally (after the security changes). The three TS unit-test files are still not run. | Add a TS test runner. |
 | D10 | M | **FIXED on branch**: upgraded to Next 15.5.29 + React 19 + Mantine 7.17.8 (+ `@types/react` 19). Only code changes needed: `layout.tsx` uses `await headers()`; `serverComponentsExternalPackages` moved to top-level `serverExternalPackages`. Verified: `tsc`, guard tests, production build, headless Chromium (login, admin sections, trainee onboarding) with 0 CSP/console errors. NOT verified: camera/barcode, voice recording, image upload, push, PWA/Android WebView, and visual regressions of every screen. Next 15 is no longer a pinned-to-EOL line, but 15.x also gets updates only until a later major; re-run `npm audit` periodically. |
@@ -73,3 +73,6 @@ Not scanned by design: `.gitignore`d files, `*.bat`, `.env.example`, `android/ap
 - Did not execute the app, `tsc`, `next build`, or the unit tests in `src/lib/__tests__`.
 - UI components (`src/components/**`) and most of `supabase.ts` / `data/route.ts` / `analyze-meal/route.ts` were not read line by line, so logic bugs there are not covered by this list.
 - Android Kotlin sources were inspected only at file-header level.
+
+## G. Found by new tests
+- `verifySessionToken` returned `undefined` (not `null`) for a validly signed token of another kind (steps-sync) that has no `user`. Not exploitable (falsy), but fixed on branch to return `null`; covered by `serverAuth.test.ts`.

@@ -159,6 +159,11 @@ export function verifySessionToken(token: string | undefined): AuthSessionUser |
       return null;
     }
 
+    // Reject validly-signed tokens of another kind (e.g. steps-sync) that carry no user.
+    if (!decoded.user || typeof decoded.user !== 'object') {
+      return null;
+    }
+
     return decoded.user;
   } catch {
     return null;
