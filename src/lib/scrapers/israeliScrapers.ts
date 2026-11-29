@@ -3540,12 +3540,19 @@ export async function fetchOpenFoodFactsIsraelItems(
  * the first request fails, the same request ~10s later succeeds). Retry with a long backoff.
  * `cache: 'default'` matters too: 'no-store' sends `Cache-Control: no-cache`, which OFF rejects outright.
  */
-export const offRetryConfig = { delaysMs: [4_000, 10_000, 20_000] as number[] };
+export const offRetryConfig = {
+  delaysMs: [4_000, 10_000, 20_000] as number[],
+  /** OFF documents ~10 search requests/minute per IP; stay under it across pages AND rounds. */
+  minIntervalMs: 6_500,
+};
+let lastOffRequestAt = 0;
 
 async function fetchOffSearchWithBackoff(url: string): Promise<Awaited<ReturnType<typeof fetchWithTimeout>>> {
   let res = await offSearchOnce(url);
   for (const delay of offRetryConfig.delaysMs) {
-    const transient = res.status === 0 || res.status === 429 || (res.status >= 500 && res.status < 600);
+    // OFF signals throttling with 503/429 and (observed) 401 on search; treat all as transient.
+    const transient =
+      res.status === 0 || res.status === 401 || res.status === 429 || (res.status >= 500 && res.status < 600);
     if (res.ok || !transient) break;
     await sleepMs(delay);
     res = await offSearchOnce(url);
@@ -3553,7 +3560,10 @@ async function fetchOffSearchWithBackoff(url: string): Promise<Awaited<ReturnTyp
   return res;
 }
 
-function offSearchOnce(url: string) {
+async function offSearchOnce(url: string) {
+  const wait = lastOffRequestAt + offRetryConfig.minIntervalMs - Date.now();
+  if (wait > 0) await sleepMs(wait);
+  lastOffRequestAt = Date.now();
   return fetchWithTimeout(url, {
     timeoutMs: 20_000,
     cache: 'default',

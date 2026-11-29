@@ -185,11 +185,14 @@ describe('Shufersal probe + fast bailout', () => {
 
 describe('Open Food Facts failure handling', () => {
   const savedDelays = offRetryConfig.delaysMs;
+  const savedInterval = offRetryConfig.minIntervalMs;
   beforeEach(() => {
     offRetryConfig.delaysMs = [1, 1, 1];
+    offRetryConfig.minIntervalMs = 0;
   });
   afterEach(() => {
     offRetryConfig.delaysMs = savedDelays;
+    offRetryConfig.minIntervalMs = savedInterval;
     globalThis.fetch = realFetch;
   });
 
@@ -204,11 +207,14 @@ describe('Open Food Facts failure handling', () => {
 
 describe('Open Food Facts cache mode', () => {
   const savedDelays = offRetryConfig.delaysMs;
+  const savedInterval = offRetryConfig.minIntervalMs;
   beforeEach(() => {
     offRetryConfig.delaysMs = [1, 1, 1];
+    offRetryConfig.minIntervalMs = 0;
   });
   afterEach(() => {
     offRetryConfig.delaysMs = savedDelays;
+    offRetryConfig.minIntervalMs = savedInterval;
     globalThis.fetch = realFetch;
   });
 
@@ -230,11 +236,14 @@ describe('Open Food Facts cache mode', () => {
 
 describe('Open Food Facts transient 503 backoff', () => {
   const savedDelays = offRetryConfig.delaysMs;
+  const savedInterval = offRetryConfig.minIntervalMs;
   beforeEach(() => {
     offRetryConfig.delaysMs = [1, 1, 1];
+    offRetryConfig.minIntervalMs = 0;
   });
   afterEach(() => {
     offRetryConfig.delaysMs = savedDelays;
+    offRetryConfig.minIntervalMs = savedInterval;
     globalThis.fetch = realFetch;
   });
 
@@ -260,5 +269,44 @@ describe('Open Food Facts transient 503 backoff', () => {
     const step = await syncScraperSourceCheckpointStep({ sourceId: 'openfoodfacts', runnerHost: 'test' });
     assert.match(step.error || '', /HTTP 404/);
     assert.equal(n, 1);
+  });
+});
+
+describe('Open Food Facts pacing and 401 handling', () => {
+  const savedDelays = offRetryConfig.delaysMs;
+  const savedInterval = offRetryConfig.minIntervalMs;
+  afterEach(() => {
+    offRetryConfig.delaysMs = savedDelays;
+    offRetryConfig.minIntervalMs = savedInterval;
+    globalThis.fetch = realFetch;
+  });
+
+  it('retries a transient 401 and recovers', async () => {
+    offRetryConfig.delaysMs = [1, 1, 1];
+    offRetryConfig.minIntervalMs = 0;
+    let n = 0;
+    globalThis.fetch = (async () => {
+      n++;
+      return n === 1
+        ? new Response('unauthorized', { status: 401 })
+        : new Response(JSON.stringify({ count: 0, products: [] }), { status: 200 });
+    }) as typeof fetch;
+    const step = await syncScraperSourceCheckpointStep({ sourceId: 'openfoodfacts', runnerHost: 'test' });
+    assert.equal(step.error, undefined);
+    assert.equal(n, 2);
+  });
+
+  it('enforces a minimum interval between consecutive search requests', async () => {
+    offRetryConfig.delaysMs = [];
+    offRetryConfig.minIntervalMs = 300;
+    const stamps: number[] = [];
+    globalThis.fetch = (async () => {
+      stamps.push(Date.now());
+      return new Response(JSON.stringify({ count: 0, products: [] }), { status: 200 });
+    }) as typeof fetch;
+    await syncScraperSourceCheckpointStep({ sourceId: 'openfoodfacts', runnerHost: 'test' });
+    await syncScraperSourceCheckpointStep({ sourceId: 'openfoodfacts', runnerHost: 'test', force: true });
+    assert.equal(stamps.length, 2);
+    assert.ok(stamps[1] - stamps[0] >= 280, `gap was ${stamps[1] - stamps[0]}ms`);
   });
 });
