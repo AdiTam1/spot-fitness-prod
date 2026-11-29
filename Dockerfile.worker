@@ -18,6 +18,8 @@ RUN npm ci --include=dev --no-audit --no-fund
 COPY tsconfig.json tsconfig.worker.json ./
 COPY src ./src
 COPY scripts/catalog-sync-worker.mjs ./scripts/catalog-sync-worker.mjs
+# One-off helper (run with `docker exec`): copies private meal photos from MinIO to R2. See docs/HETZNER_WORKER_COOLIFY.md.
+COPY scripts/migrate-private-media-to-r2.mjs ./scripts/migrate-private-media-to-r2.mjs
 
 # tsc runs fine under a 256 MB heap, but give the build a little headroom.
 RUN NODE_OPTIONS="--max-old-space-size=512" npx tsc -p tsconfig.worker.json \

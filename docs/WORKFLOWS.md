@@ -79,3 +79,18 @@ npm run test:unit
 `start-rest.sh` prints the pid/log directory (`kill $(cat <dir>/pids)` to stop). `rest-proxy.mjs` only strips the `/rest/v1` prefix that supabase-js adds.
 
 `src/lib/__tests__/workerIntegration.test.ts` (same env vars, same loopback guard) runs the catalog-worker code against that real database with Shufersal and Open Food Facts mocked: Shufersal probe/bailout/cooldown writing real checkpoint rows, a batch that keeps going while Shufersal is blocked, the bulk-dump import (rows, kJ->kcal, monitoring rows `openfoodfacts` + `openfoodfacts_dump`, skipped-item samples, leases, failure path) and the health evaluation read from the real rows. Notes for a local setup: PostgREST's `authenticator` role must be allowed to connect (e.g. a `local all authenticator trust` line in `pg_hba.conf` when you use the unix socket), and `halfvec` needs pgvector >= 0.7 (build it from source if your distro ships 0.6).
+
+## Moving private meal photos from MinIO to R2 (one-off, off Vercel)
+`/api/media/view` answers with a 307 redirect to a presigned R2 URL only when the object already exists in the private R2 bucket (`MEDIA_PRIVATE_DRIVER` unset/`dual`/`r2`). Older photos that exist only in MinIO are streamed through the Vercel function on first view (counted as Fast Origin Transfer, slower) and mirrored to R2 afterwards. `scripts/migrate-private-media-to-r2.mjs` copies them ahead of time. It is idempotent, copy-only (never deletes, never touches the database) and is included in `Dockerfile.worker`.
+
+Env (the Coolify worker app already has them): `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, optional `R2_PRIVATE_BUCKET` (default `fitness-private-media`, must match the name Vercel uses). The R2 API token needs Object Read & Write on the PRIVATE bucket (a token scoped to the catalog bucket only will be rejected by the preflight).
+
+On the Hetzner host (the filter finds the running worker container, no name lookup needed):
+```bash
+C=$(docker ps -q -f name=<coolify-app-uuid-prefix> | head -1)
+docker exec "$C" node scripts/migrate-private-media-to-r2.mjs --dry-run   # 1) check the plan
+docker exec "$C" node scripts/migrate-private-media-to-r2.mjs             # 2) copy
+```
+A dry run does not download files, so the real run may copy slightly fewer objects. If the SSH session drops, run it again (idempotent). For a long run: `docker exec -d "$C" sh -c 'node scripts/migrate-private-media-to-r2.mjs > /tmp/migrate.log 2>&1'` and follow with `docker exec "$C" tail -f /tmp/migrate.log`.
+
+Verify: open a meal photo in the app, DevTools -> Network: `/api/media/view?path=...` must answer `307` with a `Location` on `*.r2.cloudflarestorage.com`. A `200` with image bytes means the Vercel env is missing R2 vars or `MEDIA_PRIVATE_DRIVER=minio`. Objects that do not match the expected path pattern, are not images or are > 3.5 MB are skipped and listed under `invalidSamples`; they keep being served through the app.
