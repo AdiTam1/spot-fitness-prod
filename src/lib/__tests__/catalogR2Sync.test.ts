@@ -23,6 +23,16 @@ import {
   sanitizeAndEncodeR2Key,
 } from '../r2Storage';
 import { MAX_MEAL_MEDIA_BYTES, detectSafeImageMimeFromBuffer } from '../mediaServer';
+import {
+  addIgnoredTitleRuleToDiagnostics,
+  buildIgnoredTitleSet,
+  createEmptyScraperDiagnosticsState,
+  filterItemsAgainstIgnoredTitles,
+  isProductTitleIgnored,
+  mergeSkippedSamplesIntoDiagnostics,
+  normalizeIgnoredProductTitle,
+  removeIgnoredTitleRuleFromDiagnostics,
+} from '../scrapers/titleFilter';
 
 describe('Catalog Hash, Layer-1 Pre-Scrape Guard & Sitemap Parser', () => {
   it('computeFoodCatalogContentHash is deterministic across unit order & float precision', () => {
@@ -325,5 +335,97 @@ describe('R2 Storage Security, SSRF Protection, Magic Bytes & Cache Busting', ()
     );
     assert.deepEqual(forcedPlan.completedSourceIds, []);
     assert.ok(forcedPlan.pendingTargets.includes('openfoodfacts'));
+  });
+
+  it('scraper diagnostics and ignored-title rules normalize Hebrew titles, purge samples, and block future saves', () => {
+    const tA = normalizeIgnoredProductTitle('  גלילי  נייר טואלט   32 יח׳ ');
+    const tB = normalizeIgnoredProductTitle("גלילי נייר טואלט 32 יח'");
+    assert.equal(tA, tB);
+
+    let state = createEmptyScraperDiagnosticsState();
+    state = mergeSkippedSamplesIntoDiagnostics(state, {
+      sourceSiteId: 'shufersal',
+      reasonCounts: { no_nutrition_block: 2, zero_calories_product: 1 },
+      samples: [
+        {
+          sampleKey: 'shufersal:no_nutrition_block:tp',
+          sourceSiteId: 'shufersal',
+          sourceSiteName: 'שופרסל אונליין',
+          reason: 'no_nutrition_block',
+          reasonLabelHe: 'ללא טבלת ערכים תזונתיים בדף',
+          title: 'גלילי נייר טואלט 32 יח׳',
+          normalizedTitle: tA,
+          firstSeenAt: '2026-11-29T10:00:00.000Z',
+          lastSeenAt: '2026-11-29T10:00:00.000Z',
+          seenCount: 1,
+        },
+        {
+          sampleKey: 'shufersal:zero_calories_product:water',
+          sourceSiteId: 'shufersal',
+          sourceSiteName: 'שופרסל אונליין',
+          reason: 'zero_calories_product',
+          reasonLabelHe: 'מוצר 0 קלוריות (מים / תה / משקה דיאט)',
+          title: 'מים מינרליים נביעות 1.5 ליטר',
+          normalizedTitle: normalizeIgnoredProductTitle('מים מינרליים נביעות 1.5 ליטר'),
+          firstSeenAt: '2026-11-29T10:01:00.000Z',
+          lastSeenAt: '2026-11-29T10:01:00.000Z',
+          seenCount: 1,
+        },
+      ],
+    });
+    assert.equal(state.samples.length, 2);
+
+    // Block "גלילי נייר טואלט 32 יח׳" -> immediately purged from active failed samples
+    state = addIgnoredTitleRuleToDiagnostics(state, {
+      title: 'גלילי נייר טואלט 32 יח׳',
+      sourceSiteId: 'shufersal',
+    });
+    assert.equal(state.ignoredTitles.length, 1);
+    assert.equal(state.samples.length, 1);
+    assert.equal(state.samples[0].sampleKey, 'shufersal:zero_calories_product:water');
+
+    const ignoredSet = buildIgnoredTitleSet(state.ignoredTitles);
+    assert.equal(isProductTitleIgnored("גלילי נייר טואלט 32 יח'", ignoredSet), true);
+    assert.equal(
+      isProductTitleIgnored("גלילי נייר טואלט 32 יח' — מולט", ignoredSet, 'מולט'),
+      true
+    );
+
+    // Re-reporting the blocked item increments ignoredSkippedCount without re-adding to samples
+    state = mergeSkippedSamplesIntoDiagnostics(state, {
+      sourceSiteId: 'shufersal',
+      samples: [
+        {
+          sampleKey: 'shufersal:no_nutrition_block:tp',
+          sourceSiteId: 'shufersal',
+          sourceSiteName: 'שופרסל אונליין',
+          reason: 'no_nutrition_block',
+          reasonLabelHe: 'ללא טבלת ערכים תזונתיים בדף',
+          title: "גלילי נייר טואלט 32 יח'",
+          normalizedTitle: tB,
+          firstSeenAt: '2026-11-29T11:00:00.000Z',
+          lastSeenAt: '2026-11-29T11:00:00.000Z',
+          seenCount: 1,
+        },
+      ],
+    });
+    assert.equal(state.samples.length, 1);
+    assert.equal(state.ignoredSkippedCount, 1);
+
+    // Pre-DB filter strips blocked product titles even if valid macros were somehow attached
+    const filtered = filterItemsAgainstIgnoredTitles(
+      [
+        { name: "גלילי נייר טואלט 32 יח' — מולט", brand: 'מולט' },
+        { name: 'גבינת קוטג 5%', brand: 'תנובה' },
+      ],
+      ignoredSet
+    );
+    assert.equal(filtered.skippedCount, 1);
+    assert.equal(filtered.allowed.length, 1);
+    assert.equal(filtered.allowed[0].name, 'גבינת קוטג 5%');
+
+    // Unblocking removes rule cleanly
+    state = removeIgnoredTitleRuleFromDiagnostics(state, tA);
+    assert.equal(state.ignoredTitles.length, 0);
   });
 });

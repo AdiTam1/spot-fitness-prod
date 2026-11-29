@@ -19,6 +19,7 @@ import {
   QuickContextChip,
   SavedMealPreset,
   ScraperCheckpointSummary,
+  ScraperDiagnosticsState,
   ScraperSuiteReport,
   SqlFoodCatalogStats,
   TraineeActivityTargets,
@@ -395,6 +396,7 @@ function mapRowToTrainee(row: Record<string, unknown>): TraineeProfile {
 const SYSTEM_META_TEMPLATE_ID = '__spot_system_coaches_and_groups__';
 const SCRAPER_META_TEMPLATE_ID = '__spot_system_food_scrapers_meta__';
 const SCRAPER_CATALOG_TEMPLATE_ID = '__spot_system_food_scrapers_catalog__';
+const SCRAPER_SKIPPED_DIAGNOSTICS_TEMPLATE_ID = '__spot_system_food_scrapers_diagnostics__';
 
 type SbErrorLike = {
   message?: string;
@@ -2601,6 +2603,33 @@ export async function saveScraperSuiteCatalogToSupabase(
     SCRAPER_CATALOG_TEMPLATE_ID,
     'Synced Israeli food catalog from web scrapers',
     { updatedAt: new Date().toISOString(), count: items.length, items }
+  );
+}
+
+export async function loadScraperDiagnosticsFromSupabase(): Promise<ScraperDiagnosticsState | null> {
+  if (!supabase) return null;
+  try {
+    const { data, error } = await supabase
+      .from('nutrition_templates')
+      .select('id, meals')
+      .eq('id', SCRAPER_SKIPPED_DIAGNOSTICS_TEMPLATE_ID)
+      .maybeSingle();
+    if (error || !data?.meals || typeof data.meals !== 'object') {
+      return null;
+    }
+    return data.meals as ScraperDiagnosticsState;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveScraperDiagnosticsToSupabase(
+  diagnostics: ScraperDiagnosticsState
+): Promise<{ ok: boolean; error?: string }> {
+  return upsertHiddenTemplatePayload(
+    SCRAPER_SKIPPED_DIAGNOSTICS_TEMPLATE_ID,
+    'Skipped scraper item samples and ignored product titles',
+    diagnostics
   );
 }
 

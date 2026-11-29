@@ -20,10 +20,12 @@ import {
 } from 'lucide-react';
 import {
   FoodCatalogItem,
+  ScraperDiagnosticsState,
   ScraperHealthResult,
   ScraperSourceId,
   ScraperSuiteReport,
 } from '@/types/nutrition';
+import { AdminScraperDiagnosticsCard } from './AdminScraperDiagnosticsCard';
 
 interface AdminScrapersPanelProps {
   report: ScraperSuiteReport | null;
@@ -106,8 +108,30 @@ export function AdminScrapersPanel({
     withBarcodeCount: number;
     withPackageUnitCount: number;
   } | null>(null);
+  const [diagnostics, setDiagnostics] = useState<ScraperDiagnosticsState | null>(null);
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
+
+  const loadDiagnostics = async () => {
+    setDiagnosticsLoading(true);
+    try {
+      const res = await fetch('/api/admin/scrapers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'get_scraper_diagnostics' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.diagnostics) {
+        setDiagnostics(data.diagnostics as ScraperDiagnosticsState);
+      }
+    } catch {
+      // ignore transient load failure
+    } finally {
+      setDiagnosticsLoading(false);
+    }
+  };
 
   useEffect(() => {
+    void loadDiagnostics();
     return () => {
       embedCancelRef.current = true;
       imageCancelRef.current = true;
@@ -629,6 +653,7 @@ export function AdminScrapersPanel({
       }
     } finally {
       setImageSyncProgress(null);
+      void loadDiagnostics();
     }
   };
 
@@ -749,8 +774,62 @@ export function AdminScrapersPanel({
     } finally {
       setBusyAction(null);
       setCatalogSyncProgress(null);
+      void loadDiagnostics();
     }
   };
+
+  const mutateDiagnosticsAction = async (
+    payload: Record<string, unknown>,
+    successMsg?: string
+  ) => {
+    try {
+      const data = await callScraperApi(payload);
+      if (data.diagnostics) {
+        setDiagnostics(data.diagnostics as ScraperDiagnosticsState);
+      } else {
+        await loadDiagnostics();
+      }
+      if (successMsg) onNotify(successMsg);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'שגיאה בעדכון דגימות הדילוג', true);
+    }
+  };
+
+  const handleIgnoreSkippedTitle = (input: {
+    title: string;
+    sourceSiteId?: string;
+    reason?: string;
+  }) =>
+    mutateDiagnosticsAction(
+      {
+        action: 'ignore_skipped_title',
+        title: input.title,
+        scraperId: input.sourceSiteId,
+        reason: input.reason,
+      },
+      `הכותרת "${input.title.slice(0, 45)}" נחסמה לצמיתות ולא תישמר שוב`
+    );
+
+  const handleRemoveIgnoredTitle = (normalizedTitle: string) =>
+    mutateDiagnosticsAction(
+      {
+        action: 'remove_ignored_title',
+        normalizedTitle,
+      },
+      'הכותרת הוסרה מרשימת החסימה'
+    );
+
+  const handleDismissSkippedSample = (sampleKey: string) =>
+    mutateDiagnosticsAction({
+      action: 'dismiss_skipped_sample',
+      sampleKey,
+    });
+
+  const handleClearSkippedSamples = () =>
+    mutateDiagnosticsAction(
+      { action: 'clear_skipped_samples' },
+      'רשימת הדגימות נוקתה (כותרות חסומות נשמרו)'
+    );
 
   const handleBackfillImages = async () => {
     setBusyAction('backfill_images');
@@ -1801,6 +1880,16 @@ export function AdminScrapersPanel({
           </button>
         </div>
       </div>
+
+      <AdminScraperDiagnosticsCard
+        diagnostics={diagnostics}
+        loading={diagnosticsLoading}
+        onRefresh={loadDiagnostics}
+        onIgnoreTitle={handleIgnoreSkippedTitle}
+        onRemoveIgnoredTitle={handleRemoveIgnoredTitle}
+        onDismissSample={handleDismissSkippedSample}
+        onClearSamples={handleClearSkippedSamples}
+      />
 
       {/* גריד הסקרייפרים */}
       <div

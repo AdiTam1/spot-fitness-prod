@@ -7,9 +7,11 @@ import {
   getSqlFoodCatalogStats,
   loadCatalogCompareMapFromSupabase,
   loadScraperCheckpointsSql,
+  loadScraperDiagnosticsFromSupabase,
   loadScraperSuiteFromSupabase,
   releaseScraperCheckpointLeaseSql,
   saveScraperCheckpointProgressSql,
+  saveScraperDiagnosticsToSupabase,
   saveScraperSuiteCatalogToSupabase,
   saveScraperSuiteMetaToSupabase,
   searchFoodCatalogSql,
@@ -18,12 +20,28 @@ import {
 import {
   FoodCatalogItem,
   ScraperCheckHistoryEntry,
+  ScraperDiagnosticsState,
   ScraperHealthResult,
+  ScraperSkippedSampleEntry,
   ScraperSourceId,
   ScraperSuiteReport,
 } from '@/types/nutrition';
 import { normalizeFoodKey, normalizeFoodSearchQuery } from './helpers';
 import { planCheckpointSyncTargets } from './catalogHash';
+import {
+  addIgnoredTitleRuleToDiagnostics,
+  buildIgnoredTitleSet,
+  buildSkippedSampleKey,
+  clearSkippedSamplesFromDiagnostics,
+  createEmptyScraperDiagnosticsState,
+  dismissSkippedSampleFromDiagnostics,
+  filterItemsAgainstIgnoredTitles,
+  mergeSkippedSamplesIntoDiagnostics,
+  normalizeIgnoredProductTitle,
+  removeIgnoredTitleRuleFromDiagnostics,
+  sanitizeDiagnosticState,
+  SCRAPER_SKIPPED_REASON_LABELS,
+} from './titleFilter';
 import { extractRealBrandFromProduct } from '@/lib/foodBrands';
 import {
   filterLiveScraperItemsSemantically,
@@ -48,10 +66,17 @@ const CIRCUIT_BREAKER_COOLDOWN_MS = 15 * 60 * 1000;
 
 const LOCAL_CACHE_DIR = path.join(process.cwd(), '.data');
 const LOCAL_CACHE_FILE = path.join(LOCAL_CACHE_DIR, 'spot-scrapers-db.json');
+const LOCAL_DIAGNOSTICS_FILE = path.join(LOCAL_CACHE_DIR, 'spot-scrapers-diagnostics.json');
+const DIAGNOSTICS_CACHE_TTL_MS = 60 * 1000;
 
 interface PersistedScraperData {
   report: ScraperSuiteReport;
   catalog: FoodCatalogItem[];
+  loadedAt: number;
+}
+
+interface PersistedDiagnosticsCache {
+  state: ScraperDiagnosticsState;
   loadedAt: number;
 }
 
@@ -68,6 +93,8 @@ interface CircuitState {
 declare global {
   // eslint-disable-next-line no-var
   var __spotScraperCache: PersistedScraperData | undefined;
+  // eslint-disable-next-line no-var
+  var __spotScraperDiagnosticsCache: PersistedDiagnosticsCache | undefined;
   // eslint-disable-next-line no-var
   var __spotScraperCheckPromise: Promise<ScraperSuiteReport> | undefined;
   // eslint-disable-next-line no-var
@@ -144,6 +171,102 @@ function writeLocalCache(data: { report: ScraperSuiteReport; catalog: FoodCatalo
   } catch {
     // בסביבת Vercel הייצור מערכת הקבצים לקריאה בלבד — מסתמכים על זיכרון + Supabase
   }
+}
+
+function readLocalDiagnosticsCache(): ScraperDiagnosticsState | null {
+  try {
+    if (!fs.existsSync(LOCAL_DIAGNOSTICS_FILE)) return null;
+    const raw = fs.readFileSync(LOCAL_DIAGNOSTICS_FILE, 'utf-8');
+    return sanitizeDiagnosticState(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalDiagnosticsCache(state: ScraperDiagnosticsState) {
+  try {
+    if (!fs.existsSync(LOCAL_CACHE_DIR)) {
+      fs.mkdirSync(LOCAL_CACHE_DIR, { recursive: true });
+    }
+    fs.writeFileSync(LOCAL_DIAGNOSTICS_FILE, JSON.stringify(state), 'utf-8');
+  } catch {
+    // בסביבת Vercel מערכת הקבצים לקריאה בלבד
+  }
+}
+
+export async function getScraperDiagnosticsState(
+  forceReload = false
+): Promise<ScraperDiagnosticsState> {
+  const cached = globalThis.__spotScraperDiagnosticsCache;
+  if (!forceReload && cached && Date.now() - cached.loadedAt < DIAGNOSTICS_CACHE_TTL_MS) {
+    return cached.state;
+  }
+  const remote = await loadScraperDiagnosticsFromSupabase();
+  const state = remote
+    ? sanitizeDiagnosticState(remote)
+    : readLocalDiagnosticsCache() || createEmptyScraperDiagnosticsState();
+
+  globalThis.__spotScraperDiagnosticsCache = {
+    state,
+    loadedAt: Date.now(),
+  };
+  return state;
+}
+
+async function persistDiagnosticsState(
+  next: ScraperDiagnosticsState
+): Promise<ScraperDiagnosticsState> {
+  const clean = sanitizeDiagnosticState(next);
+  globalThis.__spotScraperDiagnosticsCache = {
+    state: clean,
+    loadedAt: Date.now(),
+  };
+  writeLocalDiagnosticsCache(clean);
+  await saveScraperDiagnosticsToSupabase(clean).catch(() => undefined);
+  return clean;
+}
+
+async function mutateDiagnosticsState(
+  mutator: (current: ScraperDiagnosticsState) => ScraperDiagnosticsState
+): Promise<ScraperDiagnosticsState> {
+  const current = await getScraperDiagnosticsState(true);
+  return persistDiagnosticsState(mutator(current));
+}
+
+export function recordScraperSkippedDiagnostics(incoming: {
+  samples?: ScraperSkippedSampleEntry[];
+  reasonCounts?: Record<string, number>;
+  sourceSiteId?: string;
+  ignoredSkippedCount?: number;
+  replaceCountsForSource?: boolean;
+}): Promise<ScraperDiagnosticsState> {
+  return mutateDiagnosticsState((cur) => mergeSkippedSamplesIntoDiagnostics(cur, incoming));
+}
+
+export function addIgnoredScraperTitle(input: {
+  title: string;
+  sourceSiteId?: string;
+  reason?: string;
+}): Promise<ScraperDiagnosticsState> {
+  return mutateDiagnosticsState((cur) => addIgnoredTitleRuleToDiagnostics(cur, input));
+}
+
+export function removeIgnoredScraperTitle(
+  normalizedTitle: string
+): Promise<ScraperDiagnosticsState> {
+  return mutateDiagnosticsState((cur) =>
+    removeIgnoredTitleRuleFromDiagnostics(cur, normalizedTitle)
+  );
+}
+
+export function dismissSkippedScraperSample(
+  sampleKey: string
+): Promise<ScraperDiagnosticsState> {
+  return mutateDiagnosticsState((cur) => dismissSkippedSampleFromDiagnostics(cur, sampleKey));
+}
+
+export function clearSkippedScraperSamples(): Promise<ScraperDiagnosticsState> {
+  return mutateDiagnosticsState((cur) => clearSkippedSamplesFromDiagnostics(cur));
 }
 
 function recomputeReportSummary(
@@ -454,9 +577,47 @@ export async function syncScraperSourceCheckpointStep(opts: {
       }
     }
 
-    const dbRes = await upsertFoodCatalogItemsToSupabase(pageRes.items);
+    const diag = await getScraperDiagnosticsState().catch(() => createEmptyScraperDiagnosticsState());
+    const ignoredSet = buildIgnoredTitleSet(diag.ignoredTitles);
+    const { allowed: allowedItems, skippedCount: skippedIgnoredCount } =
+      filterItemsAgainstIgnoredTitles(pageRes.items, ignoredSet);
+
+    const dbRes = await upsertFoodCatalogItemsToSupabase(allowedItems);
     if (!dbRes.ok) {
       runError = dbRes.error || 'כשל בשמירה לטבלת food_catalog_items';
+    }
+
+    if (pageRes.blocked || pageRes.error || runError) {
+      const reason = pageRes.blocked ? 'waf_blocked' : pageRes.error ? 'parse_error' : 'http_error';
+      const detail = runError || pageRes.error || 'WAF / Anti-Bot block detected';
+      void recordScraperSkippedDiagnostics({
+        sourceSiteId: opts.sourceId,
+        samples: [
+          {
+            sampleKey: buildSkippedSampleKey(opts.sourceId, reason, opts.sourceId),
+            sourceSiteId: opts.sourceId,
+            sourceSiteName:
+              opts.sourceId === 'openfoodfacts'
+                ? 'Open Food Facts ישראל'
+                : getScraperById(opts.sourceId)?.meta.name || opts.sourceId,
+            reason,
+            reasonLabelHe: SCRAPER_SKIPPED_REASON_LABELS[reason],
+            title: `${opts.sourceId} — ${detail.slice(0, 90)}`,
+            normalizedTitle: normalizeIgnoredProductTitle(`${opts.sourceId} ${detail.slice(0, 90)}`),
+            detailError: detail.slice(0, 300),
+            firstSeenAt: new Date().toISOString(),
+            lastSeenAt: new Date().toISOString(),
+            seenCount: 1,
+          },
+        ],
+        reasonCounts: { [reason]: 1 },
+        ignoredSkippedCount: skippedIgnoredCount,
+      }).catch(() => {});
+    } else if (skippedIgnoredCount > 0) {
+      void recordScraperSkippedDiagnostics({
+        sourceSiteId: opts.sourceId,
+        ignoredSkippedCount: skippedIgnoredCount,
+      }).catch(() => {});
     }
 
     await saveScraperCheckpointProgressSql({
@@ -466,7 +627,8 @@ export async function syncScraperSourceCheckpointStep(opts: {
       status: runError || pageRes.blocked ? 'error' : pageRes.done ? 'completed' : 'in_progress',
       insertedCount: dbRes.insertedCount ?? 0,
       updatedCount: dbRes.updatedCount ?? dbRes.savedCount ?? 0,
-      skippedCount: (dbRes.skippedUnchangedCount ?? 0) + (pageRes.skippedPreFetch || 0),
+      skippedCount:
+        (dbRes.skippedUnchangedCount ?? 0) + (pageRes.skippedPreFetch || 0) + skippedIgnoredCount,
       totalInSource: pageRes.totalEstimatedInSource,
       completedFullCycle: pageRes.done && !runError && !pageRes.blocked,
       lastError: runError || (pageRes.blocked ? 'WAF/Anti-Bot block detected' : pageRes.error || null),
@@ -481,10 +643,10 @@ export async function syncScraperSourceCheckpointStep(opts: {
       sourceId: opts.sourceId,
       done: pageRes.done,
       blocked: pageRes.blocked,
-      extractedCount: pageRes.items.length,
+      extractedCount: allowedItems.length,
       insertedCount: dbRes.insertedCount ?? 0,
       updatedCount: dbRes.updatedCount ?? dbRes.savedCount ?? 0,
-      skippedDbUnchanged: dbRes.skippedUnchangedCount ?? 0,
+      skippedDbUnchanged: (dbRes.skippedUnchangedCount ?? 0) + skippedIgnoredCount,
       skippedPreFetch: pageRes.skippedPreFetch || 0,
       queuedImagesCount: dbRes.queuedImagesCount ?? 0,
       ...(runError ? { error: runError } : {}),
@@ -660,19 +822,40 @@ export async function syncScrapersCatalog(targetScraperId?: ScraperSourceId): Pr
 
 /**
  * שומר מוצרים חדשים שנתגלו דרך חיפוש חי, סריקת ברקוד או ייבוא חיצוני ישירות לטבלת ה-SQL (ללא העמסת RAM).
+ * מכבד את רשימת ההתעלמות לפי כותרת ("אל תשמור שוב") לפני הכנסה ל-DB.
  */
 export async function persistCatalogItemsToDb(
   items: FoodCatalogItem[]
-): Promise<{ ok: boolean; tableReady: boolean; savedCount: number; error?: string }> {
+): Promise<{
+  ok: boolean;
+  tableReady: boolean;
+  savedCount: number;
+  ignoredSkippedCount?: number;
+  error?: string;
+}> {
   if (!items || items.length === 0) {
-    return { ok: true, tableReady: true, savedCount: 0 };
+    return { ok: true, tableReady: true, savedCount: 0, ignoredSkippedCount: 0 };
   }
-  const res = await upsertFoodCatalogItemsToSupabase(items);
+  const diag = await getScraperDiagnosticsState().catch(() => createEmptyScraperDiagnosticsState());
+  const ignoredSet = buildIgnoredTitleSet(diag.ignoredTitles);
+  const { allowed, skippedCount } = filterItemsAgainstIgnoredTitles(items, ignoredSet);
+  if (allowed.length === 0) {
+    return {
+      ok: true,
+      tableReady: true,
+      savedCount: 0,
+      ignoredSkippedCount: skippedCount,
+    };
+  }
+  const res = await upsertFoodCatalogItemsToSupabase(allowed);
   if (res.savedCount > 0 && globalThis.__spotScraperCache) {
     // מאפס את החותמת כדי שבבדיקת הדשבורד הבאה יוצג המונה המעודכן
     globalThis.__spotScraperCache.loadedAt = 0;
   }
-  return res;
+  return {
+    ...res,
+    ignoredSkippedCount: skippedCount,
+  };
 }
 
 /**

@@ -24,6 +24,7 @@ yarn-error.log*
 # local env files (שומר על המפתחות הפרטיים שלך שלא יעלו ל-GitHub)
 .env
 .env*.local
+sync-shufersal-*.bat
 /.data/
 
 # vercel
