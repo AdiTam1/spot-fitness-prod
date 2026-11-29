@@ -73,7 +73,7 @@ export async function runOffDumpImport(opts: OffDumpRunOptions = {}) {
       shouldStop: () => controller.signal.aborted,
       onProgress: (s) => {
         console.log(
-          `[off-dump] scanned=${s.scannedLines.toLocaleString()} israeli=${s.israeliProducts} mapped=${s.mappedItems} saved=${s.savedCount} elapsed=${Math.round((Date.now() - startedAt) / 60000)}m`
+          `[off-dump] scanned=${s.scannedLines.toLocaleString()} israeli=${s.israeliProducts} mapped=${s.mappedItems} rejected=${JSON.stringify(s.rejectedReasons)} saved=${s.savedCount} elapsed=${Math.round((Date.now() - startedAt) / 60000)}m`
         );
       },
       onBatch: async (items) => {

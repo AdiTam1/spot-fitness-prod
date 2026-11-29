@@ -79,25 +79,40 @@ export function parseIsraeliOffLine(line: string): OffDumpRecord | null {
   return Array.isArray(rec.countries_tags) && rec.countries_tags.includes(ISRAEL_TAG) ? rec : null;
 }
 
-/** Same rules as the API sync (syncOpenFoodFactsIsraelPage): code + name + all four macros required. */
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+/** kcal/100g: explicit value, else converted from kJ (OFF `energy_100g` / `energy-kj_100g`; 1 kcal = 4.184 kJ). */
+function offKcalPer100g(nut: Record<string, unknown>): number | null {
+  const kcal = num(nut['energy-kcal_100g']);
+  if (kcal !== null) return kcal;
+  const kj = num(nut['energy-kj_100g']) ?? num(nut['energy_100g']);
+  return kj !== null ? Math.round((kj / 4.184) * 10) / 10 : null;
+}
+
+export type OffRejectReason = 'no_code' | 'no_name' | 'no_kcal' | 'no_protein' | 'no_carbs' | 'no_fat';
+
+/** First reason a record cannot become a catalog item (null = acceptable). */
+export function classifyOffDumpRejection(rec: OffDumpRecord): OffRejectReason | null {
+  if (!String(rec.code || '').replace(/[^0-9]/g, '')) return 'no_code';
+  if (!String(rec.product_name_he || rec.product_name || rec.product_name_en || '').trim()) return 'no_name';
+  const nut = rec.nutriments || {};
+  if (offKcalPer100g(nut) === null) return 'no_kcal';
+  if (num(nut.proteins_100g) === null) return 'no_protein';
+  if (num(nut.carbohydrates_100g) === null) return 'no_carbs';
+  if (num(nut.fat_100g) === null) return 'no_fat';
+  return null;
+}
+
+/** Same rules as the API sync (code + name + all four macros), plus kJ->kcal conversion when kcal is missing. */
 export function mapOffDumpRecord(rec: OffDumpRecord): FoodCatalogItem | null {
+  if (classifyOffDumpRejection(rec)) return null;
   const code = String(rec.code || '').replace(/[^0-9]/g, '');
   const rawName = String(rec.product_name_he || rec.product_name || rec.product_name_en || '').trim();
   const nut = rec.nutriments || {};
-  const cal = nut['energy-kcal_100g'];
-  const pro = nut.proteins_100g;
-  const carb = nut.carbohydrates_100g;
-  const fat = nut.fat_100g;
-  if (
-    !code ||
-    !rawName ||
-    typeof cal !== 'number' ||
-    typeof pro !== 'number' ||
-    typeof carb !== 'number' ||
-    typeof fat !== 'number'
-  ) {
-    return null;
-  }
+  const cal = offKcalPer100g(nut) as number;
+  const pro = num(nut.proteins_100g) as number;
+  const carb = num(nut.carbohydrates_100g) as number;
+  const fat = num(nut.fat_100g) as number;
 
   const rawBrand = String(rec.brands || '').split(',')[0]?.trim();
   const brand = extractRealBrandFromProduct({
@@ -148,6 +163,8 @@ export interface OffDumpImportStats {
   israeliProducts: number;
   mappedItems: number;
   rejectedIncomplete: number;
+  /** Why Israeli products were rejected (first missing field). */
+  rejectedReasons: Record<string, number>;
   savedCount: number;
   batches: number;
   stoppedEarly: boolean;
@@ -174,6 +191,7 @@ export async function importOffDumpLines(opts: {
     israeliProducts: 0,
     mappedItems: 0,
     rejectedIncomplete: 0,
+    rejectedReasons: {},
     savedCount: 0,
     batches: 0,
     stoppedEarly: false,
@@ -204,6 +222,8 @@ export async function importOffDumpLines(opts: {
     const item = mapOffDumpRecord(rec);
     if (!item) {
       stats.rejectedIncomplete++;
+      const why = classifyOffDumpRejection(rec) ?? 'unknown';
+      stats.rejectedReasons[why] = (stats.rejectedReasons[why] || 0) + 1;
       continue;
     }
     stats.mappedItems++;

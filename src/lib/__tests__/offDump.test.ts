@@ -4,6 +4,7 @@ import zlib from 'node:zlib';
 import {
   buildOffFrontImageUrl,
   importOffDumpLines,
+  classifyOffDumpRejection,
   mapOffDumpRecord,
   offImageFolder,
   OffDumpRecord,
@@ -61,6 +62,62 @@ describe('OFF dump mapping', () => {
     assert.equal(mapOffDumpRecord({ ...LAYS, code: '' }), null);
     assert.equal(mapOffDumpRecord({ ...LAYS, nutriments: { 'energy-kcal_100g': 100 } }), null);
     assert.equal(mapOffDumpRecord({ ...LAYS, nutriments: {} }), null);
+  });
+});
+
+describe('OFF dump kJ fallback and rejection reasons', () => {
+  it('converts kJ to kcal when energy-kcal_100g is missing', () => {
+    const rec = {
+      ...LAYS,
+      nutriments: { energy_100g: 2360, proteins_100g: 7, carbohydrates_100g: 52, fat_100g: 35 },
+    };
+    const item = mapOffDumpRecord(rec)!;
+    assert.ok(item);
+    assert.equal(item.per100g.calories, 564, '2360 kJ / 4.184 = 564.05, rounded to whole kcal by roundMacros');
+  });
+
+  it('prefers an explicit kcal value over the kJ conversion', () => {
+    const item = mapOffDumpRecord({
+      ...LAYS,
+      nutriments: { ...LAYS.nutriments, energy_100g: 9999 },
+    })!;
+    assert.equal(item.per100g.calories, 564);
+  });
+
+  it('reports the first missing field', () => {
+    assert.equal(classifyOffDumpRejection({ ...LAYS, code: '' }), 'no_code');
+    assert.equal(classifyOffDumpRejection({ ...LAYS, product_name: '', product_name_en: '' }), 'no_name');
+    assert.equal(classifyOffDumpRejection({ ...LAYS, nutriments: {} }), 'no_kcal');
+    assert.equal(
+      classifyOffDumpRejection({ ...LAYS, nutriments: { 'energy-kcal_100g': 1 } }),
+      'no_protein'
+    );
+    assert.equal(
+      classifyOffDumpRejection({ ...LAYS, nutriments: { 'energy-kcal_100g': 1, proteins_100g: 1 } }),
+      'no_carbs'
+    );
+    assert.equal(
+      classifyOffDumpRejection({
+        ...LAYS,
+        nutriments: { 'energy-kcal_100g': 1, proteins_100g: 1, carbohydrates_100g: 1 },
+      }),
+      'no_fat'
+    );
+    assert.equal(classifyOffDumpRejection(LAYS), null);
+  });
+
+  it('importOffDumpLines aggregates rejection reasons', async () => {
+    const mkLine = (r: OffDumpRecord) => JSON.stringify(r);
+    async function* g() {
+      yield mkLine({ ...LAYS, code: '1111111', nutriments: {} });
+      yield mkLine({ ...LAYS, code: '2222222', nutriments: {} });
+      yield mkLine({ ...LAYS, code: '3333333', nutriments: { 'energy-kcal_100g': 1 } });
+    }
+    const stats = await importOffDumpLines({
+      lines: g(),
+      onBatch: async (items) => ({ savedCount: items.length }),
+    });
+    assert.deepEqual(stats.rejectedReasons, { no_kcal: 2, no_protein: 1 });
   });
 });
 
