@@ -2365,7 +2365,8 @@ function packTraineeLogsWithMeta(t: TraineeProfile) {
 function buildTraineeSessionAwareRow(t: TraineeProfile, updatedAtIso: string) {
   return {
     id: t.id,
-    email: t.email,
+    // trainees.email is UNIQUE and nullable: an empty string would collide across email-less trainees.
+    email: t.email || null,
     password: t.password,
     status: t.status || 'active',
     name: t.name,
@@ -2467,7 +2468,7 @@ export async function saveTraineesToSupabase(trainees: TraineeProfile[]) {
 
   const fullRows = trainees.map((t) => ({
     id: t.id,
-    email: t.email,
+    email: t.email || null,
     password: t.password,
     status: t.status || 'active',
     name: t.name,

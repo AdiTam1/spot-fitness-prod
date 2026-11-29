@@ -408,7 +408,12 @@ export async function offloadTraineeInlineBase64ToR2(
       offloadedCount: replacedMap.size,
       remainingCount: Math.max(0, allBase64.length - replacedMap.size),
     };
-  } catch {
+  } catch (err) {
+    console.error(
+      '[media-offload] failed for trainee',
+      traineeId,
+      err instanceof Error ? err.message : String(err)
+    );
     return { offloadedCount: 0, remainingCount: 0 };
   } finally {
     activeSet.delete(traineeId);
