@@ -3535,6 +3535,35 @@ export async function fetchOpenFoodFactsIsraelItems(
   return res.items;
 }
 
+/**
+ * Open Food Facts answers heavy search queries with transient 503/429 (verified from the Hetzner worker:
+ * the first request fails, the same request ~10s later succeeds). Retry with a long backoff.
+ * `cache: 'default'` matters too: 'no-store' sends `Cache-Control: no-cache`, which OFF rejects outright.
+ */
+export const offRetryConfig = { delaysMs: [4_000, 10_000, 20_000] as number[] };
+
+async function fetchOffSearchWithBackoff(url: string): Promise<Awaited<ReturnType<typeof fetchWithTimeout>>> {
+  let res = await offSearchOnce(url);
+  for (const delay of offRetryConfig.delaysMs) {
+    const transient = res.status === 0 || res.status === 429 || (res.status >= 500 && res.status < 600);
+    if (res.ok || !transient) break;
+    await sleepMs(delay);
+    res = await offSearchOnce(url);
+  }
+  return res;
+}
+
+function offSearchOnce(url: string) {
+  return fetchWithTimeout(url, {
+    timeoutMs: 20_000,
+    cache: 'default',
+    headers: {
+      'User-Agent': SPOT_OFF_USER_AGENT,
+      Accept: 'application/json',
+    },
+  });
+}
+
 export async function syncOpenFoodFactsIsraelPage(
   cursorState: Record<string, unknown> = {},
   opts: ScraperPageSyncOptions = {}
@@ -3550,16 +3579,7 @@ export async function syncOpenFoodFactsIsraelPage(
 
   for (let i = 0; i < maxPages; i++) {
     const url = `https://world.openfoodfacts.org/api/v2/search?countries_tags_en=israel&sort_by=unique_scans_n&page_size=${pageSize}&page=${page}&fields=code,product_name_he,product_name,brands,stores,serving_quantity,product_quantity,quantity,nutriments,image_front_small_url,image_front_url,last_modified_t`;
-    const res = await fetchWithTimeout(url, {
-      timeoutMs: 15_000,
-      // OFF answers `Cache-Control: no-cache` search requests with 503 (verified from the Hetzner worker).
-      cache: 'default',
-      retries: 2,
-      headers: {
-        'User-Agent': SPOT_OFF_USER_AGENT,
-        Accept: 'application/json',
-      },
-    });
+    const res = await fetchOffSearchWithBackoff(url);
     if (!res.ok) {
       // Nothing fetched yet in this step: report the failure (e.g. OFF 503/429 for this IP) instead of
       // returning an empty "success" that makes the worker loop through dozens of useless rounds.

@@ -7,6 +7,7 @@ import {
   syncShufersalCatalogPage,
 } from '../scrapers/shufersalSync';
 import { buildIgnoredTitleSet } from '../scrapers/titleFilter';
+import { offRetryConfig } from '../scrapers/israeliScrapers';
 import { syncCatalogStepBatch, syncScraperSourceCheckpointStep } from '../scrapers/scraperStore';
 
 const realFetch = globalThis.fetch;
@@ -183,7 +184,12 @@ describe('Shufersal probe + fast bailout', () => {
 });
 
 describe('Open Food Facts failure handling', () => {
+  const savedDelays = offRetryConfig.delaysMs;
+  beforeEach(() => {
+    offRetryConfig.delaysMs = [1, 1, 1];
+  });
   afterEach(() => {
+    offRetryConfig.delaysMs = savedDelays;
     globalThis.fetch = realFetch;
   });
 
@@ -192,12 +198,17 @@ describe('Open Food Facts failure handling', () => {
     const step = await syncScraperSourceCheckpointStep({ sourceId: 'openfoodfacts', runnerHost: 'test' });
     assert.match(step.error || '', /Open Food Facts HTTP 503/);
     assert.equal(step.done, false);
-    assert.equal(calls.length >= 1, true);
+    assert.equal(calls.length, 1 + offRetryConfig.delaysMs.length, 'initial try + every backoff retry');
   });
 });
 
 describe('Open Food Facts cache mode', () => {
+  const savedDelays = offRetryConfig.delaysMs;
+  beforeEach(() => {
+    offRetryConfig.delaysMs = [1, 1, 1];
+  });
   afterEach(() => {
+    offRetryConfig.delaysMs = savedDelays;
     globalThis.fetch = realFetch;
   });
 
@@ -214,5 +225,40 @@ describe('Open Food Facts cache mode', () => {
     assert.equal(step.error, undefined);
     assert.ok(seen.length >= 2, 'retried after the 503');
     assert.ok(seen.every((c) => c === 'default'));
+  });
+});
+
+describe('Open Food Facts transient 503 backoff', () => {
+  const savedDelays = offRetryConfig.delaysMs;
+  beforeEach(() => {
+    offRetryConfig.delaysMs = [1, 1, 1];
+  });
+  afterEach(() => {
+    offRetryConfig.delaysMs = savedDelays;
+    globalThis.fetch = realFetch;
+  });
+
+  it('recovers when the 2nd/3rd attempt succeeds (first request 503, later 200)', async () => {
+    let n = 0;
+    globalThis.fetch = (async () => {
+      n++;
+      return n < 3
+        ? new Response('busy', { status: 503 })
+        : new Response(JSON.stringify({ count: 0, products: [] }), { status: 200 });
+    }) as typeof fetch;
+    const step = await syncScraperSourceCheckpointStep({ sourceId: 'openfoodfacts', runnerHost: 'test' });
+    assert.equal(step.error, undefined);
+    assert.equal(n, 3);
+  });
+
+  it('does not retry non-transient failures (404)', async () => {
+    let n = 0;
+    globalThis.fetch = (async () => {
+      n++;
+      return new Response('nope', { status: 404 });
+    }) as typeof fetch;
+    const step = await syncScraperSourceCheckpointStep({ sourceId: 'openfoodfacts', runnerHost: 'test' });
+    assert.match(step.error || '', /HTTP 404/);
+    assert.equal(n, 1);
   });
 });
