@@ -77,3 +77,5 @@ eval "$(POSTGREST_BIN=/path/to/postgrest scripts/test-db/start-rest.sh spot_test
 npm run test:unit
 ```
 `start-rest.sh` prints the pid/log directory (`kill $(cat <dir>/pids)` to stop). `rest-proxy.mjs` only strips the `/rest/v1` prefix that supabase-js adds.
+
+`src/lib/__tests__/workerIntegration.test.ts` (same env vars, same loopback guard) runs the catalog-worker code against that real database with Shufersal and Open Food Facts mocked: Shufersal probe/bailout/cooldown writing real checkpoint rows, a batch that keeps going while Shufersal is blocked, the bulk-dump import (rows, kJ->kcal, monitoring rows `openfoodfacts` + `openfoodfacts_dump`, skipped-item samples, leases, failure path) and the health evaluation read from the real rows. Notes for a local setup: PostgREST's `authenticator` role must be allowed to connect (e.g. a `local all authenticator trust` line in `pg_hba.conf` when you use the unix socket), and `halfvec` needs pgvector >= 0.7 (build it from source if your distro ships 0.6).

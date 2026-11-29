@@ -95,3 +95,9 @@ Suggested fix for I1: generate a random temporary password server-side (shown on
 ## J. Merge notes (main -> development branch)
 - `main` gained its own unit-test runner (`scripts/run-unit-tests.mjs`: tsc -> `build-test/` -> `node --test`, alias via `scripts/unit-test-alias.cjs`). The merged `npm run test:unit` uses `tsx` instead (it runs every test, including the route-handler/DB integration tests that use dynamic `import()` with computed paths). The old runner is kept as `npm run test:unit:compiled`, but it **cannot run** the route integration tests (e.g. `apiAccessControl.test.ts`) — do not use it as the only gate.
 - Main's work (Open Food Facts bulk dump import, Shufersal sync, scraper diagnostics, nightly worker health card) was merged without conflicts except `package.json` scripts; its 4 new test files pass under `tsx` (242 unit tests total, 291 with the real-Postgres suites enabled).
+
+## K. Found while verifying Next 15 / React 19 in a real browser (worker health work)
+| # | Sev | Finding | Where |
+|---|---|---|---|
+| K1 | L | `next dev` logs one React 19 hydration error on every page, including the logged-out screen: Mantine's `<ColorSchemeScript nonce=...>` is rendered with the CSP nonce on the server but the browser hides the nonce value from the DOM (`nonce=""`), so React sees a mismatch. Dev only; the production build is clean (0 console errors, 0 page errors). Cosmetic, but it hides real hydration problems in dev. Suggested: render the nonce only on the server or add `suppressHydrationWarning` for that script. | `src/app/layout.tsx`, `src/middleware.ts` |
+| K2 | L | The admin scrapers report (including checkpoints, so the worker-health card) is cached in server memory for 5 minutes per instance (`MEMORY_CACHE_TTL_MS`), so the card can lag up to 5 minutes; on Vercel each instance has its own copy. Fine for nightly/monthly jobs; do not rely on it for live progress of the bulk import. | `scraperStore.ts` |

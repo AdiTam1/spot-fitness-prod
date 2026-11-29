@@ -57,7 +57,7 @@ function OffDumpLine({ dump }: { dump: OffDumpHealth }) {
       ) : (
         <>
           {' '}
-          · {ago} ({formatDate(dump.lastRunAt)}) · {dump.savedCount.toLocaleString('he-IL')} נשמרו מתוך{' '}
+          · {ago} (<bdi dir="ltr">{formatDate(dump.lastRunAt)}</bdi>) · {dump.savedCount.toLocaleString('he-IL')} נשמרו מתוך{' '}
           {dump.israeliProducts.toLocaleString('he-IL')} מוצרים ישראליים · {dump.rejectedCount.toLocaleString('he-IL')} נדחו
         </>
       )}
@@ -124,7 +124,7 @@ export function AdminWorkerHealthCard({ checkpoints, sourceIds, labelFor }: Prop
           </>
         ) : (
           <>
-            ריצה אחרונה של ה-Worker: <strong>{formatAgo(health.hoursSinceWorkerRun)}</strong> ({formatDate(health.lastWorkerRunAt)})
+            ריצה אחרונה של ה-Worker: <strong>{formatAgo(health.hoursSinceWorkerRun)}</strong> (<bdi dir="ltr">{formatDate(health.lastWorkerRunAt)}</bdi>)
             {health.workerStale && (
               <strong style={{ color: 'var(--warn-text)' }}>
                 {' '}
@@ -183,10 +183,17 @@ export function AdminWorkerHealthCard({ checkpoints, sourceIds, labelFor }: Prop
               }}
             >
               <span style={{ color: rowColor(s), fontWeight: 700 }}>{labelFor(s.sourceId)}</span>
-              <span className="num-mono" style={{ color: 'var(--text-secondary)' }}>
-                {s.state === 'never_ran'
-                  ? 'טרם רץ'
-                  : `${formatDate(s.lastRunAt)} · ${s.runnerHost || 'db'}${s.state === 'error' ? ' · שגיאה' : s.state === 'expected_block' ? ' · חסימה צפויה' : ''}`}
+              <span style={{ color: 'var(--text-secondary)' }}>
+                {s.state === 'never_ran' ? (
+                  'טרם רץ'
+                ) : (
+                  <>
+                    <bdi dir="ltr" className="num-mono">
+                      {formatDate(s.lastRunAt)} · {s.runnerHost || 'db'}
+                    </bdi>
+                    {s.state === 'error' ? ' · שגיאה' : s.state === 'expected_block' ? ' · חסימה צפויה' : ''}
+                  </>
+                )}
               </span>
             </div>
           ))}
