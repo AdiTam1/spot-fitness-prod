@@ -80,5 +80,14 @@ Not scanned by design: `.gitignore`d files, `*.bat`, `.env.example`, `android/ap
 
 ## H. DB integration tests (added with `dbFunctions.test.ts`)
 - Verified against a real Postgres 16: persistent limiter is atomic (40 parallel calls, limit 10 -> exactly 10 allowed), scraper leases are exclusive under a 20-way race, `upsert_food_catalog_batch` skip/update/dedupe/clamp behaviour, AI trace pruning (cap 100, pinned traces survive, FIFO), telemetry rollup + prune (idempotent), and that `20261129_lock_down_rls.sql` really denies `anon`/`authenticated` on `coaches`, `trainees`, `trainee_groups`, `nutrition_templates` while `service_role` keeps access.
-- NOT covered: `halfvec`/semantic search (pgvector 0.6 in the test environment; production needs >= 0.7 — it already has it), the `supabase-js`/PostgREST layer (CAS in `updateTraineeAtomic`, legacy-password upgrade on login, `loadAllTraineesRowsBatchedFromSupabase`), Supabase Storage.
+- Also verified through PostgREST with the real route handlers (`supabaseIntegration.test.ts`, 26 tests): anon-key holders get 401/403 on `trainees`/`coaches`/`trainee_groups`/`nutrition_templates` and on privileged RPCs; legacy HMAC and plaintext passwords are upgraded to scrypt in the DB on login (and the upgrade is compare-and-swap); the persistent limiter blocks the 21st attempt per account even from rotating IPs; 15 concurrent day patches and 4 concurrent same-day field patches lose no data; DB-persisted idempotency keys ignore replays; a coach only sees/edits their own trainees and cannot use admin actions; pausing a trainee or force-logout revokes live sessions immediately; changing a coach password revokes that coach's sessions.
+- NOT covered: `halfvec`/semantic search (pgvector 0.6 in the test environment; production needs >= 0.7), Supabase Storage, the AI/push/media-signing routes' external calls.
 - The DB tests are skipped in `npm test` by default (no database); they are not run in CI.
+
+## I. Found while writing DB/route tests
+| # | Sev | Finding | Where |
+|---|---|---|---|
+| I1 | M | New coaches and new trainees get a default password of **`123456`**: the dashboard pre-fills it and falls back to it when the field is empty (`CoachDashboardView.tsx` ~L559, 612, 7510, 7870), and the server also falls back to it for `admin-create-coach` / `coach-create-trainee` when no password is sent (`api/data/route.ts` ~L3820, 4457). Anyone who knows the pattern can log in to accounts that were never changed. | `src/components/CoachDashboardView.tsx`, `src/app/api/data/route.ts` |
+| I2 | L | The `admin-*` / `coach-*` actions validate the role before the payload, so malformed bodies from a coach return 403 (good) — but `coach-delete-trainee` takes `deleteTraineeId` while the sibling actions take `traineeId`; an inconsistent contract that is easy to get wrong (a wrong field silently yields 400). | `api/data/route.ts` |
+
+Suggested fix for I1: generate a random temporary password server-side (shown once to the coach), require a minimum length, and reject empty passwords instead of falling back.

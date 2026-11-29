@@ -66,4 +66,14 @@ PGHOST=localhost PGPORT=5432 PGUSER=postgres scripts/test-db/setup.sh spot_test
 # 3. Run the tests
 SPOT_TEST_DATABASE_URL="postgres://postgres@localhost:5432/spot_test" npm run test:unit
 ```
-Notes: the semantic-search migration needs pgvector >= 0.7 (`halfvec`); on older versions `setup.sh` reports that migration (and the final statement of the 20261128 migration) as FAILED and everything else is still applied — semantic/hybrid search is then untested. The tests cover the DB layer only; the `supabase-js` -> PostgREST path (e.g. `updateTraineeAtomic` CAS, legacy password upgrade) is not covered because PostgREST is not part of this setup.
+Notes: the semantic-search migration needs pgvector >= 0.7 (`halfvec`); on older versions `setup.sh` reports that migration (and the final statement of the 20261128 migration) as FAILED and everything else is still applied — semantic/hybrid search is then untested.
+
+### Route handlers against the real DB (supabase-js -> PostgREST)
+`src/lib/__tests__/supabaseIntegration.test.ts` runs the real route handlers through PostgREST, exactly as in production (CAS under concurrency, legacy password upgrade, persistent login limiter, anon-key access control, coach/admin scoping, session revocation). It is skipped unless `SPOT_TEST_SUPABASE_URL`, `SPOT_TEST_SERVICE_KEY` and `SPOT_TEST_ANON_KEY` are set, and only accepts loopback URLs.
+```bash
+# PostgREST >= 12 binary from https://github.com/PostgREST/postgrest/releases (verify what you download)
+export PGHOST=localhost PGPORT=5432 PGUSER=postgres
+eval "$(POSTGREST_BIN=/path/to/postgrest scripts/test-db/start-rest.sh spot_test | grep '^export')"
+npm run test:unit
+```
+`start-rest.sh` prints the pid/log directory (`kill $(cat <dir>/pids)` to stop). `rest-proxy.mjs` only strips the `/rest/v1` prefix that supabase-js adds.
