@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import {
   FoodCatalogItem,
+  ScraperCheckpointSummary,
   ScraperDiagnosticsState,
   ScraperHealthResult,
   ScraperSourceId,
@@ -109,6 +110,8 @@ export function AdminScrapersPanel({
     withBarcodeCount: number;
     withPackageUnitCount: number;
   } | null>(null);
+  // Fresh checkpoints fetched by the health card's refresh (overrides report.checkpoints until the report changes)
+  const [liveCheckpoints, setLiveCheckpoints] = useState<ScraperCheckpointSummary[] | null>(null);
   const [diagnostics, setDiagnostics] = useState<ScraperDiagnosticsState | null>(null);
   const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
 
@@ -130,6 +133,20 @@ export function AdminScrapersPanel({
       setDiagnosticsLoading(false);
     }
   };
+
+  const refreshCheckpoints = async () => {
+    try {
+      const data = await callScraperApi({ action: 'get_checkpoints' });
+      if (Array.isArray(data?.checkpoints)) setLiveCheckpoints(data.checkpoints as ScraperCheckpointSummary[]);
+    } catch {
+      // transient failure: keep showing the previous data
+    }
+  };
+
+  useEffect(() => {
+    // a new full report is always at least as fresh as the last checkpoints poll
+    setLiveCheckpoints(null);
+  }, [report]);
 
   useEffect(() => {
     void loadDiagnostics();
@@ -1921,9 +1938,10 @@ export function AdminScrapersPanel({
 
       {report && (
         <AdminWorkerHealthCard
-          checkpoints={report.checkpoints || []}
+          checkpoints={liveCheckpoints ?? report.checkpoints ?? []}
           sourceIds={['openfoodfacts', ...results.map((r) => r.id), 'shufersal']}
           labelFor={resolveSourceLabel}
+          onRefresh={refreshCheckpoints}
         />
       )}
 

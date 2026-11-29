@@ -39,6 +39,7 @@ import {
 import {
   backfillFoodCatalogBarcodesAndUnits,
   backfillFoodCatalogEmbeddingsBatch,
+  loadScraperCheckpointsSql,
 } from '@/lib/supabase';
 import {
   AuthSessionUser,
@@ -442,6 +443,11 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
           error: saved.error,
           report,
         });
+      }
+      case 'get_checkpoints': {
+        // Tiny (a few KB) and always fresh: used by the worker-health card's refresh button / auto refresh
+        // instead of re-sending the whole report (cached for 5 minutes on the server).
+        return NextResponse.json({ ok: true, checkpoints: await loadScraperCheckpointsSql() });
       }
       case 'get_scraper_diagnostics': {
         const diagnostics = await getScraperDiagnosticsState(true);

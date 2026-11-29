@@ -1,8 +1,23 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Info, ServerCrash } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Switch } from '@mantine/core';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Info,
+  Loader2,
+  RefreshCw,
+  ServerCrash,
+} from 'lucide-react';
 import { ScraperCheckpointSummary } from '@/types/nutrition';
+import {
+  AUTO_REFRESH_INTERVAL_MS,
+  autoRefreshMinutesLeft,
+  decideAutoRefresh,
+} from '@/lib/scrapers/autoRefresh';
 import {
   evaluateWorkerHealth,
   OffDumpHealth,
@@ -15,6 +30,8 @@ interface Props {
   /** All checkpoint sources expected to run nightly (Open Food Facts, scrapers, Shufersal). */
   sourceIds: readonly string[];
   labelFor: (sourceId: string) => string;
+  /** Fetches fresh checkpoints (small payload). Enables the refresh button and the auto-refresh switch. */
+  onRefresh?: () => Promise<void>;
 }
 
 const LEVEL_STYLE: Record<WorkerHealthLevel, { color: string; bg: string; label: string }> = {
@@ -66,8 +83,47 @@ function OffDumpLine({ dump }: { dump: OffDumpHealth }) {
   );
 }
 
-export function AdminWorkerHealthCard({ checkpoints, sourceIds, labelFor }: Props) {
+export function AdminWorkerHealthCard({ checkpoints, sourceIds, labelFor, onRefresh }: Props) {
   const [open, setOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  // Opt-in, not persisted: always starts off so a forgotten tab can never keep polling.
+  const [autoSince, setAutoSince] = useState<number | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+  // A ref (not the `refreshing` state) guards re-entrancy: the auto-refresh interval keeps the `refreshNow` of the
+  // render that started it, so a state check there would stay frozen at whatever it was at that moment.
+  const refreshingRef = useRef(false);
+
+  const refreshNow = async () => {
+    if (!onRefreshRef.current || refreshingRef.current) return;
+    refreshingRef.current = true;
+    setRefreshing(true);
+    try {
+      await onRefreshRef.current();
+    } finally {
+      refreshingRef.current = false;
+      setRefreshing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (autoSince === null) return;
+    const timer = setInterval(() => {
+      const t = Date.now();
+      setNow(t);
+      const decision = decideAutoRefresh({
+        enabledAtMs: autoSince,
+        nowMs: t,
+        tabVisible: document.visibilityState === 'visible',
+      });
+      if (decision === 'expired') setAutoSince(null);
+      else if (decision === 'refresh') void refreshNow();
+    }, AUTO_REFRESH_INTERVAL_MS);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoSince]);
+
   const health = useMemo(() => evaluateWorkerHealth(checkpoints, sourceIds), [checkpoints, sourceIds]);
   const style = LEVEL_STYLE[health.level];
   const Icon = health.level === 'ok' ? CheckCircle2 : health.level === 'error' ? ServerCrash : AlertTriangle;
@@ -96,12 +152,52 @@ export function AdminWorkerHealthCard({ checkpoints, sourceIds, labelFor }: Prop
         >
           {style.label}
         </span>
+        {onRefresh && (
+          <span style={{ marginInlineStart: 'auto', display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={() => void refreshNow()}
+              disabled={refreshing}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                background: 'transparent',
+                border: '1px solid var(--line-2)',
+                borderRadius: 999,
+                padding: '2px 10px',
+                color: 'var(--text-secondary)',
+                cursor: refreshing ? 'default' : 'pointer',
+                fontSize: 12.5,
+              }}
+            >
+              {refreshing ? <Loader2 size={13} className="spot-spinner" /> : <RefreshCw size={13} />}
+              רענן עכשיו
+            </button>
+            <Switch
+              size="xs"
+              checked={autoSince !== null}
+              onChange={(e) => {
+                const on = e.currentTarget.checked;
+                setNow(Date.now());
+                setAutoSince(on ? Date.now() : null);
+                if (on) void refreshNow();
+              }}
+              label={
+                autoSince !== null
+                  ? `רענון אוטומטי (נכבה בעוד ${autoRefreshMinutesLeft(autoSince, now)} דק׳)`
+                  : 'רענון אוטומטי (30 שנ׳, עד 20 דק׳)'
+              }
+              styles={{ label: { fontSize: 12.5, color: 'var(--text-secondary)' } }}
+            />
+          </span>
+        )}
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
           aria-expanded={open}
           style={{
-            marginInlineStart: 'auto',
+            marginInlineStart: onRefresh ? 0 : 'auto',
             display: 'inline-flex',
             alignItems: 'center',
             gap: 4,

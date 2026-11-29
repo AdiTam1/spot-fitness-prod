@@ -286,29 +286,67 @@ describe('Open Food Facts bulk-dump import (real DB, mocked dump download)', opt
 });
 
 describe("worker writes never invalidate the trainees' ?since= stamp (Vercel Fast Origin Transfer)", opts, () => {
-  it('diagnostics, scraper meta/catalog rows, checkpoints and dump imports leave the roster stamp unchanged', async () => {
+  /**
+   * npm test runs the test files in parallel against the SAME database, and other files write trainees/coaches,
+   * which legitimately changes the stamp. So: an action "leaves the stamp unchanged" if, in at least one of a few
+   * attempts, the stamp is identical before and after it. A real invalidation would differ in EVERY attempt,
+   * while unrelated concurrent writers can only disturb some of them.
+   */
+  const leavesStampUnchanged = async (action: () => Promise<unknown>): Promise<boolean> => {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const s1 = await supa.getRosterSyncStampFromSupabase();
+      await action();
+      const s2 = await supa.getRosterSyncStampFromSupabase();
+      if (s1 && s1 === s2) return true;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    return false;
+  };
+
+  it('negative control: a real roster-relevant write DOES change the stamp (the check can fail)', async () => {
+    const id = `it-stamp-control-${Date.now()}`;
     const before = await supa.getRosterSyncStampFromSupabase();
-    assert.ok(before, 'stamp available');
-
-    // 1) skipped-items diagnostics + scraper meta/catalog rows (nutrition_templates `__spot_system_food_*`)
-    mockNet({ shufersal: 'blocked', offApi: 'one-product' });
-    await store.recordScraperSkippedDiagnostics({
-      sourceSiteId: 'shufersal',
-      samples: [
-        {
-          sampleKey: 'stamp:test:1', sourceSiteId: 'shufersal', sourceSiteName: 'x', reason: 'waf_blocked',
-          reasonLabelHe: 'x', title: 'stamp test', normalizedTitle: 'stamp test',
-          firstSeenAt: new Date().toISOString(), lastSeenAt: new Date().toISOString(), seenCount: 1,
-        },
-      ],
-      reasonCounts: { waf_blocked: 1 },
-    });
-    await store.syncCatalogStepBatch({ sourceIds: ['shufersal', 'openfoodfacts'], force: true, timeBudgetMs: 30_000, runnerHost: 'it-worker' });
-    // 2) checkpoint rows + a bulk-dump import (writes food rows, checkpoints, diagnostics)
-    mockNet({ dump: [israeli(CODE(31)), israeli(CODE(32), { nutriments: {} })] });
-    await dump.runOffDumpImport({ runnerHost: 'it-worker' });
-
+    const res = await rest('nutrition_templates', { method: 'POST', body: JSON.stringify({ id, name: 'stamp control', meals: [] }) });
+    assert.ok(res.ok, 'control row inserted');
     const after_ = await supa.getRosterSyncStampFromSupabase();
-    assert.equal(after_, before, 'no worker/scraper write may change the roster stamp');
+    await rest(`nutrition_templates?id=eq.${id}`, { method: 'DELETE' });
+    assert.notEqual(after_, before, 'adding a normal template must change the stamp');
+  });
+
+  it('skipped-item diagnostics writes leave the stamp unchanged', async () => {
+    let i = 0;
+    assert.ok(
+      await leavesStampUnchanged(() =>
+        store.recordScraperSkippedDiagnostics({
+          sourceSiteId: 'shufersal',
+          samples: [
+            {
+              sampleKey: `stamp:test:${Date.now()}:${i++}`, sourceSiteId: 'shufersal', sourceSiteName: 'x', reason: 'waf_blocked',
+              reasonLabelHe: 'x', title: 'stamp test', normalizedTitle: `stamp test ${i}`,
+              firstSeenAt: new Date().toISOString(), lastSeenAt: new Date().toISOString(), seenCount: 1,
+            },
+          ],
+          reasonCounts: { waf_blocked: 1 },
+        })
+      )
+    );
+  });
+
+  it('scraper meta/catalog rows (syncCatalogStepBatch) and checkpoints leave the stamp unchanged', async () => {
+    assert.ok(
+      await leavesStampUnchanged(async () => {
+        mockNet({ shufersal: 'blocked', offApi: 'one-product' });
+        await store.syncCatalogStepBatch({ sourceIds: ['shufersal', 'openfoodfacts'], force: true, timeBudgetMs: 30_000, runnerHost: 'it-worker' });
+      })
+    );
+  });
+
+  it('a bulk-dump import (food rows, checkpoints, monitoring rows, diagnostics) leaves the stamp unchanged', async () => {
+    assert.ok(
+      await leavesStampUnchanged(async () => {
+        mockNet({ dump: [israeli(CODE(31)), israeli(CODE(32), { nutriments: {} })] });
+        await dump.runOffDumpImport({ runnerHost: 'it-worker' });
+      })
+    );
   });
 });

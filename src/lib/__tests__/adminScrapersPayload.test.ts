@@ -138,3 +138,14 @@ describe('POST backfill_images report modes (R2 not configured => nothing to pro
     assert.ok((await post({ includeReport: 'when_done' })).report);
   });
 });
+
+describe('POST get_checkpoints (worker-health card refresh)', () => {
+  it('returns only the checkpoint rows: tiny and always fresh', async () => {
+    const res = await route.POST(mk('/api/admin/scrapers', 'POST', { action: 'get_checkpoints' }));
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.ok(Array.isArray(body.checkpoints));
+    assert.deepEqual(Object.keys(body).sort(), ['checkpoints', 'ok'], 'no report, no diagnostics');
+  });
+});
