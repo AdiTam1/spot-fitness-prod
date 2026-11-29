@@ -95,10 +95,13 @@ function normalizeSupabaseBaseUrl(raw?: string): string {
 const supabaseUrl = normalizeSupabaseBaseUrl(
   process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL
 );
+// Server access must use the service-role key. The anon key is a public credential
+// (RLS denies it on sensitive tables), so it is only a fallback outside production.
 const supabaseKey = cleanEnv(
   process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+    (process.env.NODE_ENV === 'production'
+      ? ''
+      : process.env.SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY)
 );
 
 export const isSupabaseConfigured = Boolean(supabaseUrl && supabaseKey);
@@ -116,6 +119,25 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
       },
     })
   : null;
+
+/**
+ * Compare-and-swap replacement of a stored password value (legacy -> scrypt).
+ * Matches on the old value so a concurrent password change is never overwritten.
+ */
+export async function replacePasswordHashInSupabase(
+  table: 'coaches' | 'trainees',
+  id: string,
+  oldStored: string,
+  newHash: string
+): Promise<void> {
+  if (!supabase || !id || !oldStored || !newHash) return;
+  const { error } = await supabase
+    .from(table)
+    .update({ password: newHash })
+    .eq('id', id)
+    .eq('password', oldStored);
+  if (error) throw new Error(error.message);
+}
 
 function mapRowToCoach(row: Record<string, unknown>): CoachProfile {
   const name = String(row.name || 'מאמן');

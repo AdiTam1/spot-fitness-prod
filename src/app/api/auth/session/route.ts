@@ -7,6 +7,7 @@ import {
   checkRateLimit,
   clearSessionCookie,
   generateSecureId,
+  getClientIp,
   hashPassword,
   sanitizeNumber,
   sanitizeText,
@@ -14,11 +15,14 @@ import {
   verifyPassword,
 } from '@/lib/serverAuth';
 import { authenticateActiveSession } from '@/lib/liveAuth';
+import { consumeAuthAttemptLimits } from '@/lib/roleRateLimit';
+import { MIN_PASSWORD_LENGTH, PASSWORD_TOO_SHORT_MESSAGE_HE } from '@/lib/passwordPolicy';
 import {
   checkTraineeEmailExistsOnServer,
   createSingleTraineeOnServer,
   findTraineeLoginCandidateOnServer,
   getServerMetaAndCoachesState,
+  upgradeLegacyPasswordOnLogin,
 } from '@/lib/serverStore';
 import {
   AccountStatus,
@@ -92,9 +96,7 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
       );
     }
 
-    const ip =
-      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-      'local-ip';
+    const ip = getClientIp(request);
 
     const rl = checkRateLimit(`auth-${ip}`, 12, 60);
     if (!rl.allowed) {
@@ -127,6 +129,30 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
       );
     }
     ctx.setActionName(action);
+
+    // Persistent (cross-instance) brute-force protection: per IP, and per target account on login.
+    const persistentLimit = await consumeAuthAttemptLimits({
+      ip,
+      email:
+        action === 'login' ? sanitizeText(body.email, 120).toLowerCase() : undefined,
+    });
+    if (!persistentLimit.allowed) {
+      ctx.setErrorCode('RATE_LIMITED', 'too many auth attempts (persistent)');
+      ctx.recordAudit({
+        category: 'auth',
+        action: 'login_rate_limited',
+        status: 'denied',
+        metadata: { persistent: true },
+      });
+      return NextResponse.json(
+        { error: 'יותר מדי ניסיונות התחברות. אנא נסה שוב מאוחר יותר.' },
+        {
+          status: 429,
+          headers: { 'Retry-After': String(persistentLimit.retryAfterSec) },
+        }
+      );
+    }
+
     const dbState = await getServerMetaAndCoachesState();
     const hasMetaDbReadError =
       Array.isArray(dbState.readErrors) && dbState.readErrors.length > 0;
@@ -154,9 +180,15 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
       const currentWeight = sanitizeNumber(body.currentWeight, 35, 250, 75);
       const inviteCode = sanitizeText(body.inviteCode, 40).toUpperCase();
 
-      if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || rawPassword.length < 4) {
+      if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         return NextResponse.json(
-          { error: 'נא להזין שם מלא, אימייל תקין וסיסמה (לפחות 4 תווים)' },
+          { error: 'נא להזין שם מלא ואימייל תקין' },
+          { status: 400 }
+        );
+      }
+      if (rawPassword.length < MIN_PASSWORD_LENGTH) {
+        return NextResponse.json(
+          { error: PASSWORD_TOO_SHORT_MESSAGE_HE },
           { status: 400 }
         );
       }
@@ -379,6 +411,12 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
     }
 
     if (matchedCoach) {
+      await upgradeLegacyPasswordOnLogin(
+        'coaches',
+        matchedCoach.id,
+        cleanPass,
+        matchedCoach.password || ''
+      );
       ctx.setActor({ id: matchedCoach.id, role: 'coach' });
       if (matchedCoach.status === 'paused') {
         ctx.setErrorCode('ACCOUNT_BLOCKED', 'חשבון המאמן מושהה');
@@ -434,6 +472,12 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
       );
     }
 
+    await upgradeLegacyPasswordOnLogin(
+      'trainees',
+      matchedTrainee.id,
+      cleanPass,
+      matchedTrainee.password || ''
+    );
     ctx.setActor({ id: matchedTrainee.id, role: 'trainee' });
     if (matchedTrainee.status === 'pending') {
       ctx.setErrorCode('ACCOUNT_PENDING', 'חשבון ממתין לאישור מאמן');

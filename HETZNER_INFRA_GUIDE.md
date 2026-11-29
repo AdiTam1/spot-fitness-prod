@@ -132,6 +132,9 @@ docker exec -it supabase-db-jfwl29eyeub8bbnui5xcknrb psql -U postgres -d postgre
 5. [supabase/migrations/20261125_ai_monitoring_rpc.sql](file:///c:/Users/adit/Documents/Files/spot/spot-fitness/supabase/migrations/20261125_ai_monitoring_rpc.sql)
 6. [supabase/migrations/20261126_ai_conversation_traces.sql](file:///c:/Users/adit/Documents/Files/spot/spot-fitness/supabase/migrations/20261126_ai_conversation_traces.sql)
 7. [supabase/migrations/20261126_role_rate_limits.sql](file:///c:/Users/adit/Documents/Files/spot/spot-fitness/supabase/migrations/20261126_role_rate_limits.sql)
+8. [supabase/migrations/20261128_catalog_images_and_sync.sql](supabase/migrations/20261128_catalog_images_and_sync.sql)
+9. [supabase/migrations/20261128_hardening_and_cas.sql](supabase/migrations/20261128_hardening_and_cas.sql)
+10. [supabase/migrations/20261129_lock_down_rls.sql](supabase/migrations/20261129_lock_down_rls.sql) *(removes the permissive RLS policies; apply only after `SUPABASE_SERVICE_ROLE_KEY` is confirmed in Vercel and the worker)*
 
 בנוסף הורצה ב-SQL Editor הגדלת Timeout ל-PostgREST:
 ```sql

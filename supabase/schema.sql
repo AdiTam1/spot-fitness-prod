@@ -284,21 +284,12 @@ alter table public.nutrition_templates enable row level security;
 alter table public.trainees enable row level security;
 alter table public.food_catalog_items enable row level security;
 
+-- Sensitive tables have NO policies on purpose: only the service-role key (which bypasses RLS)
+-- may access them. See supabase/migrations/20261129_lock_down_rls.sql.
 drop policy if exists "Allow full access to coaches" on public.coaches;
-create policy "Allow full access to coaches"
-  on public.coaches for all using (true) with check (true);
-
 drop policy if exists "Allow full access to trainee_groups" on public.trainee_groups;
-create policy "Allow full access to trainee_groups"
-  on public.trainee_groups for all using (true) with check (true);
-
 drop policy if exists "Allow full access to nutrition_templates" on public.nutrition_templates;
-create policy "Allow full access to nutrition_templates"
-  on public.nutrition_templates for all using (true) with check (true);
-
 drop policy if exists "Allow full access to trainees" on public.trainees;
-create policy "Allow full access to trainees"
-  on public.trainees for all using (true) with check (true);
 
 drop policy if exists "Allow full access to food_catalog_items" on public.food_catalog_items;
 drop policy if exists "Allow public read food catalog" on public.food_catalog_items;

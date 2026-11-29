@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { AuthSessionUser, UserRole } from '@/types/nutrition';
 import { checkRateLimit } from '@/lib/serverAuth';
 import { consumePersistentRateLimitsSql } from '@/lib/supabase';
@@ -330,4 +331,44 @@ export function buildRateLimitHeaders(res: RoleRateLimitResult): Record<string, 
     headers['X-RateLimit-Remaining-Day'] = String(res.remainingDay);
   }
   return headers;
+}
+
+export interface LoginAttemptLimitResult {
+  allowed: boolean;
+  retryAfterSec: number;
+}
+
+/**
+ * Persistent (DB-backed, shared across serverless instances) limits for auth attempts.
+ * Counts every attempt, successful or not, so limits are generous for real users:
+ *  - per client IP: 60/hour, 300/day (login + register)
+ *  - per target account (login only): 20/hour, 60/day, which stops IP-rotating guessing
+ * Fails open (allowed) when the DB limiter is unavailable; the in-memory limiter still applies.
+ */
+export async function consumeAuthAttemptLimits(opts: {
+  ip: string;
+  email?: string;
+}): Promise<LoginAttemptLimitResult> {
+  const ipRes = await consumePersistentRateLimitsSql({
+    actorKey: `auth:ip:${opts.ip}`,
+    hourLimit: 60,
+    dayLimit: 300,
+  });
+  if (ipRes.available && !ipRes.allowed) {
+    return { allowed: false, retryAfterSec: ipRes.retryAfterSec || 300 };
+  }
+
+  const email = (opts.email || '').trim().toLowerCase();
+  if (email) {
+    const emailHash = crypto.createHash('sha256').update(email).digest('hex').slice(0, 32);
+    const acctRes = await consumePersistentRateLimitsSql({
+      actorKey: `auth:acct:${emailHash}`,
+      hourLimit: 20,
+      dayLimit: 60,
+    });
+    if (acctRes.available && !acctRes.allowed) {
+      return { allowed: false, retryAfterSec: acctRes.retryAfterSec || 300 };
+    }
+  }
+  return { allowed: true, retryAfterSec: 0 };
 }
