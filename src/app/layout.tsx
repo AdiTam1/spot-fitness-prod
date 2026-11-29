@@ -2,6 +2,7 @@ import '@mantine/core/styles.css';
 import '@mantine/notifications/styles.css';
 import './globals.css';
 import React from 'react';
+import { headers } from 'next/headers';
 import {
   ColorSchemeScript,
   DirectionProvider,
@@ -109,16 +110,20 @@ const theme = createTheme({
 });
 
 
+// Nonce-based CSP requires per-request rendering: static HTML cannot carry a fresh nonce.
+export const dynamic = 'force-dynamic';
+
 export default function RootLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
+  const nonce = headers().get('x-nonce') ?? undefined;
   return (
     <html lang="he" dir="rtl" suppressHydrationWarning>
       <head>
         {/* Defaults to the OS preference; the user's toggle is persisted by Mantine in localStorage. */}
-        <ColorSchemeScript defaultColorScheme="auto" />
+        <ColorSchemeScript defaultColorScheme="auto" nonce={nonce} />
       </head>
       <body>
         <DirectionProvider initialDirection="rtl">

@@ -29,8 +29,8 @@ Worker (Dockerfile.worker, Hetzner) ──► same DB + R2 (scrapers, catalog im
 - `authenticateActiveSession` also checks **against the DB**: account status, `session_version` (session revocation); returns 503 (not 403) on transient DB failure.
 - `verifyCsrfOrigin` (Sec-Fetch-Site + Origin/Host) on POST/DELETE.
 - Dedicated `steps-sync` token (30 days) for background step sync from WorkManager — scoped to one trainee's steps only.
-- Rate limiting: in-memory `checkRateLimit` for login; per-role limits in `roleRateLimit.ts` persisted in DB (`consume_api_rate_limits`) for AI/search.
-- `middleware.ts`: blocks suspicious URL patterns, sets `x-spot-request-id`, `no-store` for API, CSP.
+- Rate limiting: login/register use in-memory `checkRateLimit` (12/min/IP) plus persistent DB limits (`consumeAuthAttemptLimits`: per IP and per target account); client IP from `getClientIp` (platform headers first). Per-role limits in `roleRateLimit.ts` persisted in DB (`consume_api_rate_limits`) for AI/search.
+- `middleware.ts`: blocks suspicious URL patterns, sets `x-spot-request-id`, `no-store` for API, and a **per-request nonce CSP** (`buildCsp`). The nonce is passed to the layout via the `x-nonce` request header, so `layout.tsx` is `force-dynamic` and `ColorSchemeScript` receives the nonce. Any new inline `<script>` must use that nonce; no `unsafe-inline`/`unsafe-eval` for scripts in production. If you add a new external origin the browser calls, add it to `connect-src`.
 
 ## 4. Data layer
 - Schema: `supabase/schema.sql` (coaches, trainee_groups, nutrition_templates, trainees, food_catalog_items) + `supabase/migrations/*`.

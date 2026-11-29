@@ -7,6 +7,7 @@ import {
   checkRateLimit,
   clearSessionCookie,
   generateSecureId,
+  getClientIp,
   hashPassword,
   sanitizeNumber,
   sanitizeText,
@@ -14,6 +15,7 @@ import {
   verifyPassword,
 } from '@/lib/serverAuth';
 import { authenticateActiveSession } from '@/lib/liveAuth';
+import { consumeAuthAttemptLimits } from '@/lib/roleRateLimit';
 import {
   checkTraineeEmailExistsOnServer,
   createSingleTraineeOnServer,
@@ -93,9 +95,7 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
       );
     }
 
-    const ip =
-      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-      'local-ip';
+    const ip = getClientIp(request);
 
     const rl = checkRateLimit(`auth-${ip}`, 12, 60);
     if (!rl.allowed) {
@@ -128,6 +128,30 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
       );
     }
     ctx.setActionName(action);
+
+    // Persistent (cross-instance) brute-force protection: per IP, and per target account on login.
+    const persistentLimit = await consumeAuthAttemptLimits({
+      ip,
+      email:
+        action === 'login' ? sanitizeText(body.email, 120).toLowerCase() : undefined,
+    });
+    if (!persistentLimit.allowed) {
+      ctx.setErrorCode('RATE_LIMITED', 'too many auth attempts (persistent)');
+      ctx.recordAudit({
+        category: 'auth',
+        action: 'login_rate_limited',
+        status: 'denied',
+        metadata: { persistent: true },
+      });
+      return NextResponse.json(
+        { error: 'יותר מדי ניסיונות התחברות. אנא נסה שוב מאוחר יותר.' },
+        {
+          status: 429,
+          headers: { 'Retry-After': String(persistentLimit.retryAfterSec) },
+        }
+      );
+    }
+
     const dbState = await getServerMetaAndCoachesState();
     const hasMetaDbReadError =
       Array.isArray(dbState.readErrors) && dbState.readErrors.length > 0;

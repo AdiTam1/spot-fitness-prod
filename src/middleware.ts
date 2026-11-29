@@ -1,8 +1,62 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+function originOf(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    return new URL(raw.trim()).origin;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * שכבת הגנה היקפית (Next.js Edge Middleware)
- * חוסמת תבניות תקיפה (SQLi / XSS / Path Traversal) בכתובת ה-URL ומוסיפה כותרות CSP ואבטחה.
+ * Builds a nonce-based CSP. Scripts: 'self' + per-request nonce, no 'unsafe-inline'.
+ * 'unsafe-eval' is allowed only in development (React refresh needs it).
+ * connect-src lists the origins the browser really talks to (API, DB storage uploads, R2).
+ */
+function buildCsp(nonce: string): string {
+  const isDev = process.env.NODE_ENV !== 'production';
+  const connect = new Set<string>([
+    "'self'",
+    'https://*.supabase.co',
+    'https://*.supabase.in',
+    'https://*.r2.cloudflarestorage.com',
+    'https://fitness-media.spot-base.com',
+  ]);
+  for (const raw of [
+    process.env.SUPABASE_URL,
+    process.env.NEXT_PUBLIC_SUPABASE_URL,
+    process.env.NEXT_PUBLIC_R2_PUBLIC_URL,
+  ]) {
+    const origin = originOf(raw);
+    if (origin) connect.add(origin);
+  }
+  if (isDev) {
+    connect.add('ws:');
+    connect.add('http://localhost:*');
+  }
+
+  return [
+    "default-src 'self'",
+    `script-src 'self' 'nonce-${nonce}'${isDev ? " 'unsafe-eval'" : ''}`,
+    // Mantine / framer-motion emit inline style attributes; style injection is far lower risk than script injection.
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob: https:",
+    "media-src 'self' blob: data: https:",
+    "worker-src 'self' blob:",
+    "manifest-src 'self'",
+    `connect-src ${Array.from(connect).join(' ')}`,
+    "object-src 'none'",
+    "frame-ancestors 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join('; ');
+}
+
+/**
+ * Edge middleware: blocks suspicious URL patterns, assigns a request id,
+ * disables API caching and applies the nonce-based CSP.
  */
 export function middleware(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
@@ -36,6 +90,13 @@ export function middleware(request: NextRequest) {
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set('x-spot-request-id', requestId);
 
+  // Per-request nonce: only scripts carrying it may run (replaces 'unsafe-inline').
+  const nonce = btoa(crypto.randomUUID());
+  const csp = buildCsp(nonce);
+  requestHeaders.set('x-nonce', nonce);
+  // Next.js reads the CSP from the request headers to stamp its own inline scripts with the nonce.
+  requestHeaders.set('Content-Security-Policy', csp);
+
   const response = NextResponse.next({
     request: {
       headers: requestHeaders,
@@ -53,21 +114,8 @@ export function middleware(request: NextRequest) {
     response.headers.set('Expires', '0');
   }
 
-  // 3. כותרת Content-Security-Policy (CSP) להגנה מפני הזרקת סקריפטים חיצוניים
-  response.headers.set(
-    'Content-Security-Policy',
-    [
-      "default-src 'self'",
-      "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
-      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-      "font-src 'self' https://fonts.gstatic.com data:",
-      "img-src 'self' data: blob: https:",
-      "connect-src 'self' https://*.supabase.co https://*.supabase.in",
-      "frame-ancestors 'none'",
-      "base-uri 'self'",
-      "form-action 'self'",
-    ].join('; ')
-  );
+  // 3. Content-Security-Policy (nonce-based; see buildCsp)
+  response.headers.set('Content-Security-Policy', csp);
 
   return response;
 }

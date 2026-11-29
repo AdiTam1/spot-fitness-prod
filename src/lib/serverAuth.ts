@@ -386,6 +386,19 @@ export function checkRateLimit(
 }
 
 /**
+ * Best-effort client IP. Prefers headers set by the hosting platform (which overwrite
+ * client-supplied values) over the generic x-forwarded-for chain.
+ */
+export function getClientIp(request: NextRequest): string {
+  const platformIp =
+    request.headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim() ||
+    request.headers.get('x-real-ip')?.trim();
+  if (platformIp) return platformIp.slice(0, 64);
+  const forwarded = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  return (forwarded || 'local-ip').slice(0, 64);
+}
+
+/**
  * מציץ למונה בזיכרון בלי לקדם אותו (לשימוש כשחלון ארוך יותר נכשל או להחזרת סטטוס).
  */
 export function getRateLimitStatusInMemory(
