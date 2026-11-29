@@ -28,7 +28,8 @@ npm run test:unit    # src/lib/__tests__ only
 npm run cap:sync   # sync Capacitor to Android
 ```
 - `npm run lint` exists but there is no ESLint config — do not rely on it (see GAPS).
-- Unit tests in `src/lib/__tests__/*.test.ts` run via `tsx` (supports the `@/` alias). Add new tests there; they use `node:test`.
+- Unit/integration tests in `src/lib/__tests__/*.test.ts` run via `tsx` (supports the `@/` alias) and use `node:test`.
+- Route-handler integration tests (`authRoute`, `apiAccessControl`, `dataRoute`, `bootstrapProd`) run in-process against the local-file store: `chdir` to a temp dir and clear `SUPABASE_*` env BEFORE dynamically importing the route (the store path is `<cwd>/.data`, and `isSupabaseConfigured` is evaluated at import). Each test file runs in its own process, so env/cwd changes do not leak. Route handlers take a single `NextRequest` argument; send a distinct `x-real-ip` per request to avoid the in-memory rate limiter.
 
 ## Iron rules (enforced by `scripts/architecture-guards.test.mjs`)
 1. **Never** call `getServerDbState()` / `updateServerDbState()` in hot routes (list in the test). They scan the whole `trainees` table and caused 57014 timeouts and heavy egress. Use `getSingleTraineeFromServer`, `updateTraineeAtomic`, `updateServerMetaState`, `getServerMetaAndCoachesState`.
