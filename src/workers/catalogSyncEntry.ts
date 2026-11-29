@@ -3,6 +3,7 @@ import { isEmbeddingConfigured } from '@/lib/foodSemanticEngine';
 import { getSemanticSearchEnabledFast } from '@/lib/serverStore';
 import { ISRAELI_SCRAPERS } from '@/lib/scrapers/israeliScrapers';
 import {
+  CHECKPOINT_SYNC_SOURCE_IDS,
   SyncableCatalogSourceId,
   syncScraperSourceCheckpointStep,
 } from '@/lib/scrapers/scraperStore';
@@ -25,10 +26,7 @@ export interface WorkerCatalogRunOptions {
 
 export async function runWorkerCatalogCycle(opts: WorkerCatalogRunOptions = {}) {
   const runnerHost = opts.runnerHost || 'hetzner-worker';
-  const allSources: SyncableCatalogSourceId[] = [
-    'openfoodfacts',
-    ...ISRAELI_SCRAPERS.map((s) => s.meta.id),
-  ];
+  const allSources: SyncableCatalogSourceId[] = [...CHECKPOINT_SYNC_SOURCE_IDS];
   const targets = opts.sourceIds && opts.sourceIds.length > 0 ? opts.sourceIds : allSources;
 
   const catalogSummary = {
@@ -38,6 +36,8 @@ export async function runWorkerCatalogCycle(opts: WorkerCatalogRunOptions = {}) 
     skippedPreFetchTotal: 0,
     queuedImagesTotal: 0,
     blockedSources: [] as string[],
+    /** Expected blocks (Shufersal vs. foreign IP): the cycle continues; retried next cycle. */
+    expectedBlockedSources: [] as string[],
     completedSources: [] as string[],
   };
 
@@ -71,6 +71,13 @@ export async function runWorkerCatalogCycle(opts: WorkerCatalogRunOptions = {}) 
           `[catalog-worker] ${sourceId} round=${rounds} extracted=${step.extractedCount} +ins=${step.insertedCount} upd=${step.updatedCount} skipDb=${step.skippedDbUnchanged} skipPre=${step.skippedPreFetch} done=${step.done}`
         );
 
+        if (step.softBlocked) {
+          catalogSummary.expectedBlockedSources.push(sourceId);
+          console.log(
+            `[catalog-worker] ${sourceId} expected block: ${step.softBlockedMessage || 'foreign-IP WAF'} — continuing with next source`
+          );
+          break;
+        }
         if (step.blocked) {
           catalogSummary.blockedSources.push(sourceId);
           break;

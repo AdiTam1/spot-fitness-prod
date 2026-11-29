@@ -4,6 +4,7 @@ import {
   FoodUnit,
   MacroTargets,
   ScraperHealthResult,
+  ScraperSkippedSampleEntry,
   ScraperSourceId,
 } from '@/types/nutrition';
 import {
@@ -45,6 +46,16 @@ export interface ScraperPageSyncResult {
   blocked?: boolean;
   totalEstimatedInSource?: number;
   error?: string;
+  /** Expected, non-fatal block (e.g. Shufersal WAF vs. foreign IPs) — shown as info, not as a broken source. */
+  softBlocked?: boolean;
+  softBlockedMessage?: string;
+  /** Titles already dropped by ignore-rules inside the page sync (before product page fetches). */
+  ignoredSkippedCount?: number;
+  /** Skipped-item diagnostics collected by the page sync itself. */
+  diagnostics?: {
+    reasonCounts: Record<string, number>;
+    samples: ScraperSkippedSampleEntry[];
+  };
 }
 
 export interface ScraperPageSyncOptions {
@@ -160,7 +171,7 @@ export interface IsraeliFoodScraper {
 
 const MOH_RESOURCE_ID = 'c3cb0630-0650-46c1-a068-82d575c094b2';
 
-function makeCatalogItem(params: {
+export function makeCatalogItem(params: {
   idSuffix: string;
   name: string;
   brand?: string;

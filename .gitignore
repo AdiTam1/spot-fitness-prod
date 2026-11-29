@@ -8,6 +8,7 @@
 /.next/
 /out/
 /build-worker/
+/build-test/
 
 # production
 /build

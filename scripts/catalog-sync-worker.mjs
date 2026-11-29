@@ -18,6 +18,16 @@
  *   --skip-embeddings            Skip Gemini embedding queue
  *   --max-rounds=35              Max checkpoint pages per source in one run
  *   --max-image-batches=80       Max batches of 40 images per run
+ *
+ * Env (direct mode):
+ *   SUPABASE_URL                 Public HTTPS URL (https://fitness-db.spot-base.com) — no /rest/v1 suffix
+ *   SUPABASE_SERVICE_ROLE_KEY    Required (the worker writes to RLS-protected tables)
+ *   CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_CATALOG_BUCKET, NEXT_PUBLIC_R2_PUBLIC_URL
+ *   GEMINI_API_KEY               Optional (embeddings)
+ *   SPOT_RUNNER_HOST             Optional label written to scraper_sync_checkpoints.runner_host (default: hetzner-worker)
+ *
+ * Shufersal: probed first each run; if the IP is WAF-blocked it is skipped (checkpoint marked, retried next run)
+ * and the rest of the cycle (13 sources, R2 images, embeddings) continues normally.
  */
 
 import fs from 'node:fs';
@@ -181,6 +191,31 @@ async function runHttpApiBatchLoop(opts) {
   console.log('[http-worker] Done:', JSON.stringify(totals, null, 2));
 }
 
+function resolveRunnerHost() {
+  const explicit = (process.env.SPOT_RUNNER_HOST || '').trim();
+  if (explicit) return explicit.slice(0, 40);
+  return process.env.COOLIFY_FQDN || process.env.HOSTNAME ? 'hetzner-worker' : 'cli-direct';
+}
+
+/**
+ * Without these the Supabase client silently degrades (no-op lease, nothing saved) and the run would
+ * look "successful". Fail fast with a clear message instead.
+ */
+function assertDirectModeEnv() {
+  const url = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+  const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const problems = [];
+  if (!url) problems.push('SUPABASE_URL is missing');
+  else if (/\/rest\/v1\/?$/.test(url) || /\/$/.test(url)) {
+    problems.push('SUPABASE_URL must be the bare origin (no trailing "/" or "/rest/v1")');
+  }
+  if (!key) problems.push('SUPABASE_SERVICE_ROLE_KEY is missing');
+  if (problems.length > 0) {
+    console.error(`[worker-config] ${problems.join('; ')}`);
+    process.exit(2);
+  }
+}
+
 async function main() {
   loadEnvFileIfPresent(path.join(REPO_ROOT, '.env.local'));
   loadEnvFileIfPresent(path.join(REPO_ROOT, '.env'));
@@ -192,6 +227,7 @@ async function main() {
   }
 
   if (opts.direct || fs.existsSync(path.join(REPO_ROOT, 'tsconfig.worker.json'))) {
+    assertDirectModeEnv();
     const entryJs = ensureWorkerCompiled();
     registerBuildWorkerAliasHook();
     const require = Module.createRequire(import.meta.url);
@@ -205,7 +241,7 @@ async function main() {
       skipEmbeddings: opts.skipEmbeddings,
       maxRoundsPerSource: opts.maxRounds,
       maxImageBatches: opts.maxImageBatches,
-      runnerHost: process.env.COOLIFY_FQDN || process.env.HOSTNAME ? 'hetzner-worker' : 'cli-direct',
+      runnerHost: resolveRunnerHost(),
     });
     console.log('[direct-worker] Complete:', JSON.stringify(summary, null, 2));
     return;
@@ -214,7 +250,19 @@ async function main() {
   await runHttpApiBatchLoop(opts);
 }
 
-main().catch((err) => {
-  console.error('[worker-fatal]', err);
-  process.exit(1);
-});
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    console.error(`[worker] received ${sig}, exiting (checkpoints are resumable)`);
+    process.exit(143);
+  });
+}
+
+main()
+  .then(() => {
+    // Explicit exit: don't let keep-alive sockets / timers hold the scheduled-task container open.
+    process.exit(0);
+  })
+  .catch((err) => {
+    console.error('[worker-fatal]', err);
+    process.exit(1);
+  });

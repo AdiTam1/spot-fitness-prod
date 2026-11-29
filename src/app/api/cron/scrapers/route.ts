@@ -86,6 +86,7 @@ export const GET = withTelemetryHandler(
       insertedCount: synced.insertedTotal,
       updatedCount: synced.updatedTotal,
       skippedCount: synced.skippedTotal,
+      expectedBlockedSources: synced.expectedBlockedSourceIds,
       imagesSynced: imageSyncRes?.synced ?? 0,
       imagesRecovered: imageSyncRes?.recovered ?? 0,
       semanticSearchEnabled: semanticOn,
