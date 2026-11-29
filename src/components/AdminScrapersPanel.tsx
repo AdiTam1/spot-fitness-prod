@@ -26,6 +26,7 @@ import {
   ScraperSuiteReport,
 } from '@/types/nutrition';
 import { AdminScraperDiagnosticsCard } from './AdminScraperDiagnosticsCard';
+import { AdminWorkerHealthCard } from './AdminWorkerHealthCard';
 
 interface AdminScrapersPanelProps {
   report: ScraperSuiteReport | null;
@@ -1913,6 +1914,14 @@ export function AdminScrapersPanel({
           </button>
         </div>
       </div>
+
+      {report && (
+        <AdminWorkerHealthCard
+          checkpoints={report.checkpoints || []}
+          sourceIds={['openfoodfacts', ...results.map((r) => r.id), 'shufersal']}
+          labelFor={resolveSourceLabel}
+        />
+      )}
 
       <AdminScraperDiagnosticsCard
         diagnostics={diagnostics}

@@ -28,6 +28,7 @@ import {
 } from '@/types/nutrition';
 import { normalizeFoodKey, normalizeFoodSearchQuery } from './helpers';
 import { planCheckpointSyncTargets } from './catalogHash';
+import { classifyStepFailureReason } from './workerHealth';
 import {
   SHUFERSAL_BLOCKED_MESSAGE,
   SHUFERSAL_SOURCE_ID,
@@ -627,7 +628,11 @@ export async function syncScraperSourceCheckpointStep(opts: {
     const mergedCounts: Record<string, number> = { ...(pageRes.skipReasonCounts || {}) };
     // Soft (expected) blocks already carry their own clean diagnostics sample from the page sync.
     if (!pageRes.softBlocked && (pageRes.blocked || pageRes.error || runError)) {
-      const reason = pageRes.blocked ? 'waf_blocked' : pageRes.error ? 'parse_error' : 'http_error';
+      const reason = classifyStepFailureReason({
+        blocked: pageRes.blocked,
+        error: pageRes.error,
+        runError,
+      });
       const detail = runError || pageRes.error || 'WAF / Anti-Bot block detected';
       mergedSamples.push({
         sampleKey: buildSkippedSampleKey(opts.sourceId, reason, opts.sourceId),
