@@ -200,3 +200,22 @@ describe('/api/data account creation never uses a shared default password', () =
     assert.notEqual(a.temporaryPassword, b.temporaryPassword);
   });
 });
+
+describe('password minimum length (8) for coach/admin-managed accounts', () => {
+  it('rejects 7-character passwords on every account-creating or credential-changing action', async () => {
+    const cases: Array<Record<string, unknown>> = [
+      { action: 'coach-create-trainee', name: 'Short T', email: 'short-t@data.test', password: 'Abcdef1' },
+      { action: 'admin-create-coach', name: 'Short C', email: 'short-c@data.test', password: 'Abcdef1', inviteCode: 'SHRT1' },
+    ];
+    for (const body of cases) {
+      const res = await postData(adminCookie, body);
+      assert.equal(res.status, 400, `${body.action} -> ${res.status}`);
+      assert.match((await res.json()).error, /8/);
+    }
+  });
+
+  it('accepts exactly 8 characters', async () => {
+    const res = await postData(adminCookie, { action: 'coach-create-trainee', name: 'Eight T', email: 'eight-t@data.test', password: 'Abcdef12' });
+    assert.equal(res.status, 200);
+  });
+});

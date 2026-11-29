@@ -16,6 +16,7 @@ import {
 } from '@/lib/serverAuth';
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import { consumeAuthAttemptLimits } from '@/lib/roleRateLimit';
+import { MIN_PASSWORD_LENGTH, PASSWORD_TOO_SHORT_MESSAGE_HE } from '@/lib/passwordPolicy';
 import {
   checkTraineeEmailExistsOnServer,
   createSingleTraineeOnServer,
@@ -179,9 +180,15 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
       const currentWeight = sanitizeNumber(body.currentWeight, 35, 250, 75);
       const inviteCode = sanitizeText(body.inviteCode, 40).toUpperCase();
 
-      if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || rawPassword.length < 4) {
+      if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         return NextResponse.json(
-          { error: 'נא להזין שם מלא, אימייל תקין וסיסמה (לפחות 4 תווים)' },
+          { error: 'נא להזין שם מלא ואימייל תקין' },
+          { status: 400 }
+        );
+      }
+      if (rawPassword.length < MIN_PASSWORD_LENGTH) {
+        return NextResponse.json(
+          { error: PASSWORD_TOO_SHORT_MESSAGE_HE },
           { status: 400 }
         );
       }

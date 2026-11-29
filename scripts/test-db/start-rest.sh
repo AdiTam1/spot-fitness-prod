@@ -11,6 +11,14 @@ DB="${1:-spot_test}"; PROXY_PORT="${2:-3011}"; PGRST_PORT="${3:-3010}"
 case "$DB" in *test*) ;; *) echo "refusing: database name must contain 'test'" >&2; exit 1;; esac
 : "${POSTGREST_BIN:?set POSTGREST_BIN to a PostgREST >= 12 binary (https://github.com/PostgREST/postgrest/releases)}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# Each run generates a NEW JWT secret. A leftover PostgREST/proxy from an earlier run would keep the
+# old secret and reject the new keys (401 JWSInvalidSignature), so refuse to start next to one.
+for port in "$PGRST_PORT" "$PROXY_PORT"; do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+    echo "port $port is already in use: stop the previous stack first (kill \$(cat <previous dir>/pids))" >&2
+    exit 1
+  fi
+done
 OUT="$(mktemp -d)"
 SECRET="test-jwt-secret-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 

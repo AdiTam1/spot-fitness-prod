@@ -138,6 +138,12 @@ describe('/api/auth/session: trainee registration and login', () => {
     assert.equal((await register({ name: '' })).status, 400);
     assert.equal((await register({ email: 'not-an-email' })).status, 400);
     assert.equal((await register({ password: 'abc' })).status, 400);
+    // minimum length is 8 (after trimming)
+    const short = await register({ email: 'short1@test.local', password: 'Abcdef1' });
+    assert.equal(short.status, 400);
+    assert.match((await short.json()).error, /8/);
+    assert.equal((await register({ email: 'short2@test.local', password: '   1234567   ' })).status, 400, 'whitespace does not count');
+    assert.equal((await register({ email: 'exact8@test.local', password: 'Abcdef12' })).status, 200);
   });
 
   it('registers with the owner invite code as active, stores a scrypt hash, and sets a cookie', async () => {

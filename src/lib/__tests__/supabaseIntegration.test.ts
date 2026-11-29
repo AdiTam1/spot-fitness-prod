@@ -23,6 +23,7 @@ let data: Record<string, Handler>;
 let supa: typeof import('../supabase');
 let n = 0;
 const RUN = crypto.randomBytes(3).toString('hex');
+const RUN_OCTETS = [parseInt(RUN.slice(0, 2), 16), parseInt(RUN.slice(2, 4), 16)];
 
 const rest = (path: string, init: RequestInit & { key?: string } = {}) =>
   fetch(`${URL_}/rest/v1/${path}`, {
@@ -37,7 +38,8 @@ const rest = (path: string, init: RequestInit & { key?: string } = {}) =>
   });
 
 function mk(url: string, method: string, cookie?: string, body?: unknown, extra: Record<string, string> = {}) {
-  const headers: Record<string, string> = { 'x-real-ip': `10.${(n >> 8) & 255}.${n & 255}.1`, ...extra };
+  // Unique source IP per run AND per request: the persistent limiter keeps counters in the DB across runs.
+  const headers: Record<string, string> = { 'x-real-ip': `10.${RUN_OCTETS[0]}.${RUN_OCTETS[1]}.${(n % 250) + 1}`, ...extra };
   n++;
   if (cookie) headers.cookie = cookie;
   if (body !== undefined) headers['content-type'] = 'application/json';
@@ -140,6 +142,15 @@ describe('auth routes backed by Postgres', opts, () => {
     const stored = (await getTraineeRow(user.id)).password;
     assert.match(stored, /^scrypt\$/);
     assert.ok(!JSON.stringify(await getTraineeRow(user.id)).includes('Plain-Pass-1'));
+  });
+
+  it('existing accounts with a short legacy password can still log in (policy applies only when setting)', async () => {
+    const email = `short-${RUN}@it.test`;
+    const { user } = await (await register(email, 'Longer-Pass-1')).json();
+    await rest(`trainees?id=eq.${user.id}`, { method: 'PATCH', body: JSON.stringify({ password: 'ab12' }) });
+    assert.equal((await login(email, 'ab12')).status, 200);
+    assert.match((await getTraineeRow(user.id)).password, /^scrypt\$/, 'upgraded to scrypt on login');
+    assert.equal((await login(email, 'ab12')).status, 200);
   });
 
   it('the password upgrade is compare-and-swap: a stale old value never overwrites a newer password', async () => {

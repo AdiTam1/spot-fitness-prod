@@ -20,6 +20,7 @@ import {
 } from '@/lib/serverAuth';
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import { normalizeHhMmTime } from '@/lib/numericInput';
+import { MIN_PASSWORD_LENGTH, PASSWORD_TOO_SHORT_MESSAGE_HE } from '@/lib/passwordPolicy';
 import {
   buildCoachDirectory,
   canCoachAccessTrainee,
@@ -2947,9 +2948,9 @@ async function handleDataPost(
       const phone = sanitizeText(body.phone, 30);
       const newPassword =
         typeof body.newPassword === 'string' ? body.newPassword.trim() : '';
-      if (newPassword && newPassword.length < 4) {
+      if (newPassword && newPassword.length < MIN_PASSWORD_LENGTH) {
         return NextResponse.json(
-          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
+          { error: PASSWORD_TOO_SHORT_MESSAGE_HE },
           { status: 400 }
         );
       }
@@ -3831,9 +3832,9 @@ async function handleDataPost(
           { status: 400 }
         );
       }
-      if (rawPassword.length < 4) {
+      if (rawPassword.length < MIN_PASSWORD_LENGTH) {
         return NextResponse.json(
-          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
+          { error: PASSWORD_TOO_SHORT_MESSAGE_HE },
           { status: 400 }
         );
       }
@@ -4319,9 +4320,9 @@ async function handleDataPost(
           { status: 400 }
         );
       }
-      if (rawPassword && rawPassword.length < 4) {
+      if (rawPassword && rawPassword.length < MIN_PASSWORD_LENGTH) {
         return NextResponse.json(
-          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
+          { error: PASSWORD_TOO_SHORT_MESSAGE_HE },
           { status: 400 }
         );
       }
@@ -4468,9 +4469,9 @@ async function handleDataPost(
           { status: 400 }
         );
       }
-      if (rawPassword.length < 4) {
+      if (rawPassword.length < MIN_PASSWORD_LENGTH) {
         return NextResponse.json(
-          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
+          { error: PASSWORD_TOO_SHORT_MESSAGE_HE },
           { status: 400 }
         );
       }
@@ -4656,9 +4657,9 @@ async function handleDataPost(
           { status: 400 }
         );
       }
-      if (rawPassword && rawPassword.length < 4) {
+      if (rawPassword && rawPassword.length < MIN_PASSWORD_LENGTH) {
         return NextResponse.json(
-          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
+          { error: PASSWORD_TOO_SHORT_MESSAGE_HE },
           { status: 400 }
         );
       }

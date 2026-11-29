@@ -39,7 +39,7 @@ npm run cap:sync   # sync Capacitor to Android
 
 ## Code conventions
 - Every route in `src/app/api/**` is wrapped in `withTelemetryHandler`; POSTs start with `verifyCsrfOrigin`, then `authenticateActiveSession` (live DB check, not just cookie signature).
-- Input: `sanitizeText` / `sanitizeNumber` from `src/lib/serverAuth.ts`.
+- Input: `sanitizeText` / `sanitizeNumber` from `src/lib/serverAuth.ts`. Password length policy (min 8) lives in `src/lib/passwordPolicy.ts` — use it for any new place that sets a password; never hard-code a number or a default password.
 - Roles: `trainee` | `coach` | `admin`. Coach↔trainee authorization via `canCoachAccessTrainee` and siblings in `serverStore.ts`.
 - Schema change = new idempotent file in `supabase/migrations/` named `YYYYMMDD_name.sql`. Also update the migration order list in `HETZNER_INFRA_GUIDE.md`.
 - Never put secrets in code or docs. Secrets live in Vercel env, Coolify env, GitHub Secrets, Codemagic.
