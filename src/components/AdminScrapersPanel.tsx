@@ -565,6 +565,7 @@ export function AdminScrapersPanel({
   const totalSyncSourcesCount = Math.max(results.length, 12) + 2;
   const recentCutoffMs = Date.now() - 12 * 3600_000;
   const completedRecentSourcesCount = (report?.checkpoints || []).filter((cp) => {
+    if (cp.sourceId === 'openfoodfacts_dump') return false; // monitoring row of the bulk import, not a sync source
     const doneMs = cp.completedFullCycleAt ? Date.parse(cp.completedFullCycleAt) : NaN;
     return (
       cp.status === 'completed' &&

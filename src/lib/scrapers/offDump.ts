@@ -1,4 +1,4 @@
-import { FoodCatalogItem, FoodUnit } from '@/types/nutrition';
+import { FoodCatalogItem, FoodUnit, ScraperSkipReason } from '@/types/nutrition';
 import { extractRealBrandFromProduct } from '@/lib/foodBrands';
 import {
   extractPackageGramsFromText,
@@ -7,6 +7,7 @@ import {
 } from './helpers';
 import { normalizeHttpImageUrl } from './catalogHash';
 import { makeCatalogItem } from './israeliScrapers';
+import { SkippedSampleCollector } from './skippedSampleBuilder';
 
 /**
  * Open Food Facts bulk export (openfoodfacts-products.jsonl.gz), filtered to Israel.
@@ -181,6 +182,8 @@ export async function importOffDumpLines(opts: {
   shouldStop?: () => boolean;
   /** Stop after this many Israeli products (smoke tests / dry runs). */
   maxIsraeliProducts?: number;
+  /** Called for every Israeli product that could not become a catalog item. */
+  onRejected?: (rec: OffDumpRecord, reason: OffRejectReason | 'unknown') => void;
   onProgress?: (stats: OffDumpImportStats) => void;
   progressEveryLines?: number;
 }): Promise<OffDumpImportStats> {
@@ -224,6 +227,7 @@ export async function importOffDumpLines(opts: {
       stats.rejectedIncomplete++;
       const why = classifyOffDumpRejection(rec) ?? 'unknown';
       stats.rejectedReasons[why] = (stats.rejectedReasons[why] || 0) + 1;
+      opts.onRejected?.(rec, why);
       continue;
     }
     stats.mappedItems++;
@@ -232,4 +236,67 @@ export async function importOffDumpLines(opts: {
   }
   await flush();
   return stats;
+}
+
+/** Dashboard ("skipped items") reason for each dump rejection. */
+export const OFF_REJECT_TO_SKIP_REASON: Record<OffRejectReason | 'unknown', ScraperSkipReason> = {
+  no_kcal: 'no_nutrition_block',
+  no_protein: 'missing_macro_labels',
+  no_carbs: 'missing_macro_labels',
+  no_fat: 'missing_macro_labels',
+  no_name: 'parse_error',
+  no_code: 'parse_error',
+  unknown: 'invalid_macro_values',
+};
+
+const OFF_REJECT_DETAIL_HE: Record<OffRejectReason | 'unknown', string> = {
+  no_kcal: 'אין נתוני אנרגיה (קלוריות / kJ) ב-Open Food Facts',
+  no_protein: 'חסר ערך חלבון ל-100 גרם',
+  no_carbs: 'חסר ערך פחמימות ל-100 גרם',
+  no_fat: 'חסר ערך שומן ל-100 גרם',
+  no_name: 'שם מוצר חסר ב-Open Food Facts',
+  no_code: 'ברקוד חסר',
+  unknown: 'ערכי המאקרו חורגים מהטווח התקין או שהפריט נפסל בבדיקת התקינות',
+};
+
+/** Records one rejected dump product into a SkippedSampleCollector (samples per reason are capped by it). */
+export function recordOffDumpRejection(
+  collector: SkippedSampleCollector,
+  rec: OffDumpRecord,
+  reason: OffRejectReason | 'unknown'
+): void {
+  const code = String(rec.code || '').replace(/[^0-9]/g, '');
+  const name = String(rec.product_name_he || rec.product_name || rec.product_name_en || '').trim();
+  const nut = rec.nutriments || {};
+  const brand = String(rec.brands || '').split(',')[0]?.trim() || undefined;
+  const rows: Array<{ label: string; valueText: string }> = [];
+  const add = (label: string, v: unknown, suffix = '') => {
+    if (v !== undefined && v !== null && String(v).trim() !== '') rows.push({ label, valueText: `${v}${suffix}` });
+  };
+  add('אנרגיה (kcal/100g)', nut['energy-kcal_100g'], ' קק״ל');
+  add('אנרגיה (kJ/100g)', nut['energy-kj_100g'] ?? nut['energy_100g'], ' kJ');
+  add('חלבונים (100g)', nut.proteins_100g, ' גרם');
+  add('פחמימות (100g)', nut.carbohydrates_100g, ' גרם');
+  add('שומנים (100g)', nut.fat_100g, ' גרם');
+  collector.record({
+    sourceSiteId: 'openfoodfacts',
+    sourceSiteName: 'Open Food Facts ישראל',
+    reason: OFF_REJECT_TO_SKIP_REASON[reason],
+    title: name || (code ? `ברקוד ${code}` : ''),
+    productCode: code || undefined,
+    barcode: code || undefined,
+    brand,
+    categoryText: rec.stores ? String(rec.stores).slice(0, 140) : 'Open Food Facts ישראל (ייצוא מרוכז)',
+    packageText: rec.quantity ? String(rec.quantity).slice(0, 140) : undefined,
+    sourceUrl: code ? `https://world.openfoodfacts.org/product/${code}` : undefined,
+    sourceImageUrl: code ? buildOffFrontImageUrl(rec, code) : undefined,
+    extractedMacros: {
+      calories: offKcalPer100g(nut),
+      protein: num(nut.proteins_100g),
+      carbs: num(nut.carbohydrates_100g),
+      fat: num(nut.fat_100g),
+    },
+    rawNutritionRows: rows,
+    detailError: OFF_REJECT_DETAIL_HE[reason],
+  });
 }

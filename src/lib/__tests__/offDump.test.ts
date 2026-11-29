@@ -8,8 +8,12 @@ import {
   mapOffDumpRecord,
   offImageFolder,
   OffDumpRecord,
+  OFF_REJECT_TO_SKIP_REASON,
   parseIsraeliOffLine,
+  recordOffDumpRejection,
 } from '../scrapers/offDump';
+import { SkippedSampleCollector } from '../scrapers/skippedSampleBuilder';
+import { buildIgnoredTitleSet } from '../scrapers/titleFilter';
 import { runOffDumpImport } from '../../workers/offDumpEntry';
 
 // Modeled on a real record from openfoodfacts-products.jsonl.gz (Israeli-listed US product).
@@ -236,5 +240,81 @@ describe('runOffDumpImport (gzip stream end-to-end, dry run)', () => {
     globalThis.fetch = (async () => new Response('nope', { status: 503 })) as typeof fetch;
     const res = (await runOffDumpImport({ dryRun: true })) as { failure?: string };
     assert.match(res.failure || '', /HTTP 503/);
+  });
+});
+
+describe('OFF dump rejections -> skipped-items inspector samples', () => {
+  it('maps each rejection reason to a dashboard reason', () => {
+    assert.equal(OFF_REJECT_TO_SKIP_REASON.no_kcal, 'no_nutrition_block');
+    assert.equal(OFF_REJECT_TO_SKIP_REASON.no_protein, 'missing_macro_labels');
+    assert.equal(OFF_REJECT_TO_SKIP_REASON.no_carbs, 'missing_macro_labels');
+    assert.equal(OFF_REJECT_TO_SKIP_REASON.no_fat, 'missing_macro_labels');
+    assert.equal(OFF_REJECT_TO_SKIP_REASON.no_name, 'parse_error');
+    assert.equal(OFF_REJECT_TO_SKIP_REASON.unknown, 'invalid_macro_values');
+  });
+
+  it('records a rich sample (barcode, brand, macros found, OFF link, image, Hebrew explanation)', () => {
+    const c = new SkippedSampleCollector(undefined, { maxPerReason: 10, maxTotal: 70 });
+    recordOffDumpRejection(c, { ...LAYS, nutriments: { 'energy-kcal_100g': 564, proteins_100g: 7 } }, 'no_carbs');
+    assert.equal(c.samples.length, 1);
+    const sm = c.samples[0];
+    assert.equal(sm.reason, 'missing_macro_labels');
+    assert.equal(sm.sourceSiteId, 'openfoodfacts');
+    assert.equal(sm.barcode, '0815871010009');
+    assert.equal(sm.brand, "Lay's");
+    assert.equal(sm.sourceUrl, 'https://world.openfoodfacts.org/product/0815871010009');
+    assert.match(sm.sourceImageUrl || '', /front_en\.8\.200\.jpg$/);
+    assert.deepEqual(sm.extractedMacros, { calories: 564, protein: 7, carbs: null, fat: null });
+    assert.match(sm.detailError || '', /פחמימות/);
+  });
+
+  it('uses the barcode as the title when the product has no name', () => {
+    const c = new SkippedSampleCollector(undefined, { maxPerReason: 10, maxTotal: 70 });
+    recordOffDumpRejection(c, { ...LAYS, product_name: '', product_name_en: '' }, 'no_name');
+    assert.equal(c.samples[0].title, 'ברקוד 0815871010009');
+  });
+
+  it('caps samples per reason but keeps exact totals; ignored titles are not recorded', () => {
+    const ignored = buildIgnoredTitleSet([
+      { normalizedTitle: 'potato chips', title: 'Potato chips', addedAt: new Date().toISOString() },
+    ]);
+    const c = new SkippedSampleCollector(ignored, { maxPerReason: 10, maxTotal: 70 });
+    for (let i = 0; i < 25; i++) {
+      recordOffDumpRejection(c, { ...LAYS, code: String(1000000 + i), product_name: `מוצר ${i}`, product_name_en: '', nutriments: {} }, 'no_kcal');
+    }
+    recordOffDumpRejection(c, { ...LAYS, nutriments: {} }, 'no_kcal'); // "Potato chips" is ignored
+    assert.equal(c.reasonCounts.no_nutrition_block, 25);
+    assert.equal(c.samples.length, 10);
+    assert.equal(c.ignoredSkippedCount, 1);
+  });
+
+  it('importOffDumpLines reports every rejected product to onRejected', async () => {
+    const seen: string[] = [];
+    async function* g() {
+      yield JSON.stringify({ ...LAYS, code: '1111111', nutriments: {} });
+      yield JSON.stringify({ ...LAYS, code: '2222222', product_name: '', product_name_en: '' });
+      yield JSON.stringify({ ...LAYS, code: '3333333' });
+    }
+    await importOffDumpLines({
+      lines: g(),
+      onBatch: async (items) => ({ savedCount: items.length }),
+      onRejected: (rec, reason) => seen.push(`${rec.code}:${reason}`),
+    });
+    assert.deepEqual(seen, ['1111111:no_kcal', '2222222:no_name']);
+  });
+
+  it('runOffDumpImport (dry run) collects diagnostics samples for rejected products', async () => {
+    const jsonl = [
+      JSON.stringify({ ...LAYS, code: '1111111' }),
+      JSON.stringify({ ...LAYS, code: '3333333', nutriments: {} }),
+    ].join('\n');
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response(zlib.gzipSync(Buffer.from(jsonl)), { status: 200 })) as typeof fetch;
+    try {
+      const res = (await runOffDumpImport({ dryRun: true })) as { diagnosticsSamples?: number };
+      assert.equal(res.diagnosticsSamples, 1);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 });

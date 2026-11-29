@@ -3,7 +3,12 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Info, ServerCrash } from 'lucide-react';
 import { ScraperCheckpointSummary } from '@/types/nutrition';
-import { evaluateWorkerHealth, WorkerHealthLevel, WorkerSourceHealth } from '@/lib/scrapers/workerHealth';
+import {
+  evaluateWorkerHealth,
+  OffDumpHealth,
+  WorkerHealthLevel,
+  WorkerSourceHealth,
+} from '@/lib/scrapers/workerHealth';
 
 interface Props {
   checkpoints: readonly ScraperCheckpointSummary[];
@@ -29,6 +34,36 @@ function formatDate(iso: string | null): string {
   if (!iso) return '—';
   const d = new Date(iso);
   return Number.isFinite(d.getTime()) ? d.toLocaleString('he-IL') : '—';
+}
+
+const OFF_DUMP_STATE: Record<OffDumpHealth['state'], { label: string; color: string }> = {
+  never: { label: 'טרם רץ', color: 'var(--text-secondary)' },
+  running: { label: 'רץ עכשיו', color: 'var(--accent)' },
+  ok: { label: 'תקין', color: 'var(--ok-text)' },
+  stale: { label: 'לא עודכן זמן רב', color: 'var(--warn-text)' },
+  stalled: { label: 'נראה תקוע', color: 'var(--warn-text)' },
+  error: { label: 'נכשל', color: 'var(--danger-text)' },
+};
+
+function OffDumpLine({ dump }: { dump: OffDumpHealth }) {
+  const st = OFF_DUMP_STATE[dump.state];
+  const ago = dump.lastRunAt ? formatAgo((Date.now() - Date.parse(dump.lastRunAt)) / 3600_000) : null;
+  return (
+    <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+      <strong>ייבוא Open Food Facts (Dump חודשי):</strong>{' '}
+      <strong style={{ color: st.color }}>{st.label}</strong>
+      {dump.state === 'never' ? (
+        <> — עדיין לא הופעל (אופציונלי; ה-API של OFF חוסם בוטים אנונימיים)</>
+      ) : (
+        <>
+          {' '}
+          · {ago} ({formatDate(dump.lastRunAt)}) · {dump.savedCount.toLocaleString('he-IL')} נשמרו מתוך{' '}
+          {dump.israeliProducts.toLocaleString('he-IL')} מוצרים ישראליים · {dump.rejectedCount.toLocaleString('he-IL')} נדחו
+        </>
+      )}
+      {dump.message && <div style={{ color: st.color }}>{dump.message}</div>}
+    </div>
+  );
 }
 
 export function AdminWorkerHealthCard({ checkpoints, sourceIds, labelFor }: Props) {
@@ -99,6 +134,8 @@ export function AdminWorkerHealthCard({ checkpoints, sourceIds, labelFor }: Prop
           </>
         )}
       </div>
+
+      <OffDumpLine dump={health.offDump} />
 
       {health.errorSources.length > 0 && (
         <ul style={{ margin: '8px 0 0', paddingInlineStart: 18, fontSize: 12.5, color: 'var(--danger-text)', lineHeight: 1.6 }}>

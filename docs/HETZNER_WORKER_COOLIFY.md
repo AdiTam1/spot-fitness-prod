@@ -85,20 +85,24 @@ node scripts/catalog-sync-worker.mjs --direct
 ## Open Food Facts: ייבוא שבועי מה-Dump (במקום ה-API)
 ה-API האנונימי של OFF דוחה בוטים (503 "not available to anonymous users — all our data can be freely downloaded"), ולכן מקור OFF נטען מקובץ הייצוא הציבורי (`openfoodfacts-products.jsonl.gz`, כ-14GB דחוס): זרימה `HTTPS ← gunzip ← סינון ישראל`, בלי שמירה לדיסק ובלי טעינה לזיכרון. התהליך רץ ב-`nice` נמוך כדי לא להפריע ל-Supabase על אותו שרת.
 
-Scheduled Task נוסף:
+Scheduled Task נוסף (הקובץ מתעדכן מדי יום, אבל מוצרים ישראליים חדשים עם ערכי תזונה מתווספים לאט, ולכן חודשי מספיק):
 
 | שדה | ערך |
 | :--- | :--- |
-| Name | `off-dump-weekly` |
+| Name | `off-dump-monthly` |
 | Command | `node scripts/catalog-sync-worker.mjs --direct --off-dump` |
-| Frequency | `0 1 * * 6` (שבת 01:00 UTC) |
-| Timeout (seconds) | `10800` |
+| Frequency | `0 1 1 * *` (ב-1 לכל חודש, 01:00 UTC) |
+| Timeout (seconds) | `5400` (ריצה מלאה נמדדה: כ-22 דקות על 4.9 מיליון שורות) |
 
 בדיקה ראשונה, בלי כתיבה ל-DB, עד 50 מוצרים ישראליים (ב-SSH):
 ```bash
 docker exec <container> node scripts/catalog-sync-worker.mjs --direct --off-dump --dry-run --limit=50
 ```
-בסיום תקין הצ'קפוינט `openfoodfacts` מסומן `completed`, ובדאשבורד הוא מופיע כתקין. אם ההורדה נכשלת הוא מסומן `error` והמקור ינוסה שוב בשבוע הבא.
+בסיום תקין הצ'קפוינט `openfoodfacts` מסומן `completed`. אם ההורדה נכשלת הוא מסומן `error`.
+
+### ניטור בדאשבורד
+- **כרטיס "בריאות Worker הלילי"**, שורה "ייבוא Open Food Facts (Dump חודשי)": סטטוס (רץ עכשיו / תקין / נכשל / נראה תקוע / לא עודכן 45 ימים), מתי רץ, ומספרי הריצה (נשמרו / ישראליים / נדחו). הייבוא כותב דופק התקדמות כל כמה דקות (שורת `openfoodfacts_dump` ב-`scraper_sync_checkpoints`), ולכן אפשר לעקוב בזמן אמת, ושורה שלא התעדכנה 30 דקות מסומנת כתקועה.
+- **כרטיס "דוגמאות שדולגו"**: דוגמאות לכל סיבת דחייה (עד 10 לכל סיבה, כי הדאשבורד שומר בסך הכול 30 דוגמאות לכל סיבה על פני כל המקורות) והספירה המלאה לפי סיבה. ניתן לסמן "אל תשמור שוב" לכותרות.
 
 ## פתרון תקלות
 - `exit 2` + `[worker-config]`: חסר/שגוי משתנה סביבה.
