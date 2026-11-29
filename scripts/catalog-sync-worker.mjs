@@ -19,6 +19,10 @@
  *   --max-rounds=60              Max checkpoint rounds across sources in one run
  *   --max-image-batches=160      Max batches of 30 images per run
  *   --max-embed-batches=40       Max batches of 80 embeddings per run
+ *   --off-dump                   Weekly mode: import Israeli products from the Open Food Facts bulk export
+ *                                (~14 GB gz streamed, niced; replaces the rate-limited OFF API crawl).
+ *                                Extras: --max-minutes=150  --dry-run  --limit=N (stop after N Israeli products)
+ *                                Pair the nightly task with SPOT_SKIP_OFF_API=1 to skip the OFF API step.
  *
  * Env (direct mode):
  *   SUPABASE_URL                 Public HTTPS URL (https://fitness-db.spot-base.com) — no /rest/v1 suffix
@@ -72,9 +76,17 @@ function parseArgs(argv) {
     maxRounds: 60,
     maxImageBatches: 160,
     maxEmbedBatches: 40,
+    offDump: false,
+    dryRun: false,
+    maxMinutes: 150,
+    limit: 0,
   };
   for (const arg of argv.slice(2)) {
     if (arg === '--direct') opts.direct = true;
+    else if (arg === '--off-dump') opts.offDump = true;
+    else if (arg === '--dry-run') opts.dryRun = true;
+    else if (arg.startsWith('--max-minutes=')) opts.maxMinutes = Math.max(1, Number(arg.slice(14)) || 150);
+    else if (arg.startsWith('--limit=')) opts.limit = Math.max(0, Number(arg.slice(8)) || 0);
     else if (arg === '--force') opts.force = true;
     else if (arg === '--skip-catalog') opts.skipCatalog = true;
     else if (arg === '--skip-images') opts.skipImages = true;
@@ -107,7 +119,8 @@ function registerBuildWorkerAliasHook() {
 
 function ensureWorkerCompiled() {
   const entryJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'catalogSyncEntry.js');
-  if (fs.existsSync(entryJs)) return entryJs;
+  const offDumpJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'offDumpEntry.js');
+  if (fs.existsSync(entryJs) && fs.existsSync(offDumpJs)) return entryJs;
 
   console.log('[worker-boot] Compiling TypeScript worker via tsc -p tsconfig.worker.json...');
   const tscBin = path.join(
@@ -300,6 +313,23 @@ async function main() {
     return;
   }
 
+  if (opts.offDump) {
+    assertDirectModeEnv();
+    ensureWorkerCompiled();
+    registerBuildWorkerAliasHook();
+    const require = Module.createRequire(import.meta.url);
+    const { runOffDumpImport } = require(path.join(REPO_ROOT, 'build-worker', 'workers', 'offDumpEntry.js'));
+    const result = await runOffDumpImport({
+      runnerHost: resolveRunnerHost(),
+      maxMinutes: opts.maxMinutes,
+      dryRun: opts.dryRun,
+      limitIsraeliProducts: opts.limit || undefined,
+    });
+    console.log('[off-dump] Complete:', JSON.stringify(result, null, 2));
+    if (result.failure) process.exitCode = 1;
+    return;
+  }
+
   if (opts.direct || fs.existsSync(path.join(REPO_ROOT, 'tsconfig.worker.json'))) {
     assertDirectModeEnv();
     const entryJs = ensureWorkerCompiled();
@@ -335,7 +365,7 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
 main()
   .then(() => {
     // Explicit exit: don't let keep-alive sockets / timers hold the scheduled-task container open.
-    process.exit(0);
+    process.exit(process.exitCode ?? 0);
   })
   .catch((err) => {
     console.error('[worker-fatal]', err);

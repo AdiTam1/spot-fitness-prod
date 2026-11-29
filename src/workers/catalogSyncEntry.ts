@@ -26,7 +26,11 @@ export interface WorkerCatalogRunOptions {
 
 export async function runWorkerCatalogCycle(opts: WorkerCatalogRunOptions = {}) {
   const runnerHost = opts.runnerHost || 'hetzner-worker';
-  const allSources: SyncableCatalogSourceId[] = [...CHECKPOINT_SYNC_SOURCE_IDS];
+  // When Open Food Facts is imported from the weekly bulk dump (--off-dump), skip the rate-limited API crawl.
+  const skipOffApi = process.env.SPOT_SKIP_OFF_API === '1';
+  const allSources: SyncableCatalogSourceId[] = CHECKPOINT_SYNC_SOURCE_IDS.filter(
+    (id) => !(skipOffApi && id === 'openfoodfacts')
+  );
   const targets = opts.sourceIds && opts.sourceIds.length > 0 ? opts.sourceIds : allSources;
 
   const catalogSummary = {

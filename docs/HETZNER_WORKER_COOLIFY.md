@@ -43,6 +43,7 @@ node scripts/catalog-sync-worker.mjs --direct
 | `NEXT_PUBLIC_R2_PUBLIC_URL` | מ-Vercel (ברירת מחדל `https://fitness-media.spot-base.com`) | מומלץ |
 | `GEMINI_API_KEY` | מ-Vercel | אופציונלי (Embeddings) |
 | `SPOT_RUNNER_HOST` | `hetzner-worker` | מומלץ |
+| `SPOT_SKIP_OFF_API` | `1` | מומלץ אם משתמשים ב-dump השבועי (למטה): מדלג על סריקת ה-API של OFF בריצה הלילית |
 
 למה כתובת HTTPS ולא כתובת פנימית: ה-Worker מתחבר דרך Cloudflare DNS-only ל-Traefik בשרת עצמו, בלי הגדרת רשת Docker משותפת. ה-Worker מסרב לרוץ אם `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` חסרים (exit 2), כדי שלא תהיה "הצלחה" שקטה בלי כתיבה ל-DB.
 
@@ -56,7 +57,7 @@ node scripts/catalog-sync-worker.mjs --direct
 | Name | `catalog-sync-nightly` |
 | Command | `node scripts/catalog-sync-worker.mjs --direct` |
 | Frequency | `0 3 * * *` |
-| Timeout (seconds) | `3300` (ברירת המחדל של Coolify קצרה מדי, והסנכרון עלול לקחת עשרות דקות) |
+| Timeout (seconds) | `5400` (ברירת המחדל של Coolify קצרה מדי, והסנכרון עלול לקחת עשרות דקות; ה-Checkpoints ממשיכים בלילה הבא אם נחתך) |
 | Container | ריק (או שם הקונטיינר של האפליקציה) |
 | Enabled | כן |
 
@@ -80,6 +81,24 @@ node scripts/catalog-sync-worker.mjs --direct
    ```
    אם שופרסל חסום, תראה `shufersal | error | hetzner-worker | ... | שופרסל חסום לשרת חו״ל ...`, וזה צפוי.
 3. בדאשבורד האדמין, שופרסל מופיע כהודעה אינפורמטיבית ולא כמקור שבור.
+
+## Open Food Facts: ייבוא שבועי מה-Dump (במקום ה-API)
+ה-API האנונימי של OFF דוחה בוטים (503 "not available to anonymous users — all our data can be freely downloaded"), ולכן מקור OFF נטען מקובץ הייצוא הציבורי (`openfoodfacts-products.jsonl.gz`, כ-14GB דחוס): זרימה `HTTPS ← gunzip ← סינון ישראל`, בלי שמירה לדיסק ובלי טעינה לזיכרון. התהליך רץ ב-`nice` נמוך כדי לא להפריע ל-Supabase על אותו שרת.
+
+Scheduled Task נוסף:
+
+| שדה | ערך |
+| :--- | :--- |
+| Name | `off-dump-weekly` |
+| Command | `node scripts/catalog-sync-worker.mjs --direct --off-dump` |
+| Frequency | `0 1 * * 6` (שבת 01:00 UTC) |
+| Timeout (seconds) | `10800` |
+
+בדיקה ראשונה, בלי כתיבה ל-DB, עד 50 מוצרים ישראליים (ב-SSH):
+```bash
+docker exec <container> node scripts/catalog-sync-worker.mjs --direct --off-dump --dry-run --limit=50
+```
+בסיום תקין הצ'קפוינט `openfoodfacts` מסומן `completed`, ובדאשבורד הוא מופיע כתקין. אם ההורדה נכשלת הוא מסומן `error` והמקור ינוסה שוב בשבוע הבא.
 
 ## פתרון תקלות
 - `exit 2` + `[worker-config]`: חסר/שגוי משתנה סביבה.
