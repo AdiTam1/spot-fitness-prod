@@ -28,6 +28,13 @@ import {
 } from '@/types/nutrition';
 import { normalizeFoodKey, normalizeFoodSearchQuery } from './helpers';
 import { planCheckpointSyncTargets } from './catalogHash';
+import { classifyStepFailureReason } from './workerHealth';
+import {
+  SHUFERSAL_BLOCKED_MESSAGE,
+  SHUFERSAL_SOURCE_ID,
+  SHUFERSAL_SOURCE_NAME,
+  syncShufersalCatalogPage,
+} from './shufersalSync';
 import {
   addIgnoredTitleRuleToDiagnostics,
   buildIgnoredTitleSet,
@@ -480,13 +487,27 @@ export async function runScrapersHealthCheck(
   return p;
 }
 
-export type SyncableCatalogSourceId = ScraperSourceId | 'openfoodfacts';
+export type SyncableCatalogSourceId = ScraperSourceId | 'openfoodfacts' | 'shufersal';
+
+/**
+ * Full ordered list of checkpoint sources: Open Food Facts, the 12 scrapers, and Shufersal.
+ * Shufersal is intentionally NOT part of ISRAELI_SCRAPERS (no health card / no "broken" state);
+ * it runs only as a checkpoint source with a probe + fast bailout when foreign IPs are WAF-blocked.
+ */
+export const CHECKPOINT_SYNC_SOURCE_IDS: readonly SyncableCatalogSourceId[] = [
+  'openfoodfacts',
+  ...ISRAELI_SCRAPERS.map((s) => s.meta.id),
+  SHUFERSAL_SOURCE_ID,
+];
 
 export interface SingleSourceCheckpointStepResult {
   sourceId: SyncableCatalogSourceId;
   skippedLock?: boolean;
   done: boolean;
   blocked?: boolean;
+  /** Expected block (e.g. Shufersal vs. foreign IP): informational, retried automatically next cycle. */
+  softBlocked?: boolean;
+  softBlockedMessage?: string;
   extractedCount: number;
   insertedCount: number;
   updatedCount: number;
@@ -552,6 +573,8 @@ export async function syncScraperSourceCheckpointStep(opts: {
 
     if (opts.sourceId === 'openfoodfacts') {
       pageRes = await syncOpenFoodFactsIsraelPage(lease.cursorState, syncOpts);
+    } else if (opts.sourceId === SHUFERSAL_SOURCE_ID) {
+      pageRes = await syncShufersalCatalogPage(lease.cursorState, syncOpts);
     } else {
       const scraper = getScraperById(opts.sourceId);
       if (!scraper) {
@@ -584,15 +607,32 @@ export async function syncScraperSourceCheckpointStep(opts: {
       filterItemsAgainstIgnoredTitles(pageRes.items, ignoredSet);
     const skippedIgnoredCount = (pageRes.ignoredSkippedCount || 0) + postIgnoredCount;
 
-    const dbRes = await upsertFoodCatalogItemsToSupabase(allowedItems);
+    // Nothing to persist (e.g. blocked / fully skipped page): don't hit the DB or report a bogus save failure.
+    const dbRes =
+      allowedItems.length === 0
+        ? ({
+            ok: true,
+            tableReady: true,
+            savedCount: 0,
+            insertedCount: 0,
+            updatedCount: 0,
+            skippedUnchangedCount: 0,
+            queuedImagesCount: 0,
+          } as Awaited<ReturnType<typeof upsertFoodCatalogItemsToSupabase>>)
+        : await upsertFoodCatalogItemsToSupabase(allowedItems);
     if (!dbRes.ok) {
       runError = dbRes.error || 'כשל בשמירה לטבלת food_catalog_items';
     }
 
     const mergedSamples: ScraperSkippedSampleEntry[] = [...(pageRes.skippedSamples || [])];
     const mergedCounts: Record<string, number> = { ...(pageRes.skipReasonCounts || {}) };
-    if (pageRes.blocked || pageRes.error || runError) {
-      const reason = pageRes.blocked ? 'waf_blocked' : pageRes.error ? 'parse_error' : 'http_error';
+    // Soft (expected) blocks already carry their own clean diagnostics sample from the page sync.
+    if (!pageRes.softBlocked && (pageRes.blocked || pageRes.error || runError)) {
+      const reason = classifyStepFailureReason({
+        blocked: pageRes.blocked,
+        error: pageRes.error,
+        runError,
+      });
       const detail = runError || pageRes.error || 'WAF / Anti-Bot block detected';
       mergedSamples.push({
         sampleKey: buildSkippedSampleKey(opts.sourceId, reason, opts.sourceId),
@@ -600,7 +640,9 @@ export async function syncScraperSourceCheckpointStep(opts: {
         sourceSiteName:
           opts.sourceId === 'openfoodfacts'
             ? 'Open Food Facts ישראל'
-            : getScraperById(opts.sourceId)?.meta.name || opts.sourceId,
+            : opts.sourceId === SHUFERSAL_SOURCE_ID
+              ? SHUFERSAL_SOURCE_NAME
+              : getScraperById(opts.sourceId)?.meta.name || opts.sourceId,
         reason,
         reasonLabelHe: SCRAPER_SKIPPED_REASON_LABELS[reason],
         title: `${opts.sourceId} — ${detail.slice(0, 90)}`,
@@ -630,14 +672,25 @@ export async function syncScraperSourceCheckpointStep(opts: {
       sourceId: opts.sourceId,
       lockOwner,
       cursorState: pageRes.nextCursor || {},
-      status: runError || pageRes.blocked ? 'error' : pageRes.done ? 'completed' : 'in_progress',
+      status:
+        runError || pageRes.blocked || pageRes.error
+          ? 'error'
+          : pageRes.done
+            ? 'completed'
+            : 'in_progress',
       insertedCount: dbRes.insertedCount ?? 0,
       updatedCount: dbRes.updatedCount ?? dbRes.savedCount ?? 0,
       skippedCount:
         (dbRes.skippedUnchangedCount ?? 0) + (pageRes.skippedPreFetch || 0) + skippedIgnoredCount,
       totalInSource: pageRes.totalEstimatedInSource,
-      completedFullCycle: pageRes.done && !runError && !pageRes.blocked,
-      lastError: runError || (pageRes.blocked ? 'WAF/Anti-Bot block detected' : pageRes.error || null),
+      completedFullCycle: pageRes.done && !runError && !pageRes.blocked && !pageRes.error,
+      lastError:
+        runError ||
+        (pageRes.softBlocked
+          ? pageRes.softBlockedMessage || SHUFERSAL_BLOCKED_MESSAGE
+          : pageRes.blocked
+            ? 'WAF/Anti-Bot block detected'
+            : pageRes.error || null),
       runnerHost: opts.runnerHost || 'vercel',
     });
 
@@ -649,13 +702,19 @@ export async function syncScraperSourceCheckpointStep(opts: {
       sourceId: opts.sourceId,
       done: pageRes.done,
       blocked: pageRes.blocked,
+      ...(pageRes.softBlocked
+        ? {
+            softBlocked: true,
+            softBlockedMessage: pageRes.softBlockedMessage || SHUFERSAL_BLOCKED_MESSAGE,
+          }
+        : {}),
       extractedCount: allowedItems.length,
       insertedCount: dbRes.insertedCount ?? 0,
       updatedCount: dbRes.updatedCount ?? dbRes.savedCount ?? 0,
       skippedDbUnchanged: (dbRes.skippedUnchangedCount ?? 0) + skippedIgnoredCount,
       skippedPreFetch: pageRes.skippedPreFetch || 0,
       queuedImagesCount: dbRes.queuedImagesCount ?? 0,
-      ...(runError ? { error: runError } : {}),
+      ...(runError || pageRes.error ? { error: runError || pageRes.error } : {}),
     };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
@@ -710,15 +769,16 @@ export async function syncCatalogStepBatch(opts: {
   remainingSourcesCount: number;
   nextSourceId: SyncableCatalogSourceId | null;
   blockedOrErroredSourceIds: SyncableCatalogSourceId[];
+  /** Expected blocks (e.g. Shufersal vs. foreign IP) — informational, retried next cycle. */
+  expectedBlockedSourceIds: SyncableCatalogSourceId[];
+  expectedBlockedMessages: Record<string, string>;
   allSourcesDone: boolean;
   report: ScraperSuiteReport;
 }> {
-  const defaultOrder: SyncableCatalogSourceId[] = [
-    'openfoodfacts',
-    ...ISRAELI_SCRAPERS.map((s) => s.meta.id),
-  ];
   const universe =
-    opts.sourceIds && opts.sourceIds.length > 0 ? opts.sourceIds : defaultOrder;
+    opts.sourceIds && opts.sourceIds.length > 0
+      ? opts.sourceIds
+      : [...CHECKPOINT_SYNC_SOURCE_IDS];
   const existingCheckpoints = await loadScraperCheckpointsSql();
   const initialPlan = planCheckpointSyncTargets(universe, existingCheckpoints, {
     cycleCutoffIso: opts.cycleCutoffIso,
@@ -730,6 +790,8 @@ export async function syncCatalogStepBatch(opts: {
   const startedAt = Date.now();
   const steps: SingleSourceCheckpointStepResult[] = [];
   const blockedOrErroredSet = new Set<SyncableCatalogSourceId>();
+  const expectedBlockedSet = new Set<SyncableCatalogSourceId>();
+  const expectedBlockedMessages: Record<string, string> = {};
 
   for (const sid of initialPlan.pendingTargets) {
     if (Date.now() - startedAt > budgetMs && steps.length > 0) break;
@@ -741,7 +803,10 @@ export async function syncCatalogStepBatch(opts: {
       force: opts.force,
     });
     steps.push(stepRes);
-    if (stepRes.blocked || Boolean(stepRes.error)) {
+    if (stepRes.softBlocked) {
+      expectedBlockedSet.add(sid);
+      expectedBlockedMessages[sid] = stepRes.softBlockedMessage || SHUFERSAL_BLOCKED_MESSAGE;
+    } else if (stepRes.blocked || Boolean(stepRes.error)) {
       blockedOrErroredSet.add(sid);
     }
   }
@@ -759,6 +824,7 @@ export async function syncCatalogStepBatch(opts: {
   const combinedSkip = new Set<string>([
     ...(opts.skipSourceIds || []),
     ...Array.from(blockedOrErroredSet),
+    ...Array.from(expectedBlockedSet),
   ]);
   const postPlan = planCheckpointSyncTargets(
     universe,
@@ -781,6 +847,8 @@ export async function syncCatalogStepBatch(opts: {
     remainingSourcesCount: postPlan.pendingTargets.length,
     nextSourceId: (postPlan.pendingTargets[0] as SyncableCatalogSourceId) || null,
     blockedOrErroredSourceIds: Array.from(blockedOrErroredSet),
+    expectedBlockedSourceIds: Array.from(expectedBlockedSet),
+    expectedBlockedMessages,
     allSourcesDone: postPlan.pendingTargets.length === 0,
     report: updatedReport,
   };

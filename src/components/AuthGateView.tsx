@@ -15,6 +15,11 @@ import {
 } from 'lucide-react';
 import { AuthRejectionCode, AuthSessionUser } from '@/types/nutrition';
 import { AndroidApkDownloadCard } from './ui/AndroidApkDownloadCard';
+import {
+  MIN_PASSWORD_LENGTH,
+  PASSWORD_TOO_SHORT_MESSAGE_HE,
+  isPasswordLongEnough,
+} from '@/lib/passwordPolicy';
 
 interface AuthGateViewProps {
   onLoginSuccess: (user: AuthSessionUser) => void;
@@ -107,8 +112,8 @@ export function AuthGateView({
       setError('נא להזין כתובת אימייל תקינה');
       return;
     }
-    if (regPassword.trim().length < 4) {
-      setError('הסיסמה חייבת להכיל לפחות 4 תווים');
+    if (!isPasswordLongEnough(regPassword)) {
+      setError(PASSWORD_TOO_SHORT_MESSAGE_HE);
       return;
     }
     setRegStep(2);
@@ -127,8 +132,8 @@ export function AuthGateView({
       return;
     }
 
-    if (regPassword.trim().length < 4) {
-      setError('הסיסמה חייבת להכיל לפחות 4 תווים');
+    if (!isPasswordLongEnough(regPassword)) {
+      setError(PASSWORD_TOO_SHORT_MESSAGE_HE);
       setRegStep(1);
       return;
     }
@@ -472,7 +477,7 @@ export function AuthGateView({
               autoComplete="new-password"
               dir="ltr"
               label="בחירת סיסמה"
-              placeholder="לפחות 4 תווים"
+              placeholder={`לפחות ${MIN_PASSWORD_LENGTH} תווים`}
               value={regPassword}
               onChange={(e) => setRegPassword(e.currentTarget.value)}
               disabled={loading}

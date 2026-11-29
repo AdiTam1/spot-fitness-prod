@@ -12,6 +12,7 @@ export const fetchCache = 'force-no-store';
 import {
   clearSessionCookie,
   generateSecureId,
+  generateTemporaryPassword,
   hashPassword,
   sanitizeNumber,
   sanitizeText,
@@ -19,6 +20,7 @@ import {
 } from '@/lib/serverAuth';
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import { normalizeHhMmTime } from '@/lib/numericInput';
+import { MIN_PASSWORD_LENGTH, PASSWORD_TOO_SHORT_MESSAGE_HE } from '@/lib/passwordPolicy';
 import {
   buildCoachDirectory,
   canCoachAccessTrainee,
@@ -3005,9 +3007,9 @@ async function handleDataPost(
       const phone = sanitizeText(body.phone, 30);
       const newPassword =
         typeof body.newPassword === 'string' ? body.newPassword.trim() : '';
-      if (newPassword && newPassword.length < 4) {
+      if (newPassword && newPassword.length < MIN_PASSWORD_LENGTH) {
         return NextResponse.json(
-          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
+          { error: PASSWORD_TOO_SHORT_MESSAGE_HE },
           { status: 400 }
         );
       }
@@ -3873,10 +3875,11 @@ async function handleDataPost(
     if (action === 'coach-create-trainee') {
       const name = sanitizeText(body.name, 80);
       const email = sanitizeText(body.email, 120).toLowerCase();
-      const rawPassword =
-        typeof body.password === 'string' && body.password.trim()
-          ? body.password.trim()
-          : '123456';
+      const providedPassword =
+        typeof body.password === 'string' ? body.password.trim() : '';
+      // No shared default password: when none is given, issue a random temporary one.
+      const passwordWasGenerated = !providedPassword;
+      const rawPassword = providedPassword || generateTemporaryPassword();
       const phone = sanitizeText(body.phone, 30);
       const goal = sanitizeText(body.goal, 120) || 'חיטוב ותזונה מותאמת';
       const templateId = String(body.templateId || '');
@@ -3888,9 +3891,9 @@ async function handleDataPost(
           { status: 400 }
         );
       }
-      if (rawPassword.length < 4) {
+      if (rawPassword.length < MIN_PASSWORD_LENGTH) {
         return NextResponse.json(
-          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
+          { error: PASSWORD_TOO_SHORT_MESSAGE_HE },
           { status: 400 }
         );
       }
@@ -4004,6 +4007,7 @@ async function handleDataPost(
       return NextResponse.json({
         ok: true,
         trainee: sanitizeTraineeForClient(newTrainee),
+        ...(passwordWasGenerated ? { temporaryPassword: rawPassword } : {}),
       });
     }
 
@@ -4375,9 +4379,9 @@ async function handleDataPost(
           { status: 400 }
         );
       }
-      if (rawPassword && rawPassword.length < 4) {
+      if (rawPassword && rawPassword.length < MIN_PASSWORD_LENGTH) {
         return NextResponse.json(
-          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
+          { error: PASSWORD_TOO_SHORT_MESSAGE_HE },
           { status: 400 }
         );
       }
@@ -4510,10 +4514,11 @@ async function handleDataPost(
     if (action === 'admin-create-coach') {
       const name = sanitizeText(body.name, 80);
       const email = sanitizeText(body.email, 120).toLowerCase();
-      const rawPassword =
-        typeof body.password === 'string' && body.password.trim()
-          ? body.password.trim()
-          : '123456';
+      const providedPassword =
+        typeof body.password === 'string' ? body.password.trim() : '';
+      // No shared default password: when none is given, issue a random temporary one.
+      const passwordWasGenerated = !providedPassword;
+      const rawPassword = providedPassword || generateTemporaryPassword();
       const phone = sanitizeText(body.phone, 30);
       const inviteCode = sanitizeText(body.inviteCode, 30).toUpperCase();
 
@@ -4523,9 +4528,9 @@ async function handleDataPost(
           { status: 400 }
         );
       }
-      if (rawPassword.length < 4) {
+      if (rawPassword.length < MIN_PASSWORD_LENGTH) {
         return NextResponse.json(
-          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
+          { error: PASSWORD_TOO_SHORT_MESSAGE_HE },
           { status: 400 }
         );
       }
@@ -4585,6 +4590,7 @@ async function handleDataPost(
         ok: true,
         coach: sanitizeCoachForClient(newCoach),
         coachDirectory: buildCoachDirectory(nextState),
+        ...(passwordWasGenerated ? { temporaryPassword: rawPassword } : {}),
       });
     }
 
@@ -4710,9 +4716,9 @@ async function handleDataPost(
           { status: 400 }
         );
       }
-      if (rawPassword && rawPassword.length < 4) {
+      if (rawPassword && rawPassword.length < MIN_PASSWORD_LENGTH) {
         return NextResponse.json(
-          { error: 'הסיסמה חייבת להכיל לפחות 4 תווים' },
+          { error: PASSWORD_TOO_SHORT_MESSAGE_HE },
           { status: 400 }
         );
       }

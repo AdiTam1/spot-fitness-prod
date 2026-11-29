@@ -1,0 +1,15 @@
+node_modules
+.next
+build-worker
+build-test
+.git
+.data
+android
+capacitor-shell
+design
+design-new
+public
+*.apk
+.env
+.env*.local
+sync-shufersal-*.bat

@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.worker.json",
+  "compilerOptions": {
+    "outDir": "./build-test",
+    "rootDir": "./src",
+    "noEmit": false,
+    "incremental": false
+  },
+  "include": ["src/lib/__tests__/*.test.ts"]
+}

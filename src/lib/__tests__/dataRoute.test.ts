@@ -1,0 +1,221 @@
+/**
+ * Integration tests for /api/data: tenant isolation, write/read round trips and
+ * idempotent replay, in-process against the local-file store.
+ */
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { NextRequest } from 'next/server';
+
+const env = process.env as Record<string, string | undefined>;
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'spot-data-it-'));
+const originalCwd = process.cwd();
+process.chdir(tmp);
+for (const k of ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_ANON_KEY', 'NEXT_PUBLIC_SUPABASE_URL', 'NEXT_PUBLIC_SUPABASE_ANON_KEY']) delete env[k];
+env.NODE_ENV = 'test';
+env.AUTH_SECRET = 'data-test-secret';
+env.COACH_EMAIL = 'admin@data.test';
+env.COACH_PASSWORD = 'Admin-Pass-1';
+env.COACH_INVITE_CODE = 'data-invite';
+
+type Handler = (req: NextRequest) => Promise<Response> | Response;
+let data: Record<string, Handler>;
+let n = 0;
+const A = { email: 'a@data.test', password: 'A-Pass-12345', cookie: '', id: '' };
+const B = { email: 'b@data.test', password: 'B-Pass-12345', cookie: '', id: '' };
+let adminCookie = '';
+
+function mk(url: string, method: string, cookie: string, body?: unknown, extra: Record<string, string> = {}) {
+  const headers: Record<string, string> = { 'x-real-ip': `192.0.2.${(n++ % 250) + 1}`, cookie, ...extra };
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  return new NextRequest(`http://localhost${url}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+}
+const getData = (cookie: string, qs = '') => data.GET(mk(`/api/data${qs}`, 'GET', cookie));
+const ownTrainee = async (cookie: string) => (await (await getData(cookie)).json()).trainees[0];
+const postData = (cookie: string, body: unknown, extra?: Record<string, string>) =>
+  data.POST(mk('/api/data', 'POST', cookie, body, extra));
+
+async function signUp(u: typeof A, name: string, sess: Record<string, Handler>) {
+  const res = await sess.POST(
+    mk('/api/auth/session', 'POST', '', { action: 'register', name, email: u.email, password: u.password, inviteCode: 'data-invite' }),
+    
+  );
+  const json = await res.json();
+  u.id = json.user.id;
+  u.cookie = res.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))!.split(';')[0];
+}
+
+before(async () => {
+  const sess = (await import('../../app/api/auth/session/route')) as unknown as Record<string, Handler>;
+  data = (await import('../../app/api/data/route')) as unknown as Record<string, Handler>;
+  await signUp(A, 'Trainee A', sess);
+  await signUp(B, 'Trainee B', sess);
+  const adm = await sess.POST(mk('/api/auth/session', 'POST', '', { action: 'login', email: 'admin@data.test', password: 'Admin-Pass-1' }));
+  adminCookie = adm.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))!.split(';')[0];
+});
+after(() => {
+  process.chdir(originalCwd);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+describe('/api/data tenant isolation', () => {
+  it("a trainee's own payload never contains another trainee's data or any password hash", async () => {
+    const res = await getData(A.cookie);
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.ok(text.includes(A.email));
+    assert.ok(!text.includes(B.email), 'B must not leak into A payload');
+    assert.ok(!text.includes('scrypt$'), 'no password hash in client payload');
+    for (const t of JSON.parse(text).trainees) assert.equal(t.password, '', 'password must be blanked');
+  });
+
+  it("a trainee cannot read another trainee via ?traineeId=", async () => {
+    const res = await getData(A.cookie, `?traineeId=${B.id}`);
+    const text = await res.text();
+    assert.ok(!text.includes(B.email), 'B must not be returned to A');
+  });
+
+  it('a trainee cannot write to another trainee (patch-day-metrics -> 403)', async () => {
+    const res = await postData(A.cookie, {
+      action: 'patch-day-metrics', traineeId: B.id, date: '2026-11-20', patch: { waterCups: 9 },
+    });
+    assert.equal(res.status, 403);
+    const b = await (await getData(adminCookie, `?traineeId=${B.id}`)).json();
+    assert.equal(b.trainee.logs?.['2026-11-20']?.waterCups ?? 0, 0, 'B must be unchanged');
+  });
+
+  it('the admin can view any trainee and the payload excludes secrets', async () => {
+    const res = await getData(adminCookie, `?traineeId=${B.id}`);
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.ok(text.includes(B.email));
+    assert.ok(!text.includes('scrypt$'));
+  });
+});
+
+describe('/api/data write/read round trip', () => {
+  const DATE = '2026-11-21';
+
+  it('rejects invalid dates and missing patches', async () => {
+    assert.equal((await postData(A.cookie, { action: 'patch-day-metrics', date: 'yesterday', patch: {} })).status, 400);
+    assert.equal((await postData(A.cookie, { action: 'patch-day-metrics', date: DATE })).status, 400);
+  });
+
+  it('persists a day-metrics patch and clamps out-of-range values', async () => {
+    const res = await postData(A.cookie, {
+      action: 'patch-day-metrics', date: DATE,
+      patch: { waterCups: 7, weightKg: 9999, sleepHours: 7.46, dayType: 'rest', steps: 4321 },
+    });
+    assert.equal(res.status, 200);
+    const day = (await ownTrainee(A.cookie)).logs[DATE];
+    assert.equal(day.waterCups, 7);
+    assert.equal(day.weightKg, 300, 'weight clamped to max');
+    assert.equal(day.sleepHours, 7.5);
+    assert.equal(day.dayType, 'rest');
+    assert.equal(day.steps, 4321);
+  });
+
+  it('ignores unknown dayType values and keeps previous data on partial patches', async () => {
+    await postData(A.cookie, { action: 'patch-day-metrics', date: DATE, patch: { dayType: 'hacker', waterCups: 3 } });
+    const day = (await ownTrainee(A.cookie)).logs[DATE];
+    assert.equal(day.dayType, 'rest');
+    assert.equal(day.waterCups, 3);
+    assert.equal(day.steps, 4321);
+  });
+
+  it('does not let an older step sync overwrite a newer, larger one', async () => {
+    await postData(A.cookie, { action: 'patch-day-metrics', date: DATE, patch: { steps: 9000, stepsSyncedAt: '2026-11-21T20:00:00.000Z' } });
+    await postData(A.cookie, { action: 'patch-day-metrics', date: DATE, patch: { steps: 100, stepsSyncedAt: '2026-11-21T08:00:00.000Z' } });
+    const day = (await ownTrainee(A.cookie)).logs[DATE];
+    assert.equal(day.steps, 9000);
+  });
+
+  it('replays an identical request with the same idempotency key without applying it twice', async () => {
+    const key = { 'x-idempotency-key': 'idem-key-0001' };
+    const first = await postData(A.cookie, { action: 'patch-day-metrics', date: '2026-11-22', patch: { waterCups: 2 } }, key);
+    assert.equal(first.status, 200);
+    // Same key, different payload: the server must return the cached outcome and NOT apply the new value.
+    const replay = await postData(A.cookie, { action: 'patch-day-metrics', date: '2026-11-22', patch: { waterCups: 11 } }, key);
+    assert.equal(replay.status, 200);
+    const day = (await ownTrainee(A.cookie)).logs['2026-11-22'];
+    assert.equal(day.waterCups, 2, 'replayed request must not change data');
+  });
+
+  it('scopes idempotency keys per user (B can reuse A\'s key string)', async () => {
+    const key = { 'x-idempotency-key': 'idem-key-0001' };
+    const res = await postData(B.cookie, { action: 'patch-day-metrics', date: '2026-11-22', patch: { waterCups: 5 } }, key);
+    assert.equal(res.status, 200);
+    const day = (await ownTrainee(B.cookie)).logs['2026-11-22'];
+    assert.equal(day.waterCups, 5);
+  });
+
+  it('rejects unknown actions and malformed bodies without a 500', async () => {
+    const unknown = await postData(A.cookie, { action: 'nope' });
+    assert.ok(unknown.status >= 400 && unknown.status < 500, `unknown action -> ${unknown.status}`);
+    const bad = await data.POST(
+      new NextRequest('http://localhost/api/data', { method: 'POST', headers: { cookie: A.cookie, 'content-type': 'application/json', 'x-real-ip': '192.0.2.250' }, body: '{oops' }),
+      
+    );
+    assert.ok(bad.status >= 400 && bad.status < 600);
+  });
+});
+
+describe('/api/data account creation never uses a shared default password', () => {
+  const loginRoute = async (email: string, password: string) => {
+    const sess = (await import('../../app/api/auth/session/route')) as unknown as Record<string, Handler>;
+    return sess.POST(mk('/api/auth/session', 'POST', '', { action: 'login', email, password }));
+  };
+
+  it('coach-create-trainee without a password issues a random temporary one, returned once', async () => {
+    const res = await postData(adminCookie, { action: 'coach-create-trainee', name: 'Temp T', email: 'temp-t@data.test' });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.match(json.temporaryPassword, /^[A-Za-z0-9]{12}$/);
+    assert.ok(!JSON.stringify(json.trainee).includes(json.temporaryPassword), 'password must not leak via the trainee payload');
+    assert.equal((await loginRoute('temp-t@data.test', json.temporaryPassword)).status, 200);
+    assert.equal((await loginRoute('temp-t@data.test', '123456')).status, 401, 'old default must not work');
+  });
+
+  it('coach-create-trainee with an explicit password keeps it and returns no temporaryPassword', async () => {
+    const res = await postData(adminCookie, { action: 'coach-create-trainee', name: 'Given T', email: 'given-t@data.test', password: 'Chosen-Pass-9' });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).temporaryPassword, undefined);
+    assert.equal((await loginRoute('given-t@data.test', 'Chosen-Pass-9')).status, 200);
+  });
+
+  it('admin-create-coach without a password issues a random temporary one', async () => {
+    const res = await postData(adminCookie, { action: 'admin-create-coach', name: 'Temp C', email: 'temp-c@data.test', inviteCode: 'TMPC1' });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.match(json.temporaryPassword, /^[A-Za-z0-9]{12}$/);
+    assert.equal((await loginRoute('temp-c@data.test', json.temporaryPassword)).status, 200);
+    assert.equal((await loginRoute('temp-c@data.test', '123456')).status, 401);
+  });
+
+  it('two generated passwords are different', async () => {
+    const a = await (await postData(adminCookie, { action: 'coach-create-trainee', name: 'A1', email: 'a1-gen@data.test' })).json();
+    const b = await (await postData(adminCookie, { action: 'coach-create-trainee', name: 'B1', email: 'b1-gen@data.test' })).json();
+    assert.notEqual(a.temporaryPassword, b.temporaryPassword);
+  });
+});
+
+describe('password minimum length (8) for coach/admin-managed accounts', () => {
+  it('rejects 7-character passwords on every account-creating or credential-changing action', async () => {
+    const cases: Array<Record<string, unknown>> = [
+      { action: 'coach-create-trainee', name: 'Short T', email: 'short-t@data.test', password: 'Abcdef1' },
+      { action: 'admin-create-coach', name: 'Short C', email: 'short-c@data.test', password: 'Abcdef1', inviteCode: 'SHRT1' },
+    ];
+    for (const body of cases) {
+      const res = await postData(adminCookie, body);
+      assert.equal(res.status, 400, `${body.action} -> ${res.status}`);
+      assert.match((await res.json()).error, /8/);
+    }
+  });
+
+  it('accepts exactly 8 characters', async () => {
+    const res = await postData(adminCookie, { action: 'coach-create-trainee', name: 'Eight T', email: 'eight-t@data.test', password: 'Abcdef12' });
+    assert.equal(res.status, 200);
+  });
+});

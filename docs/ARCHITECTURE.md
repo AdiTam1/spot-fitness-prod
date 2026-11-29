@@ -1,0 +1,98 @@
+# Architecture — SPOT Fitness
+
+> Generated from a code scan (Nov 2026). Very large files (`supabase.ts`, `data/route.ts`, `analyze-meal/route.ts`, `TraineeMobileView.tsx`, etc.) were scanned at structure/export level, not line by line. If this document contradicts the code, the code wins — update this document.
+
+## 1. Overview
+
+```
+Android (Capacitor WebView) ─┐
+PWA (browser / iPhone)      ─┼─► Vercel: Next.js 15 (UI + /api/*) ──► Self-hosted Supabase (Hetzner/Coolify)
+                             │                │                        Kong → PostgREST → Postgres 17
+                             │                ├──► Gemini API (AI)       + Storage (MinIO)
+                             │                ├──► Cloudflare R2 (media)
+                             │                └──► FCM / Web Push
+Worker (Dockerfile.worker, Hetzner) ──► same DB + R2 (scrapers, catalog images, embeddings)
+```
+
+- The Android app is a **WebView loading the live site** (`capacitor.config.ts` → `server.url`, default `https://fitness.spot-base.com`). `capacitor-shell/` is only an offline shell. UI/server changes ship to everyone without a new APK; an APK is needed only for native changes (Kotlin, permissions, plugins).
+- There is no client-side DB layer. All DB access goes through the API (server uses `SUPABASE_SERVICE_ROLE_KEY`; the anon-key fallback exists only outside production, and sensitive tables have no RLS policies).
+
+## 2. Roles and permissions
+- `trainee`, `coach`, `admin` (super admin, `isSuperAdmin` in `serverStore.ts`).
+- A trainee belongs to a `primary_coach_id`, may be shared (`shared_coach_ids`) and grouped (`group_id`).
+- New accounts start pending until a coach approves (`PendingApprovalView`). Statuses: `AccountStatus`.
+- Coach registration uses `COACH_INVITE_CODE`. The bootstrap super-admin comes from `COACH_EMAIL`/`COACH_PASSWORD`; insecure dev defaults apply only when `NODE_ENV !== production` (in production a missing value disables that credential).
+
+## 3. Auth and session (`src/lib/serverAuth.ts`, `liveAuth.ts`, `/api/auth/*`)
+- Cookie `spot_session_token`: base64url JSON payload + HMAC-SHA256 signature, keyed by `AUTH_SECRET` (**required in production**; no fallback).
+- Passwords: scrypt with per-password salt (`scrypt$N$r$p$salt$key`). Legacy HMAC/plaintext values still verify and are upgraded to scrypt on the next successful login. httpOnly, sameSite=lax, secure in production. TTL: 7 days coach/admin, 30 days trainee.
+- `authenticateActiveSession` also checks **against the DB**: account status, `session_version` (session revocation); returns 503 (not 403) on transient DB failure.
+- `verifyCsrfOrigin` (Sec-Fetch-Site + Origin/Host) on POST/DELETE.
+- Dedicated `steps-sync` token (30 days) for background step sync from WorkManager — scoped to one trainee's steps only.
+- Rate limiting: login/register use in-memory `checkRateLimit` (12/min/IP) plus persistent DB limits (`consumeAuthAttemptLimits`: per IP and per target account); client IP from `getClientIp` (platform headers first). Per-role limits in `roleRateLimit.ts` persisted in DB (`consume_api_rate_limits`) for AI/search.
+- `middleware.ts`: blocks suspicious URL patterns, sets `x-spot-request-id`, `no-store` for API, and a **per-request nonce CSP** (`buildCsp`). The nonce is passed to the layout via the `x-nonce` request header, so `layout.tsx` is `force-dynamic` and `ColorSchemeScript` receives the nonce. Any new inline `<script>` must use that nonce; no `unsafe-inline`/`unsafe-eval` for scripts in production. If you add a new external origin the browser calls, add it to `connect-src`.
+
+## 4. Data layer
+- Schema: `supabase/schema.sql` (coaches, trainee_groups, nutrition_templates, trainees, food_catalog_items) + `supabase/migrations/*`.
+- `trainees` keeps most state as JSONB (`logs`, `saved_meals`, `weight_history`, `pending_ai_jobs`, ...). `logs` = per-date diary.
+- **Atomic updates**: `updateTraineeAtomic` (CAS on `updated_at`/`row_version`). Do not bypass.
+- `src/lib/supabase.ts` (~4.2K lines) holds all SQL/RPC. `serverStore.ts` is the logical API on top (light loads, authorization, client sanitizers).
+- Telemetry: `audit_activity_events`, `api_request_logs`, `client_telemetry_events`, `telemetry_daily_rollups`; daily rollup + prune via Cron (`rollup_and_prune_telemetry`).
+- AI traces: `ai_trace_conversations` + `ai_trace_media` (cap 250 history / 100 crashed, `insert_ai_trace_with_prune`).
+- Food search: RPC `search_food_catalog_hybrid` (trigram + tsvector + `halfvec(768)` vector with RRF). Embeddings are produced in `foodSemanticEngine.ts` (Gemini).
+
+## 5. Client↔server sync (`src/app/page.tsx` + `/api/data`)
+- `page.tsx` is the single client shell: auth → routing by role/status → `TraineeMobileView` / `CoachDashboardView` / `PendingApprovalView` / `AuthGateView`.
+- Single-flight fetch, conditional `?since=` (stamp), 14-day log window, 60s coach polling (all enforced by tests).
+- **Offline outbox** (`offlineOutbox.ts`): IndexedDB with localStorage fallback, cross-tab lock, actions `patch-day-metrics` / `upsert-meal-slot`, retry with backoff, dead-letter. The server enforces persistent idempotency (`hasTraineeDbIdempotencyKey`).
+- Trainee updates are sent as deltas (`traineeSanitize.extractGranularTraineeMutation`) with rollback and a visible error on failure.
+
+## 6. AI pipeline
+1. Client uploads images via `/api/media/sign-upload` (presigned PUT to R2/Storage; safe path per `SAFE_MEDIA_PATH_RE`, max 3.5 MB), or sends text/voice.
+2. `/api/ai/analyze-meal` (~3.1K lines): takes a job (`PendingAiMealJob`) → per-role rate limit → Gemini via `geminiClient.callGeminiJson` (model chain, fallback, timeouts, cancellation) → **grounding** against the catalog (`aiFoodGrounding.ts`, incl. zero-calorie beverage/water guard) → atomic save to `pending_ai_jobs` / diary. Background work uses `waitUntil`.
+3. Clarification questions (`AiClarificationQuestion`), personal context (`aiTraineeContext`, chips, serving tools), learned preferences.
+4. `/api/ai/recommend-meal`: meal suggestions from remaining macros.
+5. Every call is traced (`aiTracing.ts`) for review in `AdminAiTracesInspector` / `AdminAiForensicsPanel`.
+- Key: `GEMINI_API_KEY` (`GOOGLE_*` variants also supported). Model names live in `geminiClient.ts` (`GEMINI_VISION_MODELS`, `GEMINI_TEXT_MODELS`) — see GAPS about verifying them.
+
+## 7. Food catalog and scrapers
+- Sources: `openfoodfacts` + 12 scrapers in `src/lib/scrapers/israeliScrapers.ts` (victory, nizat, tevabari, fuder, foodgroups, sugat, tara, berman, foodsdictionary, foodik, netogreen, moh_gov).
+- `scraperStore.ts`: health checks, checkpoints with leases (`acquire/release_scraper_checkpoint_lease`) for resume and no double-runs, `upsert_food_catalog_batch`.
+- Execution: (a) Vercel Cron daily `/api/cron/scrapers` (~60s budget, small step); (b) **Worker** on Hetzner (`scripts/catalog-sync-worker.mjs --direct` → `src/workers/catalogSyncEntry.ts`) — the main path for full sync; (c) `--api-url` HTTP loop against `/api/admin/scrapers` with `CRON_SECRET`.
+- Images: `catalogImageSync.ts` downloads/converts to WebP (sharp) and uploads to public R2 (`fitness-media.spot-base.com`), with SSRF protection and magic-byte checks.
+- Lookup: `/api/food/{search,barcode,custom,history,enrich}`; personal foods in `customFoods*.ts`.
+
+## 8. Media
+- Private (meal photos): bucket `meal-media`; driver chosen by `MEDIA_PRIVATE_DRIVER` = `minio` | `r2` | `dual`. Served through a signed proxy `/api/media/view?path=...` (the path is stored in the DB, so object keys are identical across drivers).
+- Catalog: public R2. APK: bucket `app-releases` in Supabase Storage, or a file in `public/downloads`.
+- `scripts/migrate-private-media-to-r2.mjs` — idempotent MinIO→R2 migration.
+
+## 9. Push
+- Web Push (VAPID): `webPushServer.ts` / `webPushClient.ts`, `public/sw.js` (push only, no caching).
+- FCM for Android: `fcmServer.ts`, `capacitorPush.ts`, `google-services.json` (do not read).
+- `pushDispatcher.ts`, `coachAlertEngine.ts` / `coachAlertDetector.ts` (real-time coach alerts), `traineeMealPushNotifier.ts` (coach changes to meals).
+- Endpoints: `/api/push/{register,send,coach-alerts}`.
+
+## 10. Android
+- `app.spotfitness.mobile`, minSdk 26, target/compile 36, Java/Kotlin 21.
+- Kotlin: `SpotStepsEngine` (Health Connect + Google Fit Local Recording + sensor), `SpotStepsSyncWorker` (WorkManager), `SpotHealthStepsPlugin` (JS bridge), `SpotPackageReplacedReceiver`.
+- Version comes from `-PspotVersionCode/-PspotVersionName` (code = major*10000+minor*100+patch). Signing properties are passed by CI only.
+- Version policy / forced update: `appVersionServer.ts`, `/api/app-version`, `AndroidForceUpdateGate`, `webVersionGuard.ts` (web build id via `NEXT_PUBLIC_WEB_BUILD_ID`).
+
+## 11. Environment variables (names only — derived from `process.env.*` in code)
+| Area | Variables |
+|---|---|
+| Supabase | `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`, `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` |
+| Auth | `AUTH_SECRET`, `COACH_EMAIL`, `COACH_PASSWORD`, `COACH_INVITE_CODE`, `CRON_SECRET`, `TELEMETRY_IP_SALT` |
+| AI | `GEMINI_API_KEY` (alternatives: `GOOGLE_GENERATIVE_AI_API_KEY`, `GOOGLE_API_KEY`) |
+| R2 / media | `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_CATALOG_BUCKET`, `R2_PRIVATE_BUCKET`, `NEXT_PUBLIC_R2_PUBLIC_URL`, `MEDIA_PRIVATE_DRIVER` |
+| Web Push | `VAPID_PUBLIC_KEY`, `NEXT_PUBLIC_VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` |
+| FCM | `FIREBASE_SERVICE_ACCOUNT_JSON` or (`FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`) |
+| APK / versions | `ANDROID_APK_VERSION_CODE`, `ANDROID_APK_VERSION_NAME`, `ANDROID_APK_DOWNLOAD_URL`, `ANDROID_BLOCKED_UP_TO_VERSION_CODE` |
+| URLs | `NEXT_PUBLIC_APP_URL`, `APP_BASE_URL`, `CAPACITOR_SERVER_URL`, `SPOT_API_URL`, `SPOT_WORKER_API_URL`, `COOLIFY_FQDN` |
+| System | `NEXT_PUBLIC_WEB_BUILD_ID`, `NEXT_BUILD_ID`, `VERCEL_*`, `GITHUB_ACTIONS`, `NODE_ENV`, `HOSTNAME` |
+| CI only | GitHub Secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`; Codemagic keystore named `spot_keystore` |
+
+## 12. Design
+- `design/*.dc.html` are reference screens (dark + `Light`), `design/ds/spot-fitness/tokens.json` holds tokens. `docs/redesign/MAPPING.md` maps 55 screens → components with status (Done/Partial/Not restructured). Start there for any UI work.
+- Mobile-first 390×844, RTL, dark and light themes. `src/components/ui/*` is the shared design system (Sheet, Chip, GlassButton, GlassDock, TimeWheel, ...). Selections are gray (not orange) per the color rules in the redesign docs.

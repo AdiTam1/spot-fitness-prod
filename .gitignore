@@ -8,6 +8,7 @@
 /.next/
 /out/
 /build-worker/
+/build-test/
 
 # production
 /build
@@ -46,3 +47,7 @@ android/.idea/
 android/local.properties
 android/capacitor-cordova-android-plugins/
 android/app/release/
+
+# stray APK copies in the repo root (hosted APK lives in public/downloads or storage)
+/*.apk
+*.dump
