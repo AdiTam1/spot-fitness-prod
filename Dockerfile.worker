@@ -1,20 +1,33 @@
 # SPOT FITNESS — Dedicated Off-Vercel Catalog & R2 Image Worker
 # Tuned for Hetzner CX23 (4 GB RAM): prevents glibc native malloc bloat with sharp/libvips.
+#
+# Deployed in Coolify as an Application whose container idles (`sleep infinity`);
+# a Coolify Scheduled Task runs `node scripts/catalog-sync-worker.mjs --direct` inside it.
+# See docs/HETZNER_WORKER_COOLIFY.md.
 FROM node:22-slim
 
 WORKDIR /app
 
-ENV NODE_ENV=production
 ENV MALLOC_ARENA_MAX=2
-ENV NODE_OPTIONS="--max-old-space-size=256"
 
+# devDependencies (typescript, @types/node) are required for the build step,
+# so install them explicitly and prune afterwards.
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --include=dev --no-audit --no-fund
 
 COPY tsconfig.json tsconfig.worker.json ./
 COPY src ./src
 COPY scripts/catalog-sync-worker.mjs ./scripts/catalog-sync-worker.mjs
 
-RUN npx tsc -p tsconfig.worker.json
+# tsc runs fine under a 256 MB heap, but give the build a little headroom.
+RUN NODE_OPTIONS="--max-old-space-size=512" npx tsc -p tsconfig.worker.json \
+ && npm prune --omit=dev
 
-CMD ["node", "scripts/catalog-sync-worker.mjs", "--direct"]
+# Runtime limits are applied only after the build.
+ENV NODE_ENV=production
+ENV NODE_OPTIONS="--max-old-space-size=256"
+
+# Idle by default: the sync is triggered by a Coolify Scheduled Task (docker exec). If the default CMD were the
+# sync itself, a finished container would be restarted by Coolify and re-run the whole sync in a loop.
+# One-off manual run:  docker run --rm --env-file .env <image> node scripts/catalog-sync-worker.mjs --direct
+CMD ["sleep", "infinity"]

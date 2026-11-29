@@ -16,8 +16,23 @@
  *   --skip-catalog               Skip catalog scraping (run image/embedding queues only)
  *   --skip-images                Skip R2 WebP thumbnail sync
  *   --skip-embeddings            Skip Gemini embedding queue
- *   --max-rounds=35              Max checkpoint pages per source in one run
- *   --max-image-batches=80       Max batches of 40 images per run
+ *   --max-rounds=60              Max checkpoint rounds across sources in one run
+ *   --max-image-batches=160      Max batches of 30 images per run
+ *   --max-embed-batches=40       Max batches of 80 embeddings per run
+ *   --off-dump                   Weekly mode: import Israeli products from the Open Food Facts bulk export
+ *                                (~14 GB gz streamed, niced; replaces the rate-limited OFF API crawl).
+ *                                Extras: --max-minutes=150  --dry-run  --limit=N (stop after N Israeli products)
+ *                                Pair the nightly task with SPOT_SKIP_OFF_API=1 to skip the OFF API step.
+ *
+ * Env (direct mode):
+ *   SUPABASE_URL                 Public HTTPS URL (https://fitness-db.spot-base.com) — no /rest/v1 suffix
+ *   SUPABASE_SERVICE_ROLE_KEY    Required (the worker writes to RLS-protected tables)
+ *   CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_CATALOG_BUCKET, NEXT_PUBLIC_R2_PUBLIC_URL
+ *   GEMINI_API_KEY               Optional (embeddings)
+ *   SPOT_RUNNER_HOST             Optional label written to scraper_sync_checkpoints.runner_host (default: hetzner-worker)
+ *
+ * Shufersal: probed first each run; if the IP is WAF-blocked it is skipped (checkpoint marked, retried next run)
+ * and the rest of the cycle (13 sources, R2 images, embeddings) continues normally.
  */
 
 import fs from 'node:fs';
@@ -58,11 +73,20 @@ function parseArgs(argv) {
     skipCatalog: false,
     skipImages: false,
     skipEmbeddings: false,
-    maxRounds: 35,
-    maxImageBatches: 80,
+    maxRounds: 60,
+    maxImageBatches: 160,
+    maxEmbedBatches: 40,
+    offDump: false,
+    dryRun: false,
+    maxMinutes: 150,
+    limit: 0,
   };
   for (const arg of argv.slice(2)) {
     if (arg === '--direct') opts.direct = true;
+    else if (arg === '--off-dump') opts.offDump = true;
+    else if (arg === '--dry-run') opts.dryRun = true;
+    else if (arg.startsWith('--max-minutes=')) opts.maxMinutes = Math.max(1, Number(arg.slice(14)) || 150);
+    else if (arg.startsWith('--limit=')) opts.limit = Math.max(0, Number(arg.slice(8)) || 0);
     else if (arg === '--force') opts.force = true;
     else if (arg === '--skip-catalog') opts.skipCatalog = true;
     else if (arg === '--skip-images') opts.skipImages = true;
@@ -71,9 +95,11 @@ function parseArgs(argv) {
     else if (arg.startsWith('--source=')) {
       opts.sources = arg.slice(9).split(',').map((s) => s.trim()).filter(Boolean);
     } else if (arg.startsWith('--max-rounds=')) {
-      opts.maxRounds = Math.max(1, Number(arg.slice(13)) || 35);
+      opts.maxRounds = Math.max(1, Number(arg.slice(13)) || 60);
     } else if (arg.startsWith('--max-image-batches=')) {
-      opts.maxImageBatches = Math.max(1, Number(arg.slice(20)) || 80);
+      opts.maxImageBatches = Math.max(1, Number(arg.slice(20)) || 160);
+    } else if (arg.startsWith('--max-embed-batches=')) {
+      opts.maxEmbedBatches = Math.max(1, Number(arg.slice(20)) || 40);
     }
   }
   return opts;
@@ -93,7 +119,8 @@ function registerBuildWorkerAliasHook() {
 
 function ensureWorkerCompiled() {
   const entryJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'catalogSyncEntry.js');
-  if (fs.existsSync(entryJs)) return entryJs;
+  const offDumpJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'offDumpEntry.js');
+  if (fs.existsSync(entryJs) && fs.existsSync(offDumpJs)) return entryJs;
 
   console.log('[worker-boot] Compiling TypeScript worker via tsc -p tsconfig.worker.json...');
   const tscBin = path.join(
@@ -134,26 +161,63 @@ async function runHttpApiBatchLoop(opts) {
     return json;
   };
 
-  const totals = { inserted: 0, updated: 0, skipped: 0, imagesSynced: 0, imagesRecovered: 0 };
+  const totals = {
+    catalogRounds: 0,
+    inserted: 0,
+    updated: 0,
+    skipped: 0,
+    imagesSynced: 0,
+    imagesRecovered: 0,
+    imagesFailed: 0,
+    embedded: 0,
+  };
 
   if (!opts.skipCatalog) {
+    const cycleCutoffIso = opts.force
+      ? new Date().toISOString()
+      : new Date(Date.now() - 12 * 3600_000).toISOString();
+    const skipSet = new Set();
+
     for (let round = 1; round <= opts.maxRounds; round++) {
       const step = await callApi({
         action: 'sync_catalog_step',
         sourceIds: opts.sources.length > 0 ? opts.sources : undefined,
+        skipSourceIds: Array.from(skipSet),
+        cycleCutoffIso,
+        timeBudgetMs: 26_000,
         maxRequestsPerSource: 4,
         maxItemsPerSource: 100,
-        force: opts.force,
+        force: opts.force && round === 1,
         runnerHost: process.env.GITHUB_ACTIONS ? 'github-actions' : 'cli-http-worker',
       });
+      totals.catalogRounds = round;
       totals.inserted += Number(step.insertedTotal || 0);
       totals.updated += Number(step.updatedTotal || 0);
       totals.skipped += Number(step.skippedTotal || 0);
+
+      for (const blockedSid of Array.isArray(step.blockedOrErroredSourceIds)
+        ? step.blockedOrErroredSourceIds
+        : []) {
+        if (blockedSid) skipSet.add(blockedSid);
+      }
+
       console.log(
-        `[http-worker] catalog round=${round} ins=${step.insertedTotal} upd=${step.updatedTotal} skip=${step.skippedTotal}`
+        `[http-worker] catalog round=${round} done=${step.completedSourcesCount ?? 0}/${step.totalSourcesCount ?? 13} remaining=${step.remainingSourcesCount ?? 0} ins=${step.insertedTotal ?? 0} upd=${step.updatedTotal ?? 0} skip=${step.skippedTotal ?? 0}`
       );
-      const anyActive = Array.isArray(step.steps) && step.steps.some((s) => !s.done && !s.blocked && !s.error);
-      if (!anyActive) break;
+
+      const stepCount = Array.isArray(step.steps) ? step.steps.length : 0;
+      if (step.allSourcesDone || Number(step.remainingSourcesCount ?? 0) === 0 || stepCount === 0) {
+        break;
+      }
+    }
+
+    try {
+      const metaRes = await callApi({ action: 'backfill_catalog_meta' });
+      console.log(
+        `[http-worker] meta-backfill scanned=${metaRes.scanned ?? 0} barcodes=${metaRes.updatedBarcodes ?? 0} units=${metaRes.updatedUnits ?? 0}`
+      );
+    } catch (err) {
+      console.warn(`[http-worker] meta-backfill skipped: ${err?.message || err}`);
     }
   }
 
@@ -169,8 +233,9 @@ async function runHttpApiBatchLoop(opts) {
       }
       totals.imagesSynced += Number(img.synced || 0);
       totals.imagesRecovered += Number(img.recovered || 0);
+      totals.imagesFailed += Number(img.failed || 0);
       console.log(
-        `[http-worker] images batch=${b} synced=${img.synced} recovered=${img.recovered} remaining=${img.remainingPending}`
+        `[http-worker] images batch=${b} synced=${img.synced ?? 0} recovered=${img.recovered ?? 0} failed=${img.failed ?? 0} remaining=${img.remainingPending ?? 0}`
       );
       if (!img.ok || Number(img.processed || 0) === 0 || Number(img.remainingPending || 0) === 0) {
         break;
@@ -178,7 +243,64 @@ async function runHttpApiBatchLoop(opts) {
     }
   }
 
+  if (!opts.skipEmbeddings) {
+    let rateWaits = 0;
+    for (let e = 1; e <= opts.maxEmbedBatches; e++) {
+      const emb = await callApi({
+        action: 'backfill_embeddings',
+        pages: 80,
+      });
+      totals.embedded += Number(emb.embedded || 0);
+      if (emb.isDailyQuota) {
+        console.log(`[http-worker] embeddings daily quota reached (${emb.error || 'quota'}), stopping cleanly.`);
+        break;
+      }
+      if (emb.rateLimited) {
+        if (rateWaits < 2 && Number(emb.retryAfterSec || 0) <= 65) {
+          const waitSec = Math.max(5, Number(emb.retryAfterSec || 20));
+          rateWaits++;
+          console.log(`[http-worker] embeddings rate-limited, waiting ${waitSec}s before continuing...`);
+          await new Promise((r) => setTimeout(r, waitSec * 1000));
+          continue;
+        }
+        console.log(`[http-worker] embeddings rate-limited (${emb.error || '429'}), stopping cleanly.`);
+        break;
+      }
+      console.log(
+        `[http-worker] embeddings batch=${e} embedded=${emb.embedded ?? 0} remaining=${emb.remainingEstimate ?? 0}`
+      );
+      if (!emb.ok || Number(emb.processed || 0) === 0 || Number(emb.remainingEstimate || 0) === 0) {
+        break;
+      }
+    }
+  }
+
   console.log('[http-worker] Done:', JSON.stringify(totals, null, 2));
+}
+
+function resolveRunnerHost() {
+  const explicit = (process.env.SPOT_RUNNER_HOST || '').trim();
+  if (explicit) return explicit.slice(0, 40);
+  return process.env.COOLIFY_FQDN || process.env.HOSTNAME ? 'hetzner-worker' : 'cli-direct';
+}
+
+/**
+ * Without these the Supabase client silently degrades (no-op lease, nothing saved) and the run would
+ * look "successful". Fail fast with a clear message instead.
+ */
+function assertDirectModeEnv() {
+  const url = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+  const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const problems = [];
+  if (!url) problems.push('SUPABASE_URL is missing');
+  else if (/\/rest\/v1\/?$/.test(url) || /\/$/.test(url)) {
+    problems.push('SUPABASE_URL must be the bare origin (no trailing "/" or "/rest/v1")');
+  }
+  if (!key) problems.push('SUPABASE_SERVICE_ROLE_KEY is missing');
+  if (problems.length > 0) {
+    console.error(`[worker-config] ${problems.join('; ')}`);
+    process.exit(2);
+  }
 }
 
 async function main() {
@@ -191,7 +313,25 @@ async function main() {
     return;
   }
 
+  if (opts.offDump) {
+    assertDirectModeEnv();
+    ensureWorkerCompiled();
+    registerBuildWorkerAliasHook();
+    const require = Module.createRequire(import.meta.url);
+    const { runOffDumpImport } = require(path.join(REPO_ROOT, 'build-worker', 'workers', 'offDumpEntry.js'));
+    const result = await runOffDumpImport({
+      runnerHost: resolveRunnerHost(),
+      maxMinutes: opts.maxMinutes,
+      dryRun: opts.dryRun,
+      limitIsraeliProducts: opts.limit || undefined,
+    });
+    console.log('[off-dump] Complete:', JSON.stringify(result, null, 2));
+    if (result.failure) process.exitCode = 1;
+    return;
+  }
+
   if (opts.direct || fs.existsSync(path.join(REPO_ROOT, 'tsconfig.worker.json'))) {
+    assertDirectModeEnv();
     const entryJs = ensureWorkerCompiled();
     registerBuildWorkerAliasHook();
     const require = Module.createRequire(import.meta.url);
@@ -205,7 +345,8 @@ async function main() {
       skipEmbeddings: opts.skipEmbeddings,
       maxRoundsPerSource: opts.maxRounds,
       maxImageBatches: opts.maxImageBatches,
-      runnerHost: process.env.COOLIFY_FQDN || process.env.HOSTNAME ? 'hetzner-worker' : 'cli-direct',
+      maxEmbedBatches: opts.maxEmbedBatches,
+      runnerHost: resolveRunnerHost(),
     });
     console.log('[direct-worker] Complete:', JSON.stringify(summary, null, 2));
     return;
@@ -214,7 +355,19 @@ async function main() {
   await runHttpApiBatchLoop(opts);
 }
 
-main().catch((err) => {
-  console.error('[worker-fatal]', err);
-  process.exit(1);
-});
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    console.error(`[worker] received ${sig}, exiting (checkpoints are resumable)`);
+    process.exit(143);
+  });
+}
+
+main()
+  .then(() => {
+    // Explicit exit: don't let keep-alive sockets / timers hold the scheduled-task container open.
+    process.exit(process.exitCode ?? 0);
+  })
+  .catch((err) => {
+    console.error('[worker-fatal]', err);
+    process.exit(1);
+  });

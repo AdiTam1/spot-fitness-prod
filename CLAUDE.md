@@ -24,7 +24,8 @@ npm run dev        # local dev
 npm run build      # Next build
 npm test           # architecture guards + unit tests (tsx --test)
 npm run test:guards  # guards only
-npm run test:unit    # src/lib/__tests__ only
+npm run test:unit    # src/lib/__tests__ only (tsx)
+npm run test:unit:compiled  # legacy tsc-compiled runner; cannot run the route integration tests
 npm run cap:sync   # sync Capacitor to Android
 ```
 - `npm run lint` exists but there is no ESLint config — do not rely on it (see GAPS).

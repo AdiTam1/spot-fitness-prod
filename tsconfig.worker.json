@@ -10,6 +10,7 @@
     "incremental": false
   },
   "include": [
-    "src/workers/catalogSyncEntry.ts"
+    "src/workers/catalogSyncEntry.ts",
+    "src/workers/offDumpEntry.ts"
   ]
 }

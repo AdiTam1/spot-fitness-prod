@@ -23,6 +23,20 @@ import {
   sanitizeAndEncodeR2Key,
 } from '../r2Storage';
 import { MAX_MEAL_MEDIA_BYTES, detectSafeImageMimeFromBuffer } from '../mediaServer';
+import {
+  addIgnoredTitleRuleToDiagnostics,
+  buildIgnoredTitleSet,
+  createEmptyScraperDiagnosticsState,
+  filterItemsAgainstIgnoredTitles,
+  isProductTitleIgnored,
+  mergeSkippedSamplesIntoDiagnostics,
+  normalizeIgnoredProductTitle,
+  removeIgnoredTitleRuleFromDiagnostics,
+} from '../scrapers/titleFilter';
+import {
+  SkippedSampleCollector,
+  classifyRejectedMacrosReason,
+} from '../scrapers/skippedSampleBuilder';
 
 describe('Catalog Hash, Layer-1 Pre-Scrape Guard & Sitemap Parser', () => {
   it('computeFoodCatalogContentHash is deterministic across unit order & float precision', () => {
@@ -325,5 +339,182 @@ describe('R2 Storage Security, SSRF Protection, Magic Bytes & Cache Busting', ()
     );
     assert.deepEqual(forcedPlan.completedSourceIds, []);
     assert.ok(forcedPlan.pendingTargets.includes('openfoodfacts'));
+  });
+
+  it('scraper diagnostics and ignored-title rules normalize Hebrew titles, purge samples, and block future saves', () => {
+    const tA = normalizeIgnoredProductTitle('  גלילי  נייר טואלט   32 יח׳ ');
+    const tB = normalizeIgnoredProductTitle("גלילי נייר טואלט 32 יח'");
+    assert.equal(tA, tB);
+
+    let state = createEmptyScraperDiagnosticsState();
+    state = mergeSkippedSamplesIntoDiagnostics(state, {
+      sourceSiteId: 'shufersal',
+      reasonCounts: { no_nutrition_block: 2, zero_calories_product: 1 },
+      samples: [
+        {
+          sampleKey: 'shufersal:no_nutrition_block:tp',
+          sourceSiteId: 'shufersal',
+          sourceSiteName: 'שופרסל אונליין',
+          reason: 'no_nutrition_block',
+          reasonLabelHe: 'ללא טבלת ערכים תזונתיים בדף',
+          title: 'גלילי נייר טואלט 32 יח׳',
+          normalizedTitle: tA,
+          firstSeenAt: '2026-11-29T10:00:00.000Z',
+          lastSeenAt: '2026-11-29T10:00:00.000Z',
+          seenCount: 1,
+        },
+        {
+          sampleKey: 'shufersal:zero_calories_product:water',
+          sourceSiteId: 'shufersal',
+          sourceSiteName: 'שופרסל אונליין',
+          reason: 'zero_calories_product',
+          reasonLabelHe: 'מוצר 0 קלוריות (מים / תה / משקה דיאט)',
+          title: 'מים מינרליים נביעות 1.5 ליטר',
+          normalizedTitle: normalizeIgnoredProductTitle('מים מינרליים נביעות 1.5 ליטר'),
+          firstSeenAt: '2026-11-29T10:01:00.000Z',
+          lastSeenAt: '2026-11-29T10:01:00.000Z',
+          seenCount: 1,
+        },
+      ],
+    });
+    assert.equal(state.samples.length, 2);
+
+    // Block "גלילי נייר טואלט 32 יח׳" -> immediately purged from active failed samples
+    state = addIgnoredTitleRuleToDiagnostics(state, {
+      title: 'גלילי נייר טואלט 32 יח׳',
+      sourceSiteId: 'shufersal',
+    });
+    assert.equal(state.ignoredTitles.length, 1);
+    assert.equal(state.samples.length, 1);
+    assert.equal(state.samples[0].sampleKey, 'shufersal:zero_calories_product:water');
+
+    const ignoredSet = buildIgnoredTitleSet(state.ignoredTitles);
+    assert.equal(isProductTitleIgnored("גלילי נייר טואלט 32 יח'", ignoredSet), true);
+    assert.equal(
+      isProductTitleIgnored("גלילי נייר טואלט 32 יח' — מולט", ignoredSet, 'מולט'),
+      true
+    );
+
+    // Re-reporting the blocked item increments ignoredSkippedCount without re-adding to samples
+    state = mergeSkippedSamplesIntoDiagnostics(state, {
+      sourceSiteId: 'shufersal',
+      samples: [
+        {
+          sampleKey: 'shufersal:no_nutrition_block:tp',
+          sourceSiteId: 'shufersal',
+          sourceSiteName: 'שופרסל אונליין',
+          reason: 'no_nutrition_block',
+          reasonLabelHe: 'ללא טבלת ערכים תזונתיים בדף',
+          title: "גלילי נייר טואלט 32 יח'",
+          normalizedTitle: tB,
+          firstSeenAt: '2026-11-29T11:00:00.000Z',
+          lastSeenAt: '2026-11-29T11:00:00.000Z',
+          seenCount: 1,
+        },
+      ],
+    });
+    assert.equal(state.samples.length, 1);
+    assert.equal(state.ignoredSkippedCount, 1);
+
+    // Pre-DB filter strips blocked product titles even if valid macros were somehow attached
+    const filtered = filterItemsAgainstIgnoredTitles(
+      [
+        { name: "גלילי נייר טואלט 32 יח' — מולט", brand: 'מולט' },
+        { name: 'גבינת קוטג 5%', brand: 'תנובה' },
+      ],
+      ignoredSet
+    );
+    assert.equal(filtered.skippedCount, 1);
+    assert.equal(filtered.allowed.length, 1);
+    assert.equal(filtered.allowed[0].name, 'גבינת קוטג 5%');
+
+    // Unblocking removes rule cleanly
+    state = removeIgnoredTitleRuleFromDiagnostics(state, tA);
+    assert.equal(state.ignoredTitles.length, 0);
+  });
+
+  it('SkippedSampleCollector classifies HTML/macro failures and respects ignored titles', () => {
+    assert.equal(classifyRejectedMacrosReason({ calories: 120, protein: null, carbs: 10, fat: 3 }), 'missing_macro_labels');
+    assert.equal(classifyRejectedMacrosReason({ calories: 0, protein: 0, carbs: 0, fat: 0 }), 'zero_calories_product');
+    assert.equal(classifyRejectedMacrosReason({ calories: 200, protein: 140, carbs: 10, fat: 5 }), 'invalid_macro_values');
+
+    const ignored = buildIgnoredTitleSet([
+      {
+        title: "גלילי נייר טואלט 32 יח'",
+        normalizedTitle: normalizeIgnoredProductTitle("גלילי נייר טואלט 32 יח'"),
+        addedAt: '2026-11-29T10:00:00.000Z',
+      },
+    ]);
+    const collector = new SkippedSampleCollector(ignored);
+
+    assert.equal(collector.isIgnored("גלילי נייר טואלט 32 יח' — מולט", 'מולט'), true);
+    const savedIgnored = collector.recordFromHtmlFailure('victory', 'ויקטורי', {
+      url: 'https://www.victoryonline.co.il/product/tp-1',
+      httpStatus: 200,
+      titleHint: "גלילי נייר טואלט 32 יח'",
+      brandHint: 'מולט',
+      html: '<html><body><h1>גלילי נייר טואלט 32 יח\'</h1></body></html>',
+    });
+    assert.equal(savedIgnored, false);
+
+    const savedNoNutrition = collector.recordFromHtmlFailure('nizat', 'ניצת הדובדבן', {
+      url: 'https://www.nizat.com/productinfo.aspx?prodid=555',
+      httpStatus: 200,
+      productCode: '555',
+      searchTerm: 'קפה',
+      html: `
+        <html><head><meta property="og:image" content="/images/products/coffee.jpg" /></head><body>
+          <nav class="breadcrumb">בית / משקאות</nav>
+          <h1>קפסולות קפה 500 גרם</h1>
+          <p>ברקוד: 7290001122334</p>
+        </body></html>
+      `,
+    });
+    assert.equal(savedNoNutrition, true);
+
+    const savedZeroMacros = collector.recordFromHtmlFailure('berman', 'ברמן', {
+      url: 'https://berman.co.il/product/water-drop/',
+      httpStatus: 200,
+      html: `
+        <html><body>
+          <h1>תמצית אפס</h1>
+          <table>
+            <tr><th>אנרגיה</th><td>0</td></tr>
+            <tr><th>חלבונים</th><td>0</td></tr>
+            <tr><th>סך הפחמימות</th><td>0</td></tr>
+            <tr><th>סך השומנים</th><td>0</td></tr>
+          </table>
+        </body></html>
+      `,
+    });
+    assert.equal(savedZeroMacros, true);
+
+    const savedHttpErr = collector.recordFromHtmlFailure('tara', 'מחלבות טרה', {
+      url: 'https://www.tara.co.il/broken-product.html',
+      httpStatus: 503,
+      blocked: false,
+      html: '',
+    });
+    assert.equal(savedHttpErr, true);
+
+    const diagFields = collector.toPageDiagFields();
+    assert.equal(diagFields.ignoredSkippedCount, 1);
+    assert.equal(diagFields.skippedSamples?.length, 3);
+    assert.deepEqual(diagFields.skipReasonCounts, {
+      no_nutrition_block: 1,
+      zero_calories_product: 1,
+      http_error: 1,
+    });
+
+    const noNutSample = diagFields.skippedSamples!.find((s) => s.reason === 'no_nutrition_block')!;
+    assert.equal(noNutSample.title, 'קפסולות קפה 500 גרם');
+    assert.equal(noNutSample.barcode, '7290001122334');
+    assert.equal(noNutSample.packageText, '500 גרם');
+    assert.equal(noNutSample.sourceImageUrl, 'https://www.nizat.com/images/products/coffee.jpg');
+    assert.equal(noNutSample.searchTerm, 'קפה');
+
+    const zeroSample = diagFields.skippedSamples!.find((s) => s.reason === 'zero_calories_product')!;
+    assert.equal(zeroSample.rawNutritionRows?.length, 4);
+    assert.deepEqual(zeroSample.extractedMacros, { calories: 0, protein: 0, carbs: 0, fat: 0 });
   });
 });

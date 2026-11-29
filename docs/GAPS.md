@@ -91,3 +91,7 @@ Not scanned by design: `.gitignore`d files, `*.bat`, `.env.example`, `android/ap
 | I2 | L | The `admin-*` / `coach-*` actions validate the role before the payload, so malformed bodies from a coach return 403 (good) — but `coach-delete-trainee` takes `deleteTraineeId` while the sibling actions take `traineeId`; an inconsistent contract that is easy to get wrong (a wrong field silently yields 400). | `api/data/route.ts` |
 
 Suggested fix for I1: generate a random temporary password server-side (shown once to the coach), require a minimum length, and reject empty passwords instead of falling back.
+
+## J. Merge notes (main -> development branch)
+- `main` gained its own unit-test runner (`scripts/run-unit-tests.mjs`: tsc -> `build-test/` -> `node --test`, alias via `scripts/unit-test-alias.cjs`). The merged `npm run test:unit` uses `tsx` instead (it runs every test, including the route-handler/DB integration tests that use dynamic `import()` with computed paths). The old runner is kept as `npm run test:unit:compiled`, but it **cannot run** the route integration tests (e.g. `apiAccessControl.test.ts`) — do not use it as the only gate.
+- Main's work (Open Food Facts bulk dump import, Shufersal sync, scraper diagnostics, nightly worker health card) was merged without conflicts except `package.json` scripts; its 4 new test files pass under `tsx` (242 unit tests total, 291 with the real-Postgres suites enabled).

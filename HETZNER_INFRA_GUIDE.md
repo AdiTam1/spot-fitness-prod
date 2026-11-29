@@ -199,3 +199,8 @@ NOTIFY pgrst, 'reload config';
   docker logs --tail 100 supabase-kong-jfwl29eyeub8bbnui5xcknrb
   docker logs --tail 100 supabase-db-jfwl29eyeub8bbnui5xcknrb
   ```
+
+---
+
+## 8. Catalog Worker לילי (Coolify Scheduled Task)
+סנכרון קטלוג + תמונות R2 + Embeddings מחוץ ל-Vercel (ללא Timeout). הוראות הקמה מלאות, משתני סביבה ופקודות אימות: [docs/HETZNER_WORKER_COOLIFY.md](docs/HETZNER_WORKER_COOLIFY.md).

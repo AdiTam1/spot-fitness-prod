@@ -20,10 +20,13 @@ import {
 } from 'lucide-react';
 import {
   FoodCatalogItem,
+  ScraperDiagnosticsState,
   ScraperHealthResult,
   ScraperSourceId,
   ScraperSuiteReport,
 } from '@/types/nutrition';
+import { AdminScraperDiagnosticsCard } from './AdminScraperDiagnosticsCard';
+import { AdminWorkerHealthCard } from './AdminWorkerHealthCard';
 
 interface AdminScrapersPanelProps {
   report: ScraperSuiteReport | null;
@@ -106,8 +109,30 @@ export function AdminScrapersPanel({
     withBarcodeCount: number;
     withPackageUnitCount: number;
   } | null>(null);
+  const [diagnostics, setDiagnostics] = useState<ScraperDiagnosticsState | null>(null);
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
+
+  const loadDiagnostics = async () => {
+    setDiagnosticsLoading(true);
+    try {
+      const res = await fetch('/api/admin/scrapers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'get_scraper_diagnostics' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.diagnostics) {
+        setDiagnostics(data.diagnostics as ScraperDiagnosticsState);
+      }
+    } catch {
+      // ignore transient load failure
+    } finally {
+      setDiagnosticsLoading(false);
+    }
+  };
 
   useEffect(() => {
+    void loadDiagnostics();
     return () => {
       embedCancelRef.current = true;
       imageCancelRef.current = true;
@@ -536,7 +561,8 @@ export function AdminScrapersPanel({
   const checkpointMap = new Map(
     (report?.checkpoints || []).map((cp) => [cp.sourceId, cp] as const)
   );
-  const totalSyncSourcesCount = Math.max(results.length, 12) + 1;
+  // Open Food Facts + 12 scrapers + Shufersal (checkpoint-only source)
+  const totalSyncSourcesCount = Math.max(results.length, 12) + 2;
   const recentCutoffMs = Date.now() - 12 * 3600_000;
   const completedRecentSourcesCount = (report?.checkpoints || []).filter((cp) => {
     const doneMs = cp.completedFullCycleAt ? Date.parse(cp.completedFullCycleAt) : NaN;
@@ -551,6 +577,7 @@ export function AdminScrapersPanel({
   const resolveSourceLabel = (sourceId?: string | null): string => {
     if (!sourceId) return '';
     if (sourceId === 'openfoodfacts') return 'Open Food Facts ישראל';
+    if (sourceId === 'shufersal') return 'שופרסל אונליין';
     return results.find((r) => r.id === sourceId)?.name || sourceId;
   };
 
@@ -629,6 +656,7 @@ export function AdminScrapersPanel({
       }
     } finally {
       setImageSyncProgress(null);
+      void loadDiagnostics();
     }
   };
 
@@ -640,6 +668,8 @@ export function AdminScrapersPanel({
       : new Date(Date.now() - 12 * 3600_000).toISOString();
     const skipSet = new Set<string>();
     const blockedLabels: string[] = [];
+    // Expected blocks (e.g. Shufersal vs. foreign IP) — informational only, not an error.
+    const expectedBlockedNotes: string[] = [];
     let insertedTotal = 0;
     let updatedTotal = 0;
     let skippedTotal = 0;
@@ -702,6 +732,20 @@ export function AdminScrapersPanel({
           }
         }
 
+        const expectedBlocked: string[] = Array.isArray(data.expectedBlockedSourceIds)
+          ? data.expectedBlockedSourceIds
+          : [];
+        for (const eid of expectedBlocked) {
+          if (!skipSet.has(eid)) {
+            skipSet.add(eid);
+            expectedBlockedNotes.push(
+              eid === 'shufersal'
+                ? 'שופרסל חסום לשרת חו״ל כרגע — ינוסה שוב אוטומטית בסבב הבא / זמין דרך הסקריפט הביתי'
+                : `${resolveSourceLabel(eid)} חסום זמנית — ינוסה שוב בסבב הבא`
+            );
+          }
+        }
+
         const ranNames = Array.isArray(data.steps)
           ? (data.steps as Array<{ sourceId?: string }>)
               .map((s) => resolveSourceLabel(s.sourceId))
@@ -732,7 +776,7 @@ export function AdminScrapersPanel({
 
       if (finishedAll && !catalogCancelRef.current) {
         const pendingImgs = Number(latestReport?.sqlCatalogStats?.pendingImageCount || 0);
-        const catalogSummaryPrefix = `קטלוג (${completedSources}/${totalSources} מקורות: +${insertedTotal.toLocaleString('he-IL')} חדשים, ${updatedTotal.toLocaleString('he-IL')} עודכנו${blockedLabels.length > 0 ? `, דולגו שגיאות: ${blockedLabels.join(', ')}` : ''})`;
+        const catalogSummaryPrefix = `קטלוג (${completedSources}/${totalSources} מקורות: +${insertedTotal.toLocaleString('he-IL')} חדשים, ${updatedTotal.toLocaleString('he-IL')} עודכנו${blockedLabels.length > 0 ? `, דולגו שגיאות: ${blockedLabels.join(', ')}` : ''})${expectedBlockedNotes.length > 0 ? ` · ℹ️ ${expectedBlockedNotes.join(' · ')}` : ''}`;
         if (pendingImgs > 0) {
           setCatalogSyncProgress(null);
           await runBackfillImagesLoop({
@@ -749,8 +793,62 @@ export function AdminScrapersPanel({
     } finally {
       setBusyAction(null);
       setCatalogSyncProgress(null);
+      void loadDiagnostics();
     }
   };
+
+  const mutateDiagnosticsAction = async (
+    payload: Record<string, unknown>,
+    successMsg?: string
+  ) => {
+    try {
+      const data = await callScraperApi(payload);
+      if (data.diagnostics) {
+        setDiagnostics(data.diagnostics as ScraperDiagnosticsState);
+      } else {
+        await loadDiagnostics();
+      }
+      if (successMsg) onNotify(successMsg);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'שגיאה בעדכון דגימות הדילוג', true);
+    }
+  };
+
+  const handleIgnoreSkippedTitle = (input: {
+    title: string;
+    sourceSiteId?: string;
+    reason?: string;
+  }) =>
+    mutateDiagnosticsAction(
+      {
+        action: 'ignore_skipped_title',
+        title: input.title,
+        scraperId: input.sourceSiteId,
+        reason: input.reason,
+      },
+      `הכותרת "${input.title.slice(0, 45)}" נחסמה לצמיתות ולא תישמר שוב`
+    );
+
+  const handleRemoveIgnoredTitle = (normalizedTitle: string) =>
+    mutateDiagnosticsAction(
+      {
+        action: 'remove_ignored_title',
+        normalizedTitle,
+      },
+      'הכותרת הוסרה מרשימת החסימה'
+    );
+
+  const handleDismissSkippedSample = (sampleKey: string) =>
+    mutateDiagnosticsAction({
+      action: 'dismiss_skipped_sample',
+      sampleKey,
+    });
+
+  const handleClearSkippedSamples = () =>
+    mutateDiagnosticsAction(
+      { action: 'clear_skipped_samples' },
+      'רשימת הדגימות נוקתה (כותרות חסומות נשמרו)'
+    );
 
   const handleBackfillImages = async () => {
     setBusyAction('backfill_images');
@@ -1191,6 +1289,21 @@ export function AdminScrapersPanel({
               </>
             )}
           </div>
+
+          {checkpointMap.get('shufersal')?.status === 'error' &&
+            checkpointMap.get('shufersal')?.lastError?.includes('חסום') && (
+              <div
+                style={{
+                  marginTop: 6,
+                  fontSize: 12,
+                  color: 'var(--text-secondary)',
+                  lineHeight: 1.5,
+                }}
+              >
+                ℹ️ שופרסל: חסום לשרת חו״ל כרגע — ינוסה שוב אוטומטית בסבב הבא / זמין דרך הסקריפט הביתי (
+                <bdi dir="ltr"><code>seed-shufersal.mjs</code></bdi>). שאר המקורות לא מושפעים.
+              </div>
+            )}
 
           {report?.sqlCatalogStats?.available && (
             <div
@@ -1801,6 +1914,24 @@ export function AdminScrapersPanel({
           </button>
         </div>
       </div>
+
+      {report && (
+        <AdminWorkerHealthCard
+          checkpoints={report.checkpoints || []}
+          sourceIds={['openfoodfacts', ...results.map((r) => r.id), 'shufersal']}
+          labelFor={resolveSourceLabel}
+        />
+      )}
+
+      <AdminScraperDiagnosticsCard
+        diagnostics={diagnostics}
+        loading={diagnosticsLoading}
+        onRefresh={loadDiagnostics}
+        onIgnoreTitle={handleIgnoreSkippedTitle}
+        onRemoveIgnoredTitle={handleRemoveIgnoredTitle}
+        onDismissSample={handleDismissSkippedSample}
+        onClearSamples={handleClearSkippedSamples}
+      />
 
       {/* גריד הסקרייפרים */}
       <div

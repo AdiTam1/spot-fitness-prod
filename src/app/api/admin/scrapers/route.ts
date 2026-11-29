@@ -3,10 +3,16 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSessionFromRequest, sanitizeText, verifyCsrfOrigin } from '@/lib/serverAuth';
 import { isValidMacroSet, roundMacros } from '@/lib/scrapers/helpers';
 import {
+  addIgnoredScraperTitle,
   backfillCachedScraperBrands,
+  clearSkippedScraperSamples,
+  dismissSkippedScraperSample,
+  getScraperDiagnosticsState,
   getScraperState,
   isScraperReportStale,
   persistCatalogItemsToDb,
+  recordScraperSkippedDiagnostics,
+  removeIgnoredScraperTitle,
   runScrapersHealthCheck,
   SyncableCatalogSourceId,
   syncCatalogStepBatch,
@@ -14,6 +20,11 @@ import {
   syncScrapersCatalog,
   testSingleScraperSearch,
 } from '@/lib/scrapers/scraperStore';
+import {
+  buildSkippedSampleKey,
+  normalizeIgnoredProductTitle,
+  SCRAPER_SKIPPED_REASON_LABELS,
+} from '@/lib/scrapers/titleFilter';
 import {
   disableSourceCatalogImages,
   syncPendingCatalogImagesBatch,
@@ -28,7 +39,12 @@ import {
   backfillFoodCatalogBarcodesAndUnits,
   backfillFoodCatalogEmbeddingsBatch,
 } from '@/lib/supabase';
-import { AuthSessionUser, FoodCatalogItem, ScraperSourceId } from '@/types/nutrition';
+import {
+  AuthSessionUser,
+  FoodCatalogItem,
+  ScraperSkippedSampleEntry,
+  ScraperSourceId,
+} from '@/types/nutrition';
 import {
   buildRateLimitBlockedPayload,
   consumeRoleRateLimit,
@@ -72,8 +88,12 @@ export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const autoCheck = searchParams.get('autoCheck') === '1';
 
-  const [{ report: initialReport, catalog: initialCatalog }, serverState] =
-    await Promise.all([getScraperState(), getServerMetaAndCoachesState()]);
+  const [{ report: initialReport, catalog: initialCatalog }, serverState, diagnostics] =
+    await Promise.all([
+      getScraperState(),
+      getServerMetaAndCoachesState(),
+      getScraperDiagnosticsState(),
+    ]);
   let report = initialReport;
   let catalog = initialCatalog;
   const stale = isScraperReportStale(report);
@@ -94,6 +114,7 @@ export async function GET(request: NextRequest) {
 
   return NextResponse.json({
     report,
+    diagnostics,
     showScraperSourcesToAdmin: Boolean(serverState.showScraperSourcesToAdmin),
     semanticSearchEnabled: Boolean(serverState.semanticSearchEnabled),
     embeddingConfigured: isEmbeddingConfigured(),
@@ -154,6 +175,17 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
       runnerHost?: string;
       enabled?: boolean;
       items?: FoodCatalogItem[];
+      title?: string;
+      normalizedTitle?: string;
+      sampleKey?: string;
+      reason?: string;
+      diagnostics?: {
+        samples?: ScraperSkippedSampleEntry[];
+        reasonCounts?: Record<string, number>;
+        sourceSiteId?: string;
+        ignoredSkippedCount?: number;
+        replaceCountsForSource?: boolean;
+      };
     };
     ctx.setActionName(body.action);
     ctx.setPendingAudit({
@@ -169,7 +201,9 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
       body.action !== 'backfill_catalog_meta' &&
       body.action !== 'backfill_embeddings' &&
       body.action !== 'sync_catalog_step' &&
-      body.action !== 'backfill_images'
+      body.action !== 'backfill_images' &&
+      body.action !== 'get_scraper_diagnostics' &&
+      body.action !== 'report_scraper_diagnostics'
     ) {
       return NextResponse.json({ error: 'פעולה מוגבלת לממשק המנהל' }, { status: 403 });
     }
@@ -318,6 +352,35 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
           sourceSiteId: body.scraperId,
           timeBudgetMs: 42_000,
         });
+        if (res.failedSamples && res.failedSamples.length > 0) {
+          const nowIso = new Date().toISOString();
+          await recordScraperSkippedDiagnostics({
+            sourceSiteId: body.scraperId || 'r2_images',
+            reasonCounts: { image_sync_failed: res.failed },
+            samples: res.failedSamples.map((fs) => {
+              const title = fs.name || fs.id;
+              return {
+                sampleKey: buildSkippedSampleKey(
+                  fs.sourceSiteId || body.scraperId || 'r2_images',
+                  'image_sync_failed',
+                  fs.id
+                ),
+                sourceSiteId: fs.sourceSiteId || body.scraperId || 'r2_images',
+                sourceSiteName: fs.sourceSiteId || 'סנכרון תמונות R2',
+                reason: 'image_sync_failed',
+                reasonLabelHe: SCRAPER_SKIPPED_REASON_LABELS.image_sync_failed,
+                title,
+                normalizedTitle: normalizeIgnoredProductTitle(title),
+                productCode: fs.id,
+                sourceImageUrl: fs.sourceImageUrl,
+                detailError: fs.error,
+                firstSeenAt: nowIso,
+                lastSeenAt: nowIso,
+                seenCount: 1,
+              };
+            }),
+          }).catch(() => {});
+        }
         const { report } = await getScraperState(true);
         return NextResponse.json({ ...res, report });
       }
@@ -344,9 +407,67 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
           ok: saved.ok,
           tableReady: saved.tableReady,
           savedCount: saved.savedCount,
+          ignoredSkippedCount: saved.ignoredSkippedCount || 0,
           error: saved.error,
           report,
         });
+      }
+      case 'get_scraper_diagnostics': {
+        const diagnostics = await getScraperDiagnosticsState(true);
+        return NextResponse.json({
+          ok: true,
+          diagnostics,
+          ignoredNormalizedTitles: diagnostics.ignoredTitles.map((r) => r.normalizedTitle),
+        });
+      }
+      case 'report_scraper_diagnostics': {
+        const payload = body.diagnostics || {};
+        const diagnostics = await recordScraperSkippedDiagnostics({
+          samples: Array.isArray(payload.samples) ? payload.samples.slice(0, 150) : [],
+          reasonCounts:
+            payload.reasonCounts && typeof payload.reasonCounts === 'object'
+              ? payload.reasonCounts
+              : undefined,
+          sourceSiteId:
+            typeof payload.sourceSiteId === 'string'
+              ? sanitizeText(payload.sourceSiteId, 40)
+              : undefined,
+          ignoredSkippedCount: Number(payload.ignoredSkippedCount) || 0,
+          replaceCountsForSource: Boolean(payload.replaceCountsForSource),
+        });
+        return NextResponse.json({ ok: true, diagnostics });
+      }
+      case 'ignore_skipped_title': {
+        const cleanTitle = sanitizeText(body.title || '', 200);
+        if (!cleanTitle) {
+          return NextResponse.json({ error: 'חסרה כותרת מוצר לחסימה' }, { status: 400 });
+        }
+        const diagnostics = await addIgnoredScraperTitle({
+          title: cleanTitle,
+          sourceSiteId: body.scraperId || undefined,
+          reason: body.reason ? sanitizeText(body.reason, 120) : undefined,
+        });
+        return NextResponse.json({ ok: true, diagnostics });
+      }
+      case 'remove_ignored_title': {
+        const target = sanitizeText(body.normalizedTitle || body.title || '', 200);
+        if (!target) {
+          return NextResponse.json({ error: 'חסרה כותרת להסרה מרשימת החסימה' }, { status: 400 });
+        }
+        const diagnostics = await removeIgnoredScraperTitle(target);
+        return NextResponse.json({ ok: true, diagnostics });
+      }
+      case 'dismiss_skipped_sample': {
+        const sampleKey = sanitizeText(body.sampleKey || '', 180);
+        if (!sampleKey) {
+          return NextResponse.json({ error: 'חסר מזהה דגימה' }, { status: 400 });
+        }
+        const diagnostics = await dismissSkippedScraperSample(sampleKey);
+        return NextResponse.json({ ok: true, diagnostics });
+      }
+      case 'clear_skipped_samples': {
+        const diagnostics = await clearSkippedScraperSamples();
+        return NextResponse.json({ ok: true, diagnostics });
       }
       default:
         return NextResponse.json({ error: 'פעולה לא מוכרת' }, { status: 400 });

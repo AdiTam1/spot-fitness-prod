@@ -378,7 +378,9 @@ export async function fetchWithTimeout(
           ...rest,
           redirect: 'manual',
           signal: controller.signal,
-          cache: 'no-store',
+          // Callers may opt into 'default': 'no-store' makes undici send `Cache-Control: no-cache`,
+          // which Open Food Facts rejects with an immediate 503 for heavy search queries.
+          cache: rest.cache ?? 'no-store',
           headers: normalizedHeaders,
         });
 

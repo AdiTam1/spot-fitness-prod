@@ -132,6 +132,66 @@ export interface ScraperSuiteReport {
   checkpoints?: ScraperCheckpointSummary[];
 }
 
+export type ScraperSkipReason =
+  | 'http_error'
+  | 'waf_blocked'
+  | 'no_nutrition_block'
+  | 'not_per_100g'
+  | 'missing_macro_labels'
+  | 'zero_calories_product'
+  | 'invalid_macro_values'
+  | 'image_sync_failed'
+  | 'parse_error';
+
+export interface ScraperSkippedSampleEntry {
+  sampleKey: string;
+  sourceSiteId: string;
+  sourceSiteName: string;
+  reason: ScraperSkipReason;
+  reasonLabelHe: string;
+  title: string;
+  normalizedTitle: string;
+  searchTerm?: string;
+  productCode?: string;
+  barcode?: string;
+  brand?: string;
+  categoryText?: string;
+  packageText?: string;
+  sourceUrl?: string;
+  sourceImageUrl?: string;
+  httpStatus?: number;
+  subInfoText?: string;
+  extractedMacros?: {
+    calories?: number | null;
+    protein?: number | null;
+    carbs?: number | null;
+    fat?: number | null;
+  };
+  rawNutritionRows?: Array<{ label: string; valueText: string }>;
+  rawPageSnippet?: string;
+  detailError?: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  seenCount: number;
+}
+
+export interface IgnoredProductTitleRule {
+  normalizedTitle: string;
+  title: string;
+  sourceSiteId?: string;
+  reason?: string;
+  addedAt: string;
+}
+
+export interface ScraperDiagnosticsState {
+  updatedAt: string | null;
+  lastSourceSiteId?: string;
+  reasonCounts: Record<string, number>;
+  ignoredSkippedCount: number;
+  samples: ScraperSkippedSampleEntry[];
+  ignoredTitles: IgnoredProductTitleRule[];
+}
+
 export interface FoodCatalogItem {
   id: string;
   name: string;

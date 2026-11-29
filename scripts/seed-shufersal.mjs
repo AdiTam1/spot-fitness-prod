@@ -183,6 +183,146 @@ function extractBarcodeFromHtml(raw) {
   return '';
 }
 
+function normalizeImageUrlSafe(rawUrl, baseUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (['placeholder', 'no-image', 'noimage', 'default-product', 'spacer.gif'].some((b) => lower.includes(b))) {
+    return undefined;
+  }
+  try {
+    let candidate = trimmed;
+    if (candidate.startsWith('//')) candidate = `https:${candidate}`;
+    else if (candidate.startsWith('http://')) candidate = `https://${candidate.slice(7)}`;
+    const parsed = baseUrl ? new URL(candidate, baseUrl) : new URL(candidate);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return undefined;
+    if (/\.svg(?:$|\?)/i.test(parsed.pathname)) return undefined;
+    return parsed.toString().slice(0, 500);
+  } catch {
+    return undefined;
+  }
+}
+
+function extractShufersalImageUrl(html, baseUrl, fallbackUrl) {
+  if (html) {
+    for (const re of [
+      /<div[^>]*class=["'][^"']*imgContainer[^"']*["'][\s\S]{0,400}?<img[^>]+src=["']([^"']+)["']/i,
+      /<img[^>]+class=["'][^"']*pic[^"']*["'][^>]+src=["']([^"']+)["']/i,
+      /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
+      /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i,
+    ]) {
+      const m = html.match(re);
+      const norm = normalizeImageUrlSafe(m?.[1], baseUrl);
+      if (norm) return norm;
+    }
+  }
+  return normalizeImageUrlSafe(fallbackUrl, baseUrl);
+}
+
+const SKIP_REASON_LABELS = {
+  http_error: 'שגיאת רשת / HTTP',
+  waf_blocked: 'חסימת בוטים / WAF',
+  no_nutrition_block: 'ללא טבלת ערכים תזונתיים בדף',
+  not_per_100g: 'הערכים אינם ל-100 גרם/מ״ל',
+  missing_macro_labels: 'חסרים חלק מ-4 ערכי המאקרו',
+  zero_calories_product: 'מוצר 0 קלוריות (מים / תה / משקה דיאט)',
+  invalid_macro_values: 'ערכי מאקרו חורגים מטווח תקין',
+};
+
+function normalizeIgnoredTitle(title) {
+  return String(title || '')
+    .replace(/[\u0591-\u05C7\u200E\u200F\u202A-\u202E]/g, '')
+    .replace(/[׳`’‘]/g, "'")
+    .replace(/[״“”]/g, '"')
+    .replace(/[–—]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .slice(0, 180);
+}
+
+function isIgnoredTitle(title, ignoredSet, brandName) {
+  if (!ignoredSet || ignoredSet.size === 0 || !title) return false;
+  const direct = normalizeIgnoredTitle(title);
+  if (direct && ignoredSet.has(direct)) return true;
+  const cleanBrand = normalizeIgnoredTitle(brandName);
+  if (cleanBrand && direct.endsWith(` - ${cleanBrand}`)) {
+    const stripped = direct.slice(0, -(cleanBrand.length + 3)).trim();
+    if (stripped && ignoredSet.has(stripped)) return true;
+  }
+  return false;
+}
+
+function isAntiBotResponse(status, html) {
+  if (status === 403 || status === 429 || status === 515 || status === 516) return true;
+  if (!html) return false;
+  return /Just a moment\.\.\.|Attention Required!\s*\|\s*Cloudflare|cf-browser-verification|_Incapsula_Resource|Incapsula incident ID/i.test(
+    html
+  );
+}
+
+function extractShufersalPageMetadata(html, url, c) {
+  const h1 =
+    html?.match(/<h1[^>]*class=["'][^"']*title[^"']*["'][^>]*>([\s\S]*?)<\/h1>/i)?.[1] ||
+    html?.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] ||
+    '';
+  const ogTitle =
+    html?.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1] || '';
+  const pageTitle =
+    decodeHtml(h1 || ogTitle).replace(/\s*[-|]\s*שופרסל.*$/i, '').trim() || c.name;
+
+  const subTitleHtml =
+    html?.match(/<h2[^>]*class=["'][^"']*subTitle[^"']*["'][^>]*>([\s\S]*?)<\/h2>/i)?.[1] || '';
+  const subBrandPart = decodeHtml(subTitleHtml).split('|').slice(1).pop()?.trim() || '';
+  const brand = c.brandName || subBrandPart || '';
+
+  const smallText = decodeHtml(
+    html?.match(/<div[^>]*class=["'][^"']*smallText[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1] || ''
+  );
+  const breadcrumbHtml =
+    html?.match(/<(?:ol|ul)[^>]*class=["'][^"']*breadcrumb[^"']*["'][^>]*>([\s\S]*?)<\/(?:ol|ul)>/i)?.[1] ||
+    '';
+  const breadcrumbText = decodeHtml(breadcrumbHtml).replace(/\s+/g, ' ').trim();
+  const categoryText =
+    breadcrumbText || c.categoryText || (subTitleHtml ? decodeHtml(subTitleHtml) : '');
+
+  const packageText = [smallText, c.summary].filter(Boolean).join(' · ').slice(0, 140);
+  const barcode = c.ean || (html ? extractBarcodeFromHtml(html) : '');
+  const sourceImageUrl = extractShufersalImageUrl(html, url, c.imageUrl);
+  const metaDesc = decodeHtml(
+    html?.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i)?.[1] || ''
+  );
+  const descBlock = decodeHtml(
+    html?.match(/<div[^>]*class=["'][^"']*(?:description|prodDesc|productDetails)[^"']*["'][^>]*>([\s\S]{0,900}?)<\/div>/i)?.[1] ||
+      ''
+  );
+
+  return {
+    pageTitle,
+    brand,
+    smallText,
+    barcode,
+    categoryText: categoryText ? categoryText.slice(0, 160) : undefined,
+    packageText: packageText || undefined,
+    sourceImageUrl,
+    fallbackSnippet: [descBlock, metaDesc].filter(Boolean).join(' | ').slice(0, 480),
+  };
+}
+
+function saveSkippedDiagnosticsLocal(payload) {
+  try {
+    const dir = path.join(process.cwd(), '.data');
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'shufersal-skipped-samples.json'),
+      JSON.stringify(payload, null, 2),
+      'utf-8'
+    );
+  } catch {
+    // ignore fs permission errors
+  }
+}
+
 function inferUnits(name, isLiquid = false, explicitUnits = []) {
   const lower = name.toLowerCase();
   const base = [];
@@ -265,6 +405,23 @@ async function fetchWithRetry(url, headers = {}, timeoutMs = 10000, maxRetries =
   return { ok: false, status: 0, text: '' };
 }
 
+async function callAdminScraperApi(apiUrl, secret, payload) {
+  const endpoint = `${apiUrl.replace(/\/+$/, '')}/api/admin/scrapers`;
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${secret}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(`API שגיאה (${res.status}): ${data.error || JSON.stringify(data)}`);
+  }
+  return data;
+}
+
 // =====================================================================
 // מנגנון העלאה מדורג (Flushes every 250 items cleanly)
 // =====================================================================
@@ -290,18 +447,12 @@ function createUploader(apiUrl, secret) {
   async function sendChunk(chunk) {
     if (chunk.length === 0) return;
     if (useApi) {
-      const endpoint = `${apiUrl.replace(/\/+$/, '')}/api/admin/scrapers`;
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${secret}`,
-        },
-        body: JSON.stringify({ action: 'seed_items', items: chunk }),
+      const data = await callAdminScraperApi(apiUrl, secret, {
+        action: 'seed_items',
+        items: chunk,
       });
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        throw new Error(`API שגיאה (${res.status}): ${data.error || JSON.stringify(data)}`);
+      if (!data.ok) {
+        throw new Error(`API שגיאה: ${data.error || JSON.stringify(data)}`);
       }
       totalUploaded += Number(data.savedCount || chunk.length);
       return;
@@ -418,16 +569,20 @@ async function seedMohFull(uploader) {
   console.log(`   ✅ משרד הבריאות: ${count} מזונות הוזרמו.`);
 }
 
-// 2. שופרסל אונליין (מהרשת הישראלית, מרובה עמודים + ברקודים)
-async function seedShufersalDeep(uploader, maxPagesPerTerm = 2) {
+// 2. שופרסל אונליין (מהרשת הישראלית, מרובה עמודים + ברקודים + תיעוד דוגמאות שנכשלו)
+async function seedShufersalDeep(uploader, maxPagesPerTerm = 2, opts = {}) {
+  const ignoredSet = opts.ignoredSet instanceof Set ? opts.ignoredSet : new Set();
   console.log(`\n🛒 [2/6] סורק שופרסל אונליין (${SHUFERSAL_SEARCH_TERMS.length} קטגוריות x ${maxPagesPerTerm} עמודים)...`);
   const candidates = new Map();
+  let ignoredSkippedCount = 0;
 
   for (const term of SHUFERSAL_SEARCH_TERMS) {
     for (let page = 0; page < maxPagesPerTerm; page++) {
-      const res = await fetchText(
+      const res = await fetchWithRetry(
         `https://www.shufersal.co.il/online/he/search/results?q=${encodeURIComponent(term)}&page=${page}&format=json`,
-        { Accept: 'application/json' }
+        { Accept: 'application/json' },
+        10000,
+        2
       );
       if (!res.ok) break;
       try {
@@ -436,19 +591,40 @@ async function seedShufersalDeep(uploader, maxPagesPerTerm = 2) {
         if (list.length === 0) break;
         for (const r of list) {
           if (!r?.code || !r?.name) continue;
+          const cleanName = decodeHtml(r.name);
+          const brandName = r.brandName
+            ? decodeHtml(r.brandName)
+            : r.manufacturer
+              ? decodeHtml(r.manufacturer)
+              : '';
+          if (isIgnoredTitle(cleanName, ignoredSet, brandName)) {
+            ignoredSkippedCount++;
+            continue;
+          }
           const rawCodeDigits = String(r.code || '').replace(/^P_/i, '').replace(/[^0-9]/g, '');
           const rawBaseDigits = String(r.baseProduct || '').replace(/^P_/i, '').replace(/[^0-9]/g, '');
           const eanClean =
             (r.ean ? String(r.ean).replace(/[^0-9]/g, '') : '') ||
             (rawCodeDigits.length >= 6 ? rawCodeDigits : '') ||
             (rawBaseDigits.length >= 6 ? rawBaseDigits : '');
+          const catText = Array.isArray(r.categories)
+            ? r.categories.map((cat) => decodeHtml(cat?.name || '')).filter(Boolean).join(' > ')
+            : '';
           if (!candidates.has(r.code)) {
+            const jsonImgUrl =
+              (typeof r.baseProductImageUrl === 'string' && r.baseProductImageUrl) ||
+              (typeof r.imageUrl === 'string' && r.imageUrl) ||
+              (Array.isArray(r.images) && typeof r.images[0]?.url === 'string' && r.images[0].url) ||
+              '';
             candidates.set(r.code, {
               code: String(r.code),
-              name: decodeHtml(r.name),
+              name: cleanName,
               summary: r.summary ? decodeHtml(r.summary) : '',
-              brandName: r.brandName ? decodeHtml(r.brandName) : r.manufacturer ? decodeHtml(r.manufacturer) : '',
+              brandName,
+              categoryText: catText,
+              searchTerm: term,
               ean: eanClean,
+              imageUrl: jsonImgUrl,
             });
           }
         }
@@ -459,39 +635,121 @@ async function seedShufersalDeep(uploader, maxPagesPerTerm = 2) {
     process.stdout.write('.');
   }
 
-  console.log(`\n   נמצאו ${candidates.size} מוצרי שופרסל ייחודיים — מחלץ ערכי מאקרו וברקוד...`);
+  console.log(`\n   נמצאו ${candidates.size} מוצרי שופרסל ייחודיים (דולגו מראש לפי חסימת כותרת: ${ignoredSkippedCount}) — מחלץ ערכי מאקרו וברקוד...`);
   if (candidates.size === 0) {
     console.log('   ⚠️ שופרסל לא נגישה מהרשת הנוכחית (הרץ מכתובת IP ישראלית כדי לשאוב שופרסל).');
-    return;
+    return {
+      candidatesCount: 0,
+      validCount: 0,
+      ignoredSkippedCount,
+      reasonCounts: {},
+      samples: [],
+    };
   }
 
   const arr = Array.from(candidates.values());
   let done = 0;
   let validCount = 0;
+  const reasonCounts = {};
+  const samplesByReason = new Map();
+  const MAX_SAMPLES_PER_REASON = 30;
+  const nowIso = new Date().toISOString();
+
+  function recordFailure(reason, meta, extra = {}) {
+    reasonCounts[reason] = (reasonCounts[reason] || 0) + 1;
+    let bucket = samplesByReason.get(reason);
+    if (!bucket) {
+      bucket = [];
+      samplesByReason.set(reason, bucket);
+    }
+    if (bucket.length >= MAX_SAMPLES_PER_REASON) return;
+    const title = (meta.pageTitle || extra.fallbackTitle || '').trim();
+    if (!title) return;
+    bucket.push({
+      sampleKey: `shufersal:${reason}:${normalizeIgnoredTitle(extra.code || title).slice(0, 100)}`,
+      sourceSiteId: 'shufersal',
+      sourceSiteName: 'שופרסל אונליין',
+      reason,
+      reasonLabelHe: SKIP_REASON_LABELS[reason] || reason,
+      title,
+      normalizedTitle: normalizeIgnoredTitle(title),
+      ...(extra.searchTerm ? { searchTerm: extra.searchTerm } : {}),
+      ...(extra.code ? { productCode: extra.code } : {}),
+      ...(meta.barcode ? { barcode: meta.barcode } : {}),
+      ...(meta.brand ? { brand: meta.brand } : {}),
+      ...(meta.categoryText ? { categoryText: meta.categoryText } : {}),
+      ...(meta.packageText ? { packageText: meta.packageText } : {}),
+      sourceUrl: extra.url,
+      ...(meta.sourceImageUrl ? { sourceImageUrl: meta.sourceImageUrl } : {}),
+      ...(extra.httpStatus !== undefined ? { httpStatus: extra.httpStatus } : {}),
+      ...(extra.subInfoText ? { subInfoText: extra.subInfoText } : {}),
+      ...(extra.extractedMacros ? { extractedMacros: extra.extractedMacros } : {}),
+      ...(extra.rawNutritionRows?.length ? { rawNutritionRows: extra.rawNutritionRows } : {}),
+      ...(extra.rawPageSnippet ? { rawPageSnippet: extra.rawPageSnippet.slice(0, 480) } : {}),
+      ...(extra.detailError ? { detailError: extra.detailError } : {}),
+      firstSeenAt: nowIso,
+      lastSeenAt: nowIso,
+      seenCount: 1,
+    });
+  }
 
   for (let i = 0; i < arr.length; i += 60) {
     const slice = arr.slice(i, i + 60);
     const items = await mapConcurrent(slice, 6, async (c) => {
       const url = `https://www.shufersal.co.il/online/he/p/${encodeURIComponent(c.code)}`;
-      const res = await fetchText(url);
+      const res = await fetchWithRetry(url, {}, 10000, 2);
       done++;
-      if (!res.ok) return null;
-      const nlStart = res.text.indexOf('nutritionListTitle');
-      if (nlStart < 0) return null;
+      const meta = extractShufersalPageMetadata(res.text, url, c);
 
-      const block = res.text.slice(nlStart, nlStart + 6500);
+      if (isIgnoredTitle(meta.pageTitle, ignoredSet, meta.brand)) {
+        ignoredSkippedCount++;
+        return null;
+      }
+
+      if (!res.ok || isAntiBotResponse(res.status, res.text)) {
+        const blocked = isAntiBotResponse(res.status, res.text);
+        recordFailure(blocked ? 'waf_blocked' : 'http_error', meta, {
+          code: c.code,
+          url,
+          searchTerm: c.searchTerm,
+          fallbackTitle: c.name,
+          httpStatus: res.status,
+          detailError: `HTTP ${res.status}`,
+          rawPageSnippet: decodeHtml((res.text || '').slice(0, 600)) || meta.fallbackSnippet,
+        });
+        return null;
+      }
+
+      const nlStart = res.text.indexOf('nutritionListTitle');
+      if (nlStart < 0) {
+        recordFailure('no_nutrition_block', meta, {
+          code: c.code,
+          url,
+          searchTerm: c.searchTerm,
+          fallbackTitle: c.name,
+          httpStatus: res.status,
+          rawPageSnippet: meta.fallbackSnippet,
+        });
+        return null;
+      }
+
+      const block = res.text.slice(nlStart, nlStart + 7000);
       const subInfo = decodeHtml(block.match(/<div class="subInfo">([\s\S]*?)<\/div>/i)?.[1] || '');
-      if (subInfo && !/100/.test(subInfo)) return null;
       let calories = NaN;
       let protein = NaN;
       let carbs = NaN;
       let fat = NaN;
+      const rawNutritionRows = [];
 
       for (const m of block.matchAll(
         /<div class="nutritionItem">[\s\S]*?<div class="number[^>]*title="([^"]*)"[^>]*>([\s\S]*?)<\/div>[\s\S]*?<div class="text">([^<]+)<\/div>/gi
       )) {
-        const val = parseMacro(m[1] || m[2]);
+        const rawNumStr = decodeHtml(m[1] || m[2]).trim();
+        const val = parseMacro(rawNumStr);
         const label = decodeHtml(m[3]);
+        if (label && rawNutritionRows.length < 16) {
+          rawNutritionRows.push({ label, valueText: rawNumStr || '—' });
+        }
         if (!Number.isFinite(val)) continue;
         if (label === 'אנרגיה' || label === 'קלוריות') calories = val;
         else if (label === 'חלבונים' || label === 'חלבון') protein = val;
@@ -499,15 +757,89 @@ async function seedShufersalDeep(uploader, maxPagesPerTerm = 2) {
         else if (label === 'שומנים' || label === 'שומן' || label === 'סך השומנים') fat = val;
       }
 
+      if (subInfo && !/100/.test(subInfo)) {
+        recordFailure('not_per_100g', meta, {
+          code: c.code,
+          url,
+          searchTerm: c.searchTerm,
+          fallbackTitle: c.name,
+          httpStatus: res.status,
+          subInfoText: subInfo,
+          extractedMacros: {
+            calories: Number.isFinite(calories) ? calories : null,
+            protein: Number.isFinite(protein) ? protein : null,
+            carbs: Number.isFinite(carbs) ? carbs : null,
+            fat: Number.isFinite(fat) ? fat : null,
+          },
+          rawNutritionRows,
+          rawPageSnippet: decodeHtml(block.slice(0, 700)),
+        });
+        return null;
+      }
+
+      if (
+        !Number.isFinite(calories) ||
+        !Number.isFinite(protein) ||
+        !Number.isFinite(carbs) ||
+        !Number.isFinite(fat)
+      ) {
+        recordFailure('missing_macro_labels', meta, {
+          code: c.code,
+          url,
+          searchTerm: c.searchTerm,
+          fallbackTitle: c.name,
+          httpStatus: res.status,
+          subInfoText: subInfo || undefined,
+          extractedMacros: {
+            calories: Number.isFinite(calories) ? calories : null,
+            protein: Number.isFinite(protein) ? protein : null,
+            carbs: Number.isFinite(carbs) ? carbs : null,
+            fat: Number.isFinite(fat) ? fat : null,
+          },
+          rawNutritionRows,
+          rawPageSnippet: decodeHtml(block.slice(0, 700)) || meta.fallbackSnippet,
+        });
+        return null;
+      }
+
       const per100g = roundMacros({ calories, protein, carbs, fat });
-      if (!isValidMacros(per100g)) return null;
+      if (
+        per100g.calories === 0 &&
+        per100g.protein === 0 &&
+        per100g.carbs === 0 &&
+        per100g.fat === 0
+      ) {
+        recordFailure('zero_calories_product', meta, {
+          code: c.code,
+          url,
+          searchTerm: c.searchTerm,
+          fallbackTitle: c.name,
+          httpStatus: res.status,
+          subInfoText: subInfo || undefined,
+          extractedMacros: per100g,
+          rawNutritionRows,
+        });
+        return null;
+      }
+
+      if (!isValidMacros(per100g)) {
+        recordFailure('invalid_macro_values', meta, {
+          code: c.code,
+          url,
+          searchTerm: c.searchTerm,
+          fallbackTitle: c.name,
+          httpStatus: res.status,
+          subInfoText: subInfo || undefined,
+          extractedMacros: per100g,
+          rawNutritionRows,
+        });
+        return null;
+      }
 
       const fullName =
         c.brandName && !c.name.includes(c.brandName) ? `${c.name} — ${c.brandName}` : c.name;
-      const barcode = c.ean || extractBarcodeFromHtml(res.text);
-      const smallText = decodeHtml(res.text.match(/<div class="smallText[^"]*">([\s\S]*?)<\/div>/i)?.[1] || '');
-      const isLiquid = /מ"ל|מל|מ״ל|ליטר/.test(`${subInfo} ${smallText} ${c.summary || ''}`);
-      const pkgGrams = extractPkgGrams(`${smallText} ${c.summary || ''} ${c.name}`);
+      const isLiquid = /מ"ל|מל|מ״ל|ליטר/.test(`${subInfo} ${meta.smallText} ${c.summary || ''}`);
+      const pkgGrams = extractPkgGrams(`${meta.smallText} ${c.summary || ''} ${c.name}`);
       const explicitUnits =
         pkgGrams && pkgGrams !== 100
           ? [{ label: `אריזה שלמה (${pkgGrams} ${isLiquid ? 'מ״ל' : 'גרם'})`, grams: pkgGrams }]
@@ -516,15 +848,16 @@ async function seedShufersalDeep(uploader, maxPagesPerTerm = 2) {
       return {
         id: `shufersal-${c.code.replace(/[^a-zA-Z0-9_-]/g, '')}`,
         name: fullName,
-        brand: c.brandName || 'שופרסל אונליין',
+        brand: meta.brand || 'שופרסל אונליין',
         category: 'סופרמרקט שופרסל',
-        ...(barcode.length >= 6 ? { barcode } : {}),
+        ...(meta.barcode.length >= 6 ? { barcode: meta.barcode } : {}),
         per100g,
         units: inferUnits(fullName, isLiquid, explicitUnits),
         source: 'scraper',
         sourceSiteId: 'shufersal',
         sourceSiteName: 'שופרסל אונליין',
         sourceUrl: url,
+        ...(meta.sourceImageUrl ? { sourceImageUrl: meta.sourceImageUrl } : {}),
         updatedAt: new Date().toISOString(),
       };
     });
@@ -536,6 +869,38 @@ async function seedShufersalDeep(uploader, maxPagesPerTerm = 2) {
       console.log(`   עובדו ${done}/${arr.length} (${validCount} תקינים עם 4 מאקרו)`);
     }
   }
+
+  const samples = Array.from(samplesByReason.values()).flat();
+  const reasonSummaryParts = Object.entries(reasonCounts).map(
+    ([r, cnt]) => `${SKIP_REASON_LABELS[r] || r}: ${cnt}`
+  );
+  if (reasonSummaryParts.length > 0 || ignoredSkippedCount > 0) {
+    console.log(
+      `   📊 סיכום דילוגים/כשלים בשופרסל: דוגמאות נשמרו (${samples.length}) | נחסמו לפי כותרת: ${ignoredSkippedCount}`
+    );
+    for (const part of reasonSummaryParts) {
+      console.log(`      • ${part}`);
+    }
+  }
+
+  const diagPayload = {
+    sourceSiteId: 'shufersal',
+    reasonCounts,
+    ignoredSkippedCount,
+    samples,
+    replaceCountsForSource: true,
+    generatedAt: nowIso,
+  };
+  saveSkippedDiagnosticsLocal(diagPayload);
+
+  return {
+    candidatesCount: candidates.size,
+    validCount,
+    ignoredSkippedCount,
+    reasonCounts,
+    samples,
+    diagPayload,
+  };
 }
 
 // 3. Fuder — מותגי סופרים ישראלים (~5,398 מוצרים) עם ריטריי וקצב עדין נגד 429
@@ -1022,6 +1387,114 @@ async function seedVictoryAndNizat(uploader, fullMode = false) {
   console.log(`   ✅ ויקטורי: ${vCount} מוצרים (עם ברקוד + משקל) | ניצת הדובדבן: ${nCount} מוצרים.`);
 }
 
+async function fetchIgnoredTitleSetFromApi(apiUrl, secret) {
+  const set = new Set();
+  if (!apiUrl || !secret) return set;
+  try {
+    const res = await callAdminScraperApi(apiUrl, secret, {
+      action: 'get_scraper_diagnostics',
+    });
+    const list = Array.isArray(res?.ignoredNormalizedTitles)
+      ? res.ignoredNormalizedTitles
+      : Array.isArray(res?.diagnostics?.ignoredTitles)
+        ? res.diagnostics.ignoredTitles.map((r) => r.normalizedTitle || r.title)
+        : [];
+    for (const t of list) {
+      const norm = normalizeIgnoredTitle(t);
+      if (norm) set.add(norm);
+    }
+    if (set.size > 0) {
+      console.log(`   🚫 נטענו ${set.size} כותרות חסומות מדאשבורד הניהול ("אל תשמור שוב").`);
+    }
+  } catch (err) {
+    console.warn(`   ⚠️ לא ניתן היה לטעון רשימת כותרות חסומות: ${err?.message || err}`);
+  }
+  return set;
+}
+
+async function runPostSyncLoops(apiUrl, secret, opts = {}) {
+  if (opts.shufersalDiag && opts.shufersalDiag.candidatesCount > 0) {
+    try {
+      await callAdminScraperApi(apiUrl, secret, {
+        action: 'report_scraper_diagnostics',
+        diagnostics: opts.shufersalDiag.diagPayload,
+      });
+      console.log('   📋 דוח דגימות דילוג/כשלים נשמר בדאשבורד המנהל.');
+    } catch (err) {
+      console.warn(`   ⚠️ שמירת דוח דגימות לדאשבורד נכשלה: ${err?.message || err}`);
+    }
+  }
+
+  try {
+    const bfJson = await callAdminScraperApi(apiUrl, secret, { action: 'backfill_catalog_meta' });
+    if (bfJson?.ok !== false) {
+      console.log(
+        `   🏷️  השלמת ברקודים ומידות ב-DB: נסרקו ${bfJson.scanned ?? 0}, הושלמו ${bfJson.updatedBarcodes ?? 0} ברקודים ו-${bfJson.updatedUnits ?? 0} מידות אריזה.`
+      );
+    }
+  } catch (err) {
+    console.warn(`   ⚠️ backfill_catalog_meta: ${err?.message || err}`);
+  }
+
+  if (!opts.postSync) return;
+
+  console.log('\n🖼️  מסנכרן תמונות מוצרים חדשות ל-Cloudflare R2...');
+  let syncedImgs = 0;
+  let recoveredImgs = 0;
+  let failedImgs = 0;
+  for (let b = 1; b <= 160; b++) {
+    try {
+      const img = await callAdminScraperApi(apiUrl, secret, {
+        action: 'backfill_images',
+        limit: 25,
+        ...(opts.shufersalOnly ? { scraperId: 'shufersal' } : {}),
+      });
+      if (!img.r2Configured) {
+        console.log('   ℹ️ R2 אינו מוגדר בשרת היעד — דילוג על סנכרון תמונות.');
+        break;
+      }
+      syncedImgs += Number(img.synced || 0);
+      recoveredImgs += Number(img.recovered || 0);
+      failedImgs += Number(img.failed || 0);
+      const processed = Number(img.processed || 0);
+      const remaining = Number(img.remainingPending || 0);
+      console.log(
+        `   אצווה ${b}: הועלו ${img.synced ?? 0}, שוחזרו ${img.recovered ?? 0}, נכשלו ${img.failed ?? 0}, נותרו בתור ${remaining}`
+      );
+      if (!img.ok || processed === 0 || remaining === 0) break;
+    } catch (err) {
+      console.warn(`   ⚠️ סנכרון תמונות נעצר: ${err?.message || err}`);
+      break;
+    }
+  }
+  console.log(
+    `   ✅ סיכום תמונות R2: הועלו ${syncedImgs}, שוחזרו ${recoveredImgs}, נכשלו ${failedImgs}.`
+  );
+
+  console.log('\n🧠 משלים Embeddings לחיפוש סמנטי...');
+  let embeddedTotal = 0;
+  for (let b = 1; b <= 20; b++) {
+    try {
+      const emb = await callAdminScraperApi(apiUrl, secret, {
+        action: 'backfill_embeddings',
+        pages: 80,
+      });
+      embeddedTotal += Number(emb.embedded || 0);
+      if (emb.rateLimited || emb.isDailyQuota) {
+        console.log(`   ⏸️ מגבלת קצב/מכסה של Gemini (${emb.error || 'rate limit'}) — ימשיך אוטומטית בהרצה הבאה.`);
+        break;
+      }
+      if (!emb.ok || Number(emb.processed || 0) === 0 || Number(emb.remainingEstimate || 0) === 0) {
+        break;
+      }
+    } catch (err) {
+      console.warn(`   ⚠️ אינדוקס Embeddings נעצר: ${err?.message || err}`);
+      break;
+    }
+  }
+  console.log(`   ✅ סה"כ אופנדקסו כעת: ${embeddedTotal} מוצרים.`);
+}
+
 async function main() {
   loadLocalEnv();
   const args = process.argv.slice(2);
@@ -1030,25 +1503,40 @@ async function main() {
   const shufersalOnly = args.includes('--shufersal-only');
   const extrasOnly = args.includes('--extras-only');
   const backfillOnly = args.includes('--backfill-only');
-  const apiUrlArg = args.find((a) => a.startsWith('--api-url='))?.split('=')[1] || process.env.SPOT_API_URL || '';
-  const secretArg = args.find((a) => a.startsWith('--secret='))?.split('=')[1] || process.env.CRON_SECRET || '';
+  const postSync = args.includes('--post-sync');
+  const apiUrlArg = (
+    args.find((a) => a.startsWith('--api-url='))?.slice('--api-url='.length) ||
+    process.env.SPOT_API_URL ||
+    ''
+  ).trim();
+  const secretArg = (
+    args.find((a) => a.startsWith('--secret='))?.slice('--secret='.length) ||
+    process.env.CRON_SECRET ||
+    ''
+  ).trim();
 
   const modeLabel = backfillOnly
     ? 'BACKFILL (השלמת ברקודים ומידות קיימות)'
-    : extrasOnly
-      ? 'EXTRAS (Foodik + Fuder + OFF + Victory/Nizat)'
-      : fullMode
-        ? 'FULL 14K–18K+'
-        : 'BALANCED 8K–11K+';
+    : shufersalOnly
+      ? fullMode
+        ? `SHUFERSAL FULL (עומק מלא: ${SHUFERSAL_SEARCH_TERMS.length} קטגוריות x 4 עמודים)`
+        : `SHUFERSAL BALANCED (מאוזן: ${SHUFERSAL_SEARCH_TERMS.length} קטגוריות x 2 עמודים)`
+      : extrasOnly
+        ? 'EXTRAS (Foodik + Fuder + OFF + Victory/Nizat)'
+        : fullMode
+          ? 'FULL 14K–18K+'
+          : 'BALANCED 8K–11K+';
   console.log(`🚀 מתחיל הזנת קטלוג מזון ל-Supabase (מצב: ${modeLabel})...`);
   const uploader = createUploader(apiUrlArg, secretArg);
+  const ignoredSet = await fetchIgnoredTitleSetFromApi(apiUrlArg, secretArg);
 
+  let shufersalRes = null;
   if (backfillOnly) {
     // Runs backfill endpoint directly if API mode is configured
   } else if (offOnly) {
     await seedOpenFoodFacts(uploader, fullMode ? 35 : 15);
   } else if (shufersalOnly) {
-    await seedShufersalDeep(uploader, fullMode ? 4 : 2);
+    shufersalRes = await seedShufersalDeep(uploader, fullMode ? 4 : 2, { ignoredSet });
   } else if (extrasOnly) {
     await seedFoodikWide(uploader, fullMode ? 4 : 3);
     await seedOpenFoodFacts(uploader, fullMode ? 35 : 20);
@@ -1056,7 +1544,7 @@ async function main() {
     await seedFuder(uploader, fullMode ? 54 : 30);
   } else {
     await seedMohFull(uploader);
-    await seedShufersalDeep(uploader, fullMode ? 3 : 2);
+    shufersalRes = await seedShufersalDeep(uploader, fullMode ? 3 : 2, { ignoredSet });
     await seedFoodikWide(uploader, fullMode ? 4 : 3);
     await seedOpenFoodFacts(uploader, fullMode ? 35 : 12);
     await seedSugatAndFoodGroups(uploader);
@@ -1067,22 +1555,17 @@ async function main() {
   const totalUploaded = await uploader.flush();
 
   if (apiUrlArg && secretArg) {
-    try {
-      const bfRes = await fetch(`${apiUrlArg.replace(/\/+$/, '')}/api/admin/scrapers`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${secretArg}`,
-        },
-        body: JSON.stringify({ action: 'backfill_catalog_meta' }),
-      });
-      const bfJson = await bfRes.json();
-      if (bfRes.ok && bfJson.ok) {
-        console.log(
-          `   🏷️  השלמת ברקודים ומידות ב-DB: נסרקו ${bfJson.scanned}, הושלמו ${bfJson.updatedBarcodes} ברקודים ו-${bfJson.updatedUnits} מידות אריזה.`
-        );
-      }
-    } catch {}
+    await runPostSyncLoops(apiUrlArg, secretArg, {
+      postSync,
+      shufersalOnly,
+      shufersalDiag: shufersalRes,
+    });
+  }
+
+  if (shufersalOnly && shufersalRes && shufersalRes.candidatesCount === 0) {
+    console.error('\n❌ לא נשלפו מוצרים משופרסל (ייתכן שחסימת WAF / IP לא-ישראלי).');
+    process.exitCode = 1;
+    return;
   }
 
   console.log(`\n🎉 הסתיים בהצלחה! הועלו/עודכנו סה"כ ${totalUploaded.toLocaleString('he-IL')} מוצרים ייחודיים לטבלת food_catalog_items!`);

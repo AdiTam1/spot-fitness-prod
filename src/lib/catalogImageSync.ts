@@ -349,6 +349,7 @@ export async function fetchAndCompressCatalogImage(
 
 export interface CatalogImageQueueRow {
   id: string;
+  name?: string | null;
   barcode?: string | null;
   source_site_id?: string | null;
   source_image_url?: string | null;
@@ -356,6 +357,14 @@ export interface CatalogImageQueueRow {
   image_url?: string | null;
   image_status?: string | null;
   image_attempts?: number | null;
+}
+
+export interface CatalogImageFailureSample {
+  id: string;
+  name?: string;
+  sourceSiteId?: string;
+  sourceImageUrl?: string;
+  error: string;
 }
 
 export async function syncSingleCatalogItemImage(
@@ -513,6 +522,7 @@ export async function syncPendingCatalogImagesBatch(opts: {
   failed: number;
   skipped: number;
   remainingPending?: number;
+  failedSamples?: CatalogImageFailureSample[];
   error?: string;
 }> {
   const cfg = getR2Config();
@@ -548,7 +558,7 @@ export async function syncPendingCatalogImagesBatch(opts: {
   let q = supabase
     .from('food_catalog_items')
     .select(
-      'id, barcode, source_site_id, source_image_url, source_image_hash, image_url, image_status, image_attempts'
+      'id, name, barcode, source_site_id, source_image_url, source_image_hash, image_url, image_status, image_attempts'
     )
     .eq('image_status', 'pending')
     .not('source_image_url', 'is', null)
@@ -584,6 +594,7 @@ export async function syncPendingCatalogImagesBatch(opts: {
   let failed = 0;
   let skipped = 0;
   let idx = 0;
+  const failedSamples: CatalogImageFailureSample[] = [];
 
   async function worker() {
     while (true) {
@@ -595,8 +606,18 @@ export async function syncPendingCatalogImagesBatch(opts: {
       const res = await syncSingleCatalogItemImage(item, bufferCache);
       if (res.status === 'synced') synced++;
       else if (res.status === 'recovered') recovered++;
-      else if (res.status === 'failed') failed++;
-      else skipped++;
+      else if (res.status === 'failed') {
+        failed++;
+        if (failedSamples.length < 15) {
+          failedSamples.push({
+            id: item.id,
+            name: item.name ? String(item.name).slice(0, 180) : undefined,
+            sourceSiteId: item.source_site_id || undefined,
+            sourceImageUrl: item.source_image_url || undefined,
+            error: res.error || 'כשל בהורדה/העלאה ל-R2',
+          });
+        }
+      } else skipped++;
     }
   }
 
@@ -618,6 +639,7 @@ export async function syncPendingCatalogImagesBatch(opts: {
     failed,
     skipped,
     remainingPending: remainingPending ?? undefined,
+    ...(failedSamples.length > 0 ? { failedSamples } : {}),
   };
 }
 
