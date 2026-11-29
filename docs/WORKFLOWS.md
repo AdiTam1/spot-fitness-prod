@@ -55,3 +55,15 @@ See `HETZNER_INFRA_GUIDE.md` §7 (`pg_dump -F c`, `docker cp`, `scp`). Hetzner d
 3. Sanitize input; authorize coach↔trainee access explicitly.
 4. Never use the full-table helpers listed in CLAUDE.md. Add the file to the guard list in `scripts/architecture-guards.test.mjs` if it is hot.
 5. Add new env vars to ARCHITECTURE §11.
+
+## 10. Running DB integration tests (real Postgres)
+`src/lib/__tests__/dbFunctions.test.ts` exercises the SQL functions, leases, RLS/grants and telemetry rollup against a real Postgres. It is **skipped** unless `SPOT_TEST_DATABASE_URL` is set, and it refuses to run if the connected database name does not contain `test`.
+
+```bash
+# 1. A throwaway Postgres >= 14 with pg_trgm and pgvector installed (never point this at production)
+# 2. Build the database: Supabase-like roles/grants + schema.sql + all migrations in order
+PGHOST=localhost PGPORT=5432 PGUSER=postgres scripts/test-db/setup.sh spot_test
+# 3. Run the tests
+SPOT_TEST_DATABASE_URL="postgres://postgres@localhost:5432/spot_test" npm run test:unit
+```
+Notes: the semantic-search migration needs pgvector >= 0.7 (`halfvec`); on older versions `setup.sh` reports that migration (and the final statement of the 20261128 migration) as FAILED and everything else is still applied — semantic/hybrid search is then untested. The tests cover the DB layer only; the `supabase-js` -> PostgREST path (e.g. `updateTraineeAtomic` CAS, legacy password upgrade) is not covered because PostgREST is not part of this setup.

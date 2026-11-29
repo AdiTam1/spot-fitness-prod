@@ -1,0 +1,286 @@
+/**
+ * SQL-level integration tests against a REAL Postgres with the project's schema + migrations applied.
+ * Skipped unless SPOT_TEST_DATABASE_URL is set. The database name must contain "test" (safety guard:
+ * these tests write and delete rows). See docs/WORKFLOWS.md "Running DB integration tests".
+ *
+ * Not covered here: semantic/hybrid food search (needs pgvector >= 0.7 for halfvec).
+ */
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import pg from 'pg';
+
+const url = process.env.SPOT_TEST_DATABASE_URL;
+const enabled = Boolean(url);
+let pool: pg.Pool;
+const q = <T extends pg.QueryResultRow = pg.QueryResultRow>(sql: string, params: unknown[] = []) =>
+  pool.query<T>(sql, params);
+
+before(async () => {
+  if (!enabled) return;
+  pool = new pg.Pool({ connectionString: url, max: 20 });
+  // Safety guard: these tests write and delete rows. Ask the server which database we are really on.
+  const { rows } = await pool.query('select current_database() as db');
+  if (!/test/i.test(rows[0].db)) {
+    await pool.end();
+    throw new Error(`refusing to run DB tests against "${rows[0].db}": database name must contain "test"`);
+  }
+});
+after(async () => {
+  if (enabled) await pool.end();
+});
+
+const opts = { skip: enabled ? false : 'SPOT_TEST_DATABASE_URL not set' };
+
+describe('consume_api_rate_limits (persistent limiter)', opts, () => {
+  const consume = async (key: string, hour: number, day: number) =>
+    (await q('select * from consume_api_rate_limits($1,$2,$3)', [key, hour, day])).rows[0];
+
+  it('allows up to the hour limit, then blocks with window=hour and a retry hint', async () => {
+    const key = `t:hour:${Date.now()}`;
+    for (let i = 0; i < 3; i++) assert.equal((await consume(key, 3, 100)).allowed, true, `call ${i}`);
+    const blocked = await consume(key, 3, 100);
+    assert.equal(blocked.allowed, false);
+    assert.equal(blocked.blocked_window, 'hour');
+    assert.ok(blocked.retry_after_sec >= 1 && blocked.retry_after_sec <= 3600);
+  });
+
+  it('blocks on the day limit even when the hour limit is fine', async () => {
+    const key = `t:day:${Date.now()}`;
+    for (let i = 0; i < 2; i++) await consume(key, 100, 2);
+    const blocked = await consume(key, 100, 2);
+    assert.equal(blocked.allowed, false);
+    assert.equal(blocked.blocked_window, 'day');
+  });
+
+  it('keeps separate counters per key and refuses empty keys', async () => {
+    const a = `t:a:${Date.now()}`;
+    const b = `t:b:${Date.now()}`;
+    await consume(a, 1, 10);
+    assert.equal((await consume(a, 1, 10)).allowed, false);
+    assert.equal((await consume(b, 1, 10)).allowed, true);
+    assert.equal((await consume('   ', 5, 5)).allowed, false);
+  });
+
+  it('is atomic under concurrency: 40 parallel calls with limit 10 allow exactly 10', async () => {
+    const key = `t:race:${Date.now()}`;
+    const results = await Promise.all(Array.from({ length: 40 }, () => consume(key, 10, 1000)));
+    assert.equal(results.filter((r) => r.allowed).length, 10);
+  });
+});
+
+describe('scraper checkpoint leases', opts, () => {
+  const acquire = async (src: string, owner: string, ttl = 300) =>
+    (await q('select acquire_scraper_checkpoint_lease($1,$2,$3) as r', [src, owner, ttl])).rows[0].r;
+  const release = async (src: string, owner: string) =>
+    (await q('select release_scraper_checkpoint_lease($1,$2) as r', [src, owner])).rows[0].r;
+
+  it('grants one owner at a time, lets the owner re-acquire, and frees on release', async () => {
+    const src = `lease-${Date.now()}`;
+    assert.equal((await acquire(src, 'worker-1')).acquired, true);
+    const other = await acquire(src, 'worker-2');
+    assert.equal(other.acquired, false);
+    assert.equal(other.reason, 'already_locked');
+    assert.equal((await acquire(src, 'worker-1')).acquired, true, 'same owner can renew');
+    assert.equal(await release(src, 'worker-2'), false, 'non-owner cannot release');
+    assert.equal(await release(src, 'worker-1'), true);
+    assert.equal((await acquire(src, 'worker-2')).acquired, true);
+  });
+
+  it('takes over an expired lease and rejects invalid arguments', async () => {
+    const src = `lease-exp-${Date.now()}`;
+    await acquire(src, 'worker-1');
+    await q("update scraper_sync_checkpoints set locked_until = now() - interval '1 minute' where source_id = $1", [src]);
+    assert.equal((await acquire(src, 'worker-2')).acquired, true);
+    assert.equal((await acquire('', 'x')).acquired, false);
+    assert.equal((await acquire(src, '')).reason, 'invalid_args');
+  });
+
+  it('exactly one of 20 racing workers wins the lease', async () => {
+    const src = `lease-race-${Date.now()}`;
+    const results = await Promise.all(Array.from({ length: 20 }, (_, i) => acquire(src, `w-${i}`)));
+    assert.equal(results.filter((r) => r.acquired).length, 1);
+  });
+});
+
+describe('upsert_food_catalog_batch', opts, () => {
+  const item = (id: string, over: Record<string, unknown> = {}) => ({
+    id, name: `מוצר ${id}`, name_norm: `מוצר ${id}`, brand: 'Test', category: 'x',
+    calories: 120, protein: 10, carbs: 5, fat: 2, source: 'scraper', content_hash: `h-${id}`, ...over,
+  });
+  const upsert = async (items: unknown[]) =>
+    (await q('select upsert_food_catalog_batch($1::jsonb) as r', [JSON.stringify(items)])).rows[0].r;
+
+  it('inserts new rows, skips unchanged ones, and updates when the content hash changes', async () => {
+    const id = `ub-${Date.now()}`;
+    const first = await upsert([item(id)]);
+    assert.equal(first.inserted, 1);
+    const again = await upsert([item(id)]);
+    assert.equal(again.inserted, 0);
+    assert.equal(again.updated, 0);
+    assert.equal(again.skipped_unchanged, 1);
+    const changed = await upsert([item(id, { calories: 200, content_hash: 'new-hash' })]);
+    assert.equal(changed.updated, 1);
+    const row = (await q('select calories from food_catalog_items where id=$1', [id])).rows[0];
+    assert.equal(Number(row.calories), 200);
+  });
+
+  it('deduplicates repeated ids within one batch (no 21000 error)', async () => {
+    const id = `ub-dup-${Date.now()}`;
+    const res = await upsert([item(id), item(id, { name: 'dup', name_norm: 'dup' })]);
+    assert.equal(res.total, 2);
+    assert.equal(res.inserted, 1);
+  });
+
+  it('drops invalid rows (no name / all-zero macros) and clamps macros to sane ranges', async () => {
+    const ok = `ub-ok-${Date.now()}`;
+    const res = await upsert([
+      item(`ub-zero-${Date.now()}`, { calories: 0, protein: 0, carbs: 0, fat: 0 }),
+      { id: `ub-noname-${Date.now()}`, name: '', name_norm: '', calories: 10 },
+      item(ok, { calories: 99999, protein: 5000 }),
+    ]);
+    assert.equal(res.inserted, 1);
+    const row = (await q('select calories, protein from food_catalog_items where id=$1', [ok])).rows[0];
+    assert.equal(Number(row.calories), 950);
+    assert.equal(Number(row.protein), 100);
+  });
+
+  it('handles non-array / empty input gracefully', async () => {
+    assert.equal((await upsert([])).total, 0);
+    assert.equal((await q("select upsert_food_catalog_batch('{}'::jsonb) as r")).rows[0].r.total, 0);
+    assert.equal((await q('select upsert_food_catalog_batch(null) as r')).rows[0].r.total, 0);
+  });
+
+  it('strips non-digits from barcodes', async () => {
+    const id = `ub-bar-${Date.now()}`;
+    await upsert([item(id, { barcode: '729-000 0012' })]);
+    assert.equal((await q('select barcode from food_catalog_items where id=$1', [id])).rows[0].barcode, '7290000012');
+  });
+});
+
+describe('insert_ai_trace_with_prune', opts, () => {
+  const trace = (id: string, over: Record<string, unknown> = {}) => ({
+    id, userId: 'u1', userName: 'U', userRole: 'trainee', mode: 'analyze', queueType: 'crashed', ...over,
+  });
+  const insert = async (t: unknown, media: unknown[] = []) =>
+    (await q('select insert_ai_trace_with_prune($1::jsonb,$2::jsonb) as r', [JSON.stringify(t), JSON.stringify(media)])).rows[0].r;
+
+  it('caps the crashed queue at 100 while never evicting pinned (saved) traces', async () => {
+    await q("delete from ai_trace_conversations where queue_type='crashed'");
+    await insert(trace('pinned-1', { isSaved: true, createdAt: '2020-01-01T00:00:00Z' }));
+    for (let i = 0; i < 120; i++) {
+      await insert(trace(`c-${i}`, { createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString() }));
+    }
+    const { rows } = await q("select count(*)::int as n, bool_or(id='pinned-1') as pinned from ai_trace_conversations where queue_type='crashed'");
+    assert.equal(rows[0].n, 100);
+    assert.equal(rows[0].pinned, true, 'pinned trace survives pruning even though it is the oldest');
+    const oldest = (await q("select id from ai_trace_conversations where queue_type='crashed' and id like 'c-%' order by created_at asc limit 1")).rows[0].id;
+    assert.equal(oldest, 'c-21', 'FIFO: oldest unpinned traces are evicted first');
+  });
+
+  it('is idempotent on the same id and stores media rows', async () => {
+    const id = `m-${Date.now()}`;
+    await insert(trace(id, { queueType: 'history' }), [{ hash: 'h1', angle: 'top', dataUrl: 'data:image/png;base64,AA' }]);
+    await insert(trace(id, { queueType: 'history', errorCode: 'E1' }), [{ hash: 'h2', angle: 'side', dataUrl: 'data:x' }]);
+    assert.equal((await q('select count(*)::int n from ai_trace_conversations where id=$1', [id])).rows[0].n, 1);
+    const media = (await q('select media_hash from ai_trace_media where trace_id=$1', [id])).rows;
+    assert.deepEqual(media.map((m) => m.media_hash), ['h2'], 'media is replaced, not duplicated');
+  });
+});
+
+describe('row level security and grants', opts, () => {
+  async function asRole<T>(role: string, fn: (c: pg.PoolClient) => Promise<T>): Promise<T> {
+    const c = await pool.connect();
+    try {
+      await c.query(`set role ${role}`);
+      return await fn(c);
+    } finally {
+      await c.query('reset role');
+      c.release();
+    }
+  }
+
+  for (const table of ['coaches', 'trainees', 'trainee_groups', 'nutrition_templates']) {
+    it(`anon and authenticated cannot read or write ${table}`, async () => {
+      for (const role of ['anon', 'authenticated']) {
+        await asRole(role, async (c) => {
+          await assert.rejects(c.query(`select * from ${table} limit 1`), /permission denied/i, `${role} select`);
+          await assert.rejects(c.query(`delete from ${table}`), /permission denied/i, `${role} delete`);
+        });
+      }
+    });
+  }
+
+  it('service_role can still read and write the sensitive tables', async () => {
+    await asRole('service_role', async (c) => {
+      const id = `rls-${Date.now()}`;
+      await c.query(
+        `insert into coaches (id,email,password,name,invite_code) values ($1,$2,'x','n',$3)`,
+        [id, `${id}@t.l`, id]
+      );
+      assert.equal((await c.query('select count(*)::int n from coaches where id=$1', [id])).rows[0].n, 1);
+      await c.query('delete from coaches where id=$1', [id]);
+    });
+  });
+
+  it('anon can read the public food catalog but RLS blocks writes', async () => {
+    const id = `rls-food-${Date.now()}`;
+    await q(
+      `insert into food_catalog_items (id,name,name_norm,calories,protein,carbs,fat) values ($1,'n','n',1,1,1,1)`,
+      [id]
+    );
+    await asRole('anon', async (c) => {
+      assert.equal((await c.query('select id from food_catalog_items where id=$1', [id])).rowCount, 1);
+      assert.equal((await c.query('delete from food_catalog_items where id=$1', [id])).rowCount, 0, 'delete filtered by RLS');
+      assert.equal((await c.query("update food_catalog_items set name='hacked' where id=$1", [id])).rowCount, 0);
+      await assert.rejects(
+        c.query(`insert into food_catalog_items (id,name,name_norm,calories,protein,carbs,fat) values ('x-anon','n','n',1,1,1,1)`),
+        /row-level security|permission denied/i
+      );
+    });
+    assert.equal((await q('select name from food_catalog_items where id=$1', [id])).rows[0].name, 'n');
+  });
+
+  it('privileged RPCs are not executable by anon', async () => {
+    await asRole('anon', async (c) => {
+      await assert.rejects(c.query("select increment_food_pick_counts(array['x'])"), /permission denied/i);
+      await assert.rejects(c.query("select record_user_food_history_batch('u','[]'::jsonb)"), /permission denied/i);
+    });
+  });
+});
+
+describe('rollup_and_prune_telemetry', opts, () => {
+  const YESTERDAY_NOON = "(((now() at time zone 'Asia/Jerusalem')::date - 1 + time '12:00') at time zone 'Asia/Jerusalem')";
+
+  it("rolls up yesterday's API logs per route, prunes old raw rows, keeps recent ones, and is idempotent", async () => {
+    await q('truncate api_request_logs, client_telemetry_events, audit_activity_events, telemetry_daily_rollups');
+    const ins = (rid: string, route: string, status: number, ms: number, when: string) =>
+      q(
+        `insert into api_request_logs (request_id, method, route_pattern, status_code, duration_ms, created_at)
+         values ($1,'GET',$2,$3,$4,${when})`,
+        [rid, route, status, ms]
+      );
+    await ins('y1', '/api/data', 200, 100, YESTERDAY_NOON);
+    await ins('y2', '/api/data', 200, 300, YESTERDAY_NOON);
+    await ins('y3', '/api/data', 500, 200, YESTERDAY_NOON);
+    await ins('y4', '/api/food/search', 200, 50, YESTERDAY_NOON);
+    await ins('old', '/api/data', 200, 10, "now() - interval '20 days'");
+    await ins('today', '/api/data', 200, 10, 'now()');
+
+    const first = (await q('select rollup_and_prune_telemetry() as r')).rows[0].r;
+    assert.equal(first.deletedApi, 1, 'only the 20-day-old row is pruned');
+    const left = (await q('select request_id from api_request_logs order by request_id')).rows.map((r) => r.request_id);
+    assert.deepEqual(left, ['today', 'y1', 'y2', 'y3', 'y4']);
+
+    const roll = (
+      await q("select dimension, total_count::int t, error_count::int e, avg_duration_ms a from telemetry_daily_rollups where metric_key='api_route' order by dimension")
+    ).rows;
+    assert.deepEqual(roll, [
+      { dimension: '/api/data', t: 3, e: 1, a: 200 },
+      { dimension: '/api/food/search', t: 1, e: 0, a: 50 },
+    ]);
+
+    await q('select rollup_and_prune_telemetry()');
+    const again = (await q("select count(*)::int n, sum(total_count)::int t from telemetry_daily_rollups where metric_key='api_route'")).rows[0];
+    assert.deepEqual(again, { n: 2, t: 4 }, 're-running does not double-count');
+  });
+});

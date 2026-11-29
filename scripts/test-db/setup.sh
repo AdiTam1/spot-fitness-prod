@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Builds a disposable Postgres database that mimics the Supabase roles/grants, then applies
+# supabase/schema.sql and every migration in order. For DB integration tests only.
+#
+# Usage:  PGHOST=/tmp PGPORT=54329 PGUSER=postgres scripts/test-db/setup.sh [dbname]
+# The database name MUST contain "test"; an existing database with that name is dropped.
+# Requires: a running Postgres (>= 14) with the pg_trgm and pgvector extensions installed.
+# Note: semantic search migrations need pgvector >= 0.7 (halfvec); with older versions those two
+# statements fail and are reported, everything else is still applied.
+set -u
+DB="${1:-spot_test}"
+case "$DB" in *test*) ;; *) echo "refusing: database name must contain 'test'" >&2; exit 1;; esac
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+P=(psql -q -v ON_ERROR_STOP=1)
+
+psql -q -d postgres -c "drop database if exists \"$DB\"" -c "create database \"$DB\"" || exit 1
+"${P[@]}" -d "$DB" <<'SQL' || exit 1
+-- Supabase-style roles (global objects: ignore "already exists")
+do $$ begin
+  if not exists (select 1 from pg_roles where rolname='anon') then create role anon nologin; end if;
+  if not exists (select 1 from pg_roles where rolname='authenticated') then create role authenticated nologin; end if;
+  if not exists (select 1 from pg_roles where rolname='service_role') then create role service_role nologin bypassrls; end if;
+  if not exists (select 1 from pg_roles where rolname='authenticator') then create role authenticator noinherit login; end if;
+end $$;
+create schema if not exists extensions;
+create extension if not exists pg_trgm with schema extensions;
+create extension if not exists vector with schema extensions;
+grant usage on schema public, extensions to anon, authenticated, service_role;
+-- Supabase grants ALL on every new public object to these roles by default
+alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
+alter default privileges in schema public grant all on sequences to anon, authenticated, service_role;
+alter default privileges in schema public grant all on functions to anon, authenticated, service_role;
+SQL
+psql -q -d "$DB" -c "alter database \"$DB\" set search_path = public, extensions" >/dev/null
+
+FILES=(
+  supabase/schema.sql
+  supabase/migrations/20261125_food_search_and_history.sql
+  supabase/migrations/20261126_semantic_food_search.sql
+  supabase/migrations/20261125_telemetry.sql
+  supabase/migrations/20261125_ai_monitoring_rpc.sql
+  supabase/migrations/20261126_ai_conversation_traces.sql
+  supabase/migrations/20261126_role_rate_limits.sql
+  supabase/migrations/20261128_catalog_images_and_sync.sql
+  supabase/migrations/20261128_hardening_and_cas.sql
+  supabase/migrations/20261129_lock_down_rls.sql
+)
+for f in "${FILES[@]}"; do
+  out=$(PGOPTIONS="-c search_path=public,extensions" "${P[@]}" -d "$DB" -f "$ROOT/$f" 2>&1) \
+    && echo "ok      $f" || echo "FAILED  $f: $(echo "$out" | grep -m1 -iE 'error')"
+done
+echo "database '$DB' ready"

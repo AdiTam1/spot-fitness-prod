@@ -77,3 +77,8 @@ Not scanned by design: `.gitignore`d files, `*.bat`, `.env.example`, `android/ap
 ## G. Found by new tests
 - `verifySessionToken` returned `undefined` (not `null`) for a validly signed token of another kind (steps-sync) that has no `user`. Not exploitable (falsy), but fixed on branch to return `null`; covered by `serverAuth.test.ts`.
 - `aiGroundingAndTrace.test.ts` (existing) and `next build` create a `.data/` directory in the repo root as a side effect of importing server modules in local-file mode (gitignored, harmless, but untidy).
+
+## H. DB integration tests (added with `dbFunctions.test.ts`)
+- Verified against a real Postgres 16: persistent limiter is atomic (40 parallel calls, limit 10 -> exactly 10 allowed), scraper leases are exclusive under a 20-way race, `upsert_food_catalog_batch` skip/update/dedupe/clamp behaviour, AI trace pruning (cap 100, pinned traces survive, FIFO), telemetry rollup + prune (idempotent), and that `20261129_lock_down_rls.sql` really denies `anon`/`authenticated` on `coaches`, `trainees`, `trainee_groups`, `nutrition_templates` while `service_role` keeps access.
+- NOT covered: `halfvec`/semantic search (pgvector 0.6 in the test environment; production needs >= 0.7 — it already has it), the `supabase-js`/PostgREST layer (CAS in `updateTraineeAtomic`, legacy-password upgrade on login, `loadAllTraineesRowsBatchedFromSupabase`), Supabase Storage.
+- The DB tests are skipped in `npm test` by default (no database); they are not run in CI.
