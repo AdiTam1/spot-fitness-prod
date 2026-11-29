@@ -413,7 +413,9 @@ async function callAdminScraperApi(apiUrl, secret, payload) {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${secret}`,
     },
-    body: JSON.stringify(payload),
+    // includeReport:false = compact replies: this script never uses the scraper report / diagnostics blobs
+    // (each one is Vercel Fast Origin Transfer: ~14 KB report, up to ~400 KB diagnostics)
+    body: JSON.stringify({ includeReport: false, ...payload }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {

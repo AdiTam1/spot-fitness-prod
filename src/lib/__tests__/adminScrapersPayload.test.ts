@@ -149,3 +149,31 @@ describe('POST get_checkpoints (worker-health card refresh)', () => {
     assert.deepEqual(Object.keys(body).sort(), ['checkpoints', 'ok'], 'no report, no diagnostics');
   });
 });
+
+describe('compact replies for scripts (includeReport:false)', () => {
+  const post = async (body: Record<string, unknown>) =>
+    (await route.POST(mk('/api/admin/scrapers', 'POST', body))).json();
+
+  it('backfill_catalog_meta: default keeps the report, includeReport:false drops it', async () => {
+    assert.ok((await post({ action: 'backfill_catalog_meta' })).report);
+    const compact = await post({ action: 'backfill_catalog_meta', includeReport: false });
+    assert.equal('report' in compact, false);
+    assert.ok('updatedCachedBrands' in compact, 'the stats the script prints are still there');
+  });
+
+  it('get_scraper_diagnostics: compact mode returns only the block list the scripts need', async () => {
+    const full = await post({ action: 'get_scraper_diagnostics' });
+    assert.ok(full.diagnostics && Array.isArray(full.ignoredNormalizedTitles));
+    const compact = await post({ action: 'get_scraper_diagnostics', includeReport: false });
+    assert.deepEqual(Object.keys(compact).sort(), ['ignoredNormalizedTitles', 'ok']);
+    assert.deepEqual(compact.ignoredNormalizedTitles, full.ignoredNormalizedTitles);
+  });
+
+  it('report_scraper_diagnostics: compact mode does not echo the whole diagnostics state back', async () => {
+    const payload = { diagnostics: { samples: [], reasonCounts: {}, sourceSiteId: 'shufersal' } };
+    const full = await post({ action: 'report_scraper_diagnostics', ...payload });
+    assert.ok(full.diagnostics);
+    const compact = await post({ action: 'report_scraper_diagnostics', includeReport: false, ...payload });
+    assert.deepEqual(compact, { ok: true });
+  });
+});

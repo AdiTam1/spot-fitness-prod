@@ -213,7 +213,7 @@ async function runHttpApiBatchLoop(opts) {
     }
 
     try {
-      const metaRes = await callApi({ action: 'backfill_catalog_meta' });
+      const metaRes = await callApi({ action: 'backfill_catalog_meta', includeReport: false });
       console.log(
         `[http-worker] meta-backfill scanned=${metaRes.scanned ?? 0} barcodes=${metaRes.updatedBarcodes ?? 0} units=${metaRes.updatedUnits ?? 0}`
       );

@@ -269,6 +269,9 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
           backfillFoodCatalogBarcodesAndUnits(),
           backfillCachedScraperBrands(),
         ]);
+        if (body.includeReport === false) {
+          return NextResponse.json({ ...stats, updatedCachedBrands });
+        }
         const { report } = await getScraperState(true);
         return NextResponse.json({
           ...stats,
@@ -451,10 +454,15 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
       }
       case 'get_scraper_diagnostics': {
         const diagnostics = await getScraperDiagnosticsState(true);
+        const ignoredNormalizedTitles = diagnostics.ignoredTitles.map((r) => r.normalizedTitle);
+        if (body.includeReport === false) {
+          // compact mode (scripts): only the block list, not up to ~400 KB of skipped-item samples
+          return NextResponse.json({ ok: true, ignoredNormalizedTitles });
+        }
         return NextResponse.json({
           ok: true,
           diagnostics,
-          ignoredNormalizedTitles: diagnostics.ignoredTitles.map((r) => r.normalizedTitle),
+          ignoredNormalizedTitles,
         });
       }
       case 'report_scraper_diagnostics': {
@@ -472,6 +480,9 @@ export const POST = withTelemetryHandler('/api/admin/scrapers', async (request, 
           ignoredSkippedCount: Number(payload.ignoredSkippedCount) || 0,
           replaceCountsForSource: Boolean(payload.replaceCountsForSource),
         });
+        if (body.includeReport === false) {
+          return NextResponse.json({ ok: true });
+        }
         return NextResponse.json({ ok: true, diagnostics });
       }
       case 'ignore_skipped_title': {

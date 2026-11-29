@@ -28,6 +28,8 @@ import {
 } from '@/types/nutrition';
 import { AdminScraperDiagnosticsCard } from './AdminScraperDiagnosticsCard';
 import { AdminWorkerHealthCard } from './AdminWorkerHealthCard';
+import { evaluateWorkerHealth } from '@/lib/scrapers/workerHealth';
+import { buildVercelRunWarning, VercelRunKind } from '@/lib/scrapers/vercelSyncWarning';
 
 interface AdminScrapersPanelProps {
   report: ScraperSuiteReport | null;
@@ -143,6 +145,16 @@ export function AdminScrapersPanel({
     }
   };
 
+  // Heavy syncs started here run inside a Vercel function. While the nightly Hetzner worker is healthy and does the
+  // same job, ask first (no prompt when the worker is not set up or stale).
+  const confirmVercelRun = (kind: VercelRunKind): boolean => {
+    const ids = ['openfoodfacts', ...(report?.results || []).map((r) => r.id), 'shufersal'];
+    const health = evaluateWorkerHealth(liveCheckpoints ?? report?.checkpoints ?? [], ids);
+    const msg = buildVercelRunWarning(health, kind);
+    if (!msg || typeof window === 'undefined') return true;
+    return window.confirm(msg);
+  };
+
   useEffect(() => {
     // a new full report is always at least as fresh as the last checkpoints poll
     setLiveCheckpoints(null);
@@ -206,6 +218,7 @@ export function AdminScrapersPanel({
   };
 
   const handleSyncAll = async () => {
+    if (!confirmVercelRun('catalog')) return;
     setBusyAction('sync_catalog');
     try {
       const data = await callScraperApi({ action: 'sync_catalog' });
@@ -239,6 +252,7 @@ export function AdminScrapersPanel({
   };
 
   const handleSyncOne = async (scraperId: ScraperSourceId) => {
+    if (!confirmVercelRun('source')) return;
     setBusyAction(`sync:${scraperId}`);
     try {
       const data = await callScraperApi({ action: 'sync_one', scraperId });
@@ -252,6 +266,7 @@ export function AdminScrapersPanel({
   };
 
   const handleSyncOpenFoodFacts = async () => {
+    if (!confirmVercelRun('openfoodfacts')) return;
     setBusyAction('sync_off');
     try {
       const data = await callScraperApi({ action: 'sync_openfoodfacts', pages: 10 });
@@ -395,6 +410,7 @@ export function AdminScrapersPanel({
   };
 
   const handleBackfillEmbeddings = async () => {
+    if (!confirmVercelRun('embeddings')) return;
     setBusyAction('backfill_embeddings');
     setLastEmbedError(null);
     embedCancelRef.current = false;
@@ -681,6 +697,7 @@ export function AdminScrapersPanel({
   };
 
   const handleSyncCatalogStep = async (startFresh = false) => {
+    if (!confirmVercelRun('catalog')) return;
     setBusyAction('sync_step');
     catalogCancelRef.current = false;
     const cycleCutoffIso = startFresh
@@ -872,6 +889,7 @@ export function AdminScrapersPanel({
     );
 
   const handleBackfillImages = async () => {
+    if (!confirmVercelRun('images')) return;
     setBusyAction('backfill_images');
     try {
       await runBackfillImagesLoop({ fromAutoAll: false });
