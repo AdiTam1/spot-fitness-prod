@@ -12,6 +12,7 @@ import {
   PasswordInput,
   Checkbox,
   Switch,
+  Button,
 } from '@mantine/core';
 import {
   Users,
@@ -144,7 +145,7 @@ interface CoachDashboardViewProps {
     templateId: string;
     primaryCoachId?: string;
     groupId?: string;
-  }) => Promise<{ error?: string }> | void;
+  }) => Promise<{ error?: string; temporaryPassword?: string }> | void;
   onUpdateTraineeStatus: (
     traineeId: string,
     status: AccountStatus,
@@ -218,7 +219,7 @@ interface CoachDashboardViewProps {
     password: string;
     phone: string;
     inviteCode: string;
-  }) => Promise<{ error?: string }>;
+  }) => Promise<{ error?: string; temporaryPassword?: string }>;
   onUpdateCoachStatus: (coachId: string, status: 'active' | 'paused') => Promise<{ error?: string }> | void;
   onForceLogoutCoach?: (coachId: string) => Promise<{ error?: string }> | void;
   onUpdateCoachCredentials: (
@@ -556,7 +557,7 @@ export function CoachDashboardView({
   const [newTraineeModal, setNewTraineeModal] = useState(false);
   const [newTraineeName, setNewTraineeName] = useState('');
   const [newTraineeEmail, setNewTraineeEmail] = useState('');
-  const [newTraineePassword, setNewTraineePassword] = useState('123456');
+  const [newTraineePassword, setNewTraineePassword] = useState('');
   const [newTraineePhone, setNewTraineePhone] = useState('');
   const [newTraineeGoal, setNewTraineeGoal] = useState(
     'חיטוב וירידה באחוזי שומן'
@@ -609,7 +610,13 @@ export function CoachDashboardView({
   const [newCoachModal, setNewCoachModal] = useState(false);
   const [newCoachName, setNewCoachName] = useState('');
   const [newCoachEmail, setNewCoachEmail] = useState('');
-  const [newCoachPassword, setNewCoachPassword] = useState('123456');
+  const [newCoachPassword, setNewCoachPassword] = useState('');
+  // One-time display of a server-generated temporary password after creating an account.
+  const [tempPasswordNotice, setTempPasswordNotice] = useState<{
+    kind: 'trainee' | 'coach';
+    email: string;
+    password: string;
+  } | null>(null);
   const [newCoachPhone, setNewCoachPhone] = useState('');
   const [newCoachInviteCode, setNewCoachInviteCode] = useState('');
   const [coachModalError, setCoachModalError] = useState<string | null>(null);
@@ -7487,6 +7494,56 @@ export function CoachDashboardView({
       {/* מודאלים: מתאמן חדש, קבוצה חדשה, שיתוף מאמנים, ומאמן חדש              */}
       {/* ===================================================================== */}
 
+      {/* הצגת סיסמה זמנית שנוצרה בשרת (פעם אחת) */}
+      <Modal
+        opened={tempPasswordNotice !== null}
+        onClose={() => setTempPasswordNotice(null)}
+        title={<span style={{ fontWeight: 800, fontSize: 16 }}>סיסמה זמנית נוצרה</span>}
+        centered
+        radius="lg"
+      >
+        {tempPasswordNotice && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+              {tempPasswordNotice.kind === 'coach' ? 'המאמן' : 'המתאמן'}{' '}
+              <bdi dir="ltr">{tempPasswordNotice.email}</bdi> נוצר עם סיסמה זמנית. הסיסמה מוצגת
+              <b> פעם אחת בלבד</b> — העתק ושלח אותה בצורה מאובטחת, ובקש להחליף אותה בכניסה הראשונה.
+            </div>
+            <div
+              dir="ltr"
+              style={{
+                fontFamily: 'monospace',
+                fontSize: 20,
+                fontWeight: 800,
+                letterSpacing: 1,
+                textAlign: 'center',
+                padding: '14px 12px',
+                borderRadius: 16,
+                userSelect: 'all',
+                background: 'var(--surface-2, rgba(128,128,128,0.12))',
+              }}
+            >
+              {tempPasswordNotice.password}
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <Button
+                fullWidth
+                variant="light"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(tempPasswordNotice.password).catch(() => {});
+                  showToast('הסיסמה הועתקה');
+                }}
+              >
+                העתק סיסמה
+              </Button>
+              <Button fullWidth onClick={() => setTempPasswordNotice(null)}>
+                סגור
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
       {/* מודאל פתיחת מתאמן חדש */}
       <Modal
         opened={newTraineeModal}
@@ -7503,11 +7560,12 @@ export function CoachDashboardView({
           onSubmit={async (e) => {
             e.preventDefault();
             if (!newTraineeName.trim() || !newTraineeEmail.trim()) return;
-            const ok = await runBusy('create-trainee', () =>
-              onAddTrainee({
+            let generatedPassword: string | undefined;
+            const ok = await runBusy('create-trainee', async () => {
+              const res = await onAddTrainee({
                 name: newTraineeName.trim(),
                 email: newTraineeEmail.trim().toLowerCase(),
-                password: newTraineePassword.trim() || '123456',
+                password: newTraineePassword.trim(),
                 phone: newTraineePhone.trim(),
                 goal: newTraineeGoal.trim(),
                 templateId: newTraineeTplId,
@@ -7515,14 +7573,20 @@ export function CoachDashboardView({
                   ? newTraineeCoachId
                   : currentUser.id,
                 groupId: newTraineeGroupId || undefined,
-              })
-            );
+              });
+              generatedPassword = res?.temporaryPassword;
+              return res;
+            });
             if (!ok) return;
+            const createdEmail = newTraineeEmail.trim().toLowerCase();
             setNewTraineeName('');
             setNewTraineeEmail('');
-            setNewTraineePassword('123456');
+            setNewTraineePassword('');
             setNewTraineePhone('');
             setNewTraineeModal(false);
+            if (generatedPassword) {
+              setTempPasswordNotice({ kind: 'trainee', email: createdEmail, password: generatedPassword });
+            }
             showToast('חשבון המתאמן נוצר והופעל!');
           }}
           style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
@@ -7546,9 +7610,9 @@ export function CoachDashboardView({
           <PasswordInput
             dir="ltr"
             label="סיסמה ראשונית למתאמן"
+            description="השאר ריק כדי ליצור סיסמה זמנית אקראית (תוצג פעם אחת)"
             value={newTraineePassword}
             onChange={(e) => setNewTraineePassword(e.currentTarget.value)}
-            required
           />
 
           <div
@@ -7863,15 +7927,18 @@ export function CoachDashboardView({
             }
             setCoachModalError(null);
             let errorMsg: string | undefined;
+            let generatedCoachPassword: string | undefined;
+            const createdCoachEmail = newCoachEmail.trim().toLowerCase();
             const ok = await runBusy('create-coach', async () => {
               const res = await onCreateCoach({
                 name: newCoachName.trim(),
                 email: newCoachEmail.trim().toLowerCase(),
-                password: newCoachPassword.trim() || '123456',
+                password: newCoachPassword.trim(),
                 phone: newCoachPhone.trim(),
                 inviteCode: newCoachInviteCode.trim().toUpperCase(),
               });
               errorMsg = res.error;
+              generatedCoachPassword = res.temporaryPassword;
               return undefined;
             });
             if (!ok) return;
@@ -7881,10 +7948,13 @@ export function CoachDashboardView({
             }
             setNewCoachName('');
             setNewCoachEmail('');
-            setNewCoachPassword('123456');
+            setNewCoachPassword('');
             setNewCoachPhone('');
             setNewCoachInviteCode('');
             setNewCoachModal(false);
+            if (generatedCoachPassword) {
+              setTempPasswordNotice({ kind: 'coach', email: createdCoachEmail, password: generatedCoachPassword });
+            }
             showToast('חשבון המאמן נוצר ונשמר בהצלחה!');
           }}
           style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
@@ -7922,9 +7992,9 @@ export function CoachDashboardView({
           <PasswordInput
             dir="ltr"
             label="סיסמה ראשונית למאמן"
+            description="השאר ריק כדי ליצור סיסמה זמנית אקראית (תוצג פעם אחת)"
             value={newCoachPassword}
             onChange={(e) => setNewCoachPassword(e.currentTarget.value)}
-            required
           />
           <TextInput
             type="tel"

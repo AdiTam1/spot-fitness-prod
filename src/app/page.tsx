@@ -3961,7 +3961,7 @@ export default function HomePage() {
     templateId: string;
     primaryCoachId?: string;
     groupId?: string;
-  }): Promise<{ error?: string }> => {
+  }): Promise<{ error?: string; temporaryPassword?: string }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
     const res = await postDataAction({
       action: 'coach-create-trainee',
@@ -3970,8 +3970,11 @@ export default function HomePage() {
     if (!res || !res.ok) {
       return { error: await extractApiError(res, 'שגיאה בפתיחת חשבון המתאמן') };
     }
+    const json = await res.json().catch(() => null);
     await fetchAuthorizedData();
-    return {};
+    return typeof json?.temporaryPassword === 'string'
+      ? { temporaryPassword: json.temporaryPassword }
+      : {};
   };
 
   const handleUpdateTraineeStatus = async (
@@ -4181,7 +4184,7 @@ export default function HomePage() {
     password: string;
     phone: string;
     inviteCode: string;
-  }): Promise<{ error?: string }> => {
+  }): Promise<{ error?: string; temporaryPassword?: string }> => {
     if (currentUser?.role !== 'admin') {
       return { error: 'פעולה זו מותרת למנהל הראשי בלבד' };
     }
@@ -4201,7 +4204,9 @@ export default function HomePage() {
       setCoachDirectory(json.coachDirectory);
     }
     await forceRollbackRefresh();
-    return {};
+    return typeof json.temporaryPassword === 'string'
+      ? { temporaryPassword: json.temporaryPassword }
+      : {};
   };
 
   const handleUpdateCoachStatus = async (

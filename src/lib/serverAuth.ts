@@ -472,6 +472,17 @@ export function sanitizeNumber(
 }
 
 /**
+ * Random temporary password (no ambiguous characters: 0/O, 1/l/I) for accounts a coach/admin opens
+ * without choosing a password. Shown to the creator once; the user should change it afterwards.
+ */
+export function generateTemporaryPassword(length = 12): string {
+  const alphabet = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < length; i++) out += alphabet[crypto.randomInt(alphabet.length)];
+  return out;
+}
+
+/**
  * יצירת מזהה UUIDv4 קריפטוגרפי בלתי ניתן לניחוש (מונע ID Enumeration)
  */
 export function generateSecureId(prefix: string): string {

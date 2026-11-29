@@ -5,6 +5,7 @@ import { NextRequest } from 'next/server';
 import {
   checkRateLimit,
   generateSecureId,
+  generateTemporaryPassword,
   getClientIp,
   hashPassword,
   passwordNeedsRehash,
@@ -241,6 +242,25 @@ describe('sanitizers and ids', () => {
     const b = generateSecureId('trainee');
     assert.match(a, /^trainee-[0-9a-f-]{36}$/);
     assert.notEqual(a, b);
+  });
+});
+
+describe('generateTemporaryPassword', () => {
+  it('has the requested length, no ambiguous characters, and is not repeated', () => {
+    const seen = new Set<string>();
+    for (let i = 0; i < 200; i++) {
+      const p = generateTemporaryPassword();
+      assert.equal(p.length, 12);
+      assert.match(p, /^[abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789]+$/);
+      seen.add(p);
+    }
+    assert.equal(seen.size, 200);
+    assert.equal(generateTemporaryPassword(20).length, 20);
+  });
+
+  it('is accepted by the password hasher round trip', () => {
+    const p = generateTemporaryPassword();
+    assert.equal(verifyPassword(p, hashPassword(p)), true);
   });
 });
 

@@ -161,3 +161,42 @@ describe('/api/data write/read round trip', () => {
     assert.ok(bad.status >= 400 && bad.status < 600);
   });
 });
+
+describe('/api/data account creation never uses a shared default password', () => {
+  const loginRoute = async (email: string, password: string) => {
+    const sess = (await import('../../app/api/auth/session/route')) as unknown as Record<string, Handler>;
+    return sess.POST(mk('/api/auth/session', 'POST', '', { action: 'login', email, password }));
+  };
+
+  it('coach-create-trainee without a password issues a random temporary one, returned once', async () => {
+    const res = await postData(adminCookie, { action: 'coach-create-trainee', name: 'Temp T', email: 'temp-t@data.test' });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.match(json.temporaryPassword, /^[A-Za-z0-9]{12}$/);
+    assert.ok(!JSON.stringify(json.trainee).includes(json.temporaryPassword), 'password must not leak via the trainee payload');
+    assert.equal((await loginRoute('temp-t@data.test', json.temporaryPassword)).status, 200);
+    assert.equal((await loginRoute('temp-t@data.test', '123456')).status, 401, 'old default must not work');
+  });
+
+  it('coach-create-trainee with an explicit password keeps it and returns no temporaryPassword', async () => {
+    const res = await postData(adminCookie, { action: 'coach-create-trainee', name: 'Given T', email: 'given-t@data.test', password: 'Chosen-Pass-9' });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).temporaryPassword, undefined);
+    assert.equal((await loginRoute('given-t@data.test', 'Chosen-Pass-9')).status, 200);
+  });
+
+  it('admin-create-coach without a password issues a random temporary one', async () => {
+    const res = await postData(adminCookie, { action: 'admin-create-coach', name: 'Temp C', email: 'temp-c@data.test', inviteCode: 'TMPC1' });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.match(json.temporaryPassword, /^[A-Za-z0-9]{12}$/);
+    assert.equal((await loginRoute('temp-c@data.test', json.temporaryPassword)).status, 200);
+    assert.equal((await loginRoute('temp-c@data.test', '123456')).status, 401);
+  });
+
+  it('two generated passwords are different', async () => {
+    const a = await (await postData(adminCookie, { action: 'coach-create-trainee', name: 'A1', email: 'a1-gen@data.test' })).json();
+    const b = await (await postData(adminCookie, { action: 'coach-create-trainee', name: 'B1', email: 'b1-gen@data.test' })).json();
+    assert.notEqual(a.temporaryPassword, b.temporaryPassword);
+  });
+});
