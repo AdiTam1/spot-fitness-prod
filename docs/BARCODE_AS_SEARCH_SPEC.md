@@ -232,3 +232,48 @@ Effort: S ≤ ½ day, M ≈ 1–2 days, L > 2 days. "Rec." = my recommendation.
 5. `npm test` green, then manual QA on device.
 
 Each step is independently shippable; steps 1–2 are server-only and safe to merge before the UI change (old UI keeps working against the additive response).
+
+---
+
+## 11. Scanner research (web research + code review, 2026-11-30)
+
+Goal: understand why detection is slow even when the barcode is readable, and how to improve it on iPhone and Android.
+Evidence quality: vendor blogs (Dynamsoft, Scanbot, Scandit) are marketing and biased toward their SDKs; WebKit/Chromium bug trackers and MDN/caniuse are stronger. **No benchmark was found for our exact stack — every speed claim below must be measured on real devices before it is trusted.**
+
+### 11.1 What our scanner does today (`BarcodeScannerModal.tsx`)
+- `html5-qrcode` 2.3.8, `fps: 10`, `qrbox: 240×120`, `facingMode: environment` only.
+- **No** `formatsToSupport` (decodes every symbology, including QR/2D), **no** `experimentalFeatures.useBarCodeDetectorIfSupported`, **no** `videoConstraints` (no resolution request, no continuous focus, no zoom/torch).
+- Native `BarcodeDetector` is used **only for gallery files**, not for the live camera.
+- Android app = Capacitor shell loading the live website (`capacitor.config` `server.url`); only `@capacitor/android`, `app`, `core`, `push-notifications` are installed — **no camera/scanner plugin**, and there is **no iOS native project**, so iPhone users are in Safari/PWA. Both platforms therefore run `getUserMedia` + a JavaScript decoder.
+- CSP (`src/middleware.ts`): `script-src 'self' 'nonce-…'` with **no `'wasm-unsafe-eval'`**, `worker-src 'self' blob:`. A WASM decoder would be blocked in production until the CSP is changed and the `.wasm` is self-hosted.
+
+### 11.2 Findings
+1. **`html5-qrcode` is effectively unmaintained** (maintenance mode, no merged PRs, engine is the unmaintained zxing-js port) — Snyk "Inactive", project README. It is the weakest link and a dead end for improvements.
+2. **Format restriction helps.** Docs: restricting `formatsToSupport` can improve performance. For groceries we need EAN-13, EAN-8, UPC-A, UPC-E (+ optionally Code-128/ITF). An old issue reports `formatsToSupport` being ignored in v2.1.12 — verify on 2.3.8.
+3. **Native `BarcodeDetector`:** supported in Chrome for Android (since 83) and absent in Firefox; **not usable by default on iOS Safari** (flag-only on some versions, and a WebKit bug reports it stopped detecting on iOS 18). `html5-qrcode` can opt in via `useBarCodeDetectorIfSupported`, but its docs call this experimental. A library timing table exists in its `experimental.md` but its columns are unlabeled in the retrieved text.
+4. **iOS needs a WASM decoder.** The common route is the `barcode-detector` package (ZXing-C++ WASM ponyfill; the `/polyfill` entry only installs when native is missing). It loads a `.wasm` at runtime (default from jsDelivr; `prepareZXingModule` lets you self-host). No iOS Safari benchmark found.
+5. **Focus/zoom/torch exist only on Android Chrome.** `focusMode: 'continuous'`, `zoom`, `torch` via `applyConstraints` after `getCapabilities()` work on Chrome for Android, **not on iOS Safari** (one vendor says iOS exposes no focus constraints — unconfirmed by Apple/WebKit docs). Some Samsung/Android 10+ devices ignore `focusMode`; always feature-detect and swallow errors.
+6. **Resolution trade-off.** Higher resolution is slower to decode; too low blurs the bars. Advice is `ideal` (not `exact`) constraints, around 1280×720 as a starting point; tune on devices. Old WebKit reports cap capture at 720p on iOS (2017, re-verify).
+7. **Region of interest / `qrbox`.** A wide box (e.g. ~400×100, or computed from the video size) suits 1D codes. **My inference (not sourced):** an EAN-13 is 95 modules plus quiet zones; inside our 240-px-wide box that is only ~2 px per module, which is marginal for any decoder and forces the user to hold the product very close/steady. This alone could explain "readable but slow".
+8. **Native beats WebView.** Scandit/Dynamsoft state native decoding is not subject to WebView/browser limits; Google's ML Kit code scanner (Android) is the usual route. `@capacitor-mlkit/barcode-scanning` has a Capacitor ≥ 8 release line (v8.x, unofficial/Capawesome). Android caveats: the Google Code Scanner module may be missing on some devices (must check availability and offer install), and the manifest/dependency setup must be verified against the current README. `@capgo/camera-preview` also lists ML Kit barcode scanning (untested option).
+9. **iOS PWA camera permissions.** Home-screen web apps have long-standing re-prompt behaviour (WebKit bugs 215884, 280394); no confirmed fix found. Mitigation: avoid hash/route changes while the camera is open; keep one `MediaStream` alive for the whole drawer session instead of restarting it per scan.
+10. **Decoder competes with the UI thread.** Our scanner lives inside a very large React drawer; JS decoding on the main thread at the same time as React renders is a plausible cause of lag (inference). WASM decoders can run in a Worker (CSP already allows `worker-src blob:`).
+
+### 11.3 Recommended plan (needs approval — see P10 in §9)
+| Step | Change | Platform | Risk |
+|------|--------|----------|------|
+| S1 | Config-only quick win in the current component: `formatsToSupport` = EAN-13/8, UPC-A/E; wide `qrbox` computed from video width; `videoConstraints` `ideal 1280×720` + `facingMode: environment`; apply `focusMode: continuous` where capability exists; `useBarCodeDetectorIfSupported: true` | Both (native path on Android Chrome only) | Low; measure before/after |
+| S2 | Add a **benchmark harness** (dev-only page): time-to-first-valid-decode over a fixed set of 10 printed barcodes, on ≥ 2 iPhones and ≥ 3 Androids (incl. one Samsung, one low-end) | Both | None |
+| S3 | Replace `html5-qrcode` with our own thin loop: `getUserMedia` → native `BarcodeDetector` if present, else `barcode-detector` WASM (self-hosted, CSP `'wasm-unsafe-eval'` added, ideally in a Worker); throttle with `requestVideoFrameCallback`/rAF; crop to a centre ROI; checksum-validate before accepting | Both | Medium (CSP change, WASM size) |
+| S4 | Android shell only: `@capacitor-mlkit/barcode-scanning` (Google Code Scanner or live ML Kit view), web scanner remains the fallback; JS bridge `window.Capacitor.isNativePlatform()` decides | Android app | Medium; verify plugin works with Capacitor 8.6 and our remote-URL (`server.url`) setup |
+| S5 | UX: scan-region overlay sized to the real ROI, "move closer / more light" hints after 3 s without a decode, torch button (Android), haptic + beep on success, tap-to-refocus where supported | Both | Low |
+
+Recommended order: **S2 → S1 → S5 → S3 → S4**, deciding at each step on measured numbers whether the next step is still needed.
+
+### 11.4 Sources
+- html5-qrcode experimental features and format restriction: [experimental.md](https://www.github.com/mebjas/html5-qrcode/blob/master/experimental.md), [supported formats](https://scanapp.org/html5-qrcode-docs/docs/supported_code_formats), [formatsToSupport issue](https://github.com/mebjas/html5-qrcode/issues/345), [qrbox/config](https://scanapp.org/html5-qrcode-docs/docs/apis/interfaces/Html5QrcodeCameraScanConfig), [dynamic qrbox](https://scanapp.org/blog/2022/01/09/setting-dynamic-qr-box-size-in-html5-qrcode.html)
+- Maintenance status: [Snyk](https://security.snyk.io/package/npm/html5-qrcode), [Scanbot comparison (vendor)](https://scanbot.io/blog/popular-open-source-javascript-barcode-scanners/)
+- BarcodeDetector support: [caniuse](https://caniuse.com/wf-barcode), [MDN](https://developer.mozilla.org/docs/Web/API/Barcode_Detection_API), [WebKit bug 281848](https://bugs.webkit.org/show_bug.cgi?id=281848), [iOS WASM write-up](https://dev.to/ilhannegis/barcode-scanning-on-ios-the-missing-web-api-and-a-webassembly-solution-2in2), [barcode-detector package](https://npmjs.com/package/barcode-detector)
+- Camera constraints: [Chrome ImageCapture/zoom/torch](https://developer.chrome.com/blog/imagecapture), [Dynamsoft focus control (vendor)](https://www.dynamsoft.com/codepool/camera-focus-control-on-web.html), [Samsung focus issue](https://forum.developer.samsung.com/t/camera-auto-focus-and-zoom-camera-not-working-in-the-web-application/27908)
+- iOS: [Apple TN2325](https://developer.apple.com/library/content/technotes/tn2325/_index.html), [WebKit 215884](https://bugs.webkit.org/show_bug.cgi?id=215884), [WebKit 280394](https://lists.webkit.org/pipermail/webkit-unassigned/2024-September/1186699.html), [Apple forum thread](https://developer.apple.com/forums/thread/788518)
+- Native/Capacitor: [@capacitor-mlkit/barcode-scanning](https://www.npmjs.com/package/@capacitor-mlkit/barcode-scanning), [Capawesome docs](https://capawesome.io/docs/sdks/capacitor/mlkit/barcode-scanning/), [Scandit WebView docs (vendor)](https://docs.scandit.com/sdks/web/webview/), [Dynamsoft browser scanning article (vendor)](https://www.dynamsoft.com/blog/insights/browser-barcode-scanning-challenges-best-practices/)
