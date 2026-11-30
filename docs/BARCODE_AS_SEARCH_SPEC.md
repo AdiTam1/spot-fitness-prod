@@ -277,3 +277,31 @@ Recommended order: **S2 → S1 → S5 → S3 → S4**, deciding at each step on 
 - Camera constraints: [Chrome ImageCapture/zoom/torch](https://developer.chrome.com/blog/imagecapture), [Dynamsoft focus control (vendor)](https://www.dynamsoft.com/codepool/camera-focus-control-on-web.html), [Samsung focus issue](https://forum.developer.samsung.com/t/camera-auto-focus-and-zoom-camera-not-working-in-the-web-application/27908)
 - iOS: [Apple TN2325](https://developer.apple.com/library/content/technotes/tn2325/_index.html), [WebKit 215884](https://bugs.webkit.org/show_bug.cgi?id=215884), [WebKit 280394](https://lists.webkit.org/pipermail/webkit-unassigned/2024-September/1186699.html), [Apple forum thread](https://developer.apple.com/forums/thread/788518)
 - Native/Capacitor: [@capacitor-mlkit/barcode-scanning](https://www.npmjs.com/package/@capacitor-mlkit/barcode-scanning), [Capawesome docs](https://capawesome.io/docs/sdks/capacitor/mlkit/barcode-scanning/), [Scandit WebView docs (vendor)](https://docs.scandit.com/sdks/web/webview/), [Dynamsoft browser scanning article (vendor)](https://www.dynamsoft.com/blog/insights/browser-barcode-scanning-challenges-best-practices/)
+
+### 11.5 Camera selection/flip and mirrored/inverted/rotated codes (follow-up research)
+
+Interpreted as two questions: (a) camera switching and **which lens** is opened, (b) mirrored / inverted / rotated barcodes. Evidence is mostly bug trackers and SDK docs; nothing here was measured on our devices.
+
+**Camera / lens**
+- Our scanner requests only `facingMode: 'environment'` and has **no camera switch control**.
+- On multi-camera phones `facingMode: environment` can open the wrong rear lens: WebKit reports an iOS 16.4 beta regression selecting the ultra-wide ([253186](https://bugs.webkit.org/show_bug.cgi?id=253186); a related [252560](https://bugs.webkit.org/show_bug.cgi?id=252560) is marked fixed — fix details unconfirmed), and an iOS 18 thread describes Safari/WebView switching between back lenses mid-session ([Apple forum](https://developer.apple.com/forums/thread/776460)). On Android, developers report the default back camera sometimes cannot focus at close range ([Stack Overflow mirror](https://kiwix.lema.org/stackoverflow.com_en_all_2023-11/questions/59636464/how-to-select-proper-backfacing-camera-in-javascript)).
+- Common workaround: after permission is granted, call `enumerateDevices()` and open a specific `deviceId`. Labels are empty before permission and are localized, so label matching ("back"/"rear") is fragile ([Anyline docs](https://documentation.anyline.com/web-sdk-component/latest/advanced-camera-api.html), [MDN](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/enumerateDevices)). Scanbot's typings describe picking the camera with the highest resolution as the "main" one ([Scanbot typings](https://app.unpkg.com/scanbot-web-sdk@9.0.0/files/@types/utils/browser-cameras.d.ts)).
+- Android typically exposes several rear `videoinput` devices; an iOS 14-era report says Safari exposed only front + back ([WebKit 221752](https://bugs.webkit.org/show_bug.cgi?id=221752)) — unverified for current iOS.
+- Recommendation: (1) keep rear-by-default; (2) add a "החלף מצלמה/עדשה" button that cycles the available rear devices and **remembers the choice** (localStorage, try/catch); (3) on Android prefer the device with the highest reported resolution, never the front camera; (4) never decode from the front camera (preview mirroring is a display concern — if we mirror the preview via CSS it must not touch the frames given to the decoder; [ZXing group](https://groups.google.com/g/zxing/c/v6tOLGOZKUg)).
+
+**Mirrored codes**
+- A ZXing maintainer notes ZXing does not spend CPU on reversed images and that a mirrored UPC-A "does not matter" while mirrored QR is invalid ([thread](https://groups.google.com/g/zxing/c/v6tOLGOZKUg)). I found no source for EAN-13 specifically. Mirroring is only a real issue if frames come from a mirrored front camera/preview — **a reason to not use the front camera, not a feature to build.**
+- `html5-qrcode` has `disableFlip` (default `false`; when `true` mirrored QR codes are not scanned) ([API docs](https://classic.yarnpkg.com/en/package/html5-qrcode)). Since we only need 1D grocery codes, setting `disableFlip: true` plausibly removes wasted work — **unverified for 1D**, measure it (fits step S1).
+
+**Inverted (light-on-dark) codes**
+- Grocery EAN/UPC are dark-on-light; inversion mainly appears when a barcode is shown on a dark-mode phone screen or loyalty card. ZXing inversion is not part of the QR spec and some readers do not support it ([ZXing issue 1472](https://groups.google.com/g/zxing/c/AFnIleKG_Ts)). `html5-qrcode` PR #766 adds inverted scanning but I could not confirm it was merged.
+- ZXing-C++/`zxing-wasm` expose `tryInvert`, `tryRotate`, `tryHarder` (all default `true`; `tryHarder` trades speed for accuracy) ([readerOptions v3.1.3](https://app.unpkg.com/zxing-wasm@3.1.3/files/dist/es/bindings/readerOptions.d.ts)). **My design inference:** a two-pass loop — fast pass with `tryHarder/tryInvert/tryRotate` off on the centre ROI, and only after ~1.5 s without a hit a thorough pass with them on — keeps the common case fast while still catching odd cases. Needs benchmarking.
+
+**Rotation**
+- The `html5-qrcode` live scan crops to `qrbox` (ours is a landscape 240×120): a barcode held vertically inside that box would not fit (my inference). Native `BarcodeDetector`/ZXing-C++ with `tryRotate` handle rotated codes. I found no source on the speed cost of rotate-and-retry in software.
+- Not researched: glare/shrink-wrap/curved packaging, damaged codes.
+
+**Plan additions (extend §11.3):**
+- S1+: add `disableFlip: true`; log which camera/`deviceId` and resolution is actually opened (`track.getSettings()`), so we can see the wrong-lens case in telemetry.
+- S5+: camera/lens switch button + remembered choice; optional 1×/2× zoom on Android where `getCapabilities().zoom` exists.
+- S3+: two-pass decode (fast → thorough) with inversion/rotation only in the second pass.
