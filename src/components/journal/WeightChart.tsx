@@ -210,19 +210,26 @@ export function WeightChart({ history, target, todayIso, selectedDate, onSelectD
             </span>
           )}
         </span>
-        {onSelectDate && ISO_RE.test(shown.date) && shown.date !== selectedDate && (
-          <button
-            type="button"
-            onClick={() => {
-              onSelectDate(shown.date);
-              setActiveIdx(null);
-            }}
-            className="btn-surface"
-            style={{ height: 32, padding: '0 12px', fontSize: 12.5, cursor: 'pointer' }}
-          >
-            עבור ליום זה
-          </button>
-        )}
+        {onSelectDate && (() => {
+          // "Back to today" when the user is on another day (or the point is today); otherwise jump to the point's day.
+          const backToToday =
+            selectedDate !== todayIso && (shown.date === selectedDate || shown.date === todayIso);
+          const jumpToPoint = !backToToday && ISO_RE.test(shown.date) && shown.date !== selectedDate;
+          if (!backToToday && !jumpToPoint) return null;
+          return (
+            <button
+              type="button"
+              onClick={() => {
+                onSelectDate(backToToday ? todayIso : shown.date);
+                setActiveIdx(null);
+              }}
+              className="btn-surface"
+              style={{ height: 32, padding: '0 12px', fontSize: 12.5, cursor: 'pointer' }}
+            >
+              {backToToday ? 'חזור להיום' : 'עבור ליום זה'}
+            </button>
+          );
+        })()}
       </div>
       {activeIdx === null && (
         <span style={{ fontSize: 11.5, color: 'var(--text-3)' }}>גע בגרף או גרור עליו כדי לראות כל שקילה</span>
