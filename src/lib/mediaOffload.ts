@@ -300,7 +300,7 @@ export function replaceInlineBase64InTrainee(
 export async function offloadInlineBase64StringsToR2(
   rawDataUrls: string[],
   keyPrefix: string,
-  opts: { maxCount?: number; concurrency?: number } = {}
+  opts: { maxCount?: number; concurrency?: number; errors?: string[] } = {}
 ): Promise<Map<string, string>> {
   const replaced = new Map<string, string>();
   const cfg = getR2Config();
@@ -351,6 +351,7 @@ export async function offloadInlineBase64StringsToR2(
         replaced.set(dataUrl, buildMediaViewUrl(objectPath));
       } else {
         console.error('[media-offload] R2 upload failed', objectPath, up.error || 'unknown');
+        opts.errors?.push(`${objectPath}: ${up.error || 'unknown'}`);
       }
     }
   });
@@ -361,7 +362,8 @@ export async function offloadInlineBase64StringsToR2(
 
 export async function offloadTraineeInlineBase64ToR2(
   traineeId: string,
-  maxImages = 15
+  maxImages = 15,
+  diag?: { errors: string[]; found?: number; thrown?: string }
 ): Promise<{ offloadedCount: number; remainingCount: number }> {
   if (!traineeId) return { offloadedCount: 0, remainingCount: 0 };
   const activeSet = (globalThis.__spotTraineeOffloadActive ??= new Set<string>());
@@ -375,6 +377,7 @@ export async function offloadTraineeInlineBase64ToR2(
     if (!trainee) return { offloadedCount: 0, remainingCount: 0 };
 
     const allBase64 = collectTraineeInlineBase64Urls(trainee, 100);
+    if (diag) diag.found = allBase64.length;
     const hasCompletedJobRetry = (trainee.pendingAiJobs || []).some(
       (j) => j?.status === 'completed' && Boolean(j.retryPayload)
     );
@@ -392,6 +395,7 @@ export async function offloadTraineeInlineBase64ToR2(
         ? await offloadInlineBase64StringsToR2(allBase64, `trainees/${safeTid}/meal`, {
             maxCount: maxImages,
             concurrency: 3,
+            errors: diag?.errors,
           })
         : new Map<string, string>();
 
@@ -412,6 +416,7 @@ export async function offloadTraineeInlineBase64ToR2(
       remainingCount: Math.max(0, allBase64.length - replacedMap.size),
     };
   } catch (err) {
+    if (diag) diag.thrown = err instanceof Error ? err.message : String(err);
     console.error(
       '[media-offload] failed for trainee',
       traineeId,
