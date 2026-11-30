@@ -2618,45 +2618,6 @@ export function CoachDashboardView({
 
                               {/* כפתורי קליק זריז למאמן על ימי תשקיף */}
                               <div style={{ display: 'flex', gap: 4 }}>
-                                <button
-                                  title="הפעל או בטל את היום כיום תשקיף בקליק"
-                                  disabled={isBusy(`obs-toggle-${t.id}`)}
-                                  onClick={() =>
-                                    runBusy(
-                                      `obs-toggle-${t.id}`,
-                                      () =>
-                                        onManageObservationDays(t.id, {
-                                          toggleDate: today,
-                                        }),
-                                      st.isTodayObs
-                                        ? `יום תשקיף בוטל להיום עבור ${t.name}`
-                                        : `היום הוגדר כיום תשקיף עבור ${t.name}`
-                                    )
-                                  }
-                                  style={{
-                                    padding: '2px 8px',
-                                    borderRadius: 6,
-                                    border: st.isTodayObs
-                                      ? '1px solid #38bdf8'
-                                      : '1px solid var(--line)',
-                                    background: st.isTodayObs
-                                      ? 'var(--surface-2)'
-                                      : 'var(--surface-2)',
-                                    color: st.isTodayObs
-                                      ? '#38bdf8'
-                                      : 'var(--text-muted)',
-                                    fontSize: 13,
-                                    fontWeight: 700,
-                                    cursor: 'pointer',
-                                  }}
-                                >
-                                  {isBusy(`obs-toggle-${t.id}`)
-                                    ? 'מעדכן...'
-                                    : st.isTodayObs
-                                    ? '✓ תשקיף היום'
-                                    : '+ תשקיף היום'}
-                                </button>
-
                                 {((t.observationDates || []).length > 0 ||
                                   st.isTodayObs) && (
                                   <button
