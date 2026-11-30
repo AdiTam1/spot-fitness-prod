@@ -5,6 +5,7 @@ import {
   gtinCandidates,
   gtinCore,
   isBarcodeQuery,
+  isGtinLength,
   isValidGtinChecksum,
   normalizeBarcodeInput,
 } from '../barcode';
@@ -59,6 +60,13 @@ describe('gtin equivalence', () => {
     // A 13-digit code without leading zeros has no shorter equivalents.
     assert.deepEqual(gtinCandidates('7290000066318'), ['7290000066318', '07290000066318']);
     assert.deepEqual(gtinCandidates(''), []);
+  });
+});
+
+describe('isGtinLength', () => {
+  it('is true only for EAN-8 / UPC-A / EAN-13 / GTIN-14 lengths', () => {
+    for (const len of [8, 12, 13, 14]) assert.equal(isGtinLength('1'.repeat(len)), true);
+    for (const len of [6, 7, 9, 10, 11, 15, 16]) assert.equal(isGtinLength('1'.repeat(len)), false);
   });
 });
 

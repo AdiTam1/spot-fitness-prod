@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { waitUntil } from '@vercel/functions';
 import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
 import { AuthSessionUser, FoodCatalogItem, ScraperSourceId } from '@/types/nutrition';
-import { barcodesEqual, isValidGtinChecksum, normalizeBarcodeInput } from '@/lib/barcode';
+import { barcodesEqual, isGtinLength, isValidGtinChecksum, normalizeBarcodeInput } from '@/lib/barcode';
 import { lookupLiveBarcodeMatches } from '@/lib/barcodeLookup';
 import {
   findExactBarcodeMatchesDb,
@@ -10,7 +10,7 @@ import {
   persistLiveBarcodeMatches,
 } from '@/lib/barcodeSearchServer';
 import { authenticateActiveSession } from '@/lib/liveAuth';
-import { sanitizeText } from '@/lib/serverAuth';
+import { checkRateLimit, sanitizeText } from '@/lib/serverAuth';
 import {
   buildRateLimitBlockedPayload,
   consumeRoleRateLimit,
@@ -333,21 +333,36 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
     : 'db';
   ctx.setActionName(`search_${requestedMode}`);
 
-  const rl = await consumeRoleRateLimit(
-    session,
-    requestedMode === 'live' ? 'food_search_live' : 'food_search_db'
-  );
-  if (!rl.allowed) {
-    const fallback =
-      requestedMode === 'live'
-        ? 'בוצעו יותר מדי חיפושים חיים ברשת. המתן כדקה ונסה שוב.'
-        : 'קצב החיפוש מהיר מדי. המתן רגע ונסה שוב.';
-    recordRateLimitTelemetry(ctx, rl, { fallbackMessageHe: fallback });
-    const errRes = buildRateLimitBlockedPayload(rl, fallback);
-    return NextResponse.json(errRes.body, {
-      status: 429,
-      headers: errRes.headers,
-    });
+  // A barcode lookup in external sources has its own generous in-memory bucket (as the former
+  // /api/food/barcode had). The persisted 6/min - 25/hour - 60/day "live search" quota is meant for
+  // free-text scraping and silently made repeated scans look like "product not found".
+  const earlyBarcode = normalizeBarcodeInput(rawQuery);
+  if (earlyBarcode && requestedMode === 'live') {
+    const barcodeRl = checkRateLimit(`food-barcode:${session.id}`, 20, 60);
+    if (!barcodeRl.allowed) {
+      ctx.setErrorCode('RATE_LIMITED', 'חריגה ממגבלת סריקות ברקוד');
+      return NextResponse.json(
+        { error: 'בוצעו יותר מדי בדיקות ברקוד במקורות חיצוניים בזמן קצר. המתן כדקה ונסה שוב.' },
+        { status: 429 }
+      );
+    }
+  } else {
+    const rl = await consumeRoleRateLimit(
+      session,
+      requestedMode === 'live' ? 'food_search_live' : 'food_search_db'
+    );
+    if (!rl.allowed) {
+      const fallback =
+        requestedMode === 'live'
+          ? 'בוצעו יותר מדי חיפושים חיים ברשת. המתן כדקה ונסה שוב.'
+          : 'קצב החיפוש מהיר מדי. המתן רגע ונסה שוב.';
+      recordRateLimitTelemetry(ctx, rl, { fallbackMessageHe: fallback });
+      const errRes = buildRateLimitBlockedPayload(rl, fallback);
+      return NextResponse.json(errRes.body, {
+        status: 429,
+        headers: errRes.headers,
+      });
+    }
   }
 
   const limit = Math.min(60, Math.max(8, Number(searchParams.get('limit')) || 36));
@@ -381,7 +396,10 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
       semanticEnabled: barcodeSemanticEnabled,
     });
     const similarMs = Date.now() - similarStartedAt;
-    const needsLiveFallback = requestedMode === 'db' && exact.length === 0;
+    // Auto live lookup only for complete product-code lengths; a half-typed barcode must not
+    // fan out to Open Food Facts and the retailers on every keystroke.
+    const needsLiveFallback =
+      requestedMode === 'db' && exact.length === 0 && isGtinLength(barcodeCode);
 
     ctx.setAiUsage({
       diag: {

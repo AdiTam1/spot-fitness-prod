@@ -3935,10 +3935,26 @@ async function scrapeShufersalProductPage(url: string, codeHint?: string): Promi
 }
 
 /**
+ * Which Victory search hit (if any) is the product for `barcode`.
+ * Victory's own site search finds a product by its SKU/barcode, but the barcode we scrape from
+ * the product page is a heuristic and is often missing. So: an exact barcode match wins; otherwise
+ * the first hit WITHOUT any scraped barcode is accepted (the site search matched it, and the
+ * caller stamps the scanned barcode on it); a hit that carries a DIFFERENT barcode is rejected,
+ * because that is a genuinely different product.
+ */
+export function pickVictoryBarcodeMatch(
+  items: FoodCatalogItem[],
+  barcode: string
+): FoodCatalogItem | null {
+  const exact = items.find((i) => barcodesEqual(i.barcode, barcode));
+  if (exact) return exact;
+  return items.find((i) => !i.barcode) || null;
+}
+
+/**
  * Live lookup in Israeli retailers (Victory + Shufersal) when the barcode is not in the DB yet.
  * Returns EVERY retailer hit (they are different sources and may disagree on values).
- * Victory's text search is only accepted when the returned item carries exactly this barcode;
- * the former "first result" fallback could return an unrelated product with our barcode stamped on it.
+ * Victory hits are filtered with pickVictoryBarcodeMatch (never a product with a different barcode).
  */
 export async function lookupRetailersByBarcodeLive(barcode: string): Promise<FoodCatalogItem[]> {
   const clean = barcode.replace(/[^0-9]/g, '');
@@ -3953,8 +3969,8 @@ export async function lookupRetailersByBarcodeLive(barcode: string): Promise<Foo
   ]);
 
   const out: FoodCatalogItem[] = [];
-  const exactVictory = victoryRes.find((i) => barcodesEqual(i.barcode, clean));
-  if (exactVictory) out.push(exactVictory);
+  const victoryMatch = pickVictoryBarcodeMatch(victoryRes, clean);
+  if (victoryMatch) out.push(victoryMatch.barcode ? victoryMatch : { ...victoryMatch, barcode: clean });
   if (shufersalRes) {
     out.push(shufersalRes.barcode ? shufersalRes : { ...shufersalRes, barcode: clean });
   }

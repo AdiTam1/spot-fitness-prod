@@ -44,6 +44,11 @@ export function barcodesEqual(a: string | null | undefined, b: string | null | u
 
 const GTIN_LENGTHS = [8, 12, 13, 14] as const;
 
+/** True for the lengths of real product codes (EAN-8, UPC-A, EAN-13, GTIN-14). Shorter/longer digit strings are usually a half-typed barcode. */
+export function isGtinLength(code: string): boolean {
+  return (GTIN_LENGTHS as readonly number[]).includes(String(code || '').length);
+}
+
 /**
  * All stored spellings that denote the same GTIN as `code` (the code itself first).
  * Lets a scanner that reads UPC-A as EAN-13 (or the reverse) still hit the same DB row.

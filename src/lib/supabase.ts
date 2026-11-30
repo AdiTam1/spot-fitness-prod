@@ -3750,8 +3750,13 @@ export async function findFoodsByBarcodeSql(
     for (const row of (data || []) as Array<Record<string, unknown>>) {
       const mapped = mapSqlRowToFoodCatalogItem(row);
       if (!mapped) continue;
-      // Rows matched only through a legacy id pattern may lack the barcode column.
-      if (!mapped.barcode) mapped.barcode = candidates[0];
+      // The id of these rows IS the barcode by construction, so an empty or odd barcode column
+      // must not drop a row that matched through its id.
+      const idHit = candidates.find(
+        (c) => mapped.id === `shufersal-P_${c}` || mapped.id === `openfoodfacts-${c}`
+      );
+      if (idHit) mapped.barcode = idHit;
+      else if (!mapped.barcode) mapped.barcode = candidates[0];
       items.push(mapped);
     }
     return { items, tableReady: true };
