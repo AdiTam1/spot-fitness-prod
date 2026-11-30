@@ -1,5 +1,6 @@
 import { waitUntil } from '@vercel/functions';
 import { canonicalBarcode, isGtinLength, isValidGtinChecksum } from '@/lib/barcode';
+import { decodeHtmlEntities } from '@/lib/scrapers/helpers';
 import type { FoodCatalogItem } from '@/types/nutrition';
 
 /**
@@ -46,7 +47,8 @@ let tableMissing = false;
 const memory = new Map<string, BarcodeIdentity>();
 
 function clip(value: string | null | undefined, max: number): string | null {
-  const v = String(value ?? '').replace(/\s+/g, ' ').trim();
+  // Sources (OFF dump, retailer HTML) leave entities such as &quot; in names.
+  const v = decodeHtmlEntities(String(value ?? '')).replace(/\s+/g, ' ').trim();
   return v ? v.slice(0, max) : null;
 }
 

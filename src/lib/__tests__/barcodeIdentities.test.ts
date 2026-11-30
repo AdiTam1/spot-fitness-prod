@@ -70,6 +70,13 @@ describe('normalizeIdentityInput', () => {
     assert.equal(r!.name, 'עוגיות שוקולד');
   });
 
+  it('decodes HTML entities left by the sources', async () => {
+    const { normalizeIdentityInput } = await import('../barcodeIdentities');
+    const r = normalizeIdentityInput({ barcode: CODE, name: 'כיסונים במילוי תפו&quot;א', brand: 'A &amp; B', source: 'x' });
+    assert.equal(r!.name, 'כיסונים במילוי תפו"א');
+    assert.equal(r!.brand, 'A & B');
+  });
+
   it('rejects bad checksum, short codes, placeholder and numeric names', async () => {
     const { normalizeIdentityInput } = await import('../barcodeIdentities');
     const bad = CODE.slice(0, 12) + String((Number(CODE[12]) + 1) % 10);
