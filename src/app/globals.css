@@ -216,6 +216,32 @@ a:focus-visible {
   animation: spot-spin 0.75s linear infinite;
 }
 
+/* Placeholder card shown in the food results while a search is still fetching. */
+@keyframes spot-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+.spot-skeleton-card {
+  height: 76px;
+  border-radius: 18px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  animation: spot-skeleton-pulse 1.3s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spot-skeleton-card {
+    animation: none;
+    opacity: 0.65;
+  }
+}
+
 .num-mono {
   font-family: var(--font-num);
   font-variant-numeric: tabular-nums;

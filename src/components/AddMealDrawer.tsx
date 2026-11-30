@@ -5994,16 +5994,7 @@ export function AddMealDrawer({
                     }}
                   >
                     {[1, 2, 3, 4, 5, 6].map((idx) => (
-                      <div
-                        key={idx}
-                        style={{
-                          height: 76,
-                          borderRadius: 18,
-                          background: 'var(--surface-2)',
-                          border: '1px solid var(--border-subtle)',
-                          opacity: 0.65,
-                        }}
-                      />
+                      <div key={idx} className="spot-skeleton-card" aria-hidden />
                     ))}
                   </div>
                 ) : searchResults.length === 0 && !searchLoading && !liveExpanding ? (
@@ -6124,6 +6115,7 @@ export function AddMealDrawer({
                     <div
                       id="spot-food-search-listbox"
                       role="listbox"
+                      aria-busy={searchLoading || liveExpanding}
                       aria-label="תוצאות חיפוש מזון"
                       style={{
                         display: 'grid',
@@ -6172,18 +6164,7 @@ export function AddMealDrawer({
                             <div style={sectionHeadingStyle}>נמצא לפי ברקוד · {exactCount}</div>
                           )}
                           {barcodeSections && idx === exactCount && barcodeSections.similar.length > 0 && (
-                            <div style={{ ...sectionHeadingStyle, display: 'flex', alignItems: 'center', gap: 6 }}>
-                              <span>מוצרים דומים</span>
-                              {liveExpanding && (
-                                <span
-                                  role="status"
-                                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontWeight: 600, color: 'var(--text-muted)' }}
-                                >
-                                  <Loader2 size={12} className="spot-spinner" />
-                                  מחפש עוד מוצרים דומים…
-                                </span>
-                              )}
-                            </div>
+                            <div style={sectionHeadingStyle}>מוצרים דומים</div>
                           )}
                           <div
                             style={{
@@ -6394,6 +6375,11 @@ export function AddMealDrawer({
                           </React.Fragment>
                         );
                       })}
+                      {/* Search still running (DB phase, semantic/live expansion): placeholders next to the results already shown. */}
+                      {(searchLoading || liveExpanding) &&
+                        Array.from({ length: searchResults.length > 0 ? 3 : 6 }, (_, i) => (
+                          <div key={`skeleton-${i}`} className="spot-skeleton-card" aria-hidden />
+                        ))}
                     </div>
 
                     {canManualExpandLive && !liveExpanding && (
