@@ -3,6 +3,7 @@ import { barcodesEqual } from '@/lib/barcode';
 import { compareExactMatches } from '@/lib/barcodeLookup';
 import { lazySyncCatalogItemImage } from '@/lib/catalogImageSync';
 import { resolveVisibleCustomCatalogForActor } from '@/lib/customFoodsServer';
+import { aiKeyForBarcode, aiRowToCatalogItem, listAiRows } from '@/lib/aiBarcodeStore';
 import { isValidMacroSet, mergeUniqueUnits, normalizeFoodKey } from '@/lib/scrapers/helpers';
 import { lookupAllBarcodesUnified, persistCatalogItemsToDb } from '@/lib/scrapers/scraperStore';
 import type { AuthSessionUser, FoodCatalogItem } from '@/types/nutrition';
@@ -50,12 +51,18 @@ export async function findExactBarcodeMatchesDb(
   session: AuthSessionUser,
   code: string
 ): Promise<FoodCatalogItem[]> {
-  const [custom, unified] = await Promise.all([
+  const [custom, unified, aiRows] = await Promise.all([
     resolveVisibleCustomCatalogForActor(session).catch(() => [] as FoodCatalogItem[]),
     lookupAllBarcodesUnified(code),
+    (async () => {
+      const k = aiKeyForBarcode(code);
+      return k ? listAiRows(k) : [];
+    })(),
   ]);
   const customMatches = custom.filter((cf) => barcodesEqual(cf.barcode, code));
-  return mergeExactMatches(code, customMatches, unified);
+  // AI products confirmed by a coach/admin or 3 different users are normal exact matches (with their AI badge).
+  const trustedAi = aiRows.filter((r) => r.trusted).map(aiRowToCatalogItem);
+  return mergeExactMatches(code, customMatches, unified, trustedAi);
 }
 
 /** Persists live-found products (complete ones only) and syncs their images, off the request path. */

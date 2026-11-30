@@ -61,3 +61,11 @@ What it **cannot** cover is below. Check each on the target devices; note the re
 - [ ] APK upload/release panel, app-version policy, scraper panel (health check), monitoring panel and AI traces inspector load without errors.
 - [ ] Vercel crons: `/api/cron/telemetry` and `/api/cron/scrapers` return 200 with the `CRON_SECRET` bearer in the deployment logs.
 - [ ] Any food search (text or barcode): while the DB phase or the live/semantic expansion is still running, placeholder cards (pulsing, static with reduced motion) appear after the results already shown (3 with results, 6 when none yet) and disappear when the search finishes or is cancelled.
+
+## AI product resolution (barcode and text) — NOT yet exercised against the real Gemini API
+- [ ] Staging smoke test with a real key: scan an unknown Israeli barcode -> after the live check, skeleton cards and "AI מחפש את המוצר ברשת..." -> section "נמצא ע״י AI" with badge "AI" (sourced) or "השערת AI" (guess). Check `api_request_logs.ai_usage.diag` (`kind: ai_lookup_barcode`, `outcome`, `sourced`, `model`, `reason`) and that `reason` is empty on success.
+- [ ] If the outcome is always `error`, read `diag.reason` (HTTP status per model): a 400 usually means the model does not accept the `google_search` tool -> adjust `BARCODE_AI_MODELS` in `src/lib/barcodeAi.ts`.
+- [ ] The AI candidates show household units (כפית/כף/יחידה/חבילה) that make sense for the product; the portion sheet shows the AI note (+ source host for sourced).
+- [ ] Add an AI product to a meal: `POST /api/food/ai-lookup` fires; as a coach/admin the product becomes a normal exact match (still badged) and appears in text search; as trainees it needs 3 different users.
+- [ ] Text search with no results triggers the AI by itself; with results there is a "לא מצאת? חפש עם AI" button. A second identical search (any user) is answered from the cache without a model call.
+- [ ] `BARCODE_AI_DISABLED=1` hides the whole AI step (status `disabled`).

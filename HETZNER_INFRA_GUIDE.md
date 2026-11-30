@@ -135,6 +135,7 @@ docker exec -it supabase-db-jfwl29eyeub8bbnui5xcknrb psql -U postgres -d postgre
 8. [supabase/migrations/20261128_catalog_images_and_sync.sql](supabase/migrations/20261128_catalog_images_and_sync.sql)
 9. [supabase/migrations/20261128_hardening_and_cas.sql](supabase/migrations/20261128_hardening_and_cas.sql)
 10. [supabase/migrations/20261129_lock_down_rls.sql](supabase/migrations/20261129_lock_down_rls.sql) *(removes the permissive RLS policies; apply only after `SUPABASE_SERVICE_ROLE_KEY` is confirmed in Vercel and the worker)*
+11. [supabase/migrations/20261201_ai_barcode_products.sql](supabase/migrations/20261201_ai_barcode_products.sql) *(AI-resolved barcode products + lookup log; the app degrades to "AI step unavailable" if it is not applied yet)*
 
 בנוסף הורצה ב-SQL Editor הגדלת Timeout ל-PostgREST:
 ```sql

@@ -4,6 +4,14 @@ import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
 import { AuthSessionUser, FoodCatalogItem, ScraperSourceId } from '@/types/nutrition';
 import { barcodesEqual, isGtinLength, isValidGtinChecksum, normalizeBarcodeInput } from '@/lib/barcode';
 import { lookupLiveBarcodeMatches, mergeNoExactSimilarTiers } from '@/lib/barcodeLookup';
+import { isBarcodeAiDisabled } from '@/lib/barcodeAi';
+import {
+  aiKeyForBarcode,
+  aiRowToCatalogItem,
+  getAiLookup,
+  isAiLookupFresh,
+  listAiRows,
+} from '@/lib/aiBarcodeStore';
 import {
   findExactBarcodeMatchesDb,
   mergeExactMatches,
@@ -16,7 +24,12 @@ import {
   consumeRoleRateLimit,
   recordRateLimitTelemetry,
 } from '@/lib/roleRateLimit';
-import { mergeUniqueUnits, normalizeFoodKey, normalizeFoodSearchQuery } from '@/lib/scrapers/helpers';
+import {
+  isValidMacroSet,
+  mergeUniqueUnits,
+  normalizeFoodKey,
+  normalizeFoodSearchQuery,
+} from '@/lib/scrapers/helpers';
 import {
   getDisplayBrandForFood,
   matchesBrandSelection,
@@ -392,6 +405,26 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
       exact = mergeExactMatches(barcodeCode, exactDb, live.items);
     }
 
+    // Section 2: AI-resolved products that nobody has confirmed yet (confirmed ones are already in `exact`).
+    const aiKey = aiKeyForBarcode(barcodeCode);
+    const aiItems = (aiKey ? await listAiRows(aiKey) : [])
+      .filter((r) => !r.trusted)
+      .map(aiRowToCatalogItem)
+      .sort((a, b) => Number(b.aiOrigin === 'sourced') - Number(a.aiOrigin === 'sourced') || a.id.localeCompare(b.id));
+    const hasCompleteExact = exact.some((i) => !i.incomplete && isValidMacroSet(i.per100g));
+    // The client asks /api/food/barcode-ai only when this says 'needed'.
+    let aiStatus: 'not_needed' | 'cached' | 'no_data' | 'error' | 'disabled' | 'needed';
+    if (hasCompleteExact || !isGtinLength(barcodeCode)) {
+      aiStatus = 'not_needed';
+    } else if (aiItems.length > 0) {
+      aiStatus = 'cached';
+    } else if (isBarcodeAiDisabled()) {
+      aiStatus = 'disabled';
+    } else {
+      const prevAi = aiKey ? await getAiLookup(aiKey) : null;
+      aiStatus = isAiLookupFresh(prevAi) ? (prevAi!.status === 'no_data' ? 'no_data' : 'error') : 'needed';
+    }
+
     const barcodeSemanticEnabled = await getSemanticSearchEnabledFast().catch(() => false);
     const similarStartedAt = Date.now();
     // Known product -> similar by name (lexical + semantic). Unknown barcode -> the product does not
@@ -409,9 +442,9 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
             // The retailer look-alikes are real products with real names: use the first two as seeds
             // for the same name-based (lexical + semantic) similarity used for found products.
             const byName =
-              lookalikes.length > 0
+              lookalikes.length > 0 || aiItems.length > 0
                 ? await buildSimilarForBarcode({
-                    exact: lookalikes.slice(0, 2),
+                    exact: [...aiItems, ...lookalikes].slice(0, 2),
                     code: barcodeCode,
                     session,
                     semanticEnabled: barcodeSemanticEnabled,
@@ -469,6 +502,8 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
         code: barcodeCode,
         checksumValid,
         exact,
+        ai: aiItems,
+        aiStatus,
         similar: similar.items,
         similarKind: exact.length > 0 ? 'name' : 'manufacturer',
         liveDone: requestedMode === 'live',
