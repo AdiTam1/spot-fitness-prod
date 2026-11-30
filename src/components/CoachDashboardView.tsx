@@ -630,7 +630,6 @@ export function CoachDashboardView({
   const [editCoachEmail, setEditCoachEmail] = useState('');
   const [editCoachPassword, setEditCoachPassword] = useState('');
   const [editCoachInvite, setEditCoachInvite] = useState('');
-  const [customObsDays, setCustomObsDays] = useState<number | string>(5);
   const [dayTypeCalendarOpen, setDayTypeCalendarOpen] = useState(false);
   const [dayTypePicked, setDayTypePicked] = useState<string[]>([]);
   const [dayTypeCursor, setDayTypeCursor] = useState(() => {
@@ -3429,141 +3428,24 @@ export function CoachDashboardView({
 
               <div className="coach-form-actions" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <button
-                  disabled={isBusy('obs-ins-today')}
-                  onClick={() =>
-                    runBusy(
-                      'obs-ins-today',
-                      () =>
-                        onManageObservationDays(selectedTrainee.id, {
-                          toggleDate: today,
-                        }),
-                      'סטטוס יום תשקיף להיום עודכן'
-                    )
-                  }
-                  className="btn-surface"
+                  type="button"
+                  onClick={() => {
+                    setDayTypePicked([]);
+                    setDayTypeCalendarOpen(true);
+                  }}
+                  className="btn-volt"
                   style={{
-                    padding: '7px 12px',
+                    padding: '7px 14px',
                     fontSize: 13,
                     cursor: 'pointer',
-                    borderColor: (
-                      selectedTrainee.observationDates || []
-                    ).includes(today)
-                      ? 'var(--text)'
-                      : undefined,
-                  }}
-                >
-                  {isBusy('obs-ins-today')
-                    ? 'מעדכן...'
-                    : (selectedTrainee.observationDates || []).includes(today)
-                    ? '✓ היום מוגדר כיום תשקיף (לחץ לביטול)'
-                    : 'הגדר את היום כיום תשקיף'}
-                </button>
-
-                <button
-                  disabled={isBusy('obs-ins-3')}
-                  onClick={() =>
-                    runBusy(
-                      'obs-ins-3',
-                      () =>
-                        onManageObservationDays(selectedTrainee.id, {
-                          addFutureDays: 3,
-                        }),
-                      'נוספו 3 ימי תשקיף מהיום והלאה'
-                    )
-                  }
-                  className="btn-surface"
-                  style={{
-                    padding: '7px 12px',
-                    fontSize: 13,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {isBusy('obs-ins-3') ? 'מוסיף...' : '+ 3 ימי תשקיף מראש'}
-                </button>
-
-                <button
-                  disabled={isBusy('obs-ins-7')}
-                  onClick={() =>
-                    runBusy(
-                      'obs-ins-7',
-                      () =>
-                        onManageObservationDays(selectedTrainee.id, {
-                          addFutureDays: 7,
-                        }),
-                      'נוספו 7 ימי תשקיף מראש'
-                    )
-                  }
-                  className="btn-surface"
-                  style={{
-                    padding: '7px 12px',
-                    fontSize: 13,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {isBusy('obs-ins-7') ? 'מוסיף...' : '+ 7 ימי תשקיף מראש'}
-                </button>
-
-                <div
-                  style={{
                     display: 'inline-flex',
                     alignItems: 'center',
-                    gap: 4,
-                    background: 'var(--card)',
-                    padding: '3px 6px',
-                    borderRadius: 16,
-                    border: '1px solid var(--line)',
+                    gap: 6,
                   }}
                 >
-                  <NumberInput
-                    size="xs"
-                    min={1}
-                    max={90}
-                    step={1}
-                    allowDecimal={false}
-                    clampBehavior="none"
-                    value={customObsDays}
-                    onChange={setCustomObsDays}
-                    style={{ width: 64 }}
-                  />
-                  <button
-                    type="button"
-                    disabled={
-                      isBusy('obs-ins-custom') ||
-                      (parseOptionalDecimal(customObsDays) ?? 0) < 1
-                    }
-                    onClick={() => {
-                      const daysNum = resolveNumericValue(customObsDays, 1, {
-                        min: 1,
-                        max: 90,
-                        integer: true,
-                      });
-                      setCustomObsDays(daysNum);
-                      runBusy(
-                        'obs-ins-custom',
-                        () =>
-                          onManageObservationDays(selectedTrainee.id, {
-                            addFutureDays: daysNum,
-                          }),
-                        `נוספו ${daysNum} ימי תשקיף מראש`
-                      );
-                    }}
-                    className="btn-surface"
-                    style={{
-                      padding: '5px 10px',
-                      fontSize: 13,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    {isBusy('obs-ins-custom')
-                      ? 'מוסיף...'
-                      : `+ ${
-                          parseOptionalDecimal(customObsDays) &&
-                          parseOptionalDecimal(customObsDays)! >= 1
-                            ? Math.min(90, Math.round(parseOptionalDecimal(customObsDays)!))
-                            : '...'
-                        } ימים`}
-                  </button>
-                </div>
+                  <CalendarRange size={14} />
+                  בחר תאריכים בלוח (תשקיף / חסימה / רגיל)
+                </button>
 
                 {/* מתג קליק זריז למאמן: האם ימי תשקיף נחשבים בספירה או לא */}
                 <button
@@ -3809,41 +3691,6 @@ export function CoachDashboardView({
                   </div>
 
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <button
-                      type="button"
-                      disabled={isBusy('block-today')}
-                      onClick={() =>
-                        runBusy(
-                          'block-today',
-                          () =>
-                            onManageObservationDays(selectedTrainee.id, {
-                              toggleBlockedDate: today,
-                            }),
-                          (selectedTrainee.blockedDates || []).includes(today)
-                            ? 'בוטלה חסימת היום להזנה'
-                            : 'היום נחסם להזנה'
-                        )
-                      }
-                      className="btn-surface"
-                      style={{
-                        padding: '6px 11px',
-                        fontSize: 12.5,
-                        cursor: 'pointer',
-                        borderColor: (selectedTrainee.blockedDates || []).includes(today)
-                          ? '#ef4444'
-                          : undefined,
-                        color: (selectedTrainee.blockedDates || []).includes(today)
-                          ? 'var(--danger-text)'
-                          : undefined,
-                      }}
-                    >
-                      {isBusy('block-today')
-                        ? 'מעדכן...'
-                        : (selectedTrainee.blockedDates || []).includes(today)
-                        ? '✓ היום חסום (לחץ לביטול)'
-                        : 'חסום את היום להזנה'}
-                    </button>
-
                     <button
                       type="button"
                       onClick={() => {
