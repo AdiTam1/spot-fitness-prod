@@ -539,8 +539,22 @@ export function isAntiBotBlocked(status: number, html: string): boolean {
   );
 }
 
+/**
+ * Decodes HTML entities until the text is stable (max 3 passes): Open Food Facts stores some names
+ * double-encoded (`&amp;quot;`), which a single pass turns into `&quot;`.
+ */
 export function decodeHtmlEntities(raw: string): string {
   if (!raw) return '';
+  let current = raw;
+  for (let i = 0; i < 3; i++) {
+    const next = decodeHtmlEntitiesOnce(current);
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+function decodeHtmlEntitiesOnce(raw: string): string {
   return raw
     .replace(/&quot;/g, '"')
     .replace(/&#0?34;/g, '"')

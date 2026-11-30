@@ -75,6 +75,9 @@ describe('normalizeIdentityInput', () => {
     const r = normalizeIdentityInput({ barcode: CODE, name: 'כיסונים במילוי תפו&quot;א', brand: 'A &amp; B', source: 'x' });
     assert.equal(r!.name, 'כיסונים במילוי תפו"א');
     assert.equal(r!.brand, 'A & B');
+    // Open Food Facts stores some names double-encoded
+    const d = normalizeIdentityInput({ barcode: CODE, name: 'ממרח בטעם שוקולד בד&amp;quot;ץ', source: 'x' });
+    assert.equal(d!.name, 'ממרח בטעם שוקולד בד"ץ');
   });
 
   it('rejects bad checksum, short codes, placeholder and numeric names', async () => {
