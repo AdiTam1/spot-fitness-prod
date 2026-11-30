@@ -1,4 +1,4 @@
-import { barcodesEqual, isValidGtinChecksum } from '@/lib/barcode';
+import { barcodesEqual, commonBarcodePrefixLength, isValidGtinChecksum } from '@/lib/barcode';
 import { extractRealBrandFromProduct } from '@/lib/foodBrands';
 import { lookupRetailersByBarcodeLive, type RetailerBarcodeDiag } from '@/lib/scrapers/israeliScrapers';
 import { normalizeHttpImageUrl } from '@/lib/scrapers/catalogHash';
@@ -195,9 +195,11 @@ export type LiveBarcodeDiag = {
 export async function lookupLiveBarcodeMatches(code: string): Promise<{
   items: FoodCatalogItem[];
   cachedMiss: boolean;
+  /** Retailer hits that are not this barcode: candidates for the "similar products" section. */
+  lookalikes: FoodCatalogItem[];
   diag: LiveBarcodeDiag | null;
 }> {
-  if (isBarcodeMissCached(code)) return { items: [], cachedMiss: true, diag: null };
+  if (isBarcodeMissCached(code)) return { items: [], cachedMiss: true, lookalikes: [], diag: null };
 
   const startedAt = Date.now();
   let offMs = 0;
@@ -243,6 +245,7 @@ export async function lookupLiveBarcodeMatches(code: string): Promise<{
   return {
     items,
     cachedMiss: false,
+    lookalikes: retail?.lookalikes ?? [],
     diag: {
       off: { outcome: off.outcome, httpStatus: off.httpStatus },
       retail: retail ? { ...retail.diag, timedOut: false } : { timedOut: true },
@@ -250,4 +253,36 @@ export async function lookupLiveBarcodeMatches(code: string): Promise<{
       totalMs: Date.now() - startedAt,
     },
   };
+}
+
+/**
+ * "Similar products" when the scanned barcode itself is unknown: same-manufacturer neighbours and
+ * retailer look-alikes, closest barcode first (longest shared prefix), then popularity, then id.
+ * Items without a barcode (look-alikes whose barcode could not be scraped) go after those with one.
+ */
+export function rankNoExactSimilar(
+  code: string,
+  candidates: FoodCatalogItem[],
+  limit: number
+): FoodCatalogItem[] {
+  const seen = new Set<string>();
+  const seenKeys = new Set<string>();
+  const unique: FoodCatalogItem[] = [];
+  for (const item of candidates) {
+    if (!item?.id || seen.has(item.id) || barcodesEqual(item.barcode, code)) continue;
+    const key = `${item.name.trim().toLowerCase()}:${Math.round(item.per100g.calories)}`;
+    if (seenKeys.has(key)) continue;
+    seen.add(item.id);
+    seenKeys.add(key);
+    unique.push(item);
+  }
+  const prefixLen = (i: FoodCatalogItem) => (i.barcode ? commonBarcodePrefixLength(i.barcode, code) : -1);
+  return unique
+    .sort(
+      (a, b) =>
+        prefixLen(b) - prefixLen(a) ||
+        (b.pickCount || 0) - (a.pickCount || 0) ||
+        a.id.localeCompare(b.id)
+    )
+    .slice(0, limit);
 }

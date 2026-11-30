@@ -20,13 +20,12 @@ describe('pickVictoryBarcodeMatch', () => {
     assert.equal(hit?.id, 'right');
   });
 
-  it('accepts the first hit without a scraped barcode (site search matched it)', () => {
-    const hit = pickVictoryBarcodeMatch([item('no-barcode'), item('also-none')], CODE);
-    assert.equal(hit?.id, 'no-barcode');
+  it('does not trust a hit without a scraped barcode (site search returns look-alikes)', () => {
+    assert.equal(pickVictoryBarcodeMatch([item('no-barcode'), item('also-none')], CODE), null);
   });
 
-  it('rejects hits that carry a DIFFERENT barcode', () => {
-    assert.equal(pickVictoryBarcodeMatch([item('other', '7290000000001')], CODE), null);
+  it('rejects a same-brand product with a DIFFERENT barcode (the production false positive)', () => {
+    assert.equal(pickVictoryBarcodeMatch([item('other', '7290017928098')], '7290017928395'), null);
   });
 
   it('treats UPC-A / EAN-13 spellings as the same barcode', () => {

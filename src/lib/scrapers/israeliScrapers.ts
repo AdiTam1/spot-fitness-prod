@@ -3935,20 +3935,17 @@ async function scrapeShufersalProductPage(url: string, codeHint?: string): Promi
 }
 
 /**
- * Which Victory search hit (if any) is the product for `barcode`.
- * Victory's own site search finds a product by its SKU/barcode, but the barcode we scrape from
- * the product page is a heuristic and is often missing. So: an exact barcode match wins; otherwise
- * the first hit WITHOUT any scraped barcode is accepted (the site search matched it, and the
- * caller stamps the scanned barcode on it); a hit that carries a DIFFERENT barcode is rejected,
- * because that is a genuinely different product.
+ * Which Victory search hit (if any) is the product for `barcode`: only an exact barcode match.
+ * Victory's site search answers an unknown barcode with *some* product (observed in production:
+ * a different product of the same brand), and the former "first hit" fallback showed that wrong
+ * product as if it were the scan. A hit without a scraped barcode is not trusted either, for the
+ * same reason; better "not found" (with the add-as-personal-product action) than a wrong product.
  */
 export function pickVictoryBarcodeMatch(
   items: FoodCatalogItem[],
   barcode: string
 ): FoodCatalogItem | null {
-  const exact = items.find((i) => barcodesEqual(i.barcode, barcode));
-  if (exact) return exact;
-  return items.find((i) => !i.barcode) || null;
+  return items.find((i) => barcodesEqual(i.barcode, barcode)) || null;
 }
 
 /**
@@ -3966,7 +3963,7 @@ export type RetailerBarcodeDiag = {
 
 export async function lookupRetailersByBarcodeLive(
   barcode: string
-): Promise<{ items: FoodCatalogItem[]; diag: RetailerBarcodeDiag }> {
+): Promise<{ items: FoodCatalogItem[]; lookalikes: FoodCatalogItem[]; diag: RetailerBarcodeDiag }> {
   const clean = barcode.replace(/[^0-9]/g, '');
   const diag: RetailerBarcodeDiag = {
     victoryStatus: null,
@@ -3975,7 +3972,7 @@ export async function lookupRetailersByBarcodeLive(
     victoryMatched: false,
     shufersalFound: false,
   };
-  if (clean.length < 6) return { items: [], diag };
+  if (clean.length < 6) return { items: [], lookalikes: [], diag };
 
   const [victoryRes, shufersalRes] = await Promise.all([
     searchVictory(clean, 3)
@@ -4002,7 +3999,10 @@ export async function lookupRetailersByBarcodeLive(
     diag.shufersalFound = true;
     out.push(shufersalRes.barcode ? shufersalRes : { ...shufersalRes, barcode: clean });
   }
-  return { items: out, diag };
+  // Victory hits that are NOT this barcode (typically other products of the same brand) are useful
+  // as "similar products" when nothing matches, but must never be presented as the scan.
+  const lookalikes = victoryRes.filter((i) => i !== victoryMatch);
+  return { items: out, lookalikes, diag };
 }
 
 /**

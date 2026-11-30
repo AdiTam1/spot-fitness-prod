@@ -144,6 +144,19 @@ describe('barcode search (mode=db)', () => {
     assert.equal(fetchCalls.filter((u) => u.includes('openfoodfacts')).length, 0);
   });
 
+  it('an unknown barcode shows same-manufacturer products as the similar section', async () => {
+    // Same 9-digit manufacturer prefix (729000006) as two catalog products, but not itself a product.
+    const { body } = await search('7290000066999', 'db');
+    assert.equal(body.barcodeSearch.exact.length, 0);
+    assert.equal(body.barcodeSearch.similarKind, 'manufacturer');
+    const similar = body.barcodeSearch.similar as Array<{ barcode: string }>;
+    assert.ok(similar.length >= 2, 'catalog neighbours are listed');
+    assert.ok(similar.every((i) => i.barcode.startsWith('729000006')));
+    assert.ok(!similar.some((i) => i.barcode === '7290000066999'));
+    // closest barcode first: 7290000066318 shares 10 digits with ...66999, ...68787 only 9
+    assert.equal(similar[0].barcode, '7290000066318');
+  });
+
   it('a half-typed barcode (not a product-code length) never asks for the live phase', async () => {
     const { body } = await search('4006381', 'db'); // 7 digits
     assert.equal(body.barcodeSearch.exact.length, 0);

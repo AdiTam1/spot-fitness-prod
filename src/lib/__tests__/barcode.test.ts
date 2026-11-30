@@ -1,7 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  barcodeManufacturerPrefix,
   barcodesEqual,
+  commonBarcodePrefixLength,
   gtinCandidates,
   gtinCore,
   isBarcodeQuery,
@@ -82,5 +84,19 @@ describe('isValidGtinChecksum', () => {
     assert.equal(isValidGtinChecksum('400638133393'), false);
     assert.equal(isValidGtinChecksum('abc'), false);
     assert.equal(isValidGtinChecksum(''), false);
+  });
+});
+
+describe('manufacturer prefix', () => {
+  it('uses the first 9 digits of the 13-digit form', () => {
+    assert.equal(barcodeManufacturerPrefix('7290017928395'), '729001792');
+    assert.equal(barcodeManufacturerPrefix('07290017928395'), '729001792');
+    assert.equal(barcodeManufacturerPrefix('123456'), null);
+  });
+
+  it('counts the shared leading digits', () => {
+    assert.equal(commonBarcodePrefixLength('7290017928395', '7290017928098'), 10);
+    assert.equal(commonBarcodePrefixLength('7290017928395', '7290000066318'), 5);
+    assert.equal(commonBarcodePrefixLength('7290017928395', '7290017928395'), 13);
   });
 });

@@ -3,7 +3,7 @@ import { waitUntil } from '@vercel/functions';
 import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
 import { AuthSessionUser, FoodCatalogItem, ScraperSourceId } from '@/types/nutrition';
 import { barcodesEqual, isGtinLength, isValidGtinChecksum, normalizeBarcodeInput } from '@/lib/barcode';
-import { lookupLiveBarcodeMatches } from '@/lib/barcodeLookup';
+import { lookupLiveBarcodeMatches, rankNoExactSimilar } from '@/lib/barcodeLookup';
 import {
   findExactBarcodeMatchesDb,
   mergeExactMatches,
@@ -33,6 +33,7 @@ import {
   getOrCreateQueryEmbeddingText,
 } from '@/lib/supabase';
 import {
+  lookupBarcodeNeighborsUnified,
   persistCatalogItemsToDb,
   searchLiveScrapers,
   searchSqlAndCachedCatalog,
@@ -210,7 +211,7 @@ function filterLocalCatalog(sourceFilter: string): FoodCatalogItem[] {
   return [];
 }
 
-const BARCODE_SIMILAR_LIMIT = 12;
+const BARCODE_SIMILAR_LIMIT = 24;
 const BARCODE_SIMILAR_SEMANTIC_BUDGET_MS = 700;
 const SIZE_WORD_RE = /^(גרם|גרמים|גר|ג|מל|מיליליטר|ליטר|ל|קג|קילו|יח|יחידות|מארז)$/;
 
@@ -379,24 +380,38 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
     let liveMs = 0;
     let liveCount = 0;
     let liveDiag: unknown = null;
+    let lookalikes: FoodCatalogItem[] = [];
     if (requestedMode === 'live') {
       const liveStartedAt = Date.now();
       const live = await lookupLiveBarcodeMatches(barcodeCode);
       liveMs = Date.now() - liveStartedAt;
       liveCount = live.items.length;
       liveDiag = live.diag ?? (live.cachedMiss ? { cachedMiss: true } : null);
+      lookalikes = live.lookalikes;
       persistLiveBarcodeMatches(live.items);
       exact = mergeExactMatches(barcodeCode, exactDb, live.items);
     }
 
     const barcodeSemanticEnabled = await getSemanticSearchEnabledFast().catch(() => false);
     const similarStartedAt = Date.now();
-    const similar = await buildSimilarForBarcode({
-      exact,
-      code: barcodeCode,
-      session,
-      semanticEnabled: barcodeSemanticEnabled,
-    });
+    // Known product -> similar by name (lexical + semantic). Unknown barcode -> the product does not
+    // exist in the system, so show same-manufacturer neighbours and retailer look-alikes instead.
+    const similar =
+      exact.length > 0
+        ? await buildSimilarForBarcode({
+            exact,
+            code: barcodeCode,
+            session,
+            semanticEnabled: barcodeSemanticEnabled,
+          })
+        : {
+            items: rankNoExactSimilar(
+              barcodeCode,
+              [...lookalikes, ...(await lookupBarcodeNeighborsUnified(barcodeCode))],
+              BARCODE_SIMILAR_LIMIT
+            ),
+            usedSemantic: false,
+          };
     const similarMs = Date.now() - similarStartedAt;
     // Auto live lookup only for complete product-code lengths; a half-typed barcode must not
     // fan out to Open Food Facts and the retailers on every keystroke.
@@ -440,6 +455,7 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
         checksumValid,
         exact,
         similar: similar.items,
+        similarKind: exact.length > 0 ? 'name' : 'manufacturer',
         liveDone: requestedMode === 'live',
       },
     });

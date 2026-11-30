@@ -66,6 +66,27 @@ export function gtinCandidates(code: string): string[] {
   return Array.from(out);
 }
 
+/**
+ * Leading digits shared by products of the same manufacturer (GS1 company prefix). The prefix length
+ * varies by company, so this is a heuristic for "probably the same maker", never an identity.
+ * Returns null for codes too short to carry a manufacturer prefix.
+ */
+export const MANUFACTURER_PREFIX_LEN = 9;
+export function barcodeManufacturerPrefix(code: string): string | null {
+  const core = gtinCore(code);
+  if (core.length < 8 || core.length > 13) return null;
+  return core.padStart(13, '0').slice(0, MANUFACTURER_PREFIX_LEN);
+}
+
+/** Number of identical leading digits of two barcodes, compared as 13-digit GTINs. */
+export function commonBarcodePrefixLength(a: string, b: string): number {
+  const x = gtinCore(a).padStart(13, '0');
+  const y = gtinCore(b).padStart(13, '0');
+  let i = 0;
+  while (i < x.length && i < y.length && x[i] === y[i]) i++;
+  return i;
+}
+
 /** GS1 check digit validation for GTIN-8/12/13/14. */
 export function isValidGtinChecksum(code: string): boolean {
   const digits = String(code || '');

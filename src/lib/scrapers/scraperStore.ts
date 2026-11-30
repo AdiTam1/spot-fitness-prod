@@ -3,6 +3,7 @@ import path from 'path';
 import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
 import {
   acquireScraperCheckpointLeaseSql,
+  findFoodsByBarcodePrefixSql,
   findFoodsByBarcodeSql,
   getSqlFoodCatalogStats,
   loadCatalogCompareMapFromSupabase,
@@ -26,7 +27,7 @@ import {
   ScraperSourceId,
   ScraperSuiteReport,
 } from '@/types/nutrition';
-import { barcodesEqual } from '@/lib/barcode';
+import { barcodeManufacturerPrefix, barcodesEqual } from '@/lib/barcode';
 import { normalizeFoodKey, normalizeFoodSearchQuery } from './helpers';
 import { planCheckpointSyncTargets } from './catalogHash';
 import { classifyStepFailureReason } from './workerHealth';
@@ -1100,6 +1101,33 @@ export async function lookupAllBarcodesUnified(barcode: string): Promise<FoodCat
   if (Array.isArray(warmCatalog) && warmCatalog.length > 0) {
     warmCatalog.forEach(add);
   }
+  return Array.from(found.values());
+}
+
+/**
+ * Products that probably come from the same manufacturer as `barcode` (same GS1 prefix), from the
+ * local catalog + SQL + warm scraper cache. Never includes the barcode itself.
+ */
+export async function lookupBarcodeNeighborsUnified(barcode: string): Promise<FoodCatalogItem[]> {
+  const prefix = barcodeManufacturerPrefix(barcode);
+  if (!prefix) return [];
+  const found = new Map<string, FoodCatalogItem>();
+  const add = (item: FoodCatalogItem | null | undefined) => {
+    if (!item?.id || !item.barcode || found.has(item.id)) return;
+    if (barcodesEqual(item.barcode, barcode)) return;
+    if (barcodeManufacturerPrefix(item.barcode) !== prefix) return;
+    found.set(item.id, item);
+  };
+  for (const item of ISRAELI_FOOD_CATALOG) {
+    add({
+      ...item,
+      source: item.source || 'local',
+      sourceSiteName: item.source === 'moh' ? 'משרד הבריאות' : 'מאגר SPOT מקומי',
+    });
+  }
+  (await findFoodsByBarcodePrefixSql(barcode)).forEach(add);
+  const warm = globalThis.__spotScraperCache?.catalog;
+  if (Array.isArray(warm)) warm.forEach(add);
   return Array.from(found.values());
 }
 
