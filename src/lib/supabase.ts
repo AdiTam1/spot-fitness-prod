@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { serializeSyncTimestampRows } from '@/lib/traineeSanitize';
-import { gtinCandidates } from '@/lib/barcode';
+import { barcodeManufacturerPrefix, gtinCandidates } from '@/lib/barcode';
 import type { TraineeAccessLookupResult } from '@/lib/traineeAccess';
 import {
   AccountStatus,
@@ -3762,6 +3762,38 @@ export async function findFoodsByBarcodeSql(
     return { items, tableReady: true };
   } catch {
     return { items: [], tableReady: false };
+  }
+}
+
+/**
+ * Catalog rows whose barcode starts with the manufacturer prefix of `barcode` (probably the same
+ * maker), for the "product not found, here are similar ones" view. Uses a closed range on the
+ * barcode btree (`>= prefix`, `<= prefix99..9`) instead of LIKE, which needs a C collation to use
+ * the index; the prefix is re-checked in JS because 13-digit codes are compared as strings.
+ */
+export async function findFoodsByBarcodePrefixSql(
+  barcode: string,
+  limit = 30
+): Promise<FoodCatalogItem[]> {
+  const prefix = barcodeManufacturerPrefix(barcode);
+  if (!supabase || !prefix) return [];
+  try {
+    const { data, error } = await supabase
+      .from('food_catalog_items')
+      .select(FOOD_CATALOG_SELECT_COLS)
+      .gte('barcode', prefix)
+      .lte('barcode', prefix + '9'.repeat(16 - prefix.length))
+      .order('barcode', { ascending: true })
+      .limit(Math.min(60, Math.max(1, limit)));
+    if (error) return [];
+    const items: FoodCatalogItem[] = [];
+    for (const row of (data || []) as Array<Record<string, unknown>>) {
+      const mapped = mapSqlRowToFoodCatalogItem(row);
+      if (mapped?.barcode && barcodeManufacturerPrefix(mapped.barcode) === prefix) items.push(mapped);
+    }
+    return items;
+  } catch {
+    return [];
   }
 }
 

@@ -12,6 +12,8 @@ export interface BarcodeSearchPayload {
   checksumValid: boolean;
   exact: FoodCatalogItem[];
   similar: FoodCatalogItem[];
+  /** 'name' = similar to a found product; 'manufacturer' = the barcode is unknown, these are nearby products. */
+  similarKind?: 'name' | 'manufacturer';
   /** false => the live (external sources) phase has not run yet. */
   liveDone: boolean;
 }

@@ -5931,6 +5931,60 @@ export function AddMealDrawer({
                   </div>
                 )}
 
+                {barcodeQueryCode &&
+                  barcodeSections &&
+                  barcodeSections.exact.length === 0 &&
+                  barcodeSections.similar.length > 0 &&
+                  !searchLoading &&
+                  !liveExpanding && (
+                    <div
+                      role="status"
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                        padding: '12px 14px',
+                        borderRadius: 16,
+                        background: 'var(--surface-2)',
+                        border: '1px solid var(--border-subtle)',
+                      }}
+                    >
+                      <span style={{ fontSize: 14, fontWeight: 800 }}>
+                        {searchError
+                          ? 'הבדיקה במקורות החיצוניים לא הושלמה, ולכן ייתכן שהמוצר קיים.'
+                          : 'המוצר שחיפשת לא קיים במערכת.'}
+                      </span>
+                      <span style={{ fontSize: 13, color: 'var(--text-2)' }}>
+                        אלה מוצרים דומים שכן קיימים. אפשר לבחור אחד מהם, או להוסיף את המוצר שסרקת כמוצר אישי.
+                      </span>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingCustomFood(null);
+                            setCustomFoodInitialName('');
+                            setCustomFoodInitialBarcode(barcodeQueryCode);
+                            setCustomFoodModalOpen(true);
+                          }}
+                          className="btn-volt"
+                          style={{ padding: '7px 14px', fontSize: 13, fontWeight: 700, borderRadius: 999, cursor: 'pointer' }}
+                        >
+                          הוסף כמוצר חדש עם הברקוד הזה
+                        </button>
+                        {!barcodeSearch?.liveDone && (
+                          <button
+                            type="button"
+                            onClick={() => void runManualLiveExpand()}
+                            className="btn-surface"
+                            style={{ padding: '7px 14px', fontSize: 13, fontWeight: 700, borderRadius: 999, cursor: 'pointer' }}
+                          >
+                            בדוק במקורות חיצוניים
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                 {showSkeletons ? (
                   <div
                     style={{

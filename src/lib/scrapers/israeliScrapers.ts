@@ -3963,7 +3963,7 @@ export type RetailerBarcodeDiag = {
 
 export async function lookupRetailersByBarcodeLive(
   barcode: string
-): Promise<{ items: FoodCatalogItem[]; diag: RetailerBarcodeDiag }> {
+): Promise<{ items: FoodCatalogItem[]; lookalikes: FoodCatalogItem[]; diag: RetailerBarcodeDiag }> {
   const clean = barcode.replace(/[^0-9]/g, '');
   const diag: RetailerBarcodeDiag = {
     victoryStatus: null,
@@ -3972,7 +3972,7 @@ export async function lookupRetailersByBarcodeLive(
     victoryMatched: false,
     shufersalFound: false,
   };
-  if (clean.length < 6) return { items: [], diag };
+  if (clean.length < 6) return { items: [], lookalikes: [], diag };
 
   const [victoryRes, shufersalRes] = await Promise.all([
     searchVictory(clean, 3)
@@ -3999,7 +3999,10 @@ export async function lookupRetailersByBarcodeLive(
     diag.shufersalFound = true;
     out.push(shufersalRes.barcode ? shufersalRes : { ...shufersalRes, barcode: clean });
   }
-  return { items: out, diag };
+  // Victory hits that are NOT this barcode (typically other products of the same brand) are useful
+  // as "similar products" when nothing matches, but must never be presented as the scan.
+  const lookalikes = victoryRes.filter((i) => i !== victoryMatch);
+  return { items: out, lookalikes, diag };
 }
 
 /**
