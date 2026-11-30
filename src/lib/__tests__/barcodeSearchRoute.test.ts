@@ -48,6 +48,7 @@ const OFF_COMPLETE = {
 const OFF_EMPTY_MACROS = { status: 1, product: { product_name: 'Empty Macros', nutriments: {} } };
 let offPayload: unknown = OFF_COMPLETE;
 let fetchCalls: string[] = [];
+let slowRetailersMs = 0;
 
 function mk(url: string, method = 'GET', body?: unknown, withCookie = true) {
   const headers: Record<string, string> = { 'x-real-ip': `198.51.100.${(n++ % 250) + 1}` };
@@ -81,6 +82,9 @@ before(async () => {
     fetchCalls.push(url);
     if (url.includes('world.openfoodfacts.org/api/v2/product/')) {
       return new Response(JSON.stringify(offPayload), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (slowRetailersMs > 0 && url.includes('victoryonline')) {
+      await new Promise((r) => setTimeout(r, slowRetailersMs));
     }
     // Retailers and everything else: nothing found.
     return new Response('not found', { status: 404 });
@@ -153,6 +157,21 @@ describe('barcode search (mode=db)', () => {
 });
 
 describe('barcode search (mode=live)', () => {
+  it('a slow retailer never holds a found Open Food Facts product hostage', async () => {
+    const { setRetailerBudgetMsForTests } = await import('../barcodeLookup');
+    setRetailerBudgetMsForTests(300);
+    slowRetailersMs = 4000;
+    offPayload = OFF_COMPLETE;
+    const started = Date.now();
+    const { status, body } = await search(OFF_CODE, 'live');
+    const took = Date.now() - started;
+    slowRetailersMs = 0;
+    setRetailerBudgetMsForTests(5000);
+    assert.equal(status, 200);
+    assert.equal(body.barcodeSearch.exact.length, 1, 'OFF product is returned');
+    assert.ok(took < 2500, `live phase took ${took} ms with a 4 s retailer`);
+  });
+
   it('finds a product from Open Food Facts and reports it as an exact match', async () => {
     offPayload = OFF_COMPLETE;
     const { status, body } = await search(OFF_CODE, 'live');

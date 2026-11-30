@@ -1,6 +1,6 @@
 import { barcodesEqual, isValidGtinChecksum } from '@/lib/barcode';
 import { extractRealBrandFromProduct } from '@/lib/foodBrands';
-import { lookupRetailersByBarcodeLive } from '@/lib/scrapers/israeliScrapers';
+import { lookupRetailersByBarcodeLive, type RetailerBarcodeDiag } from '@/lib/scrapers/israeliScrapers';
 import { normalizeHttpImageUrl } from '@/lib/scrapers/catalogHash';
 import {
   extractPackageGramsFromText,
@@ -61,10 +61,15 @@ export function compareExactMatches(a: FoodCatalogItem, b: FoodCatalogItem): num
   return a.id.localeCompare(b.id);
 }
 
+export type OffOutcome = 'found' | 'incomplete' | 'not_found' | 'http_error' | 'timeout_or_error';
+
 export type OffLookupResult = {
   item: FoodCatalogItem | null;
   /** true only when OFF answered and said "no such product" (never on timeouts/errors). */
   definitiveMiss: boolean;
+  /** What actually happened, for diagnostics. */
+  outcome: OffOutcome;
+  httpStatus: number | null;
 };
 
 /**
@@ -81,12 +86,21 @@ export async function fetchOffProductByBarcode(code: string): Promise<OffLookupR
         signal: AbortSignal.timeout(4000),
       }
     );
-    if (res.status === 404) return { item: null, definitiveMiss: true };
-    if (!res.ok) return { item: null, definitiveMiss: false };
+    if (res.status === 404) {
+      return { item: null, definitiveMiss: true, outcome: 'not_found', httpStatus: 404 };
+    }
+    if (!res.ok) {
+      return { item: null, definitiveMiss: false, outcome: 'http_error', httpStatus: res.status };
+    }
 
     const data = await res.json();
     if (data.status !== 1 || !data.product) {
-      return { item: null, definitiveMiss: data.status === 0 };
+      return {
+        item: null,
+        definitiveMiss: data.status === 0,
+        outcome: data.status === 0 ? 'not_found' : 'http_error',
+        httpStatus: res.status,
+      };
     }
     const p = data.product;
     const nutriments = p.nutriments || {};
@@ -148,38 +162,92 @@ export async function fetchOffProductByBarcode(code: string): Promise<OffLookupR
       updatedAt: new Date().toISOString(),
       ...(allMacrosPresent && isValidMacroSet(per100g) ? {} : { incomplete: true }),
     };
-    return { item, definitiveMiss: false };
+    return { item, definitiveMiss: false, outcome: item.incomplete ? 'incomplete' : 'found', httpStatus: res.status };
   } catch {
-    return { item: null, definitiveMiss: false };
+    return { item: null, definitiveMiss: false, outcome: 'timeout_or_error', httpStatus: null };
   }
 }
 
 /**
- * Live phase of a barcode search: Open Food Facts and the Israeli retailers in parallel.
- * Returns every hit (they may legitimately disagree) plus whether it is safe to remember a miss.
+ * Retailers (Victory scrapes a search page and then several product pages) can take far longer than
+ * Open Food Facts. They must never hold the OFF answer hostage: the client aborts the live phase
+ * after 10 s, which used to turn a found OFF product into a silent "not found".
+ */
+let retailerBudgetMs = 5000;
+const RETAILER_GRACE_AFTER_OFF_MS = 1500;
+/** Test hook. */
+export function setRetailerBudgetMsForTests(ms: number): void {
+  retailerBudgetMs = ms;
+}
+
+export type LiveBarcodeDiag = {
+  off: { outcome: OffOutcome; httpStatus: number | null };
+  retail: (RetailerBarcodeDiag & { timedOut: boolean }) | { timedOut: true };
+  offMs: number;
+  totalMs: number;
+};
+
+/**
+ * Live phase of a barcode search: Open Food Facts and the Israeli retailers in parallel, with the
+ * retailers capped by a time budget. Returns every hit (they may legitimately disagree), whether it
+ * is safe to remember a miss, and per-source diagnostics for the telemetry.
  */
 export async function lookupLiveBarcodeMatches(code: string): Promise<{
   items: FoodCatalogItem[];
   cachedMiss: boolean;
+  diag: LiveBarcodeDiag | null;
 }> {
-  if (isBarcodeMissCached(code)) return { items: [], cachedMiss: true };
+  if (isBarcodeMissCached(code)) return { items: [], cachedMiss: true, diag: null };
 
-  const [off, retail] = await Promise.all([
-    fetchOffProductByBarcode(code),
-    lookupRetailersByBarcodeLive(code).catch(() => [] as FoodCatalogItem[]),
+  const startedAt = Date.now();
+  let offMs = 0;
+  const offTask = fetchOffProductByBarcode(code).then((r) => {
+    offMs = Date.now() - startedAt;
+    return r;
+  });
+
+  const retailTask = lookupRetailersByBarcodeLive(code).catch(() => null);
+  const off = await offTask;
+
+  // Wait for the retailers only as long as they can still change the answer: a complete OFF product
+  // gets a short grace period (they may already be done), otherwise they get the full budget.
+  const elapsed = Date.now() - startedAt;
+  const remaining = Math.max(300, retailerBudgetMs - elapsed);
+  const waitMs = off.outcome === 'found' ? Math.min(RETAILER_GRACE_AFTER_OFF_MS, remaining) : remaining;
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+  const TIMED_OUT = Symbol('retailer-timeout');
+  const retailResult = await Promise.race([
+    retailTask,
+    new Promise<typeof TIMED_OUT>((resolve) => {
+      budgetTimer = setTimeout(() => resolve(TIMED_OUT), waitMs);
+    }),
   ]);
+  if (budgetTimer) clearTimeout(budgetTimer);
+
+  const retailTimedOut = retailResult === TIMED_OUT;
+  const retail = retailResult && retailResult !== TIMED_OUT ? retailResult : null;
 
   const items: FoodCatalogItem[] = [];
-  for (const candidate of [off.item, ...retail]) {
+  for (const candidate of [off.item, ...(retail?.items ?? [])]) {
     if (!candidate || !barcodesEqual(candidate.barcode, code)) continue;
     if (!isValidMacroSet(candidate.per100g)) candidate.incomplete = true;
     items.push(candidate);
   }
 
-  // Remember a miss only for a valid GTIN that OFF explicitly denied and retailers did not know:
-  // a timeout or a camera misread must never poison the cache.
-  if (items.length === 0 && off.definitiveMiss && isValidGtinChecksum(code)) {
+  // Remember a miss only for a valid GTIN that OFF explicitly denied and retailers answered
+  // "nothing" in time: a timeout or a camera misread must never poison the cache.
+  if (items.length === 0 && off.definitiveMiss && !retailTimedOut && isValidGtinChecksum(code)) {
     markBarcodeMissCached(code);
   }
-  return { items, cachedMiss: false };
+
+  return {
+    items,
+    cachedMiss: false,
+    diag: {
+      off: { outcome: off.outcome, httpStatus: off.httpStatus },
+      retail: retail ? { ...retail.diag, timedOut: false } : { timedOut: true },
+      offMs,
+      totalMs: Date.now() - startedAt,
+    },
+  };
 }

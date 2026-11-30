@@ -378,11 +378,13 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
     let exact = exactDb;
     let liveMs = 0;
     let liveCount = 0;
+    let liveDiag: unknown = null;
     if (requestedMode === 'live') {
       const liveStartedAt = Date.now();
       const live = await lookupLiveBarcodeMatches(barcodeCode);
       liveMs = Date.now() - liveStartedAt;
       liveCount = live.items.length;
+      liveDiag = live.diag ?? (live.cachedMiss ? { cachedMiss: true } : null);
       persistLiveBarcodeMatches(live.items);
       exact = mergeExactMatches(barcodeCode, exactDb, live.items);
     }
@@ -414,6 +416,7 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
         liveCount,
         checksumValid,
         needsLiveFallback,
+        ...(liveDiag ? { live: liveDiag as Record<string, unknown> } : {}),
       },
     });
 

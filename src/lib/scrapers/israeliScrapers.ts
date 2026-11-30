@@ -3956,12 +3956,35 @@ export function pickVictoryBarcodeMatch(
  * Returns EVERY retailer hit (they are different sources and may disagree on values).
  * Victory hits are filtered with pickVictoryBarcodeMatch (never a product with a different barcode).
  */
-export async function lookupRetailersByBarcodeLive(barcode: string): Promise<FoodCatalogItem[]> {
+export type RetailerBarcodeDiag = {
+  victoryStatus: number | null;
+  victoryBlocked: boolean;
+  victoryHits: number;
+  victoryMatched: boolean;
+  shufersalFound: boolean;
+};
+
+export async function lookupRetailersByBarcodeLive(
+  barcode: string
+): Promise<{ items: FoodCatalogItem[]; diag: RetailerBarcodeDiag }> {
   const clean = barcode.replace(/[^0-9]/g, '');
-  if (clean.length < 6) return [];
+  const diag: RetailerBarcodeDiag = {
+    victoryStatus: null,
+    victoryBlocked: false,
+    victoryHits: 0,
+    victoryMatched: false,
+    shufersalFound: false,
+  };
+  if (clean.length < 6) return { items: [], diag };
 
   const [victoryRes, shufersalRes] = await Promise.all([
-    searchVictory(clean, 3).then((r) => r.items).catch(() => [] as FoodCatalogItem[]),
+    searchVictory(clean, 3)
+      .then((r) => {
+        diag.victoryStatus = r.status;
+        diag.victoryBlocked = r.blocked;
+        return r.items;
+      })
+      .catch(() => [] as FoodCatalogItem[]),
     scrapeShufersalProductPage(
       `https://www.shufersal.co.il/online/he/p/P_${encodeURIComponent(clean)}`,
       clean
@@ -3969,12 +3992,17 @@ export async function lookupRetailersByBarcodeLive(barcode: string): Promise<Foo
   ]);
 
   const out: FoodCatalogItem[] = [];
+  diag.victoryHits = victoryRes.length;
   const victoryMatch = pickVictoryBarcodeMatch(victoryRes, clean);
-  if (victoryMatch) out.push(victoryMatch.barcode ? victoryMatch : { ...victoryMatch, barcode: clean });
+  if (victoryMatch) {
+    diag.victoryMatched = true;
+    out.push(victoryMatch.barcode ? victoryMatch : { ...victoryMatch, barcode: clean });
+  }
   if (shufersalRes) {
+    diag.shufersalFound = true;
     out.push(shufersalRes.barcode ? shufersalRes : { ...shufersalRes, barcode: clean });
   }
-  return out;
+  return { items: out, diag };
 }
 
 /**
