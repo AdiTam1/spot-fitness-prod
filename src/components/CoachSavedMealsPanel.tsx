@@ -244,11 +244,6 @@ export function CoachSavedMealsPanel({
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <span style={{ fontSize: 15, fontWeight: 600 }}>{m.title}</span>
-                      {m.useCount > 0 && (
-                        <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>
-                          נבחר {m.useCount}×
-                        </span>
-                      )}
                       {(m.isAiFallback !== undefined || m.aiEngine) && (
                         <span
                           style={{
