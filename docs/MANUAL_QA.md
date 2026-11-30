@@ -60,3 +60,4 @@ What it **cannot** cover is below. Check each on the target devices; note the re
 ## 9. Admin operations
 - [ ] APK upload/release panel, app-version policy, scraper panel (health check), monitoring panel and AI traces inspector load without errors.
 - [ ] Vercel crons: `/api/cron/telemetry` and `/api/cron/scrapers` return 200 with the `CRON_SECRET` bearer in the deployment logs.
+- [ ] Any food search (text or barcode): while the DB phase or the live/semantic expansion is still running, placeholder cards (pulsing, static with reduced motion) appear after the results already shown (3 with results, 6 when none yet) and disappear when the search finishes or is cancelled.
