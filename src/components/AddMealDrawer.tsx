@@ -4451,13 +4451,9 @@ export function AddMealDrawer({
                     width: 38,
                     height: 38,
                     borderRadius: '50%',
-                    border: trimmedQuery
-                      ? '1px solid rgba(235, 147, 28, 0.7)'
-                      : '1px solid var(--border-subtle)',
-                    background: trimmedQuery
-                      ? 'linear-gradient(135deg, #eb931c 0%, #b36206 100%)'
-                      : 'var(--bg-surface-3)',
-                    color: trimmedQuery ? 'var(--text)' : 'var(--accent-orange-bright)',
+                    border: 'none',
+                    background: 'var(--btn-primary)',
+                    color: '#ffffff',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
@@ -4472,30 +4468,7 @@ export function AddMealDrawer({
                     <Sparkles size={17} />
                   )}
                 </button>
-                <button
-                  type="button"
-                  title="צילום במצלמה / בחירת תמונות מהגלריה או קבצים"
-                  onClick={() => setCameraChooserOpen((v) => !v)}
-                  style={{
-                    width: 38,
-                    height: 38,
-                    borderRadius: '50%',
-                    border: 'none',
-                    background: 'var(--btn-primary)',
-                    color: '#ffffff',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    cursor: 'pointer',
-                    flexShrink: 0,
-                  }}
-                >
-                  <Camera size={17} />
-                </button>
               </div>
-
-              {cameraChooserOpen &&
-                renderPhotoSourceOptions(false, () => setCameraChooserOpen(false))}
             </div>
           )}
 
