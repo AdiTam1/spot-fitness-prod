@@ -2484,7 +2484,13 @@ async function handleDataPost(
               Math.round(sanitizeNumber(rawPatch.sleepHours, 0, 24, 0) * 10) / 10;
           }
         }
-        if ('steps' in rawPatch && typeof rawPatch.steps === 'number') {
+        // Trainees cannot enter steps by hand: only device-sourced values are accepted from them.
+        const stepsAllowedForCaller =
+          session.role !== 'trainee' ||
+          rawPatch.stepsSource === 'health-connect' ||
+          rawPatch.stepsSource === 'play-services-local' ||
+          rawPatch.stepsSource === 'device-sensor';
+        if (stepsAllowedForCaller && 'steps' in rawPatch && typeof rawPatch.steps === 'number') {
           const incomingSteps = Math.round(sanitizeNumber(rawPatch.steps, 0, 200_000, 0));
           const curSynced = curDay.stepsSyncedAt || '';
           const incSynced =

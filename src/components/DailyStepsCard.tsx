@@ -291,20 +291,26 @@ export function DailyStepsCard({
             <span>{needsPermissions ? 'חבר מד צעדים (טלפון / שעון)' : syncing ? 'מסנכרן צעדים…' : 'סנכרן צעדים עכשיו'}</span>
           </button>
         )}
+        {isCoachPreview ? (
         <button
           type="button"
           className="glass"
           disabled={isBlockedDay}
           aria-expanded={manualOpen}
           onClick={() => !isBlockedDay && setManualOpen((v) => !v)}
-          style={{ ...glassBtn, flex: nativeApp && !isCoachPreview && canAutoSyncDate ? 'none' : '1 1 180px', height: 52 }}
+          style={{ ...glassBtn, flex: '1 1 180px', height: 52 }}
         >
           <Edit3 size={16} />
-          <span>{nativeApp && !isCoachPreview ? 'ערוך ידנית' : steps > 0 ? 'עדכן צעדים ידנית' : 'הזן צעדים ידנית'}</span>
+          <span>{steps > 0 ? 'עדכן צעדים ידנית' : 'הזן צעדים ידנית'}</span>
         </button>
+        ) : !nativeApp ? (
+          <span style={{ fontSize: 13, color: 'var(--text-2)', lineHeight: 1.5 }}>
+            הצעדים מסונכרנים אוטומטית מאפליקציית האנדרואיד ולא ניתן להזין אותם ידנית.
+          </span>
+        ) : null}
       </div>
 
-      {manualOpen && !isBlockedDay && (
+      {isCoachPreview && manualOpen && !isBlockedDay && (
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
           <input
             type="text"

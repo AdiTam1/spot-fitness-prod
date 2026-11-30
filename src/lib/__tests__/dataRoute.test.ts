@@ -106,7 +106,7 @@ describe('/api/data write/read round trip', () => {
   it('persists a day-metrics patch and clamps out-of-range values', async () => {
     const res = await postData(A.cookie, {
       action: 'patch-day-metrics', date: DATE,
-      patch: { waterCups: 7, weightKg: 9999, sleepHours: 7.46, dayType: 'rest', steps: 4321 },
+      patch: { waterCups: 7, weightKg: 9999, sleepHours: 7.46, dayType: 'rest', steps: 4321, stepsSource: 'health-connect' },
     });
     assert.equal(res.status, 200);
     const day = (await ownTrainee(A.cookie)).logs[DATE];
@@ -126,8 +126,8 @@ describe('/api/data write/read round trip', () => {
   });
 
   it('does not let an older step sync overwrite a newer, larger one', async () => {
-    await postData(A.cookie, { action: 'patch-day-metrics', date: DATE, patch: { steps: 9000, stepsSyncedAt: '2026-11-21T20:00:00.000Z' } });
-    await postData(A.cookie, { action: 'patch-day-metrics', date: DATE, patch: { steps: 100, stepsSyncedAt: '2026-11-21T08:00:00.000Z' } });
+    await postData(A.cookie, { action: 'patch-day-metrics', date: DATE, patch: { steps: 9000, stepsSource: 'health-connect', stepsSyncedAt: '2026-11-21T20:00:00.000Z' } });
+    await postData(A.cookie, { action: 'patch-day-metrics', date: DATE, patch: { steps: 100, stepsSource: 'health-connect', stepsSyncedAt: '2026-11-21T08:00:00.000Z' } });
     const day = (await ownTrainee(A.cookie)).logs[DATE];
     assert.equal(day.steps, 9000);
   });
@@ -159,6 +159,25 @@ describe('/api/data write/read round trip', () => {
       
     );
     assert.ok(bad.status >= 400 && bad.status < 600);
+  });
+});
+
+describe('manual steps entry', () => {
+  const D = '2026-11-25';
+  const patch = (cookie: string, body: Record<string, unknown>, id?: string) =>
+    postData(cookie, { action: 'patch-day-metrics', ...(id ? { traineeId: id } : {}), date: D, patch: body });
+
+  it('ignores manual steps from a trainee but accepts device-sourced steps', async () => {
+    await patch(A.cookie, { steps: 5000, stepsSource: 'manual', stepsSyncedAt: '2026-11-25T10:00:00.000Z' });
+    assert.equal((await ownTrainee(A.cookie)).logs[D]?.steps ?? 0, 0, 'manual trainee steps must be ignored');
+    await patch(A.cookie, { steps: 5000, stepsSource: 'health-connect', stepsSyncedAt: '2026-11-25T11:00:00.000Z' });
+    assert.equal((await ownTrainee(A.cookie)).logs[D].steps, 5000);
+  });
+
+  it('still lets a coach/admin set manual steps for a trainee', async () => {
+    await patch(adminCookie, { steps: 7000, stepsSource: 'manual', stepsSyncedAt: '2026-11-25T12:00:00.000Z' }, A.id);
+    const t = (await (await getData(adminCookie, `?traineeId=${A.id}`)).json()).trainee;
+    assert.equal(t.logs[D].steps, 7000);
   });
 });
 
