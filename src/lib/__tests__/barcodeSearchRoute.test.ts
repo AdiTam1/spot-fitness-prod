@@ -140,6 +140,12 @@ describe('barcode search (mode=db)', () => {
     assert.equal(fetchCalls.filter((u) => u.includes('openfoodfacts')).length, 0);
   });
 
+  it('a half-typed barcode (not a product-code length) never asks for the live phase', async () => {
+    const { body } = await search('4006381', 'db'); // 7 digits
+    assert.equal(body.barcodeSearch.exact.length, 0);
+    assert.equal(body.needsLiveFallback, false);
+  });
+
   it('a text query is not treated as a barcode', async () => {
     const { body } = await search('חלב 3%');
     assert.equal(body.barcodeSearch, undefined);
@@ -169,6 +175,14 @@ describe('barcode search (mode=live)', () => {
     assert.ok(item, 'item is still shown so the user can see the warning');
     assert.equal(item.incomplete, true);
     offPayload = OFF_COMPLETE;
+  });
+
+  it('repeated live barcode lookups are not throttled by the 6-per-minute free-text quota', async () => {
+    offPayload = OFF_COMPLETE;
+    for (let i = 0; i < 9; i++) {
+      const { status } = await search(OFF_CODE, 'live');
+      assert.equal(status, 200, `live lookup #${i + 1}`);
+    }
   });
 
   it('a barcode nobody knows yields zero exact matches', async () => {

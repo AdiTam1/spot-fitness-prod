@@ -162,7 +162,7 @@ import {
   getClientRuntimeContext,
   trackClientEvent,
 } from '@/lib/telemetry/clientTracker';
-import { barcodesEqual, normalizeBarcodeInput } from '@/lib/barcode';
+import { barcodesEqual, isGtinLength, normalizeBarcodeInput } from '@/lib/barcode';
 
 function formatDrawerDateLabel(selectedDate?: string): { dayTag: string; shortDate: string } | null {
   if (!selectedDate || !/^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) return null;
@@ -1221,7 +1221,12 @@ export function AddMealDrawer({
     let liveTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
     let dbTimedOut = false;
     let liveTimedOut = false;
-    const debounceMs = isBarcodeDigits || qTrim.length === 0 ? 40 : 250;
+    const debounceMs =
+      barcodeQueryCode && !isGtinLength(barcodeQueryCode)
+        ? 450 // half-typed barcode: wait for more digits
+        : isBarcodeDigits || qTrim.length === 0
+        ? 40
+        : 250;
 
     const timer = setTimeout(async () => {
       setSearchLoading(true);
@@ -1415,6 +1420,12 @@ export function AddMealDrawer({
               });
             } else {
               setCanManualExpandLive(true);
+              if (isBarcodeDigits && !controller.signal.aborted) {
+                const failJson = await liveRes.json().catch(() => null);
+                setSearchError(
+                  failJson?.error || 'לא הצלחנו לבדוק במקורות חיצוניים כרגע — נסה שוב בעוד רגע.'
+                );
+              }
             }
           } catch {
             if (liveTimedOut) {
@@ -1430,7 +1441,12 @@ export function AddMealDrawer({
                 },
               });
             }
-            if (!controller.signal.aborted) setCanManualExpandLive(true);
+            if (!controller.signal.aborted) {
+              setCanManualExpandLive(true);
+              if (isBarcodeDigits) {
+                setSearchError('לא הצלחנו לבדוק במקורות חיצוניים כרגע — נסה שוב בעוד רגע.');
+              }
+            }
           } finally {
             if (liveTimeoutTimer) clearTimeout(liveTimeoutTimer);
             controller.signal.removeEventListener('abort', onParentAbortLive);
@@ -5954,7 +5970,9 @@ export function AddMealDrawer({
                   >
                     <span>
                       {barcodeQueryCode
-                        ? 'לא נמצא מוצר עם הברקוד הזה. אפשר לסרוק שוב, להוסיף אותו כמוצר אישי חדש עם הברקוד, או לחפש לפי שם.'
+                        ? searchError
+                          ? 'הבדיקה במקורות החיצוניים לא הושלמה, ולכן ייתכן שהמוצר קיים. אפשר לנסות שוב, לסרוק מחדש או לחפש לפי שם.'
+                          : 'לא נמצא מוצר עם הברקוד הזה. אפשר לסרוק שוב, להוסיף אותו כמוצר אישי חדש עם הברקוד, או לחפש לפי שם.'
                         : trimmedQuery
                         ? `לא נמצאו מוצרים המתאימים ל־"${searchQuery}". אפשר ללחוץ על כפתור ✨ בשורת החיפוש למעלה לפיענוח ב-AI, או להוסיף מוצר אישי משלך!`
                         : sourceGroup === 'custom_only'
@@ -5965,6 +5983,16 @@ export function AddMealDrawer({
                     </span>
                     {barcodeQueryCode && (
                       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                        {!barcodeSearch?.liveDone && !liveExpanding && (
+                          <button
+                            type="button"
+                            onClick={() => void runManualLiveExpand()}
+                            className="btn-volt"
+                            style={{ padding: '7px 14px', fontSize: 13, fontWeight: 700, borderRadius: 999, cursor: 'pointer' }}
+                          >
+                            בדוק במקורות חיצוניים
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
