@@ -6172,7 +6172,18 @@ export function AddMealDrawer({
                             <div style={sectionHeadingStyle}>נמצא לפי ברקוד · {exactCount}</div>
                           )}
                           {barcodeSections && idx === exactCount && barcodeSections.similar.length > 0 && (
-                            <div style={sectionHeadingStyle}>מוצרים דומים</div>
+                            <div style={{ ...sectionHeadingStyle, display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <span>מוצרים דומים</span>
+                              {liveExpanding && (
+                                <span
+                                  role="status"
+                                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontWeight: 600, color: 'var(--text-muted)' }}
+                                >
+                                  <Loader2 size={12} className="spot-spinner" />
+                                  מחפש עוד מוצרים דומים…
+                                </span>
+                              )}
+                            </div>
                           )}
                           <div
                             style={{
