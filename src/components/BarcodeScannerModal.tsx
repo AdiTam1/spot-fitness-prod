@@ -9,10 +9,17 @@ import {
   Flashlight,
   FlashlightOff,
   Image as ImageIcon,
-  RefreshCw,
 } from 'lucide-react';
 import { isValidGtinChecksum, normalizeBarcodeInput } from '@/lib/barcode';
 import { trackClientEvent } from '@/lib/telemetry/clientTracker';
+import {
+  buildLensOptions,
+  classifyBackCameras,
+  isFrontCameraLabel,
+  pickActiveLens,
+  type BackCamera,
+  type LensOption,
+} from '@/lib/cameraLenses';
 
 /**
  * Decode-only barcode scanner. It never looks anything up: a valid scan is handed to the
@@ -24,22 +31,26 @@ interface BarcodeScannerModalProps {
   onDetected: (code: string) => void;
 }
 
-const CAMERA_STORAGE_KEY = 'spot_barcode_camera_id_v1';
+const LENS_FACTOR_STORAGE_KEY = 'spot_barcode_lens_factor_v1';
 const HINT_AFTER_MS = 3500;
-const FRONT_CAMERA_LABEL = /front|user|face|selfie|קדמית/i;
+// Lens telemetry (labels, zoom range) is sent once per page load: it is for learning which devices
+// expose which lenses, not per-scan data.
+let lensTelemetrySent = false;
 
-function readSavedCameraId(): string | null {
+function readSavedLensFactor(): number | null {
   try {
-    return window.localStorage.getItem(CAMERA_STORAGE_KEY) || null;
+    const raw = window.localStorage.getItem(LENS_FACTOR_STORAGE_KEY);
+    const n = raw ? Number(raw) : NaN;
+    return Number.isFinite(n) ? n : null;
   } catch {
     return null;
   }
 }
 
-function saveCameraId(id: string | null) {
+function saveLensFactor(factor: number | null) {
   try {
-    if (id) window.localStorage.setItem(CAMERA_STORAGE_KEY, id);
-    else window.localStorage.removeItem(CAMERA_STORAGE_KEY);
+    if (factor != null) window.localStorage.setItem(LENS_FACTOR_STORAGE_KEY, String(factor));
+    else window.localStorage.removeItem(LENS_FACTOR_STORAGE_KEY);
   } catch {
     // private mode / blocked storage: the choice just is not remembered
   }
@@ -69,8 +80,8 @@ export function BarcodeScannerModal({ opened, onClose, onDetected }: BarcodeScan
   const [showHint, setShowHint] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
-  const [backCameras, setBackCameras] = useState<Array<{ id: string; label: string }>>([]);
-  const [cameraId, setCameraId] = useState<string | null>(null);
+  const [lensOptions, setLensOptions] = useState<LensOption[]>([]);
+  const [activeLensId, setActiveLensId] = useState<string | null>(null);
 
   const scannerRef = useRef<unknown>(null);
   const detectedRef = useRef(false);
@@ -79,6 +90,11 @@ export function BarcodeScannerModal({ opened, onClose, onDetected }: BarcodeScan
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const trackInfoRef = useRef<{ width?: number; height?: number; facingMode?: string }>({});
   const lensCountRef = useRef(0);
+  const currentDeviceIdRef = useRef<string | null>(null);
+  const zoomRangeRef = useRef<{ supported: boolean; min: number; max: number } | null>(null);
+  const currentZoomRef = useRef<number | null>(null);
+  const lensOptionsRef = useRef<LensOption[]>([]);
+  const restoredLensRef = useRef(false);
 
   const clearHintTimer = () => {
     if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
@@ -102,6 +118,7 @@ export function BarcodeScannerModal({ opened, onClose, onDetected }: BarcodeScan
     setTorchOn(false);
     setTorchSupported(false);
     setShowHint(false);
+    currentZoomRef.current = null;
   }, []);
 
   const handleDecoded = useCallback(
@@ -132,7 +149,7 @@ export function BarcodeScannerModal({ opened, onClose, onDetected }: BarcodeScan
   );
 
   const startCamera = useCallback(
-    async (preferredCameraId: string | null) => {
+    async (preferredDeviceId: string | null, afterStartZoom?: number) => {
       const seq = ++startSeqRef.current;
       setError(null);
       setLoading(true);
@@ -186,15 +203,13 @@ export function BarcodeScannerModal({ opened, onClose, onDetected }: BarcodeScan
 
         try {
           await startWith(
-            preferredCameraId
-              ? { ...baseVideo, deviceId: { exact: preferredCameraId } }
+            preferredDeviceId
+              ? { ...baseVideo, deviceId: { exact: preferredDeviceId } }
               : { ...baseVideo, facingMode: { ideal: 'environment' } }
           );
         } catch (firstErr) {
-          if (!preferredCameraId) throw firstErr;
-          // A remembered camera that no longer exists must not break scanning.
-          saveCameraId(null);
-          setCameraId(null);
+          if (!preferredDeviceId) throw firstErr;
+          // A device that vanished (iOS device ids are not stable) must not break scanning.
           await startWith({ ...baseVideo, facingMode: { ideal: 'environment' } });
         }
         if (seq !== startSeqRef.current) {
@@ -206,39 +221,106 @@ export function BarcodeScannerModal({ opened, onClose, onDetected }: BarcodeScan
         clearHintTimer();
         hintTimerRef.current = setTimeout(() => setShowHint(true), HINT_AFTER_MS);
 
+        type RangeCap = {
+          isSupported: () => boolean;
+          min: () => number;
+          max: () => number;
+          apply: (v: number) => Promise<void>;
+        };
         const s = scanner as unknown as {
           getRunningTrackSettings?: () => MediaTrackSettings;
-          getRunningTrackCameraCapabilities?: () => { torchFeature: () => { isSupported: () => boolean } };
+          getRunningTrackCameraCapabilities?: () => {
+            torchFeature: () => { isSupported: () => boolean };
+            zoomFeature: () => RangeCap;
+          };
         };
+        let settings: MediaTrackSettings = {};
         try {
-          const settings = (s.getRunningTrackSettings?.() || {}) as MediaTrackSettings;
+          settings = (s.getRunningTrackSettings?.() || {}) as MediaTrackSettings;
           trackInfoRef.current = {
             width: settings.width,
             height: settings.height,
             facingMode: settings.facingMode,
           };
-          // Remember which device actually opened (not persisted) so "switch lens" cycles from it.
-          if (!preferredCameraId && settings.deviceId) setCameraId(settings.deviceId);
         } catch {
           // diagnostics only
         }
+        currentDeviceIdRef.current = settings.deviceId || preferredDeviceId || null;
+        currentZoomRef.current = null;
         try {
           setTorchSupported(Boolean(s.getRunningTrackCameraCapabilities?.().torchFeature().isSupported()));
         } catch {
           setTorchSupported(false);
         }
 
-        // Lens list: labels are only filled after permission, so enumerate once the stream runs.
+        // Zoom range of the running device (Chrome on Android; iOS Safari normally does not expose it).
+        let zoomRange: { supported: boolean; min: number; max: number } | null = null;
+        try {
+          const zf = s.getRunningTrackCameraCapabilities?.().zoomFeature();
+          if (zf?.isSupported()) zoomRange = { supported: true, min: zf.min(), max: zf.max() };
+        } catch {
+          zoomRange = null;
+        }
+        zoomRangeRef.current = zoomRange;
+
+        // Lens list: device labels are only filled after permission, so enumerate once the stream runs.
+        let cams: BackCamera[] = [];
         try {
           const devices = await navigator.mediaDevices.enumerateDevices();
-          const backs = devices
-            .filter((d) => d.kind === 'videoinput' && d.deviceId && !FRONT_CAMERA_LABEL.test(d.label))
+          cams = devices
+            .filter((d) => d.kind === 'videoinput' && d.deviceId && !isFrontCameraLabel(d.label))
             .map((d, i) => ({ id: d.deviceId, label: d.label || `מצלמה ${i + 1}` }));
-          lensCountRef.current = backs.length;
-          setBackCameras(backs);
         } catch {
-          lensCountRef.current = 0;
-          setBackCameras([]);
+          cams = [];
+        }
+        lensCountRef.current = cams.length;
+        if (seq !== startSeqRef.current) return;
+
+        const cls = classifyBackCameras(cams);
+        const activeId = currentDeviceIdRef.current;
+        const activeIsMain = !(
+          (cls.ultra && cls.ultra.id === activeId) ||
+          (cls.tele && cls.tele.cam.id === activeId)
+        );
+        const options = buildLensOptions({ zoom: zoomRange, cams, activeIsMain });
+        lensOptionsRef.current = options;
+        setLensOptions(options);
+
+        if (!lensTelemetrySent) {
+          lensTelemetrySent = true;
+          trackClientEvent('ui_action', 'barcode_scanner_lenses', {
+            screen: 'barcode_scanner',
+            details: {
+              labels: cams.map((c) => c.label.slice(0, 60)),
+              zoomSupported: Boolean(zoomRange),
+              zoomMin: zoomRange?.min,
+              zoomMax: zoomRange?.max,
+              options: options.map((o) => o.label),
+            },
+          });
+        }
+
+        let initial = pickActiveLens(options, { deviceId: activeId, zoom: currentZoomRef.current });
+        if (afterStartZoom != null && zoomRange?.supported) {
+          try {
+            await s.getRunningTrackCameraCapabilities?.().zoomFeature().apply(afterStartZoom);
+            currentZoomRef.current = afterStartZoom;
+            initial = pickActiveLens(options, { deviceId: activeId, zoom: afterStartZoom });
+          } catch {
+            // zoom not applicable on this device: stay at 1x
+          }
+        }
+        setActiveLensId(initial?.id ?? null);
+
+        // Re-apply the lens the user picked last time, once per opening of the scanner.
+        if (!restoredLensRef.current) {
+          restoredLensRef.current = true;
+          const savedFactor = readSavedLensFactor();
+          const wanted =
+            savedFactor != null && initial && Math.abs(initial.factor - savedFactor) > 0.01
+              ? options.find((o) => !o.numbered && Math.abs(o.factor - savedFactor) < 0.01)
+              : undefined;
+          if (wanted) void selectLensRef.current?.(wanted);
         }
       } catch {
         if (seq !== startSeqRef.current) return;
@@ -251,15 +333,36 @@ export function BarcodeScannerModal({ opened, onClose, onDetected }: BarcodeScan
     [handleDecoded, stopCamera]
   );
 
-  const switchLens = useCallback(async () => {
-    if (backCameras.length < 2) return;
-    const currentIdx = cameraId ? backCameras.findIndex((c) => c.id === cameraId) : -1;
-    const next = backCameras[(currentIdx + 1) % backCameras.length];
-    saveCameraId(next.id);
-    setCameraId(next.id);
-    await stopCamera();
-    await startCamera(next.id);
-  }, [backCameras, cameraId, startCamera, stopCamera]);
+  // Choose a lens: another device when the option needs one, otherwise a zoom value on the running track.
+  const selectLens = useCallback(
+    async (opt: LensOption) => {
+      if (!opt.numbered) saveLensFactor(opt.factor);
+      if (opt.deviceId && opt.deviceId !== currentDeviceIdRef.current) {
+        setActiveLensId(opt.id);
+        await stopCamera();
+        await startCamera(opt.deviceId, opt.zoom);
+        return;
+      }
+      // Same device: set the zoom the option stands for (1x resets an earlier zoom).
+      const range = zoomRangeRef.current;
+      const target = opt.zoom ?? 1;
+      if (range?.supported && Math.abs((currentZoomRef.current ?? 1) - target) > 0.01) {
+        const s = scannerRef.current as {
+          getRunningTrackCameraCapabilities?: () => { zoomFeature: () => { apply: (v: number) => Promise<void> } };
+        } | null;
+        try {
+          await s?.getRunningTrackCameraCapabilities?.().zoomFeature().apply(Math.min(range.max, Math.max(range.min, target)));
+          currentZoomRef.current = target;
+        } catch {
+          return; // this device refused the zoom: keep the current lens highlighted
+        }
+      }
+      setActiveLensId(opt.id);
+    },
+    [startCamera, stopCamera]
+  );
+  const selectLensRef = useRef<((opt: LensOption) => Promise<void>) | null>(null);
+  selectLensRef.current = selectLens;
 
   const toggleTorch = useCallback(async () => {
     const s = scannerRef.current as {
@@ -333,10 +436,10 @@ export function BarcodeScannerModal({ opened, onClose, onDetected }: BarcodeScan
   // Open => start the camera right away (the user already tapped "scan"); close => release it.
   useEffect(() => {
     if (opened) {
-      setBackCameras([]);
-      const saved = readSavedCameraId();
-      setCameraId(saved);
-      void startCamera(saved);
+      setLensOptions([]);
+      setActiveLensId(null);
+      restoredLensRef.current = false;
+      void startCamera(null);
     } else {
       void stopCamera();
       setError(null);
@@ -395,7 +498,7 @@ export function BarcodeScannerModal({ opened, onClose, onDetected }: BarcodeScan
                   radius="xl"
                   size="md"
                   leftSection={<Camera size={16} />}
-                  onClick={() => void startCamera(cameraId)}
+                  onClick={() => void startCamera(null)}
                   disabled={loading}
                   style={{ minHeight: 44 }}
                 >
@@ -443,17 +546,46 @@ export function BarcodeScannerModal({ opened, onClose, onDetected }: BarcodeScan
                 </Text>
               )}
               <Group gap="xs" justify="center" wrap="wrap">
-                {backCameras.length > 1 && (
-                  <Button
-                    variant="light"
-                    color="gray"
-                    size="sm"
-                    leftSection={<RefreshCw size={14} />}
-                    onClick={() => void switchLens()}
-                    style={{ minHeight: 44 }}
+                {lensOptions.length > 1 && (
+                  <div
+                    role="group"
+                    aria-label="בחירת עדשה"
+                    dir="ltr" // factors read left-to-right (0.5 → 1 → 2) like the phone's own camera app
+                    style={{
+                      display: 'inline-flex',
+                      gap: 4,
+                      padding: 3,
+                      borderRadius: 999,
+                      background: 'rgba(255,255,255,0.14)',
+                    }}
                   >
-                    החלף עדשה
-                  </Button>
+                    {lensOptions.map((o) => {
+                      const active = o.id === activeLensId;
+                      return (
+                        <button
+                          key={o.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => void selectLens(o)}
+                          style={{
+                            minWidth: 44,
+                            minHeight: 38,
+                            padding: '0 12px',
+                            borderRadius: 999,
+                            border: 'none',
+                            cursor: 'pointer',
+                            fontSize: 14,
+                            fontWeight: 700,
+                            fontFamily: 'inherit',
+                            background: active ? '#ffffff' : 'transparent',
+                            color: active ? '#0b0b0b' : '#ffffff',
+                          }}
+                        >
+                          {o.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
                 {torchSupported && (
                   <Button
