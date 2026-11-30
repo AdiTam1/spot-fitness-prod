@@ -13,8 +13,9 @@ for (const k of ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'NEXT_PUBLIC_SUPAB
 }
 
 let rankNoExactSimilar: typeof import('../barcodeLookup').rankNoExactSimilar;
+let mergeNoExactSimilarTiers: typeof import('../barcodeLookup').mergeNoExactSimilarTiers;
 before(async () => {
-  ({ rankNoExactSimilar } = await import('../barcodeLookup'));
+  ({ rankNoExactSimilar, mergeNoExactSimilarTiers } = await import('../barcodeLookup'));
 });
 after(() => {
   process.chdir(originalCwd);
@@ -70,5 +71,37 @@ describe('rankNoExactSimilar', () => {
     const b = rankNoExactSimilar(CODE, [...many].reverse(), 24).map((i) => i.id);
     assert.equal(a.length, 24);
     assert.deepEqual(a, b);
+  });
+});
+
+describe('mergeNoExactSimilarTiers', () => {
+  it('puts barcode-close products first, then name-similar ones in their own order', () => {
+    const merged = mergeNoExactSimilarTiers(
+      CODE,
+      [item('near', '7290017928098'), item('far', '7290000066318')],
+      [item('name-b', '4000000000017', { name: 'b' }), item('name-a', '5000000000012', { name: 'a' })],
+      10
+    );
+    assert.deepEqual(merged.map((i) => i.id), ['near', 'far', 'name-b', 'name-a']);
+  });
+
+  it('does not repeat a product already in tier 1 and respects the limit', () => {
+    const merged = mergeNoExactSimilarTiers(
+      CODE,
+      [item('near', '7290017928098', { name: 'שטוחלה' })],
+      [
+        item('near', '7290017928098', { name: 'שטוחלה' }),
+        item('same-name', '4000000000017', { name: 'שטוחלה' }),
+        item('x', '4000000000024', { name: 'x' }),
+        item('y', '4000000000031', { name: 'y' }),
+      ],
+      3
+    );
+    assert.deepEqual(merged.map((i) => i.id), ['near', 'x', 'y']);
+  });
+
+  it('never returns the scanned barcode', () => {
+    const merged = mergeNoExactSimilarTiers(CODE, [], [item('self', CODE)], 5);
+    assert.deepEqual(merged, []);
   });
 });

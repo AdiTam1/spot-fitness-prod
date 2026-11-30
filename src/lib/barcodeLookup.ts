@@ -286,3 +286,31 @@ export function rankNoExactSimilar(
     )
     .slice(0, limit);
 }
+
+/**
+ * Final "similar products" list for an unknown barcode, in two tiers:
+ *  1. same-manufacturer neighbours and retailer look-alikes, closest barcode first (rankNoExactSimilar);
+ *  2. products with a similar NAME to the look-alikes (lexical + semantic), in their own relevance order,
+ *     appended after tier 1 until the limit is reached.
+ */
+export function mergeNoExactSimilarTiers(
+  code: string,
+  primary: FoodCatalogItem[],
+  nameSimilar: FoodCatalogItem[],
+  limit: number
+): FoodCatalogItem[] {
+  const tier1 = rankNoExactSimilar(code, primary, limit);
+  const ids = new Set(tier1.map((i) => i.id));
+  const keys = new Set(tier1.map((i) => `${i.name.trim().toLowerCase()}:${Math.round(i.per100g.calories)}`));
+  const out = [...tier1];
+  for (const item of nameSimilar) {
+    if (out.length >= limit) break;
+    if (!item?.id || ids.has(item.id) || barcodesEqual(item.barcode, code)) continue;
+    const key = `${item.name.trim().toLowerCase()}:${Math.round(item.per100g.calories)}`;
+    if (keys.has(key)) continue;
+    ids.add(item.id);
+    keys.add(key);
+    out.push(item);
+  }
+  return out;
+}

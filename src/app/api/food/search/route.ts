@@ -3,7 +3,7 @@ import { waitUntil } from '@vercel/functions';
 import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
 import { AuthSessionUser, FoodCatalogItem, ScraperSourceId } from '@/types/nutrition';
 import { barcodesEqual, isGtinLength, isValidGtinChecksum, normalizeBarcodeInput } from '@/lib/barcode';
-import { lookupLiveBarcodeMatches, rankNoExactSimilar } from '@/lib/barcodeLookup';
+import { lookupLiveBarcodeMatches, mergeNoExactSimilarTiers } from '@/lib/barcodeLookup';
 import {
   findExactBarcodeMatchesDb,
   mergeExactMatches,
@@ -404,14 +404,29 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
             session,
             semanticEnabled: barcodeSemanticEnabled,
           })
-        : {
-            items: rankNoExactSimilar(
-              barcodeCode,
-              [...lookalikes, ...(await lookupBarcodeNeighborsUnified(barcodeCode))],
-              BARCODE_SIMILAR_LIMIT
-            ),
-            usedSemantic: false,
-          };
+        : await (async () => {
+            const neighbors = await lookupBarcodeNeighborsUnified(barcodeCode);
+            // The retailer look-alikes are real products with real names: use the first two as seeds
+            // for the same name-based (lexical + semantic) similarity used for found products.
+            const byName =
+              lookalikes.length > 0
+                ? await buildSimilarForBarcode({
+                    exact: lookalikes.slice(0, 2),
+                    code: barcodeCode,
+                    session,
+                    semanticEnabled: barcodeSemanticEnabled,
+                  })
+                : { items: [] as FoodCatalogItem[], usedSemantic: false };
+            return {
+              items: mergeNoExactSimilarTiers(
+                barcodeCode,
+                [...lookalikes, ...neighbors],
+                byName.items,
+                BARCODE_SIMILAR_LIMIT
+              ),
+              usedSemantic: byName.usedSemantic,
+            };
+          })();
     const similarMs = Date.now() - similarStartedAt;
     // Auto live lookup only for complete product-code lengths; a half-typed barcode must not
     // fan out to Open Food Facts and the retailers on every keystroke.
