@@ -79,7 +79,9 @@ import {
   TraineeProfile,
   TraineeServingTool,
 } from '@/types/nutrition';
+import { CalendarSheet } from './journal/CalendarSheet';
 import {
+  HEBREW_MONTH_NAMES,
   HEBREW_WEEKDAY_LETTERS,
   TraineeMetricScheduleKey,
   computeAgeFromBirthDate,
@@ -179,6 +181,7 @@ interface CoachDashboardViewProps {
       toggleBlockedDate?: string;
       addBlockedFutureDays?: number;
       clearBlockedAll?: boolean;
+      setDayStatus?: { dates: string[]; status: 'observation' | 'blocked' | 'regular' };
       restrictToObservationDaysWhenTodayIsObservation?: boolean;
       countObservationInStats?: boolean;
       activeDateRange?: TraineeActiveDateRange;
@@ -628,9 +631,12 @@ export function CoachDashboardView({
   const [editCoachPassword, setEditCoachPassword] = useState('');
   const [editCoachInvite, setEditCoachInvite] = useState('');
   const [customObsDays, setCustomObsDays] = useState<number | string>(5);
-  const [customBlockDateInput, setCustomBlockDateInput] = useState<string>(() =>
-    getTodayIso()
-  );
+  const [dayTypeCalendarOpen, setDayTypeCalendarOpen] = useState(false);
+  const [dayTypePicked, setDayTypePicked] = useState<string[]>([]);
+  const [dayTypeCursor, setDayTypeCursor] = useState(() => {
+    const [y, m] = getTodayIso().split('-').map(Number);
+    return { year: y, month: m - 1 };
+  });
   const [rosterViewMode, setRosterViewMode] = useState<'cards' | 'table'>(() =>
     typeof window !== 'undefined' && window.innerWidth < 768 ? 'cards' : 'table'
   );
@@ -3838,61 +3844,97 @@ export function CoachDashboardView({
                         : 'חסום את היום להזנה'}
                     </button>
 
-                    <div
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDayTypePicked([]);
+                        setDayTypeCalendarOpen(true);
+                      }}
+                      className="btn-volt"
                       style={{
+                        padding: '6px 12px',
+                        fontSize: 12.5,
+                        cursor: 'pointer',
                         display: 'inline-flex',
                         alignItems: 'center',
                         gap: 6,
-                        background: 'var(--card)',
-                        padding: '3px 6px',
-                        borderRadius: 16,
-                        border: '1px solid var(--line)',
                       }}
                     >
-                      <input
-                        type="date"
-                        value={customBlockDateInput}
-                        onChange={(e) => setCustomBlockDateInput(e.target.value)}
-                        style={{
-                          background: 'transparent',
-                          color: 'var(--text-primary)',
-                          border: 'none',
-                          fontSize: 12.5,
-                          outline: 'none',
-                          colorScheme: 'dark',
-                        }}
-                      />
-                      <button
-                        type="button"
-                        disabled={!customBlockDateInput || isBusy('block-date-pick')}
-                        onClick={() =>
-                          runBusy(
-                            'block-date-pick',
-                            () =>
-                              onManageObservationDays(selectedTrainee.id, {
-                                toggleBlockedDate: customBlockDateInput,
-                              }),
-                            (selectedTrainee.blockedDates || []).includes(
-                              customBlockDateInput
-                            )
-                              ? `בוטלה חסימת ${customBlockDateInput}`
-                              : `התאריך ${customBlockDateInput} נחסם להזנה`
-                          )
-                        }
-                        className="btn-surface"
-                        style={{
-                          padding: '4px 9px',
-                          fontSize: 13,
-                          cursor: customBlockDateInput ? 'pointer' : 'not-allowed',
-                        }}
-                      >
-                        {(selectedTrainee.blockedDates || []).includes(
-                          customBlockDateInput
-                        )
-                          ? 'בטל חסימה'
-                          : 'חסום תאריך'}
-                      </button>
-                    </div>
+                      <CalendarRange size={14} />
+                      בחר תאריכים בלוח (חסימה / תשקיף / רגיל)
+                    </button>
+                    <CalendarSheet
+                      opened={dayTypeCalendarOpen}
+                      onClose={() => setDayTypeCalendarOpen(false)}
+                      cursor={dayTypeCursor}
+                      onCursorChange={setDayTypeCursor}
+                      selectedDate=""
+                      todayIso={today}
+                      onSelectDate={() => {}}
+                      isDateActive={() => true}
+                      isObservation={(iso) => (selectedTrainee.observationDates || []).includes(iso)}
+                      isBlocked={(iso) => (selectedTrainee.blockedDates || []).includes(iso)}
+                      hasLog={() => false}
+                      monthNames={HEBREW_MONTH_NAMES}
+                      weekdayLetters={HEBREW_WEEKDAY_LETTERS}
+                      title={`סוג יום · ${selectedTrainee.name}`}
+                      subtitle="בחר תאריך, כמה תאריכים או טווח, ואז קבע מה הם יהיו"
+                      multiSelect={{
+                        selectedDates: dayTypePicked,
+                        onSelectedDatesChange: setDayTypePicked,
+                        actions: (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                            <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)' }}>
+                              {dayTypePicked.length === 0
+                                ? 'לא נבחרו תאריכים'
+                                : `נבחרו ${dayTypePicked.length} תאריכים — קבע אותם כ:`}
+                            </div>
+                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8 }}>
+                              {(
+                                [
+                                  { status: 'regular', label: 'יום רגיל', done: 'הוגדרו כימים רגילים' },
+                                  { status: 'observation', label: 'יום תשקיף', done: 'הוגדרו כימי תשקיף' },
+                                  { status: 'blocked', label: 'יום חסום', done: 'נחסמו להזנה' },
+                                ] as const
+                              ).map((opt) => (
+                                <button
+                                  key={opt.status}
+                                  type="button"
+                                  disabled={dayTypePicked.length === 0 || isBusy(`day-status-${opt.status}`)}
+                                  onClick={() =>
+                                    runBusy(
+                                      `day-status-${opt.status}`,
+                                      async () => {
+                                        const res = await onManageObservationDays(selectedTrainee.id, {
+                                          setDayStatus: { dates: dayTypePicked, status: opt.status },
+                                        });
+                                        if (!res?.error) setDayTypePicked([]);
+                                        return res;
+                                      },
+                                      `${dayTypePicked.length} תאריכים ${opt.done}`
+                                    )
+                                  }
+                                  className={opt.status === 'blocked' ? 'btn-surface' : 'btn-volt'}
+                                  style={{
+                                    padding: '10px 6px',
+                                    fontSize: 13,
+                                    fontWeight: 700,
+                                    cursor: dayTypePicked.length === 0 ? 'not-allowed' : 'pointer',
+                                    color: opt.status === 'blocked' ? 'var(--danger-text)' : undefined,
+                                    borderColor: opt.status === 'blocked' ? '#ef4444' : undefined,
+                                  }}
+                                >
+                                  {isBusy(`day-status-${opt.status}`) ? 'שומר...' : opt.label}
+                                </button>
+                              ))}
+                            </div>
+                            <div style={{ fontSize: 12, color: 'var(--text-2)' }}>
+                              יום רגיל = מבטל תשקיף וחסימה. יום חסום והמתאמן לא יכול להזין בו כלום. יום תשקיף = יום מעקב ללא יעד.
+                            </div>
+                          </div>
+                        ),
+                      }}
+                    />
 
                     {(selectedTrainee.blockedDates || []).length > 0 && (
                       <button

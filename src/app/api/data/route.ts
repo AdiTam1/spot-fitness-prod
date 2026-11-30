@@ -3345,6 +3345,33 @@ async function handleDataPost(
           ? sanitizeActiveDateRange(body.activeDateRange)
           : undefined;
 
+      // Set one explicit day type on many dates at once (coach calendar picker).
+      // 'observation' and 'blocked' are mutually exclusive; 'regular' clears both.
+      let setDayStatus:
+        | { dates: string[]; status: 'observation' | 'blocked' | 'regular' }
+        | undefined;
+      if (body.setDayStatus && typeof body.setDayStatus === 'object') {
+        const raw = body.setDayStatus as { dates?: unknown; status?: unknown };
+        const status = raw.status;
+        if (status !== 'observation' && status !== 'blocked' && status !== 'regular') {
+          return NextResponse.json({ error: 'סוג יום לא תקין' }, { status: 400 });
+        }
+        const dates = Array.isArray(raw.dates)
+          ? Array.from(
+              new Set(
+                raw.dates
+                  .map((d) => sanitizeText(d, 20))
+                  .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+              )
+            )
+          : [];
+        if (dates.length === 0 || dates.length > 400) {
+          return NextResponse.json({ error: 'יש לבחור בין 1 ל-400 תאריכים' }, { status: 400 });
+        }
+        setDayStatus = { dates, status };
+      }
+
+      const clearedObservationLogDates: string[] = [];
       const { next: updatedObs } = await updateTraineeAtomic(traineeId, (t) => {
         const incomingMetricsSchedule =
           body.metricsSchedule !== undefined
@@ -3389,8 +3416,37 @@ async function handleDataPost(
         }
         nextBlockedDates.sort();
 
+        let nextLogs = t.logs;
+        clearedObservationLogDates.length = 0; // the CAS callback can be retried
+        if (setDayStatus) {
+          const picked = new Set(setDayStatus.dates);
+          if (setDayStatus.status === 'observation') {
+            nextDates = Array.from(new Set([...nextDates, ...picked]));
+            nextBlockedDates = nextBlockedDates.filter((d) => !picked.has(d));
+          } else if (setDayStatus.status === 'blocked') {
+            nextBlockedDates = Array.from(new Set([...nextBlockedDates, ...picked]));
+            nextDates = nextDates.filter((d) => !picked.has(d));
+          } else {
+            nextDates = nextDates.filter((d) => !picked.has(d));
+            nextBlockedDates = nextBlockedDates.filter((d) => !picked.has(d));
+          }
+          if (setDayStatus.status !== 'observation' && t.logs) {
+            // A log flagged as observation would keep the day an observation day.
+            for (const iso of picked) {
+              if (t.logs[iso]?.isObservationDay) {
+                if (nextLogs === t.logs) nextLogs = { ...t.logs };
+                nextLogs[iso] = { ...t.logs[iso], isObservationDay: false };
+                clearedObservationLogDates.push(iso);
+              }
+            }
+          }
+          nextDates.sort();
+          nextBlockedDates.sort();
+        }
+
         return {
           ...t,
+          logs: nextLogs,
           observationDates: nextDates,
           blockedDates: nextBlockedDates,
           restrictToObservationDaysWhenTodayIsObservation:
@@ -3417,6 +3473,7 @@ async function handleDataPost(
         ok: true,
         observationDates: outObs.observationDates || [],
         blockedDates: outObs.blockedDates || [],
+        clearedObservationLogDates,
         restrictToObservationDaysWhenTodayIsObservation:
           outObs.restrictToObservationDaysWhenTodayIsObservation,
         countObservationInStats: outObs.countObservationInStats,

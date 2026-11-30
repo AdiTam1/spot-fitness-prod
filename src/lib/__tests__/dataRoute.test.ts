@@ -162,6 +162,36 @@ describe('/api/data write/read round trip', () => {
   });
 });
 
+describe('coach-manage-observation-days setDayStatus', () => {
+  const set = (dates: unknown, status: unknown) =>
+    postData(adminCookie, { action: 'coach-manage-observation-days', traineeId: A.id, setDayStatus: { dates, status } });
+  const state = async () => (await (await getData(adminCookie, `?traineeId=${A.id}`)).json()).trainee;
+
+  it('sets several dates as observation, then moves some to blocked (mutually exclusive)', async () => {
+    assert.equal((await set(['2026-12-01', '2026-12-02', '2026-12-03'], 'observation')).status, 200);
+    let t = await state();
+    assert.deepEqual(t.observationDates, ['2026-12-01', '2026-12-02', '2026-12-03']);
+
+    assert.equal((await set(['2026-12-02', '2026-12-05'], 'blocked')).status, 200);
+    t = await state();
+    assert.deepEqual(t.observationDates, ['2026-12-01', '2026-12-03']);
+    assert.deepEqual(t.blockedDates, ['2026-12-02', '2026-12-05']);
+  });
+
+  it('regular clears both observation and blocked for the chosen dates only', async () => {
+    assert.equal((await set(['2026-12-03', '2026-12-05'], 'regular')).status, 200);
+    const t = await state();
+    assert.deepEqual(t.observationDates, ['2026-12-01']);
+    assert.deepEqual(t.blockedDates, ['2026-12-02']);
+  });
+
+  it('rejects invalid status, empty and malformed date lists', async () => {
+    assert.equal((await set(['2026-12-01'], 'weird')).status, 400);
+    assert.equal((await set([], 'blocked')).status, 400);
+    assert.equal((await set(['not-a-date'], 'blocked')).status, 400);
+  });
+});
+
 describe('/api/data account creation never uses a shared default password', () => {
   const loginRoute = async (email: string, password: string) => {
     const sess = (await import('../../app/api/auth/session/route')) as unknown as Record<string, Handler>;

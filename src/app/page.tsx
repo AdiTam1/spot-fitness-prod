@@ -2467,6 +2467,7 @@ export default function HomePage() {
       clearBlockedAll?: boolean;
       restrictToObservationDaysWhenTodayIsObservation?: boolean;
       countObservationInStats?: boolean;
+      setDayStatus?: { dates: string[]; status: 'observation' | 'blocked' | 'regular' };
       activeDateRange?: TraineeActiveDateRange;
       metricsSchedule?: TraineeMetricsScheduleConfig;
     }
@@ -2481,11 +2482,21 @@ export default function HomePage() {
     }
     const json = await res.json().catch(() => null);
     if (!json) return { error: 'תגובה לא תקינה מהשרת' };
+    const clearedObsLogs: string[] = Array.isArray(json.clearedObservationLogDates)
+      ? json.clearedObservationLogDates
+      : [];
     setTrainees((prev) =>
       prev.map((t) =>
         t.id === traineeId
           ? {
               ...t,
+              logs: clearedObsLogs.length
+                ? clearedObsLogs.reduce(
+                    (acc, iso) =>
+                      acc[iso] ? { ...acc, [iso]: { ...acc[iso], isObservationDay: false } } : acc,
+                    t.logs
+                  )
+                : t.logs,
               observationDates:
                 json.observationDates ?? t.observationDates,
               blockedDates: json.blockedDates ?? t.blockedDates,

@@ -26,6 +26,19 @@ interface CalendarSheetProps {
   } | null;
   loadingOlderLogs?: boolean;
   onLoadOlderLogs?: () => Promise<void> | void;
+  /**
+   * Coach mode: pick one date, several dates or a range, then act on the selection.
+   * When set, tapping a day toggles it in `selectedDates` instead of navigating,
+   * every date is selectable (the active window does not apply) and the sheet stays open.
+   */
+  multiSelect?: {
+    selectedDates: string[];
+    onSelectedDatesChange: (next: string[]) => void;
+    /** Rendered between the day grid and the close button (the action buttons). */
+    actions?: React.ReactNode;
+  };
+  title?: string;
+  subtitle?: string;
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');
@@ -53,11 +66,51 @@ export function CalendarSheet({
   olderLogsInfo,
   loadingOlderLogs,
   onLoadOlderLogs,
+  multiSelect,
+  title = 'בחר תאריך',
+  subtitle = 'ימים פעילים נקבעים ע״י המאמן',
 }: CalendarSheetProps) {
   const [view, setView] = useState<'days' | 'months'>('days');
+  // Multi-select only: when on, the first tap sets the range start and the second fills the range.
+  const [rangeMode, setRangeMode] = useState(false);
+  const [rangeAnchor, setRangeAnchor] = useState<string | null>(null);
   useEffect(() => {
     if (opened) setView('days');
+    if (!opened) {
+      setRangeMode(false);
+      setRangeAnchor(null);
+    }
   }, [opened]);
+
+  const multi = Boolean(multiSelect);
+  const selectedSet = new Set(multiSelect?.selectedDates || []);
+
+  const handleMultiTap = (iso: string) => {
+    if (!multiSelect) return;
+    const current = multiSelect.selectedDates;
+    if (rangeMode) {
+      if (!rangeAnchor) {
+        setRangeAnchor(iso);
+        multiSelect.onSelectedDatesChange(Array.from(new Set([...current, iso])).sort());
+        return;
+      }
+      const [from, to] = rangeAnchor <= iso ? [rangeAnchor, iso] : [iso, rangeAnchor];
+      const next = new Set(current);
+      const cursorDate = new Date(`${from}T12:00:00Z`);
+      const end = new Date(`${to}T12:00:00Z`);
+      // Hard cap so a mistaken tap years apart cannot produce a huge selection.
+      for (let i = 0; i < 400 && cursorDate <= end; i++) {
+        next.add(cursorDate.toISOString().slice(0, 10));
+        cursorDate.setUTCDate(cursorDate.getUTCDate() + 1);
+      }
+      setRangeAnchor(null);
+      multiSelect.onSelectedDatesChange(Array.from(next).sort());
+      return;
+    }
+    multiSelect.onSelectedDatesChange(
+      selectedSet.has(iso) ? current.filter((d) => d !== iso) : [...current, iso].sort()
+    );
+  };
 
   const { year, month } = cursor;
   const cursorMonthPrefix = `${year}-${pad(month + 1)}`;
@@ -84,6 +137,7 @@ export function CalendarSheet({
   const isDays = view === 'days';
 
   const monthHasActiveDays = (y: number, m: number) => {
+    if (multi) return true;
     const dim = new Date(y, m + 1, 0).getDate();
     for (let d = 1; d <= dim; d++) if (isDateActive(toIso(y, m, d))) return true;
     return false;
@@ -118,8 +172,8 @@ export function CalendarSheet({
       opened={opened}
       onClose={onClose}
       size="auto"
-      title="בחר תאריך"
-      subtitle="ימים פעילים נקבעים ע״י המאמן"
+      title={title}
+      subtitle={subtitle}
     >
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <GlassButton label={isDays ? 'חודש קודם' : 'שנה קודמת'} onClick={goPrev}>
@@ -182,6 +236,61 @@ export function CalendarSheet({
 
       {isDays ? (
         <>
+          {multiSelect && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                aria-pressed={rangeMode}
+                onClick={() => {
+                  setRangeMode((v) => !v);
+                  setRangeAnchor(null);
+                }}
+                style={{
+                  height: 36,
+                  padding: '0 14px',
+                  borderRadius: 999,
+                  border: `1px solid ${rangeMode ? 'var(--sel-border)' : 'var(--line-2)'}`,
+                  background: rangeMode ? 'var(--sel-bg)' : 'var(--surface-2)',
+                  color: rangeMode ? 'var(--sel-text)' : 'var(--text)',
+                  fontFamily: 'inherit',
+                  fontSize: 13,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                {rangeMode ? 'מצב טווח: פעיל' : 'בחירת טווח'}
+              </button>
+              <span style={{ fontSize: 12, color: 'var(--text-2)', flex: 1, minWidth: 120 }}>
+                {rangeMode
+                  ? rangeAnchor
+                    ? 'בחר את תאריך הסיום של הטווח'
+                    : 'בחר את תאריך ההתחלה של הטווח'
+                  : 'לחץ על תאריך כדי לסמן או לבטל סימון (אפשר כמה)'}
+              </span>
+              {multiSelect.selectedDates.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRangeAnchor(null);
+                    multiSelect.onSelectedDatesChange([]);
+                  }}
+                  style={{
+                    height: 36,
+                    padding: '0 12px',
+                    borderRadius: 999,
+                    border: '1px solid var(--line-2)',
+                    background: 'transparent',
+                    color: 'var(--text-2)',
+                    fontFamily: 'inherit',
+                    fontSize: 13,
+                    cursor: 'pointer',
+                  }}
+                >
+                  נקה בחירה ({multiSelect.selectedDates.length})
+                </button>
+              )}
+            </div>
+          )}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div
               aria-hidden
@@ -200,8 +309,8 @@ export function CalendarSheet({
             <div role="grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(7, minmax(0, 1fr))', rowGap: 4 }}>
               {cells.map((cell, i) => {
                 if (!cell) return <div key={`pad-${i}`} />;
-                const active = isDateActive(cell.iso);
-                const sel = cell.iso === selectedDate;
+                const active = multi || isDateActive(cell.iso);
+                const sel = multi ? selectedSet.has(cell.iso) : cell.iso === selectedDate;
                 const today = cell.iso === todayIso;
                 const obs = isObservation(cell.iso);
                 const blocked = isBlocked(cell.iso);
@@ -213,9 +322,13 @@ export function CalendarSheet({
                     disabled={!active}
                     aria-label={`${cell.day} ${monthNames[month]}${blocked ? ', חסום להזנה' : ''}${
                       obs ? ', יום תשקיף' : ''
-                    }`}
+                    }${multi && sel ? ', נבחר' : ''}`}
                     aria-pressed={sel}
                     onClick={() => {
+                      if (multi) {
+                        handleMultiTap(cell.iso);
+                        return;
+                      }
                       onSelectDate(cell.iso);
                       onClose();
                     }}
@@ -244,10 +357,14 @@ export function CalendarSheet({
                         justifyContent: 'center',
                         fontSize: 15,
                         fontWeight: sel || today ? 700 : 500,
-                        background: sel ? (blocked ? 'var(--status-danger)' : 'var(--accent)') : 'transparent',
+                        background: sel
+                          ? blocked && !multi
+                            ? 'var(--status-danger)'
+                            : 'var(--accent)'
+                          : 'transparent',
                         color: sel
                           ? 'var(--on-accent)'
-                          : active && !blocked
+                          : active && (!blocked || multi)
                           ? 'var(--text)'
                           : 'var(--text-3)',
                         border: `1.5px ${obs && !sel ? 'dashed' : 'solid'} ${
@@ -270,7 +387,15 @@ export function CalendarSheet({
                         width: 4,
                         height: 4,
                         borderRadius: 9,
-                        background: logged && !sel ? 'var(--text-2)' : 'transparent',
+                        background: multi
+                          ? blocked
+                            ? 'var(--status-danger)'
+                            : obs
+                            ? 'var(--macro-protein)'
+                            : 'transparent'
+                          : logged && !sel
+                          ? 'var(--text-2)'
+                          : 'transparent',
                       }}
                     />
                   </button>
@@ -279,10 +404,19 @@ export function CalendarSheet({
             </div>
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, fontSize: 12, color: 'var(--text-2)' }}>
-            <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span style={{ width: 4, height: 4, borderRadius: 9, background: 'var(--text-2)' }} />
-              יש תיעוד
-            </span>
+            {multi ? (
+              <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span
+                  style={{ width: 14, height: 14, borderRadius: 99, background: 'var(--accent)' }}
+                />
+                נבחר
+              </span>
+            ) : (
+              <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span style={{ width: 4, height: 4, borderRadius: 9, background: 'var(--text-2)' }} />
+                יש תיעוד
+              </span>
+            )}
             <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <span
                 style={{ width: 14, height: 14, borderRadius: 99, border: '1.5px dashed var(--macro-protein)' }}
@@ -365,7 +499,10 @@ export function CalendarSheet({
         </div>
       )}
 
+      {multiSelect?.actions}
+
       <div style={{ display: 'flex', gap: 10, marginTop: 4 }}>
+        {!multi && (
         <button
           type="button"
           className="glass"
@@ -388,6 +525,7 @@ export function CalendarSheet({
         >
           חזור להיום
         </button>
+        )}
         <button
           type="button"
           className="btn-volt"
