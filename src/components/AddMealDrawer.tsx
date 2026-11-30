@@ -5771,7 +5771,9 @@ export function AddMealDrawer({
                     >
                       <Plus size={12} />
                       <span>
-                        {trimmedQuery.length >= 2
+                        {barcodeQueryCode
+                          ? 'מוצר אישי עם הברקוד הזה'
+                          : trimmedQuery.length >= 2
                           ? `צור "${trimmedQuery.slice(0, 18)}" כמוצר אישי`
                           : 'מוצר אישי חדש'}
                       </span>

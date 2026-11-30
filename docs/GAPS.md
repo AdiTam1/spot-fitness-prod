@@ -107,3 +107,14 @@ Suggested fix for I1: generate a random temporary password server-side (shown on
 
 ## K6 — Email-less trainees blocked atomic saves (fixed)
 `buildTraineeSessionAwareRow` wrote `email: ''` for trainees without an email. `trainees.email` is UNIQUE, so a second email-less trainee failed every CAS save (`trainees_email_key`), which also made the base64→R2 offload fail silently (the catch swallowed it). Now `''` is written as `null`; the offload logs failures with `[media-offload]`.
+
+## L. Barcode-as-search follow-ups (deferred on purpose)
+Implemented: see `docs/BARCODE_AS_SEARCH_SPEC.md`. These were proposed there and are **not** built yet.
+| # | Sev | Item | Why deferred |
+|---|---|---|---|
+| L1 | M | Scanner decode engine is still `html5-qrcode` (unmaintained, JS decoder alternating with native `BarcodeDetector` where supported). Plan S3/S4: own getUserMedia loop with a WASM decoder (needs `'wasm-unsafe-eval'` in the CSP and a self-hosted `.wasm`) and/or ML Kit in the Android shell. | Needs measurements on real iPhones/Androids first (spec §11.3 step S2); the cheap config wins are already in. |
+| L2 | L | No `EXPLAIN` was run for the barcode branch of the hybrid search RPC (`name_norm like '%digits%'` inside an `OR` may defeat the barcode B-tree). The new exact lookup does not use that RPC, but digit-only text searches still do. | No DB access in the implementing session. |
+| L3 | L | Barcode misses are cached in per-instance memory only (`markBarcodeMissCached`), which barely works on serverless. Now only valid-GTIN definitive OFF 404s are cached. | A DB-backed TTL cache is new schema; not essential. |
+| L4 | L | Proposals not built: value-conflict badge (P2), delta vs scanned product in "similar" (P3), unknown-barcode demand log + admin view (P4), "scanned recently" strip (P7), nutrition-label photo -> custom product fallback (P13), opt-in auto-open of the portion sheet on a single match (P8). | Not required for the core flow; see spec §9. |
+| L5 | L | "Similar products" computes its semantic step with a 700 ms latency budget using the query-embedding path (Gemini call on a cold cache, rate-limited by `food_search_embed`). A "neighbours of the stored embedding" SQL function would avoid the Gemini call. | Needs a new migration; not verified whether one already exists. |
+| L6 | L | `/api/food/barcode` is deprecated (single-item wrapper). Delete after telemetry shows no calls. | Stale PWA caches may still call it for a release. |

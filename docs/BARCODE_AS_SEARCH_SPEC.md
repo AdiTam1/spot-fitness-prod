@@ -1,7 +1,11 @@
 # Barcode-as-Search — Specification (DRAFT, awaiting owner approval)
 
-Status: **draft**. Nothing here is implemented. Sections 1–2 record decisions already made by the owner.
-Section 9 lists proposals that need an explicit approve / reject before they enter scope.
+Status: **core implemented** (this branch). Sections 1–2 record decisions made by the owner.
+Implemented: D1–D7, GTIN normalization + checksum (P1), deterministic ordering (Q5 default), history recorded on selection (Q2), manual-only cross-check (Q1), 12 similar items (Q4), deprecated wrapper kept one release (Q3), scanner config wins (S1) and lens switch / torch / hint (S5).
+Deferred (see `docs/GAPS.md` section L): P2, P3, P4, P5, P7, P8, P9, P12, P13, S3, S4 and the benchmark harness (S2).
+Section 9 keeps the original proposal list for reference.
+
+> **Correction to §11 (found while implementing):** `html5-qrcode` 2.3.8 already enables the native `BarcodeDetector` by default when the constructor gets no config (`getUseBarCodeDetectorIfSupported` returns `true`), alternating native and zxing-js per frame, despite the README calling it experimental. So the old scanner was *not* missing native detection on Android Chrome; the real handicaps were the all-format decoding, the small `qrbox`, the missing video constraints and the unmanaged lens choice.
 UI strings quoted below are the intended Hebrew copy (the product is RTL).
 
 ---
