@@ -7196,14 +7196,13 @@ export function AddMealDrawer({
                           />
                         </div>
                         <span style={{ fontSize: 14, fontWeight: 600 }}>
-                          <bdi dir="ltr" className="num-mono ltr-num">{Math.round(m.v)}</bdi>
-                          {isObservationDay ? (
-                            <span style={{ color: 'var(--text-3)', fontWeight: 500 }}> ג׳</span>
-                          ) : (
-                            <span style={{ color: 'var(--text-3)', fontWeight: 500 }}>
-                              {' '}/ <bdi dir="ltr" className="num-mono ltr-num">{Math.round(m.g)}</bdi> ג׳
-                            </span>
-                          )}
+                          <bdi dir="ltr" className="num-mono ltr-num">
+                            {Math.round(m.v)}
+                            {!isObservationDay && (
+                              <span style={{ color: 'var(--text-3)', fontWeight: 500 }}> / {Math.round(m.g)}</span>
+                            )}
+                          </bdi>
+                          <span style={{ color: 'var(--text-3)', fontWeight: 500 }}> ג׳</span>
                         </span>
                       </div>
                     ))}
