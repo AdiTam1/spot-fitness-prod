@@ -14,6 +14,7 @@ import {
 } from '@/lib/scrapers/scraperStore';
 import { buildIgnoredTitleSet, createEmptyScraperDiagnosticsState } from '@/lib/scrapers/titleFilter';
 import { SkippedSampleCollector } from '@/lib/scrapers/skippedSampleBuilder';
+import { flushBarcodeIdentities, setBarcodeIdentityWritesEnabled } from '@/lib/barcodeIdentities';
 import { OFF_DUMP_SOURCE_ID } from '@/lib/scrapers/workerHealth';
 import {
   importOffDumpLines,
@@ -74,6 +75,8 @@ export async function runOffDumpImport(opts: OffDumpRunOptions = {}) {
   // across ALL sources, so a large OFF batch would crowd out everyone else's samples.
   const collector = new SkippedSampleCollector(ignored, { maxPerReason: 10, maxTotal: 70 });
   const pendingSaves: Array<Promise<unknown>> = [];
+  // A dry run must not write anything, including barcode identities queued by the collector.
+  setBarcodeIdentityWritesEnabled(!opts.dryRun);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), maxMs);
@@ -141,6 +144,8 @@ export async function runOffDumpImport(opts: OffDumpRunOptions = {}) {
 
   const completedFully = Boolean(stats) && !failure && !stats!.stoppedEarly;
   await Promise.allSettled(pendingSaves);
+  if (!opts.dryRun) await flushBarcodeIdentities();
+  setBarcodeIdentityWritesEnabled(true);
   const diagFields = collector.toPageDiagFields();
   if (!opts.dryRun) {
     // Skipped-items inspector: samples for every rejection reason + exact totals (replaces the previous run's counts).

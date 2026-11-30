@@ -28,6 +28,7 @@ import {
   ScraperSuiteReport,
 } from '@/types/nutrition';
 import { barcodeManufacturerPrefix, barcodesEqual } from '@/lib/barcode';
+import { flushBarcodeIdentities } from '@/lib/barcodeIdentities';
 import { normalizeFoodKey, normalizeFoodSearchQuery } from './helpers';
 import { planCheckpointSyncTargets } from './catalogHash';
 import { classifyStepFailureReason } from './workerHealth';
@@ -625,6 +626,9 @@ export async function syncScraperSourceCheckpointStep(opts: {
     if (!dbRes.ok) {
       runError = dbRes.error || 'כשל בשמירה לטבלת food_catalog_items';
     }
+
+    // Barcode + name of items skipped for unusable nutrition on this page (one batched RPC, never throws).
+    await flushBarcodeIdentities();
 
     const mergedSamples: ScraperSkippedSampleEntry[] = [...(pageRes.skippedSamples || [])];
     const mergedCounts: Record<string, number> = { ...(pageRes.skipReasonCounts || {}) };

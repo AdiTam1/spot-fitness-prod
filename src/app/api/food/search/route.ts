@@ -5,6 +5,7 @@ import { AuthSessionUser, FoodCatalogItem, ScraperSourceId } from '@/types/nutri
 import { barcodesEqual, isGtinLength, isValidGtinChecksum, normalizeBarcodeInput } from '@/lib/barcode';
 import { lookupLiveBarcodeMatches, mergeNoExactSimilarTiers } from '@/lib/barcodeLookup';
 import { isBarcodeAiDisabled } from '@/lib/barcodeAi';
+import { getBarcodeIdentity, identityForClient, identitySeedItem } from '@/lib/barcodeIdentities';
 import {
   aiKeyForBarcode,
   aiRowToCatalogItem,
@@ -251,8 +252,10 @@ async function buildSimilarForBarcode(opts: {
   code: string;
   session: AuthSessionUser;
   semanticEnabled: boolean;
+  /** Name-only seeds (e.g. a barcode identity without nutrition values). */
+  extraSeeds?: FoodCatalogItem[];
 }): Promise<{ items: FoodCatalogItem[]; usedSemantic: boolean }> {
-  const seeds = opts.exact.filter((i) => !i.incomplete).slice(0, 3);
+  const seeds = [...opts.exact.filter((i) => !i.incomplete), ...(opts.extraSeeds ?? [])].slice(0, 3);
   const queries = Array.from(new Set(seeds.map(seedSimilarityQuery).filter((q) => q.length >= 3)));
   if (queries.length === 0) return { items: [], usedSemantic: false };
 
@@ -426,6 +429,11 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
       aiStatus = isAiLookupFresh(prevAi) ? (prevAi!.status === 'no_data' ? 'no_data' : 'error') : 'needed';
     }
 
+    // A barcode we know by name only (scrapers / OFF dump / earlier lookups kept it without values).
+    const identity =
+      !hasCompleteExact && isGtinLength(barcodeCode) ? await getBarcodeIdentity(barcodeCode) : null;
+    const identitySeeds = identity ? [identitySeedItem(identity)] : [];
+
     const barcodeSemanticEnabled = await getSemanticSearchEnabledFast().catch(() => false);
     const similarStartedAt = Date.now();
     // Known product -> similar by name (lexical + semantic). Unknown barcode -> the product does not
@@ -440,18 +448,20 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
             code: barcodeCode,
             session,
             semanticEnabled: barcodeSemanticEnabled,
+            extraSeeds: identitySeeds,
           })
         : await (async () => {
             const neighbors = await lookupBarcodeNeighborsUnified(barcodeCode);
             // The retailer look-alikes are real products with real names: use the first two as seeds
             // for the same name-based (lexical + semantic) similarity used for found products.
             const byName =
-              lookalikes.length > 0 || aiItems.length > 0
+              lookalikes.length > 0 || aiItems.length > 0 || identitySeeds.length > 0
                 ? await buildSimilarForBarcode({
                     exact: [...aiItems, ...lookalikes].slice(0, 2),
                     code: barcodeCode,
                     session,
                     semanticEnabled: barcodeSemanticEnabled,
+                    extraSeeds: identitySeeds,
                   })
                 : { items: [] as FoodCatalogItem[], usedSemantic: false };
             return {
@@ -513,7 +523,8 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
         ai: stripInlineImages(aiItems),
         aiStatus,
         similar: similarItems,
-        similarKind: exact.length > 0 ? 'name' : 'manufacturer',
+        similarKind: exact.length > 0 || identity ? 'name' : 'manufacturer',
+        ...(identity ? { identity: identityForClient(identity) } : {}),
         liveDone: requestedMode === 'live',
       },
     });

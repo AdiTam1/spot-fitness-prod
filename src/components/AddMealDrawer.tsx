@@ -1066,7 +1066,7 @@ export function AddMealDrawer({
       ai.push(it);
     }
     const similar = (server ? server.similar : []).filter((it) => !seen.has(it.id));
-    return { exact, ai, similar, synced: Boolean(server) };
+    return { exact, ai, similar, identity: server?.identity ?? null, synced: Boolean(server) };
   }, [barcodeQueryCode, barcodeSearch, instantLocalResults, aiLookup]);
 
   const baseSearchResults = useMemo(() => {
@@ -6087,7 +6087,7 @@ export function AddMealDrawer({
                 {barcodeQueryCode &&
                   barcodeSections &&
                   barcodeSections.exact.length === 0 &&
-                  (barcodeSections.similar.length > 0 || barcodeSections.ai.length > 0) &&
+                  (barcodeSections.similar.length > 0 || barcodeSections.ai.length > 0 || barcodeSections.identity) &&
                   !searchLoading &&
                   !liveExpanding &&
                   !aiLookupLoading && (
@@ -6106,6 +6106,8 @@ export function AddMealDrawer({
                       <span style={{ fontSize: 14, fontWeight: 800 }}>
                         {searchError
                           ? 'הבדיקה במקורות החיצוניים לא הושלמה, ולכן ייתכן שהמוצר קיים.'
+                          : barcodeSections.identity
+                          ? `המוצר מזוהה: ${[barcodeSections.identity.name, barcodeSections.identity.sizeText].filter(Boolean).join(' · ')}, אבל אין לנו עבורו ערכים תזונתיים.`
                           : 'המוצר שחיפשת לא קיים במאגר שלנו.'}
                       </span>
                       <span style={{ fontSize: 13, color: 'var(--text-2)' }}>

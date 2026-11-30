@@ -14,6 +14,7 @@ import {
   stripHtmlTags,
 } from './helpers';
 import { extractImageUrlFromHtml, normalizeHttpImageUrl } from './catalogHash';
+import { queueBarcodeIdentity } from '@/lib/barcodeIdentities';
 import {
   buildSkippedSampleKey,
   isProductTitleIgnored,
@@ -147,6 +148,15 @@ function deriveTitleFromUrl(rawUrl: string): string {
   }
 }
 
+/** Reasons where the page was fine and the product is real, only the nutrition values are unusable. */
+const IDENTITY_REASONS: ReadonlySet<ScraperSkipReason> = new Set<ScraperSkipReason>([
+  'no_nutrition_block',
+  'not_per_100g',
+  'missing_macro_labels',
+  'invalid_macro_values',
+  'zero_calories_product',
+]);
+
 export class SkippedSampleCollector {
   readonly reasonCounts: Record<string, number> = {};
   readonly samples: ScraperSkippedSampleEntry[] = [];
@@ -208,6 +218,19 @@ export class SkippedSampleCollector {
     }
 
     this.reasonCounts[input.reason] = (this.reasonCounts[input.reason] || 0) + 1;
+
+    // Keep barcode + name even though the nutrition values are unusable (before the sample caps below).
+    if (input.barcode && IDENTITY_REASONS.has(input.reason)) {
+      queueBarcodeIdentity({
+        barcode: input.barcode,
+        name: cleanTitle,
+        brand: input.brand,
+        sizeText: input.packageText,
+        imageUrl: input.sourceImageUrl,
+        sourceUrl: input.sourceUrl,
+        source: input.sourceSiteId,
+      });
+    }
 
     if (this.samples.length >= this.maxTotal) return true;
     const reasonCount = this.perReason.get(input.reason) || 0;

@@ -159,6 +159,34 @@ ${SHARED_RULES}
 ${JSON_SHAPE}`;
 }
 
+export interface AiKnownIdentity {
+  name: string;
+  brand?: string | null;
+  sizeText?: string | null;
+}
+
+/** Barcode lookup where we already know the product NAME (kept by scrapers without nutrition values). */
+export function buildBarcodeIdentityPrompt(code: string, identity: AiKnownIdentity): string {
+  const clean = (v: string | null | undefined, max: number) => String(v ?? '').replace(/[\r\n"]+/g, ' ').trim().slice(0, max);
+  const name = clean(identity.name, 160);
+  const brand = clean(identity.brand, 80);
+  const size = clean(identity.sizeText, 60);
+  return `You are a careful nutrition-data researcher for an Israeli food-tracking app.
+
+Barcode (EAN/UPC/GTIN): ${code}
+Our database already knows this barcode belongs to: "${name}"${brand ? `, brand "${brand}"` : ''}${size ? `, package "${size}"` : ''}.
+We do NOT have its nutrition values. The NAME is only a hint to help you search. The BARCODE is the authority: it is exactly what the user scanned, so the product you return MUST be the one that carries this barcode.
+
+STEP 1 - Use Google Search (the barcode AND the name; also try the barcode without leading zeros) to find the page of this exact product, and VERIFY that the page shows this barcode. If a page matches the name but shows a different barcode (another flavour/size/variant), it is NOT this product: ignore it. If the barcode and the name conflict, trust the barcode. Prefer the manufacturer page, Israeli retailer product pages (Shufersal, Victory, Rami Levy, Yochananof, Osher Ad...), Open Food Facts.
+STEP 2 - Read the nutrition facts PER 100 g (or per 100 ml for drinks) of that exact product (same flavour and size) from a reliable page.
+
+${SHARED_RULES}
+- confidence "sourced": ONLY if you read the calories, protein, carbohydrates and fat of this exact product (same flavour/variant) on a page you cite in source_urls. AND that page shows this barcode (set barcode_on_page=true). A page that matches only the name is not enough for "sourced". Do not round, average or infer.
+- confidence "estimate": use this when you identified the product but could NOT read exact values from a reliable source. Estimate from the product type and typical ingredients and say so in "note".
+
+${JSON_SHAPE}`;
+}
+
 export function buildTextPrompt(query: string): string {
   const q = String(query || '').replace(/[\r\n"]+/g, ' ').trim().slice(0, 80);
   return `You are a careful nutrition-data researcher for an Israeli food-tracking app.
@@ -495,7 +523,12 @@ export function hasBarcodeAiKey(): boolean {
 
 const ANSWER_TEXT_CAP = 12_000;
 
-async function resolveWithAi(prompt: string, mode: AiLookupMode): Promise<AiResolveResult> {
+async function resolveWithAi(
+  prompt: string,
+  mode: AiLookupMode,
+  /** Mode used for validating candidates; defaults to `mode`. */
+  validateMode: AiLookupMode = mode
+): Promise<AiResolveResult> {
   const startedAt = Date.now();
   const baseDetails = (extra: Partial<AiResolveDetails> = {}): AiResolveDetails => ({
     mode,
@@ -552,7 +585,7 @@ async function resolveWithAi(prompt: string, mode: AiLookupMode): Promise<AiReso
     };
   }
 
-  const v = validateAiCandidatesDetailed(parsed, answer.sources, mode);
+  const v = validateAiCandidatesDetailed(parsed, answer.sources, validateMode);
   return {
     outcome: v.candidates.length > 0 ? 'found' : 'no_data',
     candidates: v.candidates,
@@ -568,8 +601,11 @@ async function resolveWithAi(prompt: string, mode: AiLookupMode): Promise<AiReso
   };
 }
 
-export function resolveBarcodeWithAi(code: string): Promise<AiResolveResult> {
-  return resolveWithAi(buildBarcodePrompt(code), 'barcode');
+export function resolveBarcodeWithAi(code: string, identity?: AiKnownIdentity | null): Promise<AiResolveResult> {
+  // The barcode stays the signature even when we know the name: "sourced" still requires the barcode on the cited page.
+  return identity
+    ? resolveWithAi(buildBarcodeIdentityPrompt(code, identity), 'barcode')
+    : resolveWithAi(buildBarcodePrompt(code), 'barcode');
 }
 
 export function resolveTextWithAi(query: string): Promise<AiResolveResult> {

@@ -13,6 +13,7 @@ import {
   type AiKey,
 } from '@/lib/aiBarcodeStore';
 import { scheduleAiLookupTrace } from '@/lib/aiLookupTrace';
+import { getBarcodeIdentity } from '@/lib/barcodeIdentities';
 import { resolveBarcodeWithAi, resolveTextWithAi, type AiResolveResult } from '@/lib/barcodeAi';
 import { findExactBarcodeMatchesDb } from '@/lib/barcodeSearchServer';
 import { authenticateActiveSession } from '@/lib/liveAuth';
@@ -101,13 +102,14 @@ export const GET = withTelemetryHandler('/api/food/ai-lookup', async (request: N
     return json('quota', [], { message: rl.messageHe });
   }
 
-  // 4. Ask the model (single flight per key).
+  // 4. Ask the model (single flight per key). A barcode we know by name is searched by name + barcode.
+  const identity = key.kind === 'barcode' ? await getBarcodeIdentity(key.barcode as string) : null;
   const startedAt = Date.now();
   let pending = inflight.get(key.lookupKey);
   const isOwner = !pending; // only the request that really asks the model writes the trace
   if (!pending) {
     pending = (key.kind === 'barcode'
-      ? resolveBarcodeWithAi(key.barcode as string)
+      ? resolveBarcodeWithAi(key.barcode as string, identity)
       : resolveTextWithAi(key.queryKey as string)
     ).finally(() => inflight.delete(key.lookupKey));
     inflight.set(key.lookupKey, pending);
@@ -142,6 +144,7 @@ export const GET = withTelemetryHandler('/api/food/ai-lookup', async (request: N
         remainingDay: rl.remainingDay,
       },
       savedIds,
+      identity,
       responseStatus,
     });
   };

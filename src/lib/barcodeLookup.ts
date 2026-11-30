@@ -1,3 +1,4 @@
+import { queueBarcodeIdentity } from '@/lib/barcodeIdentities';
 import { barcodesEqual, commonBarcodePrefixLength, isValidGtinChecksum } from '@/lib/barcode';
 import { extractRealBrandFromProduct } from '@/lib/foodBrands';
 import { lookupRetailersByBarcodeLive, type RetailerBarcodeDiag } from '@/lib/scrapers/israeliScrapers';
@@ -236,6 +237,17 @@ export async function lookupLiveBarcodeMatches(code: string): Promise<{
     if (!candidate || !barcodesEqual(candidate.barcode, code)) continue;
     if (!isValidMacroSet(candidate.per100g)) candidate.incomplete = true;
     items.push(candidate);
+    // Name + barcode are worth keeping even when the values are missing (feeds AI lookup / similar-by-name).
+    if (candidate.incomplete) {
+      queueBarcodeIdentity({
+        barcode: code,
+        name: candidate.name,
+        brand: candidate.brand,
+        imageUrl: candidate.sourceImageUrl,
+        sourceUrl: candidate.sourceUrl,
+        source: candidate.sourceSiteId || 'live',
+      });
+    }
   }
 
   // Remember a miss only for a valid GTIN that OFF explicitly denied and retailers answered

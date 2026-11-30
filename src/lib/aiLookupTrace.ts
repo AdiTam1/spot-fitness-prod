@@ -33,6 +33,8 @@ export interface AiLookupTraceInput {
     remainingDay?: number;
   };
   savedIds: string[];
+  /** Name/brand/size we already knew for this barcode (no nutrition values), when any. */
+  identity?: { name: string; brand?: string | null; sizeText?: string | null; sources?: string[] } | null;
   /** The status returned to the client. */
   responseStatus: string;
 }
@@ -57,6 +59,15 @@ export function buildAiLookupTrace(input: AiLookupTraceInput) {
         : `זיהוי מוצר לפי טקסט "${key.queryKey}"`,
     details: { kind: key.kind, barcode: key.barcode, queryKey: key.queryKey, lookupKey: key.lookupKey, requestId: input.requestId, role: input.session.role },
   });
+  if (input.identity) {
+    steps.push({
+      stage: 'identity',
+      status: 'info',
+      timestamp: stamp(),
+      summary: `הברקוד מוכר לנו בשם בלבד: "${input.identity.name}" (ללא ערכים תזונתיים), החיפוש באינטרנט לפי שם + ברקוד`,
+      details: { ...input.identity },
+    });
+  }
   steps.push({
     stage: 'cache',
     status: 'info',
@@ -212,6 +223,7 @@ export function buildAiLookupTrace(input: AiLookupTraceInput) {
       userId: input.session.id,
       cachedRows: input.cachedRows,
       previousLookupStatus: input.previousLookupStatus ?? null,
+      knownIdentity: input.identity ? input.identity.name : null,
     },
     geminiAttempts: attempts,
     finishReason: d?.finishReason,

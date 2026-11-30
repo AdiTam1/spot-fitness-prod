@@ -70,6 +70,12 @@ What it **cannot** cover is below. Check each on the target devices; note the re
 - [ ] Text search with no results triggers the AI by itself; with results there is a "לא מצאת? חפש עם AI" button. A second identical search (any user) is answered from the cache without a model call.
 - [ ] `BARCODE_AI_DISABLED=1` hides the whole AI step (status `disabled`).
 
+## Barcode identities
+- [ ] After applying `20261202_barcode_identities.sql` and running a scraper page / the OFF dump, `select count(*) from barcode_identities;` grows and contains products that have NO row in `food_catalog_items`.
+- [ ] Search a barcode that is only in `barcode_identities`: the banner says "המוצר מזוהה: <name>, אבל אין לנו עבורו ערכים תזונתיים", similar products are by name, and the AI step searches by name + barcode (trace shows an "identity" step; "sourced" only when the page shows the barcode).
+- [ ] An unknown barcode with no identity still says "המוצר שחיפשת לא קיים במאגר שלנו".
+- [ ] `--dry-run` of the OFF dump leaves `barcode_identities` unchanged.
+
 ## AI usage / cost monitoring (admin "עלויות AI" tab)
 - [ ] After applying `20261201_ai_usage_events.sql`, use the app (meal analysis, a search that triggers semantic expansion, an unknown barcode): the tab shows calls, tokens, estimated cost by module / model / day / user, and the calls log lists each call with its detail (expand a row).
 - [ ] Without the migration the tab says the table is missing and the data lives only in server memory.

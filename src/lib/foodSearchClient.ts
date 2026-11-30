@@ -14,6 +14,8 @@ export interface BarcodeSearchPayload {
   similar: FoodCatalogItem[];
   /** 'name' = similar to a found product; 'manufacturer' = the barcode is unknown, these are nearby products. */
   similarKind?: 'name' | 'manufacturer';
+  /** Present when the barcode is known by name only (no nutrition values). */
+  identity?: { name: string; brand?: string; sizeText?: string; sources: string[] };
   /** AI-resolved products nobody confirmed yet (section 2). */
   ai?: FoodCatalogItem[];
   /** 'needed' = the client should call /api/food/ai-lookup. */
