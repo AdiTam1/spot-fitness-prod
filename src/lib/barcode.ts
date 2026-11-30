@@ -44,6 +44,13 @@ export function barcodesEqual(a: string | null | undefined, b: string | null | u
 
 const GTIN_LENGTHS = [8, 12, 13, 14] as const;
 
+/** One stable key per physical product: the GTIN without padding, left-padded to 13 (or 14) digits. */
+export function canonicalBarcode(code: string): string {
+  const core = gtinCore(code);
+  if (!core) return '';
+  return core.length <= 13 ? core.padStart(13, '0') : core.padStart(14, '0');
+}
+
 /** True for the lengths of real product codes (EAN-8, UPC-A, EAN-13, GTIN-14). Shorter/longer digit strings are usually a half-typed barcode. */
 export function isGtinLength(code: string): boolean {
   return (GTIN_LENGTHS as readonly number[]).includes(String(code || '').length);

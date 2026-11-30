@@ -163,6 +163,7 @@ import {
   trackClientEvent,
 } from '@/lib/telemetry/clientTracker';
 import { barcodesEqual, isGtinLength, normalizeBarcodeInput } from '@/lib/barcode';
+import { aiBadgeFor, aiOriginOf, sourceHost } from '@/lib/aiBadge';
 
 function formatDrawerDateLabel(selectedDate?: string): { dayTag: string; shortDate: string } | null {
   if (!selectedDate || !/^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) return null;
@@ -434,6 +435,14 @@ export function AddMealDrawer({
   // A barcode typed, pasted or scanned into the search bar is a "barcode query" (6-16 digits).
   const barcodeQueryCode = useMemo(() => normalizeBarcodeInput(searchQuery), [searchQuery]);
   const [barcodeSearch, setBarcodeSearch] = useState<BarcodeSearchPayload | null>(null);
+  // Web-grounded AI resolution of a barcode / text query. `key` says which query the answer belongs to.
+  const [aiLookup, setAiLookupState] = useState<{
+    key: string;
+    status: 'loading' | 'found' | 'cached' | 'not_needed' | 'no_data' | 'error' | 'quota' | 'disabled' | 'cancelled';
+    items: FoodCatalogItem[];
+    message?: string;
+  } | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
   const [sourceGroup, setSourceGroup] = useState<SemanticSourceGroup>('all');
   const [retailSubSite, setRetailSubSite] = useState<string>('all');
   const [selectedBrand, setSelectedBrand] = useState<string>('all');
@@ -1047,12 +1056,21 @@ export function AddMealDrawer({
       seen.add(it.id);
       exact.push(it);
     }
+    // Section 2: AI products (cached ones from the search answer + the ones fetched just now).
+    const aiFetchedItems =
+      aiLookup && aiLookup.key === `bc:${barcodeQueryCode}` ? aiLookup.items : [];
+    const ai: FoodCatalogItem[] = [];
+    for (const it of [...(server?.ai ?? []), ...aiFetchedItems]) {
+      if (seen.has(it.id)) continue;
+      seen.add(it.id);
+      ai.push(it);
+    }
     const similar = (server ? server.similar : []).filter((it) => !seen.has(it.id));
-    return { exact, similar, synced: Boolean(server) };
-  }, [barcodeQueryCode, barcodeSearch, instantLocalResults]);
+    return { exact, ai, similar, synced: Boolean(server) };
+  }, [barcodeQueryCode, barcodeSearch, instantLocalResults, aiLookup]);
 
-  const searchResults = useMemo(() => {
-    if (barcodeSections) return [...barcodeSections.exact, ...barcodeSections.similar];
+  const baseSearchResults = useMemo(() => {
+    if (barcodeSections) return [...barcodeSections.exact, ...barcodeSections.ai, ...barcodeSections.similar];
     let base: Array<FoodCatalogItem & Partial<UserFoodHistoryItem>>;
     if (sourceGroup === 'favorites_recent' || sourceGroup === 'custom_only') {
       base = instantLocalResults;
@@ -1086,6 +1104,124 @@ export function AddMealDrawer({
     favoriteIds,
     semanticSearchActive,
   ]);
+
+  // ---- AI resolution (web-grounded) for an unknown barcode or a text search with no results --------
+  const textAiKey = useMemo(() => {
+    if (barcodeQueryCode) return '';
+    const norm = normalizeClientFoodText(searchQuery).replace(/\s+/g, ' ').trim();
+    return norm.length >= 3 && /[^\d\s]/.test(norm) ? norm.slice(0, 80) : '';
+  }, [searchQuery, barcodeQueryCode]);
+  const aiKeyNow = barcodeQueryCode ? `bc:${barcodeQueryCode}` : textAiKey ? `q:${textAiKey}` : null;
+  const aiFetched = aiLookup && aiKeyNow && aiLookup.key === aiKeyNow ? aiLookup : null;
+  const aiLookupLoading = aiFetched?.status === 'loading';
+
+  // Text search: AI products come after the normal results (barcode search has its own section 2).
+  const textAiItems = useMemo(() => {
+    if (barcodeQueryCode || !aiFetched) return [] as FoodCatalogItem[];
+    const have = new Set(baseSearchResults.map((r) => r.id));
+    return aiFetched.items.filter((it) => !have.has(it.id));
+  }, [barcodeQueryCode, aiFetched, baseSearchResults]);
+
+  const searchResults = useMemo(
+    () => (textAiItems.length > 0 ? [...baseSearchResults, ...textAiItems] : baseSearchResults),
+    [baseSearchResults, textAiItems]
+  );
+  const aiStatusNote = !aiFetched
+    ? null
+    : aiFetched.status === 'no_data'
+    ? 'גם AI לא מצא נתונים אמינים על זה.'
+    : aiFetched.status === 'quota'
+    ? aiFetched.message || 'הגעת למכסת זיהוי המוצרים ב-AI כרגע.'
+    : aiFetched.status === 'error'
+    ? 'החיפוש ב-AI נכשל כרגע, נסה שוב מאוחר יותר.'
+    : null;
+  const canTriggerTextAi =
+    !barcodeQueryCode &&
+    Boolean(textAiKey) &&
+    sourceGroup === 'all' &&
+    hasRemoteSynced &&
+    !searchLoading &&
+    !liveExpanding &&
+    !aiLookupLoading &&
+    (!aiFetched || aiFetched.status === 'cancelled');
+  const aiSection = barcodeSections
+    ? { start: barcodeSections.exact.length, count: barcodeSections.ai.length }
+    : { start: baseSearchResults.length, count: textAiItems.length };
+
+  const runAiLookup = (key: string, qs: string) => {
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 55_000);
+    setAiLookupState({ key, status: 'loading', items: [] });
+    void (async () => {
+      try {
+        const res = await fetch(`/api/food/ai-lookup?${qs}`, { signal: controller.signal });
+        if (res.status === 401 || res.status === 403) void handlePossibleAuthRejection(res);
+        const data = (await res.json().catch(() => null)) as {
+          status?: string;
+          items?: FoodCatalogItem[];
+          message?: string;
+        } | null;
+        if (controller.signal.aborted) return;
+        const status = (res.ok && data?.status ? data.status : 'error') as NonNullable<typeof aiLookup>['status'];
+        setAiLookupState({
+          key,
+          status,
+          items: Array.isArray(data?.items) ? (data!.items as FoodCatalogItem[]) : [],
+          message: data?.message,
+        });
+      } catch {
+        // A user cancel or a newer query replaces the state itself; a network error or the 55 s timeout must
+        // not leave the skeletons spinning forever.
+        if (aiAbortRef.current === controller && (!controller.signal.aborted || timedOut)) {
+          setAiLookupState({ key, status: 'error', items: [] });
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+    })();
+  };
+
+  // Unknown barcode: once the DB/live phases are done and no complete product exists, ask the AI automatically.
+  useEffect(() => {
+    if (!opened || !barcodeQueryCode || !barcodeSearch || barcodeSearch.code !== barcodeQueryCode) return;
+    if (barcodeSearch.aiStatus !== 'needed' || searchLoading || liveExpanding) return;
+    if (!barcodeSearch.liveDone && barcodeSearch.exact.length === 0) return; // live check still to come
+    const key = `bc:${barcodeQueryCode}`;
+    if (aiLookup?.key === key) return;
+    runAiLookup(key, `code=${barcodeQueryCode}`);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [opened, barcodeQueryCode, barcodeSearch, searchLoading, liveExpanding, aiLookup?.key]);
+
+  // Text search with NO results at all: ask the AI automatically (with some patience for typing).
+  useEffect(() => {
+    if (!opened || barcodeQueryCode || !textAiKey || sourceGroup !== 'all') return;
+    if (!hasRemoteSynced || searchLoading || liveExpanding || baseSearchResults.length > 0) return;
+    const key = `q:${textAiKey}`;
+    if (aiLookup?.key === key) return;
+    const t = setTimeout(() => runAiLookup(key, `q=${encodeURIComponent(searchQuery.trim())}`), 900);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [opened, barcodeQueryCode, textAiKey, sourceGroup, hasRemoteSynced, searchLoading, liveExpanding, baseSearchResults.length, aiLookup?.key]);
+
+  // A newer query or closing the drawer drops an AI request that is still running.
+  useEffect(() => {
+    if (aiAbortRef.current && aiLookup?.status === 'loading' && aiKeyNow !== aiLookup.key) {
+      aiAbortRef.current.abort();
+      setAiLookupState(null);
+    }
+  }, [aiKeyNow, aiLookup]);
+  useEffect(() => {
+    if (!opened) {
+      aiAbortRef.current?.abort();
+      setAiLookupState(null);
+    }
+  }, [opened]);
 
   const brandFilterOptions = useMemo(() => {
     const counts = new Map<string, number>();
@@ -1251,6 +1387,7 @@ export function AddMealDrawer({
           limit: '36',
           mode: 'db',
         });
+        if (barcodeQueryCode) qs.set('sections', '1');
         if (effectiveSourceParam && effectiveSourceParam !== 'all') {
           qs.set('source', effectiveSourceParam);
         }
@@ -1362,6 +1499,7 @@ export function AddMealDrawer({
               limit: '36',
               mode: 'live',
             });
+            if (barcodeQueryCode) liveQs.set('sections', '1');
             if (effectiveSourceParam && effectiveSourceParam !== 'all') {
               liveQs.set('source', effectiveSourceParam);
             }
@@ -1524,6 +1662,8 @@ export function AddMealDrawer({
     setSearchLoading(false);
     setLiveExpanding(false);
     setShowSkeletons(false);
+    aiAbortRef.current?.abort();
+    setAiLookupState((prev) => (prev?.status === 'loading' ? { key: prev.key, status: 'cancelled', items: [] } : prev));
   };
 
   const runManualLiveExpand = async () => {
@@ -1545,6 +1685,7 @@ export function AddMealDrawer({
         limit: '36',
         mode: 'live',
       });
+      if (barcodeQueryCode) qs.set('sections', '1');
       if (effectiveSourceParam && effectiveSourceParam !== 'all') {
         qs.set('source', effectiveSourceParam);
       }
@@ -1915,6 +2056,16 @@ export function AddMealDrawer({
       inputConfidence: 'catalog',
     };
 
+    // An AI product that a user actually adds counts as a confirmation (coach/admin: trusted at once;
+    // otherwise trusted after 3 different users). Fire and forget.
+    if (/^ai-/.test(selectedFood.id) && !selectedFood.aiTrusted) {
+      fetch('/api/food/ai-lookup', {
+        method: 'POST',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: selectedFood.id }),
+      }).catch(() => undefined);
+    }
     // History is written here, when the item is really added. A product reached through a barcode
     // search keeps the "scanned" marker.
     const addedViaBarcode =
@@ -5709,19 +5860,21 @@ export function AddMealDrawer({
                   }}
                 >
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    {(searchLoading || liveExpanding) && (
+                    {(searchLoading || liveExpanding || aiLookupLoading) && (
                       <Loader2 size={13} className="spot-spinner" />
                     )}
-                    {liveExpanding
+                    {aiLookupLoading && !searchLoading && !liveExpanding
+                      ? 'AI מחפש את המוצר ברשת...'
+                      : liveExpanding
                       ? canShowScraperSources
                         ? 'מרחיב תוצאות אוטומטית באתרי הסופרים אונליין...'
                         : 'מרחיב חיפוש מוצרים ומותגים אונליין...'
                       : searchLoading
                       ? 'מחפש במהירות במאגר ה-DB...'
                       : barcodeSections
-                      ? `${barcodeSections.exact.length} התאמות מדויקות · ${barcodeSections.similar.length} מוצרים דומים`
+                      ? `${barcodeSections.exact.length} התאמות מדויקות${barcodeSections.ai.length ? ` · ${barcodeSections.ai.length} נמצאו ע״י AI` : ''} · ${barcodeSections.similar.length} מוצרים דומים`
                       : `${searchResults.length} תוצאות${totalAvailable > searchResults.length ? ` (מתוך ${totalAvailable.toLocaleString('he-IL')}+)` : ''}`}
-                    {(searchLoading || liveExpanding) && (
+                    {(searchLoading || liveExpanding || aiLookupLoading) && (
                       <button
                         type="button"
                         onClick={handleCancelFoodSearch}
@@ -5934,9 +6087,10 @@ export function AddMealDrawer({
                 {barcodeQueryCode &&
                   barcodeSections &&
                   barcodeSections.exact.length === 0 &&
-                  barcodeSections.similar.length > 0 &&
+                  (barcodeSections.similar.length > 0 || barcodeSections.ai.length > 0) &&
                   !searchLoading &&
-                  !liveExpanding && (
+                  !liveExpanding &&
+                  !aiLookupLoading && (
                     <div
                       role="status"
                       style={{
@@ -5952,10 +6106,18 @@ export function AddMealDrawer({
                       <span style={{ fontSize: 14, fontWeight: 800 }}>
                         {searchError
                           ? 'הבדיקה במקורות החיצוניים לא הושלמה, ולכן ייתכן שהמוצר קיים.'
-                          : 'המוצר שחיפשת לא קיים במערכת.'}
+                          : 'המוצר שחיפשת לא קיים במאגר שלנו.'}
                       </span>
                       <span style={{ fontSize: 13, color: 'var(--text-2)' }}>
-                        אלה מוצרים דומים שכן קיימים. אפשר לבחור אחד מהם, או להוסיף את המוצר שסרקת כמוצר אישי.
+                        {barcodeSections.ai.length > 0
+                          ? 'AI מצא התאמות ברשת (למטה, מסומנות). ערכי AI לא מאומתים — כדאי לוודא מול האריזה, ובחירת מוצר מהן תעזור לאמת אותו עבור כולם.'
+                          : aiFetched?.status === 'quota'
+                          ? aiFetched.message || 'הגעת למכסת זיהוי המוצרים ב-AI כרגע.'
+                          : aiFetched?.status === 'no_data'
+                          ? 'גם AI לא מצא נתונים אמינים על הברקוד הזה.'
+                          : aiFetched?.status === 'error'
+                          ? 'החיפוש ב-AI נכשל כרגע, נסה שוב מאוחר יותר.'
+                          : 'אלה מוצרים דומים שכן קיימים. אפשר לבחור אחד מהם, או להוסיף את המוצר שסרקת כמוצר אישי.'}
                       </span>
                       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                         <button
@@ -5997,7 +6159,7 @@ export function AddMealDrawer({
                       <div key={idx} className="spot-skeleton-card" aria-hidden />
                     ))}
                   </div>
-                ) : searchResults.length === 0 && !searchLoading && !liveExpanding ? (
+                ) : searchResults.length === 0 && !searchLoading && !liveExpanding && !aiLookupLoading ? (
                   <div
                     style={{
                       padding: 18,
@@ -6026,6 +6188,9 @@ export function AddMealDrawer({
                         ? 'טרם סימנת מועדפים או בחרת מוצרים. כל מוצר שתסמן בלב או תוסיף יופיע כאן!'
                         : 'לא נמצאו מוצרים בקטגוריה זו. ניתן לחפש מוצר או להוסיף מוצר אישי חדש.'}
                     </span>
+                    {!barcodeQueryCode && aiStatusNote && (
+                      <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>{aiStatusNote}</span>
+                    )}
                     {barcodeQueryCode && (
                       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
                         {!barcodeSearch?.liveDone && !liveExpanding && (
@@ -6115,7 +6280,7 @@ export function AddMealDrawer({
                     <div
                       id="spot-food-search-listbox"
                       role="listbox"
-                      aria-busy={searchLoading || liveExpanding}
+                      aria-busy={searchLoading || liveExpanding || aiLookupLoading}
                       aria-label="תוצאות חיפוש מזון"
                       style={{
                         display: 'grid',
@@ -6150,6 +6315,8 @@ export function AddMealDrawer({
 
                         const exactCount = barcodeSections?.exact.length ?? 0;
                         const isExactBarcodeMatch = Boolean(barcodeSections) && idx < exactCount;
+                        const similarStart = exactCount + (barcodeSections?.ai.length ?? 0);
+                        const aiBadge = aiBadgeFor(food);
                         const sectionHeadingStyle: React.CSSProperties = {
                           gridColumn: '1 / -1',
                           fontSize: 12.5,
@@ -6163,7 +6330,15 @@ export function AddMealDrawer({
                           {barcodeSections && idx === 0 && exactCount > 0 && (
                             <div style={sectionHeadingStyle}>נמצא לפי ברקוד · {exactCount}</div>
                           )}
-                          {barcodeSections && idx === exactCount && barcodeSections.similar.length > 0 && (
+                          {aiSection.count > 0 && idx === aiSection.start && (
+                            <div style={sectionHeadingStyle}>
+                              נמצא ע״י AI · {aiSection.count}
+                              <span style={{ display: 'block', fontWeight: 500, color: 'var(--text-muted)', marginTop: 2 }}>
+                                ערכים משוערים שנמצאו ברשת — כדאי לוודא מול האריזה
+                              </span>
+                            </div>
+                          )}
+                          {barcodeSections && idx === similarStart && barcodeSections.similar.length > 0 && (
                             <div style={sectionHeadingStyle}>מוצרים דומים</div>
                           )}
                           <div
@@ -6292,6 +6467,21 @@ export function AddMealDrawer({
                                       התאמה מדויקת
                                     </span>
                                   )}
+                                  {aiBadge && (
+                                    <span
+                                      style={{
+                                        padding: '0 6px',
+                                        borderRadius: 999,
+                                        background:
+                                          aiBadge.kind === 'sourced' ? 'rgba(59, 130, 246, 0.16)' : 'rgba(245, 158, 11, 0.18)',
+                                        color: aiBadge.kind === 'sourced' ? '#60a5fa' : '#f59e0b',
+                                        fontWeight: 700,
+                                        fontSize: 11.5,
+                                      }}
+                                    >
+                                      {aiBadge.label}
+                                    </span>
+                                  )}
                                   {food.incomplete && (
                                     <span
                                       style={{
@@ -6376,11 +6566,29 @@ export function AddMealDrawer({
                         );
                       })}
                       {/* Search still running (DB phase, semantic/live expansion): placeholders next to the results already shown. */}
-                      {(searchLoading || liveExpanding) &&
+                      {(searchLoading || liveExpanding || aiLookupLoading) &&
                         Array.from({ length: searchResults.length > 0 ? 3 : 6 }, (_, i) => (
                           <div key={`skeleton-${i}`} className="spot-skeleton-card" aria-hidden />
                         ))}
                     </div>
+
+                    {!barcodeQueryCode && (aiStatusNote || (canTriggerTextAi && baseSearchResults.length > 0)) && (
+                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
+                        {aiStatusNote && (
+                          <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>{aiStatusNote}</span>
+                        )}
+                        {canTriggerTextAi && baseSearchResults.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => runAiLookup(`q:${textAiKey}`, `q=${encodeURIComponent(searchQuery.trim())}`)}
+                            className="btn-surface"
+                            style={{ padding: '7px 14px', fontSize: 12.5, fontWeight: 700, borderRadius: 999, cursor: 'pointer' }}
+                          >
+                            לא מצאת? חפש עם AI
+                          </button>
+                        )}
+                      </div>
+                    )}
 
                     {canManualExpandLive && !liveExpanding && (
                       <button
@@ -8359,6 +8567,13 @@ export function AddMealDrawer({
                   {selectedFood.incomplete && (
                     <span style={{ color: 'var(--danger-text)', fontWeight: 700 }}>
                       במקור הזה חסרים ערכים תזונתיים — כדאי להשלים כמוצר אישי.
+                    </span>
+                  )}
+                  {aiOriginOf(selectedFood) && (
+                    <span style={{ color: aiOriginOf(selectedFood) === 'sourced' ? '#60a5fa' : '#f59e0b', fontWeight: 700 }}>
+                      {aiOriginOf(selectedFood) === 'sourced'
+                        ? `ערכים שנמצאו ע״י AI ברשת${sourceHost(selectedFood.aiSourceUrls?.[0] || selectedFood.sourceUrl) ? ` (${sourceHost(selectedFood.aiSourceUrls?.[0] || selectedFood.sourceUrl)})` : ''} — כדאי לוודא מול האריזה.`
+                        : 'השערת AI — אין מקור מדויק, הערכים משוערים.'}
                     </span>
                   )}
                   {selectedFood.barcode && (

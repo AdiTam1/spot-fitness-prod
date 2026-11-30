@@ -64,6 +64,10 @@ export const GET = withTelemetryHandler(
       );
     }
 
-    return NextResponse.json({ ok: true, result: data });
+    // AI usage events are kept 90 days (the rollup function above does not know this table).
+    const cutoff = new Date(Date.now() - 90 * 24 * 3600_000).toISOString();
+    const pruned = await supabase.from('ai_usage_events').delete().lt('created_at', cutoff);
+
+    return NextResponse.json({ ok: true, result: data, aiUsagePruned: !pruned.error });
   }
 );

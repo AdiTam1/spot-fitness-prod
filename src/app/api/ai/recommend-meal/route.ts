@@ -75,7 +75,7 @@ async function extractPreferenceRule(
   "learnedRule": "ניסוח קצר וברור של הכלל בגוף שלישי בעברית להזרקה לפרומפטים עתידיים (למשל: המתאמן אינו אוכל גבינות למעט גבינה צהובה)"
 }`;
 
-    const res = await callGeminiJson(apiKey, prompt, GEMINI_TEXT_MODELS);
+    const res = await callGeminiJson(apiKey, prompt, GEMINI_TEXT_MODELS, { usageModule: 'recommend_learn_rule' });
     if (res.parsed) {
       if (res.parsed.hasRule === false) {
         return {
@@ -741,6 +741,7 @@ ${contextLines.join('\n') || 'ללא מגבלות מיוחדות'}
       const geminiRes = await callGeminiJson(apiKey, prompt, GEMINI_TEXT_MODELS, {
         perAttemptTimeoutMs: 14_000,
         totalBudgetMs: 36_000,
+        usageModule: 'recommend_meal',
       });
       if (
         geminiRes.parsed &&

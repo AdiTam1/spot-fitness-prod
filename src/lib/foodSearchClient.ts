@@ -14,6 +14,10 @@ export interface BarcodeSearchPayload {
   similar: FoodCatalogItem[];
   /** 'name' = similar to a found product; 'manufacturer' = the barcode is unknown, these are nearby products. */
   similarKind?: 'name' | 'manufacturer';
+  /** AI-resolved products nobody confirmed yet (section 2). */
+  ai?: FoodCatalogItem[];
+  /** 'needed' = the client should call /api/food/ai-lookup. */
+  aiStatus?: 'not_needed' | 'cached' | 'no_data' | 'error' | 'disabled' | 'needed';
   /** false => the live (external sources) phase has not run yet. */
   liveDone: boolean;
 }

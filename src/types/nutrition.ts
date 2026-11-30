@@ -48,7 +48,11 @@ export type FoodCatalogSourceId =
   | ScraperSourceId
   | 'shufersal'
   | 'openfoodfacts'
-  | 'local';
+  | 'local'
+  /** Found on the web by the AI from a reliable source (badge "AI"). */
+  | 'ai_web'
+  /** Estimated by the AI, no reliable source (badge "השערת AI"). */
+  | 'ai_estimate';
 
 export interface SqlFoodCatalogStats {
   available: boolean;
@@ -214,6 +218,12 @@ export interface FoodCatalogItem {
   updatedAt?: string;
   /** Set by barcode lookup when the source returned missing/invalid macros (shown with a warning, never persisted). */
   incomplete?: boolean;
+  /** AI-resolved product: 'sourced' = values read from a reliable page, 'estimate' = AI guess. */
+  aiOrigin?: 'sourced' | 'estimate';
+  aiSourceUrls?: string[];
+  aiNote?: string;
+  /** True once a coach/admin or 3 different users confirmed an AI product (it then also lives in the catalog). */
+  aiTrusted?: boolean;
 }
 
 export type CustomFoodScope =

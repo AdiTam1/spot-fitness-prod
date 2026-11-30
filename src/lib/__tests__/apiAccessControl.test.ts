@@ -78,6 +78,7 @@ after(() => {
 const PROTECTED: Array<[string, string, string]> = [
   ['admin/apk-release', 'GET', '/api/admin/apk-release'],
   ['admin/apk-release', 'POST', '/api/admin/apk-release'],
+  ['admin/ai-usage', 'GET', '/api/admin/ai-usage'],
   ['admin/monitoring', 'GET', '/api/admin/monitoring'],
   ['admin/monitoring', 'POST', '/api/admin/monitoring'],
   ['admin/scrapers', 'GET', '/api/admin/scrapers'],
@@ -87,6 +88,8 @@ const PROTECTED: Array<[string, string, string]> = [
   ['data', 'GET', '/api/data'],
   ['data', 'POST', '/api/data'],
   ['food/barcode', 'GET', '/api/food/barcode?code=7290000000001'],
+  ['food/ai-lookup', 'GET', '/api/food/ai-lookup?code=7290000000001'],
+  ['food/ai-lookup', 'POST', '/api/food/ai-lookup'],
   ['food/custom', 'GET', '/api/food/custom'],
   ['food/custom', 'POST', '/api/food/custom'],
   ['food/enrich', 'POST', '/api/food/enrich'],
@@ -106,6 +109,7 @@ const PROTECTED: Array<[string, string, string]> = [
 const ADMIN_OR_COACH_ONLY: Array<[string, string, string]> = [
   ['admin/apk-release', 'GET', '/api/admin/apk-release'],
   ['admin/apk-release', 'POST', '/api/admin/apk-release'],
+  ['admin/ai-usage', 'GET', '/api/admin/ai-usage'],
   ['admin/monitoring', 'GET', '/api/admin/monitoring'],
   ['admin/monitoring', 'POST', '/api/admin/monitoring'],
   ['admin/scrapers', 'GET', '/api/admin/scrapers'],
@@ -159,6 +163,7 @@ describe('admin session', () => {
   it('is accepted by the admin routes (any non-auth outcome)', async () => {
     for (const [mod, method, url] of [
       ['admin/apk-release', 'GET', '/api/admin/apk-release'],
+      ['admin/ai-usage', 'GET', '/api/admin/ai-usage'],
       ['admin/monitoring', 'GET', '/api/admin/monitoring'],
       ['admin/scrapers', 'GET', '/api/admin/scrapers'],
     ] as const) {

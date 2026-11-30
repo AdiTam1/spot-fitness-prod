@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { aiRequestContext, type AiRequestSnapshot } from '@/lib/aiUsageContext';
 import { extractRequestClientMeta, sanitizeErrorSummary } from './redact';
 import { scheduleTelemetryFlush } from './serverLogger';
 import type {
@@ -18,6 +19,8 @@ export interface ApiTelemetryContext {
   setActionName: (actionName?: string) => void;
   setErrorCode: (errorCode?: string, errorMessage?: string) => void;
   setAiUsage: (usage: ApiAiUsageMeta) => void;
+  /** Who/what this request is, for attributing AI calls made while handling it. */
+  snapshot: () => AiRequestSnapshot;
   recordAudit: (event: {
     category: AuditCategory;
     action: string;
@@ -79,6 +82,9 @@ export function beginApiTelemetry(
     },
     setAiUsage(usage) {
       aiUsage = { ...(aiUsage || {}), ...usage };
+    },
+    snapshot() {
+      return { requestId: meta.requestId, routePattern, actorId, actorRole, actionName };
     },
     recordAudit(event) {
       auditQueue.push({
@@ -171,7 +177,8 @@ export function withTelemetryHandler(
   ): Promise<NextResponse> {
     const ctx = beginApiTelemetry(request, routePattern);
     try {
-      const response = await fn(request, ctx);
+      // Everything the handler does (including work scheduled with waitUntil) can attribute AI calls to this request.
+      const response = await aiRequestContext.run({ snapshot: () => ctx.snapshot() }, () => fn(request, ctx));
       return ctx.finalize(response);
     } catch (err) {
       return ctx.finalizeError(err);

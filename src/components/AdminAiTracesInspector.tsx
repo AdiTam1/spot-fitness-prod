@@ -652,6 +652,8 @@ export function AdminAiTracesInspector({
                         alignItems: 'center',
                       }}
                     >
+                      {/* The replay re-runs the meal analyzer: meaningless (and costly) for product lookups. */}
+                      {trace.mode !== 'barcode-ai' && trace.mode !== 'text-ai' && (
                       <button
                         type="button"
                         disabled={replayingId === trace.id}
@@ -675,6 +677,7 @@ export function AdminAiTracesInspector({
                             : 'בדיקת שחזור (Sandbox Replay)'}
                         </span>
                       </button>
+                      )}
 
                       {isCrashed && (
                         <button

@@ -15,6 +15,8 @@ import type { FoodCatalogItem } from '@/types/nutrition';
 function sourceTrustRank(item: FoodCatalogItem): number {
   if (item.source === 'custom') return 0;
   if (item.source === 'local' || item.source === 'moh' || item.sourceSiteId === 'moh_gov') return 1;
+  if (item.sourceSiteId === 'ai_estimate') return 5;
+  if (item.sourceSiteId === 'ai_web') return 4;
   if (item.source === 'openfoodfacts' || item.sourceSiteId === 'openfoodfacts') return 3;
   return 2; // Israeli retailer scrapers
 }

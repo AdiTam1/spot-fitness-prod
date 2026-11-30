@@ -9,6 +9,7 @@ export type RateLimitScope =
   | 'food_search_db'
   | 'food_search_live'
   | 'food_search_embed'
+  | 'ai_product_lookup'
   | 'admin_backfill_embeddings';
 
 export type RateLimitWindow = 'minute' | 'hour' | 'day' | 'role';
@@ -83,6 +84,17 @@ export const ROLE_RATE_LIMIT_POLICIES: Record<RateLimitScope, ScopeConfig> = {
       trainee: { perMinute: 6, perHour: 25, perDay: 60 },
       coach: { perMinute: 10, perHour: 45, perDay: 120 },
       admin: { perMinute: 15, perHour: 80, perDay: 250 },
+    },
+  },
+  // One web-grounded AI lookup per UNKNOWN barcode or text query (results are cached for everyone), so
+  // this is per product, not per meal: a meal of several scanned items must not hit the limit.
+  ai_product_lookup: {
+    labelHe: 'זיהוי מוצר ב-AI',
+    persistHourlyDaily: true,
+    byRole: {
+      trainee: { perMinute: 8, perHour: 60, perDay: 200 },
+      coach: { perMinute: 12, perHour: 90, perDay: 300 },
+      admin: { perMinute: 20, perHour: 200, perDay: 600 },
     },
   },
   admin_backfill_embeddings: {
