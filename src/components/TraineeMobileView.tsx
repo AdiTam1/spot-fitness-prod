@@ -391,7 +391,7 @@ export function TraineeMobileView({
   const [externalOpenAdjustNonce, setExternalOpenAdjustNonce] = useState<number>(0);
   const [externalClarifyJobId, setExternalClarifyJobId] = useState<string | undefined>(undefined);
   const [calendarModalOpen, setCalendarModalOpen] = useState(false);
-  const [waterSheetOpen, setWaterSheetOpen] = useState(false);
+  const [waterSheetOpen, setWaterSheetOpen] = useState<null | 'add' | 'subtract'>(null);
   const waterLongPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const waterLongPressedRef = useRef(false);
   const clearWaterLongPress = () => {
@@ -2992,7 +2992,7 @@ export function TraineeMobileView({
                       waterLongPressTimerRef.current = setTimeout(() => {
                         waterLongPressedRef.current = true;
                         waterLongPressTimerRef.current = null;
-                        setWaterSheetOpen(true);
+                        setWaterSheetOpen('add');
                       }, 500);
                     }}
                     onPointerUp={clearWaterLongPress}
@@ -3015,9 +3015,30 @@ export function TraineeMobileView({
                     type="button"
                     aria-label="הורד כוס מים"
                     disabled={isBlockedDay || dailyLog.waterCups <= 0}
-                    onClick={() => !isBlockedDay && onUpdateWater(trainee.id, selectedDate, Math.max(0, dailyLog.waterCups - 1))}
+                    title="לחיצה: להוריד כוס · לחיצה ארוכה: הורדת כמות במ״ל"
+                    onPointerDown={() => {
+                      if (isBlockedDay || dailyLog.waterCups <= 0) return;
+                      waterLongPressedRef.current = false;
+                      clearWaterLongPress();
+                      waterLongPressTimerRef.current = setTimeout(() => {
+                        waterLongPressedRef.current = true;
+                        waterLongPressTimerRef.current = null;
+                        setWaterSheetOpen('subtract');
+                      }, 500);
+                    }}
+                    onPointerUp={clearWaterLongPress}
+                    onPointerLeave={clearWaterLongPress}
+                    onPointerCancel={clearWaterLongPress}
+                    onContextMenu={(e) => e.preventDefault()}
+                    onClick={() => {
+                      if (waterLongPressedRef.current) {
+                        waterLongPressedRef.current = false;
+                        return;
+                      }
+                      if (!isBlockedDay) onUpdateWater(trainee.id, selectedDate, Math.max(0, dailyLog.waterCups - 1));
+                    }}
                     className="btn-surface hit-44"
-                    style={{ width: 52, height: 52, padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', opacity: isBlockedDay || dailyLog.waterCups <= 0 ? 0.45 : 1 }}
+                    style={{ width: 52, height: 52, padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', opacity: isBlockedDay || dailyLog.waterCups <= 0 ? 0.45 : 1, userSelect: 'none', WebkitUserSelect: 'none', WebkitTouchCallout: 'none', touchAction: 'manipulation' }}
                   >
                     <Minus size={22} />
                   </button>
@@ -3470,12 +3491,19 @@ export function TraineeMobileView({
       />
 
       <WaterAmountSheet
-        opened={waterSheetOpen}
-        onClose={() => setWaterSheetOpen(false)}
+        opened={waterSheetOpen !== null}
+        mode={waterSheetOpen ?? 'add'}
+        onClose={() => setWaterSheetOpen(null)}
         currentMl={cupsToMl(dailyLog.waterCups)}
         goalMl={dailyLog.waterGoal * WATER_CUP_ML}
         onAddMl={(ml) =>
-          onUpdateWater(trainee.id, selectedDate, Math.min(50, Math.round((dailyLog.waterCups + mlToCups(ml)) * 100) / 100))
+          onUpdateWater(
+            trainee.id,
+            selectedDate,
+            waterSheetOpen === 'subtract'
+              ? Math.max(0, Math.round((dailyLog.waterCups - mlToCups(ml)) * 100) / 100)
+              : Math.min(50, Math.round((dailyLog.waterCups + mlToCups(ml)) * 100) / 100)
+          )
         }
       />
 

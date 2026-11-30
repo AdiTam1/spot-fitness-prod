@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { Droplets } from 'lucide-react';
+import { Droplets, Minus } from 'lucide-react';
 import { Sheet } from '@/components/ui/Sheet';
 import { sanitizeIntegerInput } from '@/lib/numericInput';
 
@@ -18,12 +18,15 @@ interface WaterAmountSheetProps {
   onClose: () => void;
   currentMl: number;
   goalMl: number;
-  /** Adds this many ml to the day's total. */
+  /** 'add' (default) adds to the day's total, 'subtract' removes from it (never below 0). */
+  mode?: 'add' | 'subtract';
+  /** Applies this many ml to the day's total (added or subtracted per `mode`). */
   onAddMl: (ml: number) => void | Promise<void>;
 }
 
 /** Long-press on the "add water" button: built-in amounts or a free ml input. */
-export function WaterAmountSheet({ opened, onClose, currentMl, goalMl, onAddMl }: WaterAmountSheetProps) {
+export function WaterAmountSheet({ opened, onClose, currentMl, goalMl, mode = 'add', onAddMl }: WaterAmountSheetProps) {
+  const subtract = mode === 'subtract';
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -32,10 +35,11 @@ export function WaterAmountSheet({ opened, onClose, currentMl, goalMl, onAddMl }
   }, [opened]);
 
   const parsed = Math.round((Number(input) || 0) / 10) * 10;
-  const inputValid = parsed >= 10 && parsed <= MAX_SINGLE_ML;
+  const maxMl = subtract ? Math.min(MAX_SINGLE_ML, currentMl) : MAX_SINGLE_ML;
+  const inputValid = parsed >= 10 && parsed <= maxMl;
 
   const add = async (ml: number) => {
-    if (busy || ml < 10 || ml > MAX_SINGLE_ML) return;
+    if (busy || ml < 10 || ml > maxMl) return;
     setBusy(true);
     try {
       await onAddMl(ml);
@@ -50,7 +54,7 @@ export function WaterAmountSheet({ opened, onClose, currentMl, goalMl, onAddMl }
       opened={opened}
       onClose={onClose}
       size="auto"
-      title="כמה שתית?"
+      title={subtract ? 'כמה להוריד?' : 'כמה שתית?'}
       subtitle={`עד עכשיו היום: ${currentMl.toLocaleString()} מ״ל · יעד ${goalMl.toLocaleString()} מ״ל`}
     >
       <div role="group" aria-label="כמויות מובנות" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8 }}>
@@ -58,10 +62,10 @@ export function WaterAmountSheet({ opened, onClose, currentMl, goalMl, onAddMl }
           <button
             key={ml}
             type="button"
-            disabled={busy}
+            disabled={busy || ml > maxMl}
             onClick={() => void add(ml)}
             className="btn-surface"
-            style={{ height: 54, fontSize: 16, fontWeight: 700, cursor: busy ? 'wait' : 'pointer', fontFamily: 'inherit' }}
+            style={{ height: 54, fontSize: 16, fontWeight: 700, cursor: busy ? 'wait' : 'pointer', fontFamily: 'inherit', opacity: ml > maxMl ? 0.4 : 1 }}
           >
             <bdi dir="ltr" className="num-mono ltr-num">{ml >= 1000 ? `${ml / 1000} ל׳` : `${ml} מ״ל`}</bdi>
           </button>
@@ -115,12 +119,14 @@ export function WaterAmountSheet({ opened, onClose, currentMl, goalMl, onAddMl }
             opacity: inputValid ? 1 : 0.5,
           }}
         >
-          <Droplets size={16} />
-          <span>{inputValid ? `הוסף ${parsed} מ״ל` : 'הוסף'}</span>
+          {subtract ? <Minus size={16} /> : <Droplets size={16} />}
+          <span>{inputValid ? `${subtract ? 'הורד' : 'הוסף'} ${parsed} מ״ל` : subtract ? 'הורד' : 'הוסף'}</span>
         </button>
       </form>
       <span style={{ fontSize: 12, color: 'var(--text-2)' }}>
-        הכמות מתווספת למה ששתית היום ומעוגלת ל-10 מ״ל. עד {MAX_SINGLE_ML.toLocaleString()} מ״ל בכל הוספה.
+        {subtract
+          ? 'הכמות יורדת ממה שתועד היום ומעוגלת ל-10 מ״ל. אי אפשר לרדת מתחת ל-0.'
+          : `הכמות מתווספת למה ששתית היום ומעוגלת ל-10 מ״ל. עד ${MAX_SINGLE_ML.toLocaleString()} מ״ל בכל הוספה.`}
       </span>
     </Sheet>
   );
