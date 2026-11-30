@@ -382,10 +382,31 @@ export function validateAiCandidates(
 // ---------------------------------------------------------------- model call
 
 /** Models tried in order for a grounded call (names live in geminiClient.ts as well). */
-export const BARCODE_AI_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-2.5-flash'] as const;
+export const BARCODE_AI_MODELS = ['gemini-2.5-flash', 'gemini-3.6-flash', 'gemini-3.8-flash'] as const;
 
-const PER_MODEL_TIMEOUT_MS = 28_000;
-const TOTAL_BUDGET_MS = 45_000;
+/**
+ * Models in the order they are tried. The first production run showed gemini-3.8/3.6-flash both timing
+ * out (>28 s each) on a search-grounded call, so the fastest model goes first. Override without a deploy
+ * with BARCODE_AI_MODELS="model-a,model-b" (comma separated, tried in that order).
+ */
+export function getBarcodeAiModels(): string[] {
+  const fromEnv = String(process.env.BARCODE_AI_MODELS || '')
+    .split(',')
+    .map((m) => m.trim())
+    .filter((m) => /^[a-z0-9][a-z0-9.\-]{2,60}$/i.test(m));
+  return fromEnv.length > 0 ? fromEnv : [...BARCODE_AI_MODELS];
+}
+
+/** Keeps "thinking" short: a lookup is a search + read task, long reasoning only adds latency (and cost). */
+function thinkingConfigFor(model: string): Record<string, unknown> | undefined {
+  if (/^gemini-2\.5/.test(model)) return { thinkingBudget: 1024 };
+  if (/^gemini-3/.test(model)) return { thinkingLevel: 'low' };
+  return undefined;
+}
+
+// Two attempts must fit inside the route's 60 s limit (maxDuration) and the client's 55 s timeout.
+const PER_MODEL_TIMEOUT_MS = 24_000;
+const TOTAL_BUDGET_MS = 50_000;
 
 /**
  * Direct REST call so the Google Search tool and its grounding metadata are available (the installed
@@ -400,7 +421,7 @@ export async function callGeminiGrounded(
   const startedAt = Date.now();
   const errors: string[] = [];
   const attempts: GroundedAttempt[] = [];
-  for (const model of BARCODE_AI_MODELS) {
+  for (const model of getBarcodeAiModels()) {
     const remaining = TOTAL_BUDGET_MS - (Date.now() - startedAt);
     if (remaining < 6_000) break;
     const controller = new AbortController();
@@ -459,7 +480,10 @@ export async function callGeminiGrounded(
         body: JSON.stringify({
           contents: [{ role: 'user', parts: [{ text: prompt }] }],
           tools: [{ google_search: {} }],
-          generationConfig: { temperature: 0.1 },
+          generationConfig: {
+            temperature: 0.1,
+            ...(thinkingConfigFor(model) ? { thinkingConfig: thinkingConfigFor(model) } : {}),
+          },
         }),
         signal: controller.signal,
       });

@@ -1,6 +1,6 @@
 import { waitUntil } from '@vercel/functions';
 import type { AiKey } from '@/lib/aiBarcodeStore';
-import { BARCODE_AI_MODELS, type AiResolveResult } from '@/lib/barcodeAi';
+import { getBarcodeAiModels, type AiResolveResult } from '@/lib/barcodeAi';
 import { recordAiConversationTrace } from '@/lib/aiTracing';
 import type {
   AiGeminiAttemptRecord,
@@ -91,7 +91,7 @@ export function buildAiLookupTrace(input: AiLookupTraceInput) {
       status: 'info',
       timestamp: stamp(),
       summary: `פרומפט (${d.prompt.length} תווים) נשלח למודל עם חיפוש Google`,
-      details: { mode: d.mode, chars: d.prompt.length, modelsInOrder: [...BARCODE_AI_MODELS] },
+      details: { mode: d.mode, chars: d.prompt.length, modelsInOrder: getBarcodeAiModels() },
     });
 
     let offset = 0;
