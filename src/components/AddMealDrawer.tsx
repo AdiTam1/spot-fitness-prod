@@ -49,6 +49,7 @@ import {
   RotateCcw,
   AlertTriangle,
   Maximize2,
+  ZoomIn,
 } from 'lucide-react';
 import {
   AiContextParams,
@@ -121,6 +122,7 @@ import {
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { ServingToolsManagerModal } from './ServingToolsManagerModal';
 import { GlassButton } from './ui/GlassButton';
+import { ImageLightbox } from './ui/ImageLightbox';
 import { ItemTimePill } from './ui/ItemTimePill';
 import { SegmentedPill } from './ui/SegmentedPill';
 import { SavedMealsLibraryTab } from './SavedMealsLibraryTab';
@@ -452,6 +454,8 @@ export function AddMealDrawer({
   const [cameraChooserOpen, setCameraChooserOpen] = useState(false);
   const [mealItemsPhotoPickerOpen, setMealItemsPhotoPickerOpen] = useState(false);
   const [heroLightboxOpen, setHeroLightboxOpen] = useState(false);
+  // Enlarged view of a photo picked for AI analysis (before analysis runs)
+  const [captureLightboxIdx, setCaptureLightboxIdx] = useState<number | null>(null);
   const [activeHeroPhotoIdx, setActiveHeroPhotoIdx] = useState(0);
   const heroSwipeTouchStartRef = useRef<{ x: number; y: number } | null>(null);
   const heroSwipedRecentlyRef = useRef(false);
@@ -6156,8 +6160,29 @@ export function AddMealDrawer({
                               <img
                                 src={im.dataUrl}
                                 alt={`צילום ארוחה ${idx + 1}`}
-                                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                                onClick={() => setCaptureLightboxIdx(idx)}
+                                style={{ width: '100%', height: '100%', objectFit: 'cover', cursor: 'zoom-in' }}
                               />
+                              <button
+                                type="button"
+                                className="glass"
+                                aria-label={`הגדל תמונה ${idx + 1}`}
+                                onClick={() => setCaptureLightboxIdx(idx)}
+                                style={{
+                                  position: 'absolute',
+                                  insetBlockStart: 8,
+                                  insetInlineEnd: 8,
+                                  width: 36,
+                                  height: 36,
+                                  borderRadius: 999,
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                <ZoomIn size={16} strokeWidth={2.2} />
+                              </button>
                               <button
                                 type="button"
                                 className="glass"
@@ -8757,6 +8782,15 @@ export function AddMealDrawer({
             navigateTab('meal-items');
           }
         }}
+      />
+
+      <ImageLightbox
+        images={photoItems.map((p) => p.dataUrl)}
+        index={captureLightboxIdx}
+        onIndexChange={setCaptureLightboxIdx}
+        onClose={() => setCaptureLightboxIdx(null)}
+        zIndex={330}
+        alt="תמונה שנבחרה לניתוח"
       />
 
       {/* צפייה במסך מלא בתמונות הארוחה עם צביטה להגדלה/הקטנה, גרירה והחלקה */}

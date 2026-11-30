@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Modal, TextInput } from '@mantine/core';
+import { TextInput } from '@mantine/core';
+import { ImageLightbox } from './ui/ImageLightbox';
 import {
   AlertTriangle,
   Bookmark,
@@ -96,7 +97,7 @@ export function AdminAiTracesInspector({
       }
     >
   >({});
-  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<{ urls: string[]; index: number } | null>(null);
 
   const activeBucket = queueTab === 'crashed' ? crashedBucket : historyBucket;
 
@@ -565,7 +566,7 @@ export function AdminAiTracesInspector({
                           <button
                             key={`${th.hash}-${i}`}
                             type="button"
-                            onClick={() => setLightboxUrl(th.dataUrl)}
+                            onClick={() => setLightbox({ urls: thumbs.map((t) => t.dataUrl), index: i })}
                             style={{
                               border: '1px solid var(--line)',
                               borderRadius: 12,
@@ -760,23 +761,14 @@ export function AdminAiTracesInspector({
         </div>
       )}
 
-      <Modal
-        opened={Boolean(lightboxUrl)}
-        onClose={() => setLightboxUrl(null)}
-        title="תצוגת תמונה מוגדלת"
-        centered
-        size="lg"
+      <ImageLightbox
+        images={lightbox?.urls ?? []}
+        index={lightbox ? lightbox.index : null}
+        onIndexChange={(next) => setLightbox((prev) => (prev ? { ...prev, index: next } : prev))}
+        onClose={() => setLightbox(null)}
         zIndex={340}
-      >
-        {lightboxUrl && (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={lightboxUrl}
-            alt="תמונת משתמש מוגדלת"
-            style={{ width: '100%', maxHeight: '75vh', objectFit: 'contain', borderRadius: 14 }}
-          />
-        )}
-      </Modal>
+        alt="תמונת משתמש מוגדלת"
+      />
     </section>
   );
 }
