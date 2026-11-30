@@ -16,6 +16,7 @@ import {
   findExactBarcodeMatchesDb,
   mergeExactMatches,
   persistLiveBarcodeMatches,
+  stripInlineImages,
 } from '@/lib/barcodeSearchServer';
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import { checkRateLimit, sanitizeText } from '@/lib/serverAuth';
@@ -402,7 +403,7 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
       liveDiag = live.diag ?? (live.cachedMiss ? { cachedMiss: true } : null);
       lookalikes = live.lookalikes;
       persistLiveBarcodeMatches(live.items);
-      exact = mergeExactMatches(barcodeCode, exactDb, live.items);
+      exact = stripInlineImages(mergeExactMatches(barcodeCode, exactDb, live.items));
     }
 
     // Section 2: AI-resolved products that nobody has confirmed yet (confirmed ones are already in `exact`).
@@ -429,8 +430,11 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
     const similarStartedAt = Date.now();
     // Known product -> similar by name (lexical + semantic). Unknown barcode -> the product does not
     // exist in the system, so show same-manufacturer neighbours and retailer look-alikes instead.
-    const similar =
-      exact.length > 0
+    // A half-typed barcode (not a product-code length) only gets its exact matches: computing similar
+    // products for every prefix the user types would be wasted work and response size.
+    const similar = !isGtinLength(barcodeCode)
+      ? { items: [] as FoodCatalogItem[], usedSemantic: false }
+      : exact.length > 0
         ? await buildSimilarForBarcode({
             exact,
             code: barcodeCode,
@@ -483,8 +487,12 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
       },
     });
 
+    // The sectioned client sends `sections=1` and reads `barcodeSearch` only: repeating every product in the
+    // flat `items` list would double the response (Fast Origin Transfer). Older clients get the flat list.
+    const compactBarcodeAnswer = searchParams.get('sections') === '1';
+    const similarItems = stripInlineImages(similar.items);
     return NextResponse.json({
-      items: [...exact, ...similar.items],
+      items: compactBarcodeAnswer ? [] : [...exact, ...similarItems],
       availableBrands: [],
       mode: requestedMode,
       fastPath: requestedMode === 'db',
@@ -502,9 +510,9 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
         code: barcodeCode,
         checksumValid,
         exact,
-        ai: aiItems,
+        ai: stripInlineImages(aiItems),
         aiStatus,
-        similar: similar.items,
+        similar: similarItems,
         similarKind: exact.length > 0 ? 'name' : 'manufacturer',
         liveDone: requestedMode === 'live',
       },

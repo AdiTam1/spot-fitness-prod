@@ -46,6 +46,17 @@ export function mergeExactMatches(code: string, ...lists: FoodCatalogItem[][]): 
   return Array.from(byKey.values());
 }
 
+/**
+ * Custom foods can carry their photo as a base64 `data:` URL (hundreds of KB). Barcode/AI answers must
+ * never ship it: the client already has its own custom foods and falls back to them for the thumbnail
+ * (Fast Origin Transfer budget), so only hosted URLs (R2 / `/api/media/view`) are kept.
+ */
+export function stripInlineImages<T extends FoodCatalogItem>(items: T[]): T[] {
+  return items.map((i) =>
+    typeof i.imageDataUrl === 'string' && i.imageDataUrl.startsWith('data:') ? { ...i, imageDataUrl: undefined } : i
+  );
+}
+
 /** Every exact match that needs no network call: user's custom foods + local catalog + SQL + warm cache. */
 export async function findExactBarcodeMatchesDb(
   session: AuthSessionUser,
@@ -62,7 +73,7 @@ export async function findExactBarcodeMatchesDb(
   const customMatches = custom.filter((cf) => barcodesEqual(cf.barcode, code));
   // AI products confirmed by a coach/admin or 3 different users are normal exact matches (with their AI badge).
   const trustedAi = aiRows.filter((r) => r.trusted).map(aiRowToCatalogItem);
-  return mergeExactMatches(code, customMatches, unified, trustedAi);
+  return stripInlineImages(mergeExactMatches(code, customMatches, unified, trustedAi));
 }
 
 /** Persists live-found products (complete ones only) and syncs their images, off the request path. */

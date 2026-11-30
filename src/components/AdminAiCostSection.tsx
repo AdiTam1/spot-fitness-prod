@@ -133,7 +133,7 @@ export function AdminAiCostSection({ hours, windowLabel, resolveActorName }: Pro
     setLoading(true);
     setError(null);
     try {
-      const qs = new URLSearchParams({ hours, recent: '60' });
+      const qs = new URLSearchParams({ hours, recent: '30' });
       if (moduleFilter) qs.set('module', moduleFilter);
       const res = await fetch(`/api/admin/ai-usage?${qs.toString()}`, { cache: 'no-store' });
       const data = await res.json().catch(() => null);

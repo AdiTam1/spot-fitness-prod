@@ -192,6 +192,17 @@ export function buildAiLookupTrace(input: AiLookupTraceInput) {
   const anomalies = (d?.decisions ?? []).filter((x) => x.action !== 'kept').length + (result.outcome === 'error' ? 1 : 0);
   const forensics: AiTraceForensics = {
     totalPromptChars: d?.prompt.length,
+    sentPromptParts: d
+      ? [
+          {
+            index: 0,
+            kind: 'system' as const,
+            label: 'פרומפט למודל (עם חיפוש Google)',
+            charCount: d.prompt.length,
+            text: d.prompt,
+          },
+        ]
+      : undefined,
     requestInputs: {
       kind: key.kind,
       barcode: key.barcode,
@@ -275,7 +286,9 @@ export function scheduleAiLookupTrace(input: AiLookupTraceInput): void {
       errorMessage: input.result.outcome === 'error' ? input.result.reason || null : null,
       durationMs: Date.now() - input.startedAt,
       model: input.result.model,
-      promptText: d?.prompt,
+      // The trace LIST selects promptText for every row: keep it one line; the full prompt is in the detail.
+      promptText:
+        input.key.kind === 'barcode' ? `ברקוד ${input.key.barcode}` : `טקסט "${input.key.queryKey}"`,
       parsedItems,
       stepsTimeline: steps,
       rawResponseSummary: d?.answerText?.slice(0, 1500),

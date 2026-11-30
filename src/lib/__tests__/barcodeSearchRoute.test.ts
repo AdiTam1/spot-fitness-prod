@@ -61,9 +61,9 @@ function mk(url: string, method = 'GET', body?: unknown, withCookie = true) {
   });
 }
 
-async function search(q: string, mode: 'db' | 'live' = 'db') {
+async function search(q: string, mode: 'db' | 'live' = 'db', extra = '') {
   const m = (await import('../../app/api/food/search/route')) as unknown as Record<string, Handler>;
-  const res = await m.GET(mk(`/api/food/search?q=${encodeURIComponent(q)}&mode=${mode}`));
+  const res = await m.GET(mk(`/api/food/search?q=${encodeURIComponent(q)}&mode=${mode}${extra}`));
   return { status: res.status, body: (await res.json()) as Record<string, any> };
 }
 
@@ -161,6 +161,39 @@ describe('barcode search (mode=db)', () => {
     const { body } = await search('4006381', 'db'); // 7 digits
     assert.equal(body.barcodeSearch.exact.length, 0);
     assert.equal(body.needsLiveFallback, false);
+  });
+
+  it('the sectioned client (sections=1) gets every product once, not repeated in a flat list', async () => {
+    const flat = (await search(LOCAL_CODE)).body;
+    const compact = (await search(LOCAL_CODE, 'db', '&sections=1')).body;
+    assert.ok(flat.items.length > 0, 'older clients still get the flat list');
+    assert.equal(compact.items.length, 0);
+    assert.equal(compact.barcodeSearch.exact.length, flat.barcodeSearch.exact.length);
+    assert.ok(JSON.stringify(compact).length < JSON.stringify(flat).length, 'smaller answer');
+  });
+
+  it('a half-typed barcode gets no similar-products work and a tiny answer', async () => {
+    const { body } = await search('729000006', 'db', '&sections=1'); // 9 digits
+    assert.deepEqual(body.barcodeSearch.similar, []);
+    assert.deepEqual(body.barcodeSearch.ai, []);
+    assert.equal(body.barcodeSearch.aiStatus, 'not_needed');
+    assert.ok(JSON.stringify(body).length < 1500, String(JSON.stringify(body).length));
+  });
+
+  it('never ships a base64 photo of a custom food in a barcode answer', async () => {
+    const bigPhoto = 'data:image/png;base64,' + 'A'.repeat(40_000);
+    const custom = (await import('../../app/api/food/custom/route')) as unknown as Record<string, Handler>;
+    const saved = await custom.POST(
+      mk('/api/food/custom', 'POST', {
+        op: 'upsert', name: 'מוצר אישי עם תמונה', barcode: '7290000000555',
+        calories: 100, protein: 5, carbs: 10, fat: 3, imageDataUrl: bigPhoto,
+      })
+    );
+    assert.equal(saved.status, 200, await saved.clone().text());
+    const { body } = await search('7290000000555', 'db', '&sections=1');
+    assert.equal(body.barcodeSearch.exact.length, 1, 'the custom product is an exact match');
+    assert.equal(body.barcodeSearch.exact[0].imageDataUrl, undefined);
+    assert.ok(!JSON.stringify(body).includes('data:image'), 'no inline image anywhere in the answer');
   });
 
   it('a text query is not treated as a barcode', async () => {

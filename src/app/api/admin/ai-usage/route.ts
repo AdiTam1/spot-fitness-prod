@@ -25,7 +25,7 @@ export const GET = withTelemetryHandler('/api/admin/ai-usage', async (request: N
   const hours = Math.round(sanitizeNumber(request.nextUrl.searchParams.get('hours'), 1, 2160, 168));
   try {
     const moduleFilter = (request.nextUrl.searchParams.get('module') || '').replace(/[^a-z0-9_]/gi, '').slice(0, 40) || undefined;
-    const recentLimit = Math.round(sanitizeNumber(request.nextUrl.searchParams.get('recent'), 0, 200, 60));
+    const recentLimit = Math.round(sanitizeNumber(request.nextUrl.searchParams.get('recent'), 0, 100, 30));
     const [stats, recent] = await Promise.all([
       loadAiUsageStats(hours),
       recentLimit > 0 ? loadRecentAiEvents(recentLimit, moduleFilter) : Promise.resolve([]),

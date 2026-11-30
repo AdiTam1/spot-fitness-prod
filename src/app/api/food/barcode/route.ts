@@ -5,6 +5,7 @@ import {
   findExactBarcodeMatchesDb,
   mergeExactMatches,
   persistLiveBarcodeMatches,
+  stripInlineImages,
 } from '@/lib/barcodeSearchServer';
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import { checkRateLimit } from '@/lib/serverAuth';
@@ -60,5 +61,5 @@ export const GET = withTelemetryHandler('/api/food/barcode', async (request: Nex
       { status: 404 }
     );
   }
-  return NextResponse.json({ item: best, source: best.source || 'local' });
+  return NextResponse.json({ item: stripInlineImages([best])[0], source: best.source || 'local' });
 });

@@ -1152,7 +1152,11 @@ export function AddMealDrawer({
     aiAbortRef.current?.abort();
     const controller = new AbortController();
     aiAbortRef.current = controller;
-    const timeout = setTimeout(() => controller.abort(), 55_000);
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 55_000);
     setAiLookupState({ key, status: 'loading', items: [] });
     void (async () => {
       try {
@@ -1172,9 +1176,10 @@ export function AddMealDrawer({
           message: data?.message,
         });
       } catch {
-        if (!controller.signal.aborted) setAiLookupState({ key, status: 'error', items: [] });
-        else if (aiAbortRef.current === controller) {
-          // aborted by timeout (a user cancel or a newer query replaces the state itself)
+        // A user cancel or a newer query replaces the state itself; a network error or the 55 s timeout must
+        // not leave the skeletons spinning forever.
+        if (aiAbortRef.current === controller && (!controller.signal.aborted || timedOut)) {
+          setAiLookupState({ key, status: 'error', items: [] });
         }
       } finally {
         clearTimeout(timeout);
@@ -1382,6 +1387,7 @@ export function AddMealDrawer({
           limit: '36',
           mode: 'db',
         });
+        if (barcodeQueryCode) qs.set('sections', '1');
         if (effectiveSourceParam && effectiveSourceParam !== 'all') {
           qs.set('source', effectiveSourceParam);
         }
@@ -1493,6 +1499,7 @@ export function AddMealDrawer({
               limit: '36',
               mode: 'live',
             });
+            if (barcodeQueryCode) liveQs.set('sections', '1');
             if (effectiveSourceParam && effectiveSourceParam !== 'all') {
               liveQs.set('source', effectiveSourceParam);
             }
@@ -1678,6 +1685,7 @@ export function AddMealDrawer({
         limit: '36',
         mode: 'live',
       });
+      if (barcodeQueryCode) qs.set('sections', '1');
       if (effectiveSourceParam && effectiveSourceParam !== 'all') {
         qs.set('source', effectiveSourceParam);
       }

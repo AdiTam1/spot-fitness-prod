@@ -167,7 +167,7 @@ function normalize(e: AiUsageEventInput): StoredEvent {
     cachedTokens: int(e.cachedTokens),
     searchQueries: int(e.searchQueries),
     estimated: Boolean(e.estimated),
-    detail: e.detail ? sanitizeTelemetryMetadata(e.detail, 1500) : null,
+    detail: e.detail ? sanitizeTelemetryMetadata(e.detail, 1200) : null,
     actorId: (e.actorId ?? snap?.actorId)?.slice(0, 80) ?? null,
     actorRole: (e.actorRole ?? snap?.actorRole)?.slice(0, 20) ?? null,
     requestId: (e.requestId ?? snap?.requestId)?.slice(0, 64) ?? null,
@@ -314,8 +314,8 @@ export interface AiUsageRecentEvent {
 }
 
 /** The latest calls, newest first, with full per-call detail (for the admin "calls log"). */
-export async function loadRecentAiEvents(limit = 60, module?: string): Promise<AiUsageRecentEvent[]> {
-  const n = Math.max(1, Math.min(200, Math.round(limit) || 60));
+export async function loadRecentAiEvents(limit = 30, module?: string): Promise<AiUsageRecentEvent[]> {
+  const n = Math.max(1, Math.min(100, Math.round(limit) || 30));
   const withCost = (e: Omit<AiUsageRecentEvent, 'costUsd'>): AiUsageRecentEvent => ({
     ...e,
     costUsd: estimateAiCostUsd({
