@@ -162,6 +162,16 @@ describe('/api/data write/read round trip', () => {
   });
 });
 
+describe('water in ml', () => {
+  it('stores fractional cups (ml / 250) with 2 decimals and caps at 50', async () => {
+    const D = '2026-11-26';
+    await postData(A.cookie, { action: 'patch-day-metrics', date: D, patch: { waterCups: 1.3333 } });
+    assert.equal((await ownTrainee(A.cookie)).logs[D].waterCups, 1.33);
+    await postData(A.cookie, { action: 'patch-day-metrics', date: D, patch: { waterCups: 999 } });
+    assert.equal((await ownTrainee(A.cookie)).logs[D].waterCups, 50);
+  });
+});
+
 describe('manual steps entry', () => {
   const D = '2026-11-25';
   const patch = (cookie: string, body: Record<string, unknown>, id?: string) =>

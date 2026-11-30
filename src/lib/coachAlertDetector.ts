@@ -163,7 +163,7 @@ export function detectTraineeActivityEvents(
       events.push({
         type: 'water',
         emoji: '💧',
-        text: `שתייה: ${nextWater}/${waterGoal} כוסות מים`,
+        text: `שתייה: ${Number(nextWater.toFixed(1))}/${waterGoal} כוסות מים`,
         date: dateKey,
       });
     }

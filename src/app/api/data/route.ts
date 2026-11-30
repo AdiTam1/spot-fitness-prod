@@ -2456,9 +2456,11 @@ async function handleDataPost(
           nextDay.isObservationDay = rawPatch.isObservationDay;
         }
         if ('waterCups' in rawPatch && rawPatch.waterCups !== null) {
-          nextDay.waterCups = Math.round(
-            sanitizeNumber(rawPatch.waterCups, 0, 50, curDay.waterCups || 0)
-          );
+          // 2 decimals: the trainee can log free amounts in ml (ml / 250 per cup)
+          nextDay.waterCups =
+            Math.round(
+              sanitizeNumber(rawPatch.waterCups, 0, 50, curDay.waterCups || 0) * 100
+            ) / 100;
         }
         if ('waterGoal' in rawPatch && rawPatch.waterGoal !== null) {
           nextDay.waterGoal = Math.round(

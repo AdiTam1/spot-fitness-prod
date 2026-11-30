@@ -87,6 +87,7 @@ import { BodyMeasurementGuide } from './BodyMeasurementGuide';
 import { DailyStepsCard } from './DailyStepsCard';
 import { TraineeProfileView } from './TraineeProfileView';
 import { CalendarSheet } from './journal/CalendarSheet';
+import { WaterAmountSheet, cupsToMl, mlToCups, WATER_CUP_ML } from './journal/WaterAmountSheet';
 import { GlassButton } from './ui/GlassButton';
 import { GlassDock } from './ui/GlassDock';
 import { TimeWheel } from './ui/TimeWheel';
@@ -390,6 +391,15 @@ export function TraineeMobileView({
   const [externalOpenAdjustNonce, setExternalOpenAdjustNonce] = useState<number>(0);
   const [externalClarifyJobId, setExternalClarifyJobId] = useState<string | undefined>(undefined);
   const [calendarModalOpen, setCalendarModalOpen] = useState(false);
+  const [waterSheetOpen, setWaterSheetOpen] = useState(false);
+  const waterLongPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const waterLongPressedRef = useRef(false);
+  const clearWaterLongPress = () => {
+    if (waterLongPressTimerRef.current) {
+      clearTimeout(waterLongPressTimerRef.current);
+      waterLongPressTimerRef.current = null;
+    }
+  };
   const [calendarCursor, setCalendarCursor] = useState<{ year: number; month: number }>(() => {
     const [y, m] = todayIso.split('-').map(Number);
     return { year: y, month: m - 1 };
@@ -2974,9 +2984,30 @@ export function TraineeMobileView({
                     type="button"
                     aria-label="הוסף כוס מים"
                     disabled={isBlockedDay}
-                    onClick={() => !isBlockedDay && onUpdateWater(trainee.id, selectedDate, dailyLog.waterCups + 1)}
+                    title="לחיצה: כוס אחת · לחיצה ארוכה: בחירת כמות במ״ל"
+                    onPointerDown={() => {
+                      if (isBlockedDay) return;
+                      waterLongPressedRef.current = false;
+                      clearWaterLongPress();
+                      waterLongPressTimerRef.current = setTimeout(() => {
+                        waterLongPressedRef.current = true;
+                        waterLongPressTimerRef.current = null;
+                        setWaterSheetOpen(true);
+                      }, 500);
+                    }}
+                    onPointerUp={clearWaterLongPress}
+                    onPointerLeave={clearWaterLongPress}
+                    onPointerCancel={clearWaterLongPress}
+                    onContextMenu={(e) => e.preventDefault()}
+                    onClick={() => {
+                      if (waterLongPressedRef.current) {
+                        waterLongPressedRef.current = false;
+                        return;
+                      }
+                      if (!isBlockedDay) onUpdateWater(trainee.id, selectedDate, Math.min(50, dailyLog.waterCups + 1));
+                    }}
                     className="btn-volt hit-44"
-                    style={{ width: 52, height: 52, borderRadius: 999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0, opacity: isBlockedDay ? 0.45 : 1 }}
+                    style={{ width: 52, height: 52, borderRadius: 999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0, opacity: isBlockedDay ? 0.45 : 1, userSelect: 'none', WebkitUserSelect: 'none', WebkitTouchCallout: 'none', touchAction: 'manipulation' }}
                   >
                     <Plus size={22} />
                   </button>
@@ -2995,18 +3026,34 @@ export function TraineeMobileView({
                   <div style={{ fontSize: 17, fontWeight: 700, marginBottom: 4 }}>מאזן נוזלים</div>
                   <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginBottom: 10 }}>
                     <bdi dir="ltr" className="num-mono ltr-num" style={{ fontSize: 40, fontWeight: 700, lineHeight: 1 }}>
-                      {dailyLog.waterCups}
+                      {Number(dailyLog.waterCups.toFixed(1))}
                     </bdi>
                     <span style={{ fontSize: 13, color: 'var(--text-2)' }}>
-                      כוסות · <bdi dir="ltr" className="ltr-num">{dailyLog.waterCups * 0.25}</bdi> ליטר
+                      כוסות · <bdi dir="ltr" className="ltr-num">{cupsToMl(dailyLog.waterCups).toLocaleString()}</bdi> מ״ל
                     </span>
                   </div>
-                  <div style={{ display: 'flex', gap: 4 }} aria-label={`${dailyLog.waterCups} מתוך ${dailyLog.waterGoal} כוסות`}>
-                    {Array.from({ length: Math.max(dailyLog.waterGoal, dailyLog.waterCups) }).map((_, i) => (
+                  <div style={{ display: 'flex', gap: 4 }} aria-label={`${Number(dailyLog.waterCups.toFixed(1))} מתוך ${dailyLog.waterGoal} כוסות`}>
+                    {Array.from({ length: Math.ceil(Math.max(dailyLog.waterGoal, dailyLog.waterCups)) }).map((_, i) => (
                       <span
                         key={i}
-                        style={{ flex: 1, height: 16, borderRadius: 5, background: i < dailyLog.waterCups ? 'var(--accent)' : 'var(--surface-3)' }}
-                      />
+                        style={{
+                          flex: 1,
+                          height: 16,
+                          borderRadius: 5,
+                          background: 'var(--surface-3)',
+                          overflow: 'hidden',
+                          display: 'block',
+                        }}
+                      >
+                        <span
+                          style={{
+                            display: 'block',
+                            height: '100%',
+                            width: `${Math.max(0, Math.min(1, dailyLog.waterCups - i)) * 100}%`,
+                            background: 'var(--accent)',
+                          }}
+                        />
+                      </span>
                     ))}
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--text-2)', marginTop: 8 }}>
@@ -3420,6 +3467,16 @@ export function TraineeMobileView({
         olderLogsInfo={olderLogsInfo}
         loadingOlderLogs={loadingOlderLogs}
         onLoadOlderLogs={onLoadOlderLogs}
+      />
+
+      <WaterAmountSheet
+        opened={waterSheetOpen}
+        onClose={() => setWaterSheetOpen(false)}
+        currentMl={cupsToMl(dailyLog.waterCups)}
+        goalMl={dailyLog.waterGoal * WATER_CUP_ML}
+        onAddMl={(ml) =>
+          onUpdateWater(trainee.id, selectedDate, Math.min(50, Math.round((dailyLog.waterCups + mlToCups(ml)) * 100) / 100))
+        }
       />
 
       {/* מודאל מדידת היקפים מונפש */}
