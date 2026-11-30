@@ -3,7 +3,7 @@ import path from 'path';
 import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
 import {
   acquireScraperCheckpointLeaseSql,
-  findFoodByBarcodeSql,
+  findFoodsByBarcodeSql,
   getSqlFoodCatalogStats,
   loadCatalogCompareMapFromSupabase,
   loadScraperCheckpointsSql,
@@ -26,6 +26,7 @@ import {
   ScraperSourceId,
   ScraperSuiteReport,
 } from '@/types/nutrition';
+import { barcodesEqual } from '@/lib/barcode';
 import { normalizeFoodKey, normalizeFoodSearchQuery } from './helpers';
 import { planCheckpointSyncTargets } from './catalogHash';
 import { classifyStepFailureReason } from './workerHealth';
@@ -1071,20 +1072,35 @@ export async function searchSqlAndCachedCatalog(opts: {
 }
 
 /**
- * בדיקת ברקוד משולבת: מקומי -> SQL (אינדקס B-tree על barcode) -> זיכרון חם קיים ללא משיכת BLOB קרה.
+ * Combined barcode lookup that returns EVERY known product with this GTIN:
+ * local catalog + SQL (B-tree index on barcode) + the already-warm scraper cache
+ * (never pulls the cold BLOB). Order here is not meaningful; callers sort.
  */
-export async function lookupBarcodeUnified(barcode: string): Promise<FoodCatalogItem | null> {
-  const localMatch = ISRAELI_FOOD_CATALOG.find((i) => i.barcode === barcode);
-  if (localMatch) return localMatch;
+export async function lookupAllBarcodesUnified(barcode: string): Promise<FoodCatalogItem[]> {
+  const found = new Map<string, FoodCatalogItem>();
+  const add = (item: FoodCatalogItem | null | undefined) => {
+    if (!item || !item.id || found.has(item.id)) return;
+    if (!barcodesEqual(item.barcode, barcode)) return;
+    found.set(item.id, item);
+  };
 
-  const sqlMatch = await findFoodByBarcodeSql(barcode);
-  if (sqlMatch.item) return sqlMatch.item;
+  for (const item of ISRAELI_FOOD_CATALOG) {
+    if (!barcodesEqual(item.barcode, barcode)) continue;
+    add({
+      ...item,
+      source: item.source || 'local',
+      sourceSiteName: item.source === 'moh' ? 'משרד הבריאות' : 'מאגר SPOT מקומי',
+    });
+  }
+
+  const sqlMatches = await findFoodsByBarcodeSql(barcode);
+  sqlMatches.items.forEach(add);
 
   const warmCatalog = globalThis.__spotScraperCache?.catalog;
   if (Array.isArray(warmCatalog) && warmCatalog.length > 0) {
-    return warmCatalog.find((i) => i.barcode === barcode) || null;
+    warmCatalog.forEach(add);
   }
-  return null;
+  return Array.from(found.values());
 }
 
 /**

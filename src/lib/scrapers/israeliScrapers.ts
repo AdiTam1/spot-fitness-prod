@@ -1,3 +1,4 @@
+import { barcodesEqual } from '@/lib/barcode';
 import {
   FoodCatalogItem,
   FoodCatalogSourceId,
@@ -3934,11 +3935,14 @@ async function scrapeShufersalProductPage(url: string, codeHint?: string): Promi
 }
 
 /**
- * חיפוש חי ברשתות שיווק ישראליות לפי ברקוד (ויקטורי + שופרסל) כשהברקוד עדיין אינו שמור ב-DB.
+ * Live lookup in Israeli retailers (Victory + Shufersal) when the barcode is not in the DB yet.
+ * Returns EVERY retailer hit (they are different sources and may disagree on values).
+ * Victory's text search is only accepted when the returned item carries exactly this barcode;
+ * the former "first result" fallback could return an unrelated product with our barcode stamped on it.
  */
-export async function lookupRetailerByBarcodeLive(barcode: string): Promise<FoodCatalogItem | null> {
+export async function lookupRetailersByBarcodeLive(barcode: string): Promise<FoodCatalogItem[]> {
   const clean = barcode.replace(/[^0-9]/g, '');
-  if (clean.length < 6) return null;
+  if (clean.length < 6) return [];
 
   const [victoryRes, shufersalRes] = await Promise.all([
     searchVictory(clean, 3).then((r) => r.items).catch(() => [] as FoodCatalogItem[]),
@@ -3948,14 +3952,13 @@ export async function lookupRetailerByBarcodeLive(barcode: string): Promise<Food
     ).catch(() => null),
   ]);
 
-  const exactVictory = victoryRes.find((i) => i.barcode === clean) || victoryRes[0];
-  if (exactVictory) {
-    return exactVictory.barcode ? exactVictory : { ...exactVictory, barcode: clean };
-  }
+  const out: FoodCatalogItem[] = [];
+  const exactVictory = victoryRes.find((i) => barcodesEqual(i.barcode, clean));
+  if (exactVictory) out.push(exactVictory);
   if (shufersalRes) {
-    return shufersalRes.barcode ? shufersalRes : { ...shufersalRes, barcode: clean };
+    out.push(shufersalRes.barcode ? shufersalRes : { ...shufersalRes, barcode: clean });
   }
-  return null;
+  return out;
 }
 
 /**

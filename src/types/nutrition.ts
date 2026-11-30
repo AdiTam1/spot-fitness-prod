@@ -212,6 +212,8 @@ export interface FoodCatalogItem {
   customScope?: CustomFoodScope;
   customFoodOwnerId?: string;
   updatedAt?: string;
+  /** Set by barcode lookup when the source returned missing/invalid macros (shown with a warning, never persisted). */
+  incomplete?: boolean;
 }
 
 export type CustomFoodScope =

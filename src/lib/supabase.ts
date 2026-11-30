@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { serializeSyncTimestampRows } from '@/lib/traineeSanitize';
+import { gtinCandidates } from '@/lib/barcode';
 import type { TraineeAccessLookupResult } from '@/lib/traineeAccess';
 import {
   AccountStatus,
@@ -3717,6 +3718,45 @@ export async function findFoodByBarcodeSql(
     };
   } catch {
     return { item: null, tableReady: false };
+  }
+}
+
+/**
+ * Returns EVERY catalog row whose barcode is the same GTIN as `barcode`
+ * (all stored spellings via gtinCandidates, plus the legacy id patterns), ordered
+ * deterministically. Used by barcode-as-search where all matches are shown.
+ */
+export async function findFoodsByBarcodeSql(
+  barcode: string,
+  limit = 20
+): Promise<{ items: FoodCatalogItem[]; tableReady: boolean }> {
+  const candidates = gtinCandidates(barcode).filter((c) => /^[0-9]{6,16}$/.test(c));
+  if (!supabase || candidates.length === 0) {
+    return { items: [], tableReady: Boolean(supabase) };
+  }
+  const ids = candidates.flatMap((c) => [`shufersal-P_${c}`, `openfoodfacts-${c}`]);
+  try {
+    const { data, error } = await supabase
+      .from('food_catalog_items')
+      .select(FOOD_CATALOG_SELECT_COLS)
+      .or(`barcode.in.(${candidates.join(',')}),id.in.(${ids.join(',')})`)
+      .order('id', { ascending: true })
+      .limit(Math.min(50, Math.max(1, limit)));
+
+    if (error) {
+      return { items: [], tableReady: !isMissingFoodTableError(error) };
+    }
+    const items: FoodCatalogItem[] = [];
+    for (const row of (data || []) as Array<Record<string, unknown>>) {
+      const mapped = mapSqlRowToFoodCatalogItem(row);
+      if (!mapped) continue;
+      // Rows matched only through a legacy id pattern may lack the barcode column.
+      if (!mapped.barcode) mapped.barcode = candidates[0];
+      items.push(mapped);
+    }
+    return { items, tableReady: true };
+  } catch {
+    return { items: [], tableReady: false };
   }
 }
 
