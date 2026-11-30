@@ -13,6 +13,8 @@ interface ImageLightboxProps {
   onClose: () => void;
   zIndex?: number;
   alt?: string;
+  /** Optional caption per image, shown under the top bar. */
+  captions?: string[];
 }
 
 const MIN_SCALE = 1;
@@ -23,7 +25,7 @@ const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v
  * Full-screen image viewer: always has an explicit close button (top), plus
  * zoom in/out/reset buttons, wheel zoom, double-tap zoom, drag-to-pan and pinch.
  */
-export function ImageLightbox({ images, index, onIndexChange, onClose, zIndex = 340, alt = 'תמונה' }: ImageLightboxProps) {
+export function ImageLightbox({ images, index, onIndexChange, onClose, zIndex = 340, alt = 'תמונה', captions }: ImageLightboxProps) {
   const opened = index !== null && index >= 0 && index < images.length;
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
@@ -112,6 +114,12 @@ export function ImageLightbox({ images, index, onIndexChange, onClose, zIndex = 
           </GlassButton>
         </div>
       </div>
+
+      {captions?.[index] && (
+        <div style={{ padding: '0 16px 6px', textAlign: 'center', fontSize: 14, fontWeight: 600, flexShrink: 0 }}>
+          {captions[index]}
+        </div>
+      )}
 
       <div
         ref={stageRef}

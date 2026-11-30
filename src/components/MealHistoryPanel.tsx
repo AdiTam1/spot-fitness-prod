@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Modal } from '@mantine/core';
+import { ImageLightbox } from './ui/ImageLightbox';
 import {
   AlertTriangle,
   Check,
@@ -540,87 +540,16 @@ export function MealHistoryPanel({
         );
       })}
 
-      {/* צפייה במסך מלא בתמונות מההיסטוריה */}
-      <Modal
-        opened={Boolean(lightboxState)}
+      {/* צפייה במסך מלא בתמונות מההיסטוריה (כפתור סגירה מעל אזור הבטוח של המכשיר) */}
+      <ImageLightbox
+        images={lightboxState?.images.map((im) => im.url) ?? []}
+        captions={lightboxState?.images.map((im) => im.caption) ?? []}
+        index={lightboxState ? lightboxState.index : null}
+        onIndexChange={(next) => setLightboxState((prev) => (prev ? { ...prev, index: next } : prev))}
         onClose={() => setLightboxState(null)}
-        fullScreen
-        withCloseButton
-        title={
-          lightboxState
-            ? lightboxState.images[lightboxState.index]?.caption || 'תמונה במסך מלא'
-            : ''
-        }
         zIndex={340}
-      >
-        {lightboxState && (
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: 14,
-              minHeight: '78vh',
-            }}
-          >
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={lightboxState.images[lightboxState.index]?.url}
-              alt="תצוגת ארוחה במסך מלא"
-              style={{
-                maxWidth: '100%',
-                maxHeight: '70vh',
-                objectFit: 'contain',
-                borderRadius: 16,
-              }}
-            />
-            {lightboxState.images.length > 1 && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-                <button
-                  type="button"
-                  className="btn-surface"
-                  onClick={() =>
-                    setLightboxState((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            index:
-                              (prev.index - 1 + prev.images.length) %
-                              prev.images.length,
-                          }
-                        : null
-                    )
-                  }
-                  style={{ height: 38, padding: '0 14px', cursor: 'pointer' }}
-                >
-                  <ChevronRight size={16} />
-                </button>
-                <span className="num-mono" style={{ fontSize: 13 }}>
-                  {lightboxState.index + 1} / {lightboxState.images.length}
-                </span>
-                <button
-                  type="button"
-                  className="btn-surface"
-                  onClick={() =>
-                    setLightboxState((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            index: (prev.index + 1) % prev.images.length,
-                          }
-                        : null
-                    )
-                  }
-                  style={{ height: 38, padding: '0 14px', cursor: 'pointer' }}
-                >
-                  <ChevronLeft size={16} />
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-      </Modal>
+        alt="תצוגת ארוחה במסך מלא"
+      />
     </div>
   );
 }
