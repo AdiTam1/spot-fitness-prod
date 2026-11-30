@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { SegmentedPill } from './ui/SegmentedPill';
 import { AdminRateLimitsSection } from './AdminRateLimitsSection';
+import { AdminAiCostSection } from './AdminAiCostSection';
 import { AdminDiagnosticsSection } from './AdminDiagnosticsSection';
 import {
   AdminAiTracesInspector,
@@ -35,7 +36,7 @@ interface AdminMonitoringPanelProps {
   trainees: TraineeProfile[];
   coaches: CoachProfile[];
   onNotify: (msg: string, isError?: boolean) => void;
-  requestedTab?: 'diagnostics' | 'ai' | 'rateLimits' | 'audit' | 'api' | 'client';
+  requestedTab?: 'diagnostics' | 'ai' | 'aiCost' | 'rateLimits' | 'audit' | 'api' | 'client';
   requestedTabNonce?: number;
 }
 
@@ -176,6 +177,8 @@ const AI_MODE_LABELS: Record<string, string> = {
   'transcribe-audio': 'תמלול הקלטה קולית',
   recommend: 'המלצת ארוחה (AI)',
   'learn-preference': 'למידת העדפת מתאמן',
+  'barcode-ai': 'זיהוי מוצר לפי ברקוד (AI + רשת)',
+  'text-ai': 'זיהוי מוצר לפי טקסט (AI + רשת)',
 };
 
 const OUTCOME_BADGE: Record<
@@ -234,7 +237,7 @@ export function AdminMonitoringPanel({
   requestedTabNonce,
 }: AdminMonitoringPanelProps) {
   const [hours, setHours] = useState<string>('168');
-  const [viewTab, setViewTab] = useState<'diagnostics' | 'ai' | 'rateLimits' | 'audit' | 'api' | 'client'>(
+  const [viewTab, setViewTab] = useState<'diagnostics' | 'ai' | 'aiCost' | 'rateLimits' | 'audit' | 'api' | 'client'>(
     requestedTab || 'ai'
   );
   useEffect(() => {
@@ -816,7 +819,7 @@ export function AdminMonitoringPanel({
         value={viewTab}
         onChange={(v) => {
           setPage(0);
-          setViewTab(v as 'diagnostics' | 'ai' | 'rateLimits' | 'audit' | 'api' | 'client');
+          setViewTab(v as 'diagnostics' | 'ai' | 'aiCost' | 'rateLimits' | 'audit' | 'api' | 'client');
         }}
         options={[
           {
@@ -824,6 +827,7 @@ export function AdminMonitoringPanel({
             label: `אבחון וניתוקים${userDiagnostics?.disconnects?.total ? ` (${userDiagnostics.disconnects.total})` : ''}`,
           },
           { value: 'ai', label: `מרכז AI (${totalAiCalls})` },
+          { value: 'aiCost', label: 'עלויות AI' },
           { value: 'rateLimits', label: `חסימות ומכסות (${rateLimitedTotalBadges})` },
           { value: 'audit', label: `יומן פעילות (${auditEvents.length})` },
           { value: 'api', label: `לוגי API (${apiLogs.length})` },
@@ -841,6 +845,10 @@ export function AdminMonitoringPanel({
             setActorFilter(id);
           }}
         />
+      )}
+
+      {viewTab === 'aiCost' && (
+        <AdminAiCostSection hours={hours} windowLabel={windowLabel} resolveActorName={resolveActorName} />
       )}
 
       {viewTab === 'rateLimits' && !setupRequired && (
@@ -1608,7 +1616,7 @@ export function AdminMonitoringPanel({
         </div>
       )}
 
-      {!setupRequired && viewTab !== 'rateLimits' && viewTab !== 'diagnostics' && (
+      {!setupRequired && viewTab !== 'rateLimits' && viewTab !== 'diagnostics' && viewTab !== 'aiCost' && (
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <button
             type="button"

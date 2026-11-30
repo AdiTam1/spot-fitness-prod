@@ -1,4 +1,5 @@
 import { GenerationConfig, GoogleGenerativeAI } from '@google/generative-ai';
+import { recordAiUsage } from '@/lib/aiUsageLog';
 import type {
   AiGeminiAttemptRecord,
   AiGeminiUsageMetadata,
@@ -67,6 +68,8 @@ export interface CallGeminiOptions {
     meta?: GeminiAttemptMeta
   ) => Promise<void> | void;
   shouldCancel?: () => Promise<boolean> | boolean;
+  /** Module name for the AI-cost dashboard; defaults to the route the call happens in. */
+  usageModule?: string;
 }
 
 type GeminiErrorKind =
@@ -402,6 +405,23 @@ export async function callGeminiJson(
           finishReason,
           usageMetadata,
         });
+        recordAiUsage({
+          module: options?.usageModule,
+          kind: 'generate',
+          model: modelName,
+          ok: true,
+          durationMs: Date.now() - callStarted,
+          inputTokens: usageMetadata?.promptTokenCount,
+          outputTokens: usageMetadata?.candidatesTokenCount,
+          thinkingTokens: usageMetadata?.thoughtsTokenCount,
+          detail: {
+            attemptIdx,
+            configMode,
+            finishReason,
+            responseChars: capturedRawText.length,
+            totalTokens: usageMetadata?.totalTokenCount,
+          },
+        });
         return {
           parsed,
           modelName,
@@ -434,6 +454,15 @@ export async function callGeminiJson(
           errorKind: kind,
           errorMessage: normalizedMsg.slice(0, 400),
           ...(capturedRawText ? { rawSnippet: capturedRawText.slice(0, 4000) } : {}),
+        });
+        recordAiUsage({
+          module: options?.usageModule,
+          kind: 'generate',
+          model: modelName,
+          ok: false,
+          errorKind: kind,
+          durationMs: callDuration,
+          detail: { attemptIdx, configMode, errorMessage: normalizedMsg.slice(0, 200) },
         });
 
         if (kind === 'auth') {

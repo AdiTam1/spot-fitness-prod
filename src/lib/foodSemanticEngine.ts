@@ -1,3 +1,5 @@
+import { recordAiUsage } from '@/lib/aiUsageLog';
+import { estimateTokensFromChars } from '@/lib/aiPricing';
 import {
   callGeminiJson,
   cleanGeminiKey,
@@ -296,6 +298,20 @@ export async function embedSingleSearchQuery(query: string): Promise<number[] | 
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), QUERY_EMBED_TIMEOUT_MS);
+  const embedStartedAt = Date.now();
+  const embedTokens = estimateTokensFromChars(Math.min(query.trim().length, 220));
+  const recordEmbed = (ok: boolean, errorKind?: string) =>
+    recordAiUsage({
+      module: 'embed_query',
+      kind: 'embed',
+      model: GEMINI_EMBEDDING_MODEL,
+      ok,
+      errorKind,
+      durationMs: Date.now() - embedStartedAt,
+      inputTokens: ok ? embedTokens : 0,
+      estimated: true,
+      detail: { taskType: 'RETRIEVAL_QUERY', chars: Math.min(query.trim().length, 220), dims: FOOD_EMBEDDING_DIMS },
+    });
   try {
     const res = await fetch(`${EMBED_API_BASE}/${GEMINI_EMBEDDING_MODEL}:embedContent`, {
       method: 'POST',
@@ -319,14 +335,17 @@ export async function embedSingleSearchQuery(query: string): Promise<number[] | 
         errTxt,
         res.headers.get('retry-after')
       );
+      recordEmbed(false, `http_${res.status}`);
       return null;
     }
 
     const json = (await res.json()) as { embedding?: { values?: number[] } };
     const values = json?.embedding?.values;
     if (!Array.isArray(values) || values.length !== FOOD_EMBEDDING_DIMS) {
+      recordEmbed(false, 'bad_response');
       return null;
     }
+    recordEmbed(true);
 
     const normalized = normalizeL2Vector(values);
     if (ramCache.size >= QUERY_RAM_CACHE_MAX) {
@@ -339,6 +358,7 @@ export async function embedSingleSearchQuery(query: string): Promise<number[] | 
     });
     return normalized;
   } catch {
+    recordEmbed(false, 'network');
     return null;
   } finally {
     clearTimeout(timer);
@@ -401,6 +421,20 @@ export async function embedFoodDocumentsBatchDetailed(
     const chunk = docs.slice(start, start + chunkSize);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), BATCH_EMBED_TIMEOUT_MS);
+    const chunkStartedAt = Date.now();
+    const chunkTokens = estimateTokensFromChars(chunk.reduce((n, d) => n + Math.min(d.text.length, 600), 0));
+    const recordChunk = (ok: boolean, errorKind?: string) =>
+      recordAiUsage({
+        module: 'embed_catalog',
+        kind: 'embed',
+        model: GEMINI_EMBEDDING_MODEL,
+        ok,
+        errorKind,
+        durationMs: Date.now() - chunkStartedAt,
+        inputTokens: ok ? chunkTokens : 0,
+        estimated: true,
+        detail: { taskType: 'RETRIEVAL_DOCUMENT', batchSize: chunk.length, dims: FOOD_EMBEDDING_DIMS },
+      });
 
     try {
       const res = await fetch(
@@ -437,6 +471,7 @@ export async function embedFoodDocumentsBatchDetailed(
         errorDetail = info.detail;
         retryAfterSec = info.retryAfterSec;
         isDailyQuota = info.isDailyQuota;
+        recordChunk(false, `http_${res.status}`);
         break;
       }
 
@@ -456,13 +491,16 @@ export async function embedFoodDocumentsBatchDetailed(
       if (chunkFilled === 0) {
         errorKind = 'empty_response';
         errorDetail = 'Gemini החזיר מערך embeddings ריק או לא תואם 768 ממדים';
+        recordChunk(false, 'empty_response');
         break;
       }
+      recordChunk(true);
     } catch (err) {
       const isAbort =
         err instanceof Error &&
         (err.name === 'AbortError' || err.message.toLowerCase().includes('abort'));
       errorKind = isAbort ? 'timeout' : 'network';
+      recordChunk(false, isAbort ? 'timeout' : 'network');
       errorDetail = isAbort
         ? `חריגת זמן מול Google (${Math.round(BATCH_EMBED_TIMEOUT_MS / 1000)} שניות)`
         : err instanceof Error
@@ -539,6 +577,7 @@ export async function rewriteQueryForIsraeliRetailScrapers(
         perAttemptTimeoutMs: 2800,
         fallbackAttemptTimeoutMs: 2400,
         totalBudgetMs: 4200,
+        usageModule: 'semantic_rewrite',
       });
 
       const rawTerms = Array.isArray(parsed?.terms) ? parsed.terms : [];

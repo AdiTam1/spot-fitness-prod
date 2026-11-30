@@ -425,7 +425,7 @@ async function callGeminiStructured(
   usageMetadata?: AiGeminiUsageMetadata;
   attempts?: AiGeminiAttemptRecord[];
 }> {
-  return callGeminiJson(apiKey, parts, GEMINI_VISION_MODELS, options);
+  return callGeminiJson(apiKey, parts, GEMINI_VISION_MODELS, { ...options, usageModule: options?.usageModule ?? 'analyze_meal' });
 }
 
 function formatContextParamsPrompt(ctx?: AiContextParams): string {

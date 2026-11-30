@@ -12,6 +12,7 @@ import {
   setAiLookup,
   type AiKey,
 } from '@/lib/aiBarcodeStore';
+import { scheduleAiLookupTrace } from '@/lib/aiLookupTrace';
 import { resolveBarcodeWithAi, resolveTextWithAi, type AiResolveResult } from '@/lib/barcodeAi';
 import { findExactBarcodeMatchesDb } from '@/lib/barcodeSearchServer';
 import { authenticateActiveSession } from '@/lib/liveAuth';
@@ -103,6 +104,7 @@ export const GET = withTelemetryHandler('/api/food/ai-lookup', async (request: N
   // 4. Ask the model (single flight per key).
   const startedAt = Date.now();
   let pending = inflight.get(key.lookupKey);
+  const isOwner = !pending; // only the request that really asks the model writes the trace
   if (!pending) {
     pending = (key.kind === 'barcode'
       ? resolveBarcodeWithAi(key.barcode as string)
@@ -123,15 +125,38 @@ export const GET = withTelemetryHandler('/api/food/ai-lookup', async (request: N
     },
   });
 
+  const trace = (responseStatus: string, savedIds: string[] = []) => {
+    if (!isOwner) return;
+    scheduleAiLookupTrace({
+      requestId: ctx.requestId,
+      session: { id: session.id, name: session.name, role: session.role },
+      key,
+      startedAt,
+      result,
+      cachedRows: 0,
+      previousLookupStatus: prev?.status ?? null,
+      quota: {
+        allowed: true,
+        remainingMinute: rl.remainingMinute,
+        remainingHour: rl.remainingHour,
+        remainingDay: rl.remainingDay,
+      },
+      savedIds,
+      responseStatus,
+    });
+  };
+
   if (result.outcome === 'disabled') {
     return json('disabled');
   }
   if (result.outcome === 'error') {
     await setAiLookup(key, 'error', result.reason);
+    trace('error');
     return json('error');
   }
   if (result.outcome === 'no_data') {
     await setAiLookup(key, 'no_data');
+    trace('no_data');
     return json('no_data');
   }
 
@@ -142,6 +167,7 @@ export const GET = withTelemetryHandler('/api/food/ai-lookup', async (request: N
   await setAiLookup(key, 'found');
   // A concurrent request may already have stored the same rows: answer from storage.
   const stored = saved.length > 0 ? saved : (await listAiRows(key)).filter((r) => !r.trusted);
+  trace('found', saved.map((r) => r.id));
   return json('found', stored.map(aiRowToCatalogItem));
 });
 

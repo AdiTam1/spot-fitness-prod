@@ -69,3 +69,9 @@ What it **cannot** cover is below. Check each on the target devices; note the re
 - [ ] Add an AI product to a meal: `POST /api/food/ai-lookup` fires; as a coach/admin the product becomes a normal exact match (still badged) and appears in text search; as trainees it needs 3 different users.
 - [ ] Text search with no results triggers the AI by itself; with results there is a "לא מצאת? חפש עם AI" button. A second identical search (any user) is answered from the cache without a model call.
 - [ ] `BARCODE_AI_DISABLED=1` hides the whole AI step (status `disabled`).
+
+## AI usage / cost monitoring (admin "עלויות AI" tab)
+- [ ] After applying `20261201_ai_usage_events.sql`, use the app (meal analysis, a search that triggers semantic expansion, an unknown barcode): the tab shows calls, tokens, estimated cost by module / model / day / user, and the calls log lists each call with its detail (expand a row).
+- [ ] Without the migration the tab says the table is missing and the data lives only in server memory.
+- [ ] Compare one grounded call in the log (`webSearchQueries`, tokens) with the Google AI Studio / Cloud billing usage page to calibrate `src/lib/aiPricing.ts` (set `AI_PRICING_JSON` if the prices differ).
+- [ ] An AI product lookup also appears in "מרכז AI" (mode: זיהוי מוצר לפי ברקוד/טקסט) with all steps, the prompt, attempts, searches, sources, raw answer and a decision per candidate; it has no "Sandbox Replay" button.

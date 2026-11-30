@@ -85,7 +85,7 @@ Worker (Dockerfile.worker, Hetzner) ──► same DB + R2 (scrapers, catalog im
 |---|---|
 | Supabase | `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`, `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` |
 | Auth | `AUTH_SECRET`, `COACH_EMAIL`, `COACH_PASSWORD`, `COACH_INVITE_CODE`, `CRON_SECRET`, `TELEMETRY_IP_SALT` |
-| AI | `GEMINI_API_KEY` (alternatives: `GOOGLE_GENERATIVE_AI_API_KEY`, `GOOGLE_API_KEY`); `BARCODE_AI_DISABLED=1` switches the web-grounded product lookup off (kill switch) |
+| AI | `GEMINI_API_KEY` (alternatives: `GOOGLE_GENERATIVE_AI_API_KEY`, `GOOGLE_API_KEY`); `BARCODE_AI_DISABLED=1` switches the web-grounded product lookup off (kill switch); optional `AI_PRICING_JSON` overrides the cost-estimate prices (see `src/lib/aiPricing.ts`) |
 | R2 / media | `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_CATALOG_BUCKET`, `R2_PRIVATE_BUCKET`, `NEXT_PUBLIC_R2_PUBLIC_URL`, `MEDIA_PRIVATE_DRIVER` |
 | Web Push | `VAPID_PUBLIC_KEY`, `NEXT_PUBLIC_VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` |
 | FCM | `FIREBASE_SERVICE_ACCOUNT_JSON` or (`FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`) |
@@ -97,3 +97,8 @@ Worker (Dockerfile.worker, Hetzner) ──► same DB + R2 (scrapers, catalog im
 ## 12. Design
 - `design/*.dc.html` are reference screens (dark + `Light`), `design/ds/spot-fitness/tokens.json` holds tokens. `docs/redesign/MAPPING.md` maps 55 screens → components with status (Done/Partial/Not restructured). Start there for any UI work.
 - Mobile-first 390×844, RTL, dark and light themes. `src/components/ui/*` is the shared design system (Sheet, Chip, GlassButton, GlassDock, TimeWheel, ...). Selections are gray (not orange) per the color rules in the redesign docs.
+
+## 13. AI usage and cost monitoring
+- **Every call to a Gemini model is recorded** in `ai_usage_events` (migration `20261201_ai_usage_events.sql`) by `recordAiUsage` (`src/lib/aiUsageLog.ts`): module, kind (`generate` / `embed` / `grounded`), model, ok/error kind, latency, input / output / thinking / tool (web-search content) tokens, web-search queries, whether tokens are our estimate, per-call `detail` (HTTP status, finish reason, search queries, source domains, attempt index), and who triggered it. Hooks: `callGeminiJson` (meal analysis, recommendations, semantic query rewrite), the embedding calls in `foodSemanticEngine.ts`, and `callGeminiGrounded` (`barcodeAi.ts`). Attribution comes from an `AsyncLocalStorage` request context set by `withTelemetryHandler` (`aiUsageContext.ts`), so any new AI call is attributed to the request it runs in; pass `usageModule` / `module` for a readable name.
+- **Admin dashboard:** tab "עלויות AI" in the monitoring panel -> `GET /api/admin/ai-usage?hours=&recent=&module=` (admin only): totals, by module / model / day / user, an estimated cost (`src/lib/aiPricing.ts`, before free allowances; `AI_PRICING_JSON` overrides), and a calls log with the per-call detail. Aggregation runs in PostgreSQL (`get_ai_usage_stats`). Rows older than 90 days are removed by `/api/cron/telemetry`.
+- **Full forensic trace for product lookups:** each barcode/text AI lookup also writes an AI conversation trace (mode `barcode-ai` / `text-ai`, `src/lib/aiLookupTrace.ts`) with the prompt, every model attempt, the web searches and sources, the raw answer, and the keep / downgrade / drop decision (with reason) for every candidate. It appears in the "מרכז AI" inspector next to meal traces (shares its 250/100 FIFO queues).
