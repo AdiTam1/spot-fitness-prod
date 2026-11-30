@@ -218,6 +218,9 @@ export async function uploadR2Object(opts: {
     const payloadBytes = new Uint8Array(opts.body.buffer, opts.body.byteOffset, opts.body.byteLength);
     const headers: Record<string, string> = {
       'Content-Type': opts.contentType,
+      // R2 answers 411 (MissingContentLength) to PUTs without it; set it explicitly (and sign it) instead of
+      // relying on the runtime to derive it from the body.
+      'Content-Length': String(payloadBytes.byteLength),
     };
     if (opts.cacheControl) {
       headers['Cache-Control'] = opts.cacheControl;
@@ -233,7 +236,7 @@ export async function uploadR2Object(opts: {
       const txt = await res.text().catch(() => '');
       return {
         ok: false,
-        error: `R2 PUT failed (${res.status}): ${txt.slice(0, 180)}`,
+        error: `R2 PUT failed (${res.status}): ${txt.slice(0, 400)}`,
       };
     }
     return {
