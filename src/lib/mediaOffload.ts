@@ -24,6 +24,7 @@ const DATA_IMAGE_RE =
 declare global {
   // eslint-disable-next-line no-var
   var __spotTraineeOffloadActive: Set<string> | undefined;
+  var __spotOffloadSkipLogged: boolean | undefined;
   // eslint-disable-next-line no-var
   var __spotTraineeOffloadLastRun: Map<string, number> | undefined;
 }
@@ -348,6 +349,8 @@ export async function offloadInlineBase64StringsToR2(
       });
       if (up.ok) {
         replaced.set(dataUrl, buildMediaViewUrl(objectPath));
+      } else {
+        console.error('[media-offload] R2 upload failed', objectPath, up.error || 'unknown');
       }
     }
   });
@@ -426,6 +429,14 @@ export function scheduleTraineeBase64OffloadToR2(
 ): void {
   const cfg = getR2Config();
   if (!cfg.privateConfigured || cfg.privateDriver === 'minio' || !traineeId) {
+    if (traineeId && !globalThis.__spotOffloadSkipLogged) {
+      globalThis.__spotOffloadSkipLogged = true;
+      console.warn(
+        '[media-offload] skipped: private R2 configured=%s driver=%s',
+        cfg.privateConfigured,
+        cfg.privateDriver
+      );
+    }
     return;
   }
   const activeSet = (globalThis.__spotTraineeOffloadActive ??= new Set<string>());
