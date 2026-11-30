@@ -6269,12 +6269,8 @@ export function AddMealDrawer({
                                       {displayBrand}
                                     </span>
                                   )}
-                                  {histInfo.useCount && (
-                                    <span>
-                                      {histInfo.actionKind === 'barcode'
-                                        ? 'נסרק לאחרונה'
-                                        : `נבחר ×${histInfo.useCount}`}
-                                    </span>
+                                  {histInfo.useCount && histInfo.actionKind === 'barcode' && (
+                                    <span>נסרק לאחרונה</span>
                                   )}
                                   {visibleSourceName && visibleSourceName !== displayBrand && (
                                     <span
