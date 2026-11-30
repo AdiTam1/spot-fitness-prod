@@ -87,6 +87,8 @@ import { BodyMeasurementGuide } from './BodyMeasurementGuide';
 import { DailyStepsCard } from './DailyStepsCard';
 import { TraineeProfileView } from './TraineeProfileView';
 import { CalendarSheet } from './journal/CalendarSheet';
+import { WeightChart } from './journal/WeightChart';
+import { getWeightForDate } from '@/lib/weightHistory';
 import { WaterAmountSheet, cupsToMl, mlToCups, WATER_CUP_ML } from './journal/WaterAmountSheet';
 import { GlassButton } from './ui/GlassButton';
 import { GlassDock } from './ui/GlassDock';
@@ -431,13 +433,17 @@ export function TraineeMobileView({
   const [savingMealTime, setSavingMealTime] = useState(false);
   const [customSleepOpen, setCustomSleepOpen] = useState(false);
   const [customSleepDraft, setCustomSleepDraft] = useState('');
-  const [weightInput, setWeightInput] = useState<string>(
-    String(trainee.currentWeight)
-  );
+  // The weigh-in of the selected day (latest entry for that exact date), not the global current weight.
+  const weightOfDay = (t: typeof trainee, iso: string) => getWeightForDate(t.weightHistory, iso);
+  const [weightInput, setWeightInput] = useState<string>(() => {
+    const w = weightOfDay(trainee, selectedDate);
+    return w === undefined ? '' : String(w);
+  });
   const isWeightFocusedRef = useRef(false);
-  const prevWeightSyncRef = useRef<{ id: string; weight: number }>({
+  const prevWeightSyncRef = useRef<{ id: string; date: string; weight: number | undefined }>({
     id: trainee.id,
-    weight: trainee.currentWeight,
+    date: selectedDate,
+    weight: weightOfDay(trainee, selectedDate),
   });
 
   const latestCheckIn =
@@ -466,19 +472,20 @@ export function TraineeMobileView({
   const lastHandledMealNonceRef = useRef<number | null>(null);
   const lastHandledSectionNonceRef = useRef<number | null>(null);
 
-  // סנכרון משקל ומדדים כאשר עוברים מתאמן (בתצוגת מאמן) או כשהנתונים מתעדכנים מהשרת
+  // סנכרון שדה השקילה: לפי התאריך שנבחר (ולא המשקל הנוכחי הכללי), כשעוברים יום/מתאמן או כשהנתונים מתעדכנים
+  const selectedDayWeight = weightOfDay(trainee, selectedDate);
   useEffect(() => {
     const prev = prevWeightSyncRef.current;
-    const changedTrainee = prev.id !== trainee.id;
-    const changedWeight = prev.weight !== trainee.currentWeight;
-    prevWeightSyncRef.current = { id: trainee.id, weight: trainee.currentWeight };
-    if (changedTrainee) {
-      setWeightInput(String(trainee.currentWeight));
+    const changedTarget = prev.id !== trainee.id || prev.date !== selectedDate;
+    const changedWeight = prev.weight !== selectedDayWeight;
+    prevWeightSyncRef.current = { id: trainee.id, date: selectedDate, weight: selectedDayWeight };
+    if (changedTarget) {
+      setWeightInput(selectedDayWeight === undefined ? '' : String(selectedDayWeight));
       setWeightFeedback(null);
     } else if (changedWeight && !isWeightFocusedRef.current) {
-      setWeightInput(String(trainee.currentWeight));
+      setWeightInput(selectedDayWeight === undefined ? '' : String(selectedDayWeight));
     }
-  }, [trainee.id, trainee.currentWeight]);
+  }, [trainee.id, selectedDate, selectedDayWeight]);
 
   const lastWeeklyCheckInId =
     trainee.weeklyCheckIns?.[trainee.weeklyCheckIns.length - 1]?.id || '';
@@ -2816,19 +2823,9 @@ export function TraineeMobileView({
                 </div>
             <div className="pro-card" style={{ padding: 18, borderRadius: 28 }}>
               {(() => {
-                const hist = trainee.weightHistory.slice(-12);
                 const first = trainee.weightHistory[0]?.weight;
                 const delta = first != null ? Math.round((trainee.currentWeight - first) * 10) / 10 : 0;
-                const vals = hist.map((w) => w.weight);
                 const target = trainee.targetWeight;
-                const all = target ? [...vals, target] : vals;
-                const lo = Math.min(...all) - 0.5;
-                const hi = Math.max(...all) + 0.5;
-                const W = 300;
-                const H = 80;
-                const x = (i: number) => (vals.length <= 1 ? W / 2 : (i / (vals.length - 1)) * W);
-                const y = (v: number) => H - ((v - lo) / (hi - lo || 1)) * (H - 8) - 4;
-                const pts = vals.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`);
                 return (
                   <>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
@@ -2854,24 +2851,13 @@ export function TraineeMobileView({
                         </div>
                       </div>
                     </div>
-                    {vals.length > 1 && (
-                      <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={H} preserveAspectRatio="none" aria-hidden style={{ display: 'block', margin: '14px 0', direction: 'ltr', overflow: 'visible' }}>
-                        <defs>
-                          <linearGradient id="wg" x1="0" x2="0" y1="0" y2="1">
-                            <stop offset="0" stopColor="currentColor" stopOpacity="0.28" />
-                            <stop offset="1" stopColor="currentColor" stopOpacity="0" />
-                          </linearGradient>
-                        </defs>
-                        <g style={{ color: 'var(--text)' }}>
-                          <polygon points={`0,${H} ${pts.join(' ')} ${W},${H}`} fill="url(#wg)" />
-                          <polyline points={pts.join(' ')} fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-                        </g>
-                        {Boolean(target) && (
-                          <line x1="0" x2={W} y1={y(target)} y2={y(target)} stroke="var(--accent)" strokeWidth="1.5" strokeDasharray="4 4" vectorEffect="non-scaling-stroke" />
-                        )}
-                        <circle cx={x(vals.length - 1)} cy={y(vals[vals.length - 1])} r="4" fill="var(--accent)" />
-                      </svg>
-                    )}
+                    <WeightChart
+                      history={trainee.weightHistory}
+                      target={target || undefined}
+                      todayIso={todayIso}
+                      selectedDate={selectedDate}
+                      onSelectDate={setSelectedDate}
+                    />
                   </>
                 );
               })()}

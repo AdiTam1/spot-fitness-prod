@@ -1,5 +1,6 @@
 ﻿'use client';
 
+import { applyWeighIn } from '@/lib/weightHistory';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Modal } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
@@ -3819,8 +3820,7 @@ export default function HomePage() {
     if (currentUser?.role === 'trainee' && currentUser.id !== traineeId) return;
     await commitTraineeMutation(traineeId, (t) => ({
       ...t,
-      currentWeight: weightKg,
-      weightHistory: [...t.weightHistory, { date, weight: weightKg }],
+      ...applyWeighIn(t.weightHistory, t.currentWeight, date, weightKg),
     }), {
       operation: 'update_weight',
       operationLabel: 'עדכון משקל',
