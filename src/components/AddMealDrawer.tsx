@@ -1700,13 +1700,8 @@ export function AddMealDrawer({
     setCustomGrams(firstUnit.grams);
     setCustomItemTime('');
 
-    // שמירה מיידית של הבחירה בהיסטוריה האישית + הגדלת פופולריות גלובלית ברקע
-    trackFoodInteraction(
-      food,
-      barcodeQueryCode && barcodesEqual(food.barcode, barcodeQueryCode) ? 'barcode' : 'picked',
-      firstUnit.label,
-      firstUnit.grams
-    );
+    // Opening the portion sheet is only a preview: nothing is written to the personal history and
+    // no popularity counter moves until the item is actually added to the meal (addSelectedFoodToMeal).
 
     const needsEnrich =
       Boolean(food.sourceUrl) &&
@@ -1741,8 +1736,25 @@ export function AddMealDrawer({
             setRemoteResults((prev) =>
               prev.map((x) => (x.id === enriched.id ? enriched : x))
             );
+            // Refresh the stored data of an item that is ALREADY in the history; never create an
+            // entry or bump its use count just because the user opened it.
             setPersonalHistory((prev) => {
-              const next = upsertLocalHistoryList(prev, enriched, 'picked', firstUnit.label, firstUnit.grams);
+              if (!prev.some((h) => h.id === enriched.id)) return prev;
+              const next = prev.map((h) =>
+                h.id === enriched.id
+                  ? {
+                      ...h,
+                      ...enriched,
+                      foodKey: h.foodKey,
+                      catalogId: h.catalogId,
+                      actionKind: h.actionKind,
+                      useCount: h.useCount,
+                      lastUsedAt: h.lastUsedAt,
+                      lastUnitLabel: h.lastUnitLabel,
+                      lastGrams: h.lastGrams,
+                    }
+                  : h
+              );
               saveLocalFoodHistory(traineeId, next);
               return next;
             });
@@ -1883,9 +1895,14 @@ export function AddMealDrawer({
       inputConfidence: 'catalog',
     };
 
+    // History is written here, when the item is really added. A product reached through a barcode
+    // search keeps the "scanned" marker.
+    const addedViaBarcode =
+      sourceOverride === 'barcode' ||
+      Boolean(barcodeQueryCode && barcodesEqual(selectedFood.barcode, barcodeQueryCode));
     trackFoodInteraction(
       selectedFood,
-      sourceOverride === 'barcode' ? 'barcode' : 'logged',
+      addedViaBarcode ? 'barcode' : 'logged',
       selectedUnitLabel === 'custom-grams' ? `${totalGrams} גרם` : selectedUnitLabel,
       totalGrams
     );
