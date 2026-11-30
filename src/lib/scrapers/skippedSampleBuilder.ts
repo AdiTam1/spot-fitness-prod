@@ -210,7 +210,7 @@ export class SkippedSampleCollector {
     rawPageSnippet?: string;
     detailError?: string;
   }): boolean {
-    const cleanTitle = String(input.title || '').replace(/\s+/g, ' ').trim();
+    const cleanTitle = decodeHtmlEntities(String(input.title || '')).replace(/\s+/g, ' ').trim();
     if (!cleanTitle) return false;
     if (this.isIgnored(cleanTitle, input.brand)) {
       this.ignoredSkippedCount += 1;

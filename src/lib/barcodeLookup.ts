@@ -4,6 +4,7 @@ import { extractRealBrandFromProduct } from '@/lib/foodBrands';
 import { lookupRetailersByBarcodeLive, type RetailerBarcodeDiag } from '@/lib/scrapers/israeliScrapers';
 import { normalizeHttpImageUrl } from '@/lib/scrapers/catalogHash';
 import {
+  decodeHtmlEntities,
   extractPackageGramsFromText,
   isValidMacroSet,
   mergeUniqueUnits,
@@ -107,9 +108,13 @@ export async function fetchOffProductByBarcode(code: string): Promise<OffLookupR
     }
     const p = data.product;
     const nutriments = p.nutriments || {};
-    const name =
-      p.product_name_he || p.product_name || p.generic_name_he || `מוצר בסריקת ברקוד (${code})`;
-    const rawOffBrand = p.brands ? String(p.brands).split(',')[0]?.trim() : undefined;
+    // The OFF API returns entities such as &quot; inside names; decode like the catalog builder does.
+    const name = decodeHtmlEntities(
+      String(p.product_name_he || p.product_name || p.generic_name_he || `מוצר בסריקת ברקוד (${code})`)
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
+    const rawOffBrand = p.brands ? decodeHtmlEntities(String(p.brands).split(',')[0] || '').trim() : undefined;
     const brand = extractRealBrandFromProduct({
       explicitBrand: rawOffBrand,
       productName: name,

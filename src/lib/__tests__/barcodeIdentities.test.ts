@@ -202,3 +202,29 @@ describe('read paths', () => {
     assert.equal(body.items[0].aiOrigin, 'estimate', 'name-only page match is downgraded to an estimate');
   });
 });
+
+describe('OFF live lookup name decoding', () => {
+  it('decodes HTML entities in the product name and brand', async () => {
+    const { fetchOffProductByBarcode } = await import('../barcodeLookup');
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          status: 1,
+          product: {
+            product_name_he: 'כיסונים במילוי תפו&quot;א',
+            brands: 'A &amp; B',
+            nutriments: { 'energy-kcal_100g': 200, proteins_100g: 5, carbohydrates_100g: 30, fat_100g: 7 },
+          },
+        }),
+        { status: 200 }
+      )) as typeof fetch;
+    try {
+      const r = await fetchOffProductByBarcode(CODE);
+      assert.equal(r.item?.name, 'כיסונים במילוי תפו"א');
+      assert.ok(!/&(quot|amp);/.test(`${r.item?.name} ${r.item?.brand ?? ''}`));
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});
