@@ -17,7 +17,14 @@ What it **cannot** cover is below. Check each on the target devices; note the re
 - [ ] Coach opens a trainee's meal photo (`/api/media/view`) — image loads; a trainee cannot open another trainee's photo URL.
 
 ## 2. Camera barcode scanner
-- [ ] Permission prompt appears once, viewfinder shows the camera, a real barcode resolves to a product, and "scan another" works.
+- [ ] Scan button (in the search bar) opens the scanner and the camera starts on its own; a real EAN-13 closes the scanner and the code appears in the search bar with an "exact match" section (and a "similar products" section when semantic search is on).
+- [ ] The result header shows the code with "סרוק שוב" and "נקה"; "סרוק שוב" reopens the camera immediately.
+- [ ] Selecting a result opens the normal portion sheet with the image, grams and the product's units.
+- [ ] Selecting a result (opening the portion sheet) and closing it WITHOUT adding writes nothing: no new entry in the food history and no popularity increase. Adding it to the meal records exactly one history entry (kind "scanned" when reached through a barcode search).
+- [ ] Unknown barcode: skeleton, then "לא נמצא מוצר עם הברקוד הזה" with scan again / add as personal product (prefilled barcode) / search by name.
+- [ ] Phones with several rear lenses (iPhone Pro, Samsung): the lens that opens can focus on a barcode at ~15 cm; "החלף עדשה" appears and the choice is remembered. Torch button appears on Android Chrome.
+- [ ] Time to first decode feels fast for a clearly readable EAN-13 on iPhone Safari/PWA and on Android WebView (telemetry event `barcode_scan` carries `timeToDecodeMs`, resolution and lens count).
+- [ ] Type or paste `729 0000 066318` in the search bar: same result as scanning.
 - [ ] Android: works inside the WebView (needs the CAMERA permission in the manifest — already declared).
 - [ ] Deny the permission -> a readable error, app still usable.
 

@@ -1,7 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { waitUntil } from '@vercel/functions';
 import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
-import { FoodCatalogItem, ScraperSourceId } from '@/types/nutrition';
+import { AuthSessionUser, FoodCatalogItem, ScraperSourceId } from '@/types/nutrition';
+import { barcodesEqual, isValidGtinChecksum, normalizeBarcodeInput } from '@/lib/barcode';
+import { lookupLiveBarcodeMatches } from '@/lib/barcodeLookup';
+import {
+  findExactBarcodeMatchesDb,
+  mergeExactMatches,
+  persistLiveBarcodeMatches,
+} from '@/lib/barcodeSearchServer';
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import { sanitizeText } from '@/lib/serverAuth';
 import {
@@ -203,6 +210,105 @@ function filterLocalCatalog(sourceFilter: string): FoodCatalogItem[] {
   return [];
 }
 
+const BARCODE_SIMILAR_LIMIT = 12;
+const BARCODE_SIMILAR_SEMANTIC_BUDGET_MS = 700;
+const SIZE_WORD_RE = /^(גרם|גרמים|גר|ג|מל|מיליליטר|ליטר|ל|קג|קילו|יח|יחידות|מארז)$/;
+
+/** A short name-only query for a scanned product: brand, numbers and pack-size words removed. */
+function seedSimilarityQuery(item: FoodCatalogItem): string {
+  const brand = normalizeFoodKey(getDisplayBrandForFood(item) || '');
+  let name = normalizeFoodSearchQuery(item.name);
+  if (brand.length >= 2) name = name.replace(brand, ' ');
+  return name
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !/^[0-9]+$/.test(t) && !SIZE_WORD_RE.test(t))
+    .slice(0, 4)
+    .join(' ');
+}
+
+/**
+ * "Similar products" section of a barcode search: lexical match on the names of the exact
+ * matches, plus semantic neighbours when semantic search is on. Never contains an exact match.
+ * The semantic step has a small latency budget so it can not delay the exact section.
+ */
+async function buildSimilarForBarcode(opts: {
+  exact: FoodCatalogItem[];
+  code: string;
+  session: AuthSessionUser;
+  semanticEnabled: boolean;
+}): Promise<{ items: FoodCatalogItem[]; usedSemantic: boolean }> {
+  const seeds = opts.exact.filter((i) => !i.incomplete).slice(0, 3);
+  const queries = Array.from(new Set(seeds.map(seedSimilarityQuery).filter((q) => q.length >= 3)));
+  if (queries.length === 0) return { items: [], usedSemantic: false };
+
+  const lexical = await Promise.all(
+    queries.map((q) =>
+      searchSqlAndCachedCatalog({ query: q, sourceMode: 'all', limit: 24 }).catch(() => ({
+        items: [] as FoodCatalogItem[],
+      }))
+    )
+  );
+
+  let semanticItems: FoodCatalogItem[] = [];
+  if (opts.semanticEnabled) {
+    const semanticTask = (async () => {
+      const q = queries[0];
+      let vec = await getCachedQueryEmbeddingTextSql(q);
+      if (!vec) {
+        const embedRl = await consumeRoleRateLimit(opts.session, 'food_search_embed');
+        vec = (await getOrCreateQueryEmbeddingText(q, { allowGeminiCall: embedRl.allowed })).vectorText;
+      }
+      if (!vec) return [] as FoodCatalogItem[];
+      const res = await searchSqlAndCachedCatalog({
+        query: q,
+        sourceMode: 'all',
+        queryEmbeddingText: vec,
+        semanticWeight: 1.0,
+        limit: 24,
+      });
+      return res.usedSemanticRrf ? res.items : [];
+    })().catch(() => [] as FoodCatalogItem[]);
+    semanticItems = await Promise.race([
+      semanticTask,
+      new Promise<FoodCatalogItem[]>((resolve) =>
+        setTimeout(() => resolve([]), BARCODE_SIMILAR_SEMANTIC_BUDGET_MS)
+      ),
+    ]);
+  }
+
+  const pool = [...LOCAL_CATALOG_DECORATED, ...lexical.flatMap((r) => r.items), ...semanticItems];
+  const exactIds = new Set(opts.exact.map((i) => i.id));
+  const exactKeys = new Set(
+    opts.exact.map((i) => `${normalizeFoodKey(i.name)}:${Math.round(i.per100g.calories)}`)
+  );
+  const best = new Map<string, { item: FoodCatalogItem; score: number }>();
+  queries.forEach((q) => {
+    const ranked = rankAndDedupeMatches(
+      pool,
+      normalizeFoodSearchQuery(q),
+      '',
+      40,
+      true,
+      undefined,
+      q,
+      opts.semanticEnabled
+    );
+    for (const { item, score } of ranked) {
+      if (exactIds.has(item.id) || barcodesEqual(item.barcode, opts.code)) continue;
+      if (exactKeys.has(`${normalizeFoodKey(item.name)}:${Math.round(item.per100g.calories)}`)) continue;
+      if (!areDietaryAttributesCompatible(seeds[0].name, item.name, item.category || '')) continue;
+      const prev = best.get(item.id);
+      if (!prev || score > prev.score) best.set(item.id, { item, score });
+    }
+  });
+
+  const items = Array.from(best.values())
+    .sort((a, b) => b.score - a.score || a.item.id.localeCompare(b.item.id))
+    .slice(0, BARCODE_SIMILAR_LIMIT)
+    .map((e) => e.item);
+  return { items, usedSemantic: semanticItems.length > 0 };
+}
+
 export const GET = withTelemetryHandler('/api/food/search', async (request: NextRequest, ctx) => {
   const startedAt = Date.now();
   const auth = await authenticateActiveSession(request);
@@ -245,6 +351,79 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
   }
 
   const limit = Math.min(60, Math.max(8, Number(searchParams.get('limit')) || 36));
+  const barcodeCode = normalizeBarcodeInput(rawQuery);
+  if (barcodeCode) {
+    // Barcode-as-search: every exact match is a result, then a "similar products" section.
+    ctx.setActionName(requestedMode === 'live' ? 'barcode_search_live' : 'barcode_search_db');
+    const checksumValid = isValidGtinChecksum(barcodeCode);
+    const dbStartedAt = Date.now();
+    const exactDb = await findExactBarcodeMatchesDb(session, barcodeCode);
+    const dbMs = Date.now() - dbStartedAt;
+
+    let exact = exactDb;
+    let liveMs = 0;
+    let liveCount = 0;
+    if (requestedMode === 'live') {
+      const liveStartedAt = Date.now();
+      const live = await lookupLiveBarcodeMatches(barcodeCode);
+      liveMs = Date.now() - liveStartedAt;
+      liveCount = live.items.length;
+      persistLiveBarcodeMatches(live.items);
+      exact = mergeExactMatches(barcodeCode, exactDb, live.items);
+    }
+
+    const barcodeSemanticEnabled = await getSemanticSearchEnabledFast().catch(() => false);
+    const similarStartedAt = Date.now();
+    const similar = await buildSimilarForBarcode({
+      exact,
+      code: barcodeCode,
+      session,
+      semanticEnabled: barcodeSemanticEnabled,
+    });
+    const similarMs = Date.now() - similarStartedAt;
+    const needsLiveFallback = requestedMode === 'db' && exact.length === 0;
+
+    ctx.setAiUsage({
+      diag: {
+        authMs,
+        mode: requestedMode,
+        kind: 'barcode',
+        dbMs,
+        liveMs,
+        similarMs,
+        exactCount: exact.length,
+        similarCount: similar.items.length,
+        liveCount,
+        checksumValid,
+        needsLiveFallback,
+      },
+    });
+
+    return NextResponse.json({
+      items: [...exact, ...similar.items],
+      availableBrands: [],
+      mode: requestedMode,
+      fastPath: requestedMode === 'db',
+      needsLiveFallback,
+      localCount: exact.length,
+      sqlCount: exactDb.length,
+      liveCount,
+      usedHybridRpc: false,
+      usedSemanticRrf: similar.usedSemantic,
+      semanticSearchEnabled: barcodeSemanticEnabled,
+      dbLatencyMs: Date.now() - startedAt,
+      mohCount: 0,
+      scraperCount: exact.filter((i) => Boolean(i.sourceSiteId)).length,
+      barcodeSearch: {
+        code: barcodeCode,
+        checksumValid,
+        exact,
+        similar: similar.items,
+        liveDone: requestedMode === 'live',
+      },
+    });
+  }
+
   const qNorm = normalizeFoodSearchQuery(rawQuery);
   const digitsQ = rawQuery.replace(/[^0-9]/g, '');
   const isBarcodeQuery = digitsQ.length >= 6 && digitsQ.length === rawQuery.trim().length;

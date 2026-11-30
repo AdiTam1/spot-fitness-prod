@@ -88,6 +88,7 @@ import {
   sumMacros,
 } from '@/data/israeliFoodCatalog';
 import {
+  BarcodeSearchPayload,
   buildSearchCacheKey,
   canDisplayFoodSourceName,
   getCachedFoodSearch,
@@ -161,6 +162,7 @@ import {
   getClientRuntimeContext,
   trackClientEvent,
 } from '@/lib/telemetry/clientTracker';
+import { barcodesEqual, normalizeBarcodeInput } from '@/lib/barcode';
 
 function formatDrawerDateLabel(selectedDate?: string): { dayTag: string; shortDate: string } | null {
   if (!selectedDate || !/^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) return null;
@@ -358,6 +360,7 @@ export function AddMealDrawer({
   const [toolsModalOpen, setToolsModalOpen] = useState(false);
   const [customFoodModalOpen, setCustomFoodModalOpen] = useState(false);
   const [customFoodInitialName, setCustomFoodInitialName] = useState('');
+  const [customFoodInitialBarcode, setCustomFoodInitialBarcode] = useState('');
   const [editingCustomFood, setEditingCustomFood] = useState<CustomFoodItem | null>(null);
   const [customFoodsManagerOpen, setCustomFoodsManagerOpen] = useState(false);
   const [savedMealsInitialFilter, setSavedMealsInitialFilter] = useState<'all' | 'history' | 'questions'>('all');
@@ -428,6 +431,9 @@ export function AddMealDrawer({
   }, [semanticSearchEnabled]);
   const [usedSemanticRrf, setUsedSemanticRrf] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState('');
+  // A barcode typed, pasted or scanned into the search bar is a "barcode query" (6-16 digits).
+  const barcodeQueryCode = useMemo(() => normalizeBarcodeInput(searchQuery), [searchQuery]);
+  const [barcodeSearch, setBarcodeSearch] = useState<BarcodeSearchPayload | null>(null);
   const [sourceGroup, setSourceGroup] = useState<SemanticSourceGroup>('all');
   const [retailSubSite, setRetailSubSite] = useState<string>('all');
   const [selectedBrand, setSelectedBrand] = useState<string>('all');
@@ -1027,7 +1033,26 @@ export function AddMealDrawer({
     [searchQuery, sourceGroup, effectiveRetailSubSite, selectedBrand, personalHistory, favoriteIds, customCatalogItems, semanticSearchActive]
   );
 
+  // Barcode query: Section A = exact matches (server order, or local ones until the server answers),
+  // Section B = similar products. Brand/source filters do not apply to a barcode lookup.
+  const barcodeSections = useMemo(() => {
+    if (!barcodeQueryCode) return null;
+    const server =
+      barcodeSearch && barcodeSearch.code === barcodeQueryCode ? barcodeSearch : null;
+    const provisional = instantLocalResults.filter((i) => barcodesEqual(i.barcode, barcodeQueryCode));
+    const seen = new Set<string>();
+    const exact: Array<FoodCatalogItem & Partial<UserFoodHistoryItem>> = [];
+    for (const it of [...(server ? server.exact : []), ...provisional]) {
+      if (seen.has(it.id)) continue;
+      seen.add(it.id);
+      exact.push(it);
+    }
+    const similar = (server ? server.similar : []).filter((it) => !seen.has(it.id));
+    return { exact, similar, synced: Boolean(server) };
+  }, [barcodeQueryCode, barcodeSearch, instantLocalResults]);
+
   const searchResults = useMemo(() => {
+    if (barcodeSections) return [...barcodeSections.exact, ...barcodeSections.similar];
     let base: Array<FoodCatalogItem & Partial<UserFoodHistoryItem>>;
     if (sourceGroup === 'favorites_recent' || sourceGroup === 'custom_only') {
       base = instantLocalResults;
@@ -1050,6 +1075,7 @@ export function AddMealDrawer({
     }
     return base;
   }, [
+    barcodeSections,
     sourceGroup,
     hasRemoteSynced,
     instantLocalResults,
@@ -1105,6 +1131,14 @@ export function AddMealDrawer({
 
   useEffect(() => {
     if (!opened) return;
+    if (!barcodeQueryCode && barcodeSearch) setBarcodeSearch(null);
+    // A barcode is looked up across every source, whatever tab/filters were active before.
+    if (barcodeQueryCode && (sourceGroup !== 'all' || selectedBrand !== 'all')) {
+      setSourceGroup('all');
+      setRetailSubSite('all');
+      setSelectedBrand('all');
+      return;
+    }
     if (sourceGroup === 'favorites_recent' || sourceGroup === 'custom_only') {
       setSearchLoading(false);
       setShowSkeletons(false);
@@ -1118,7 +1152,8 @@ export function AddMealDrawer({
 
     const qTrim = searchQuery.trim();
     const cleanLen = normalizeClientFoodText(qTrim).replace(/\s+/g, '').length;
-    const isBarcodeDigits = /^[0-9]{6,16}$/.test(qTrim);
+    const isBarcodeDigits = Boolean(barcodeQueryCode);
+    const qServer = barcodeQueryCode ?? qTrim;
     const hasActiveBrand = Boolean(selectedBrand && selectedBrand !== 'all');
     const shouldQueryRemote =
       isBarcodeDigits ||
@@ -1140,7 +1175,7 @@ export function AddMealDrawer({
     }
 
     const cacheKey = buildSearchCacheKey(
-      qTrim,
+      qServer,
       sourceGroup,
       effectiveRetailSubSite,
       selectedBrand,
@@ -1148,6 +1183,7 @@ export function AddMealDrawer({
     );
     const cached = getCachedFoodSearch(cacheKey);
     if (cached) {
+      setBarcodeSearch(cached.barcodeSearch ?? null);
       setRemoteResults(cached.items);
       if (Array.isArray(cached.availableBrands)) {
         setRemoteAvailableBrands(cached.availableBrands);
@@ -1206,7 +1242,7 @@ export function AddMealDrawer({
 
       try {
         const qs = new URLSearchParams({
-          q: qTrim,
+          q: qServer,
           limit: '36',
           mode: 'db',
         });
@@ -1270,6 +1306,8 @@ export function AddMealDrawer({
           : semanticSearchActive;
         const semRrf = Boolean(data.usedSemanticRrf);
 
+        const dbBarcodeSearch = (data.barcodeSearch ?? null) as BarcodeSearchPayload | null;
+        setBarcodeSearch(dbBarcodeSearch);
         setSemanticSearchActive(semOn);
         setUsedSemanticRrf(semRrf);
         setRemoteResults(dbItems);
@@ -1282,7 +1320,7 @@ export function AddMealDrawer({
         if (data.totalAvailable) setTotalAvailable(data.totalAvailable);
 
         const resolvedCacheKey = buildSearchCacheKey(
-          qTrim,
+          qServer,
           sourceGroup,
           effectiveRetailSubSite,
           selectedBrand,
@@ -1298,6 +1336,7 @@ export function AddMealDrawer({
           totalAvailable: data.totalAvailable,
           semanticSearchEnabled: semOn,
           usedSemanticRrf: semRrf,
+          barcodeSearch: dbBarcodeSearch,
         });
 
         // שלב 2 אוטומטי לא-חוסם: מרחיב ברקע מול מאגרי מוצרים חיים רק כשחסרות תוצאות ב-DB
@@ -1314,7 +1353,7 @@ export function AddMealDrawer({
           }, 10_000);
           try {
             const liveQs = new URLSearchParams({
-              q: qTrim,
+              q: qServer,
               limit: '36',
               mode: 'live',
             });
@@ -1356,6 +1395,8 @@ export function AddMealDrawer({
               const nextS = liveData.scraperCount ?? sCount;
               const liveSemRrf = Boolean(liveData.usedSemanticRrf) || semRrf;
               setUsedSemanticRrf(liveSemRrf);
+              const liveBarcodeSearch = (liveData.barcodeSearch ?? dbBarcodeSearch) as BarcodeSearchPayload | null;
+              setBarcodeSearch(liveBarcodeSearch);
               setRemoteResults(liveItems);
               if (liveBrands.length > 0) setRemoteAvailableBrands(liveBrands);
               setMohCount(nextM);
@@ -1370,6 +1411,7 @@ export function AddMealDrawer({
                 totalAvailable: liveData.totalAvailable || data.totalAvailable,
                 semanticSearchEnabled: semOn,
                 usedSemanticRrf: liveSemRrf,
+                barcodeSearch: liveBarcodeSearch,
               });
             } else {
               setCanManualExpandLive(true);
@@ -1455,7 +1497,7 @@ export function AddMealDrawer({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchQuery, sourceGroup, effectiveRetailSubSite, selectedBrand, semanticSearchActive, activeTab, opened, searchRetryNonce]);
+  }, [searchQuery, barcodeQueryCode, sourceGroup, effectiveRetailSubSite, selectedBrand, semanticSearchActive, activeTab, opened, searchRetryNonce]);
 
   const handleCancelFoodSearch = () => {
     searchAbortedByUserRef.current = true;
@@ -1469,7 +1511,7 @@ export function AddMealDrawer({
   };
 
   const runManualLiveExpand = async () => {
-    const qTrim = searchQuery.trim();
+    const qTrim = barcodeQueryCode ?? searchQuery.trim();
     if (!qTrim || liveExpanding) return;
     setLiveExpanding(true);
     setCanManualExpandLive(false);
@@ -1538,6 +1580,8 @@ export function AddMealDrawer({
         const semRrf = Boolean(data.usedSemanticRrf);
         setSemanticSearchActive(semOn);
         setUsedSemanticRrf(semRrf);
+        const manualBarcodeSearch = (data.barcodeSearch ?? null) as BarcodeSearchPayload | null;
+        setBarcodeSearch(manualBarcodeSearch);
         setRemoteResults(items);
         if (brands.length > 0) setRemoteAvailableBrands(brands);
         setHasRemoteSynced(true);
@@ -1558,6 +1602,7 @@ export function AddMealDrawer({
           totalAvailable: data.totalAvailable,
           semanticSearchEnabled: semOn,
           usedSemanticRrf: semRrf,
+          barcodeSearch: manualBarcodeSearch,
         });
       }
     } catch {
@@ -1659,8 +1704,8 @@ export function AddMealDrawer({
     setCustomGrams(firstUnit.grams);
     setCustomItemTime('');
 
-    // שמירה מיידית של הבחירה בהיסטוריה האישית + הגדלת פופולריות גלובלית ברקע
-    trackFoodInteraction(food, 'picked', firstUnit.label, firstUnit.grams);
+    // Opening the portion sheet is only a preview: nothing is written to the personal history and
+    // no popularity counter moves until the item is actually added to the meal (addSelectedFoodToMeal).
 
     const needsEnrich =
       Boolean(food.sourceUrl) &&
@@ -1695,8 +1740,25 @@ export function AddMealDrawer({
             setRemoteResults((prev) =>
               prev.map((x) => (x.id === enriched.id ? enriched : x))
             );
+            // Refresh the stored data of an item that is ALREADY in the history; never create an
+            // entry or bump its use count just because the user opened it.
             setPersonalHistory((prev) => {
-              const next = upsertLocalHistoryList(prev, enriched, 'picked', firstUnit.label, firstUnit.grams);
+              if (!prev.some((h) => h.id === enriched.id)) return prev;
+              const next = prev.map((h) =>
+                h.id === enriched.id
+                  ? {
+                      ...h,
+                      ...enriched,
+                      foodKey: h.foodKey,
+                      catalogId: h.catalogId,
+                      actionKind: h.actionKind,
+                      useCount: h.useCount,
+                      lastUsedAt: h.lastUsedAt,
+                      lastUnitLabel: h.lastUnitLabel,
+                      lastGrams: h.lastGrams,
+                    }
+                  : h
+              );
               saveLocalFoodHistory(traineeId, next);
               return next;
             });
@@ -1837,9 +1899,14 @@ export function AddMealDrawer({
       inputConfidence: 'catalog',
     };
 
+    // History is written here, when the item is really added. A product reached through a barcode
+    // search keeps the "scanned" marker.
+    const addedViaBarcode =
+      sourceOverride === 'barcode' ||
+      Boolean(barcodeQueryCode && barcodesEqual(selectedFood.barcode, barcodeQueryCode));
     trackFoodInteraction(
       selectedFood,
-      sourceOverride === 'barcode' ? 'barcode' : 'logged',
+      addedViaBarcode ? 'barcode' : 'logged',
       selectedUnitLabel === 'custom-grams' ? `${totalGrams} גרם` : selectedUnitLabel,
       totalGrams
     );
@@ -4298,6 +4365,30 @@ export function AddMealDrawer({
                 )}
                 <button
                   type="button"
+                  aria-label="סריקת ברקוד"
+                  title="סריקת ברקוד"
+                  onClick={() => {
+                    barcodeStandaloneRef.current = false;
+                    setBarcodeModalOpen(true);
+                  }}
+                  style={{
+                    width: 32,
+                    height: 32,
+                    borderRadius: '50%',
+                    border: 'none',
+                    background: 'transparent',
+                    color: 'var(--text-2)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer',
+                    flexShrink: 0,
+                  }}
+                >
+                  <Barcode size={19} />
+                </button>
+                <button
+                  type="button"
                   disabled={voiceState === 'transcribing'}
                   aria-label="הכתבה קולית לחיפוש או ל-AI"
                   title={
@@ -4364,13 +4455,9 @@ export function AddMealDrawer({
                     width: 38,
                     height: 38,
                     borderRadius: '50%',
-                    border: trimmedQuery
-                      ? '1px solid rgba(235, 147, 28, 0.7)'
-                      : '1px solid var(--border-subtle)',
-                    background: trimmedQuery
-                      ? 'linear-gradient(135deg, #eb931c 0%, #b36206 100%)'
-                      : 'var(--bg-surface-3)',
-                    color: trimmedQuery ? 'var(--text)' : 'var(--accent-orange-bright)',
+                    border: 'none',
+                    background: 'var(--btn-primary)',
+                    color: '#ffffff',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
@@ -4385,30 +4472,7 @@ export function AddMealDrawer({
                     <Sparkles size={17} />
                   )}
                 </button>
-                <button
-                  type="button"
-                  title="צילום במצלמה / בחירת תמונות מהגלריה או קבצים"
-                  onClick={() => setCameraChooserOpen((v) => !v)}
-                  style={{
-                    width: 38,
-                    height: 38,
-                    borderRadius: '50%',
-                    border: 'none',
-                    background: 'var(--btn-primary)',
-                    color: '#ffffff',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    cursor: 'pointer',
-                    flexShrink: 0,
-                  }}
-                >
-                  <Camera size={17} />
-                </button>
               </div>
-
-              {cameraChooserOpen &&
-                renderPhotoSourceOptions(false, () => setCameraChooserOpen(false))}
             </div>
           )}
 
@@ -5638,6 +5702,8 @@ export function AddMealDrawer({
                         : 'מרחיב חיפוש מוצרים ומותגים אונליין...'
                       : searchLoading
                       ? 'מחפש במהירות במאגר ה-DB...'
+                      : barcodeSections
+                      ? `${barcodeSections.exact.length} התאמות מדויקות · ${barcodeSections.similar.length} מוצרים דומים`
                       : `${searchResults.length} תוצאות${totalAvailable > searchResults.length ? ` (מתוך ${totalAvailable.toLocaleString('he-IL')}+)` : ''}`}
                     {(searchLoading || liveExpanding) && (
                       <button
@@ -5679,7 +5745,8 @@ export function AddMealDrawer({
                       type="button"
                       onClick={() => {
                         setEditingCustomFood(null);
-                        setCustomFoodInitialName(trimmedQuery);
+                        setCustomFoodInitialName(barcodeQueryCode ? '' : trimmedQuery);
+                        setCustomFoodInitialBarcode(barcodeQueryCode ?? '');
                         setCustomFoodModalOpen(true);
                       }}
                       className="btn-surface"
@@ -5698,7 +5765,9 @@ export function AddMealDrawer({
                     >
                       <Plus size={12} />
                       <span>
-                        {trimmedQuery.length >= 2
+                        {barcodeQueryCode
+                          ? 'מוצר אישי עם הברקוד הזה'
+                          : trimmedQuery.length >= 2
                           ? `צור "${trimmedQuery.slice(0, 18)}" כמוצר אישי`
                           : 'מוצר אישי חדש'}
                       </span>
@@ -5758,6 +5827,94 @@ export function AddMealDrawer({
                   </div>
                 )}
 
+                {barcodeQueryCode && barcodeSections && (
+                  <div
+                    role="status"
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                      padding: '10px 12px',
+                      borderRadius: 16,
+                      background: 'var(--surface-2)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <span
+                        dir="ltr"
+                        className="num-mono"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          fontSize: 13.5,
+                          fontWeight: 800,
+                          unicodeBidi: 'isolate',
+                        }}
+                      >
+                        <Barcode size={15} />
+                        {barcodeQueryCode}
+                      </span>
+                      <span style={{ display: 'inline-flex', gap: 6 }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            barcodeStandaloneRef.current = false;
+                            setBarcodeModalOpen(true);
+                          }}
+                          className="btn-volt"
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            padding: '5px 12px',
+                            borderRadius: 999,
+                            fontSize: 12.5,
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <Camera size={13} />
+                          <span>סרוק שוב</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSearchQuery('')}
+                          className="btn-surface"
+                          style={{
+                            padding: '5px 12px',
+                            borderRadius: 999,
+                            fontSize: 12.5,
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          נקה
+                        </button>
+                      </span>
+                    </div>
+                    {barcodeSections.exact.length > 1 && (
+                      <span style={{ fontSize: 12.5, color: 'var(--warn-text, var(--text-2))' }}>
+                        נמצאו {barcodeSections.exact.length} מוצרים עם אותו ברקוד — הערכים עשויים להיות שונים בין המקורות.
+                      </span>
+                    )}
+                    {barcodeSearch?.code === barcodeQueryCode && barcodeSearch.checksumValid === false && (
+                      <span style={{ fontSize: 12.5, color: 'var(--text-2)' }}>
+                        ספרת הביקורת של הברקוד אינה תקינה — ייתכן שהוא נסרק או הוקלד לא נכון.
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 {showSkeletons ? (
                   <div
                     style={{
@@ -5796,7 +5953,9 @@ export function AddMealDrawer({
                     }}
                   >
                     <span>
-                      {trimmedQuery
+                      {barcodeQueryCode
+                        ? 'לא נמצא מוצר עם הברקוד הזה. אפשר לסרוק שוב, להוסיף אותו כמוצר אישי חדש עם הברקוד, או לחפש לפי שם.'
+                        : trimmedQuery
                         ? `לא נמצאו מוצרים המתאימים ל־"${searchQuery}". אפשר ללחוץ על כפתור ✨ בשורת החיפוש למעלה לפיענוח ב-AI, או להוסיף מוצר אישי משלך!`
                         : sourceGroup === 'custom_only'
                         ? 'עדיין לא הוגדרו מוצרים אישיים. תוכל להוסיף מוצר אישי חדש כולל תמונה וערכים מותאמים!'
@@ -5804,11 +5963,38 @@ export function AddMealDrawer({
                         ? 'טרם סימנת מועדפים או בחרת מוצרים. כל מוצר שתסמן בלב או תוסיף יופיע כאן!'
                         : 'לא נמצאו מוצרים בקטגוריה זו. ניתן לחפש מוצר או להוסיף מוצר אישי חדש.'}
                     </span>
+                    {barcodeQueryCode && (
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            barcodeStandaloneRef.current = false;
+                            setBarcodeModalOpen(true);
+                          }}
+                          className="btn-surface"
+                          style={{ padding: '7px 14px', fontSize: 13, fontWeight: 700, borderRadius: 999, cursor: 'pointer' }}
+                        >
+                          סרוק שוב
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSearchQuery('');
+                            searchInputRef.current?.focus();
+                          }}
+                          className="btn-surface"
+                          style={{ padding: '7px 14px', fontSize: 13, fontWeight: 700, borderRadius: 999, cursor: 'pointer' }}
+                        >
+                          חפש לפי שם
+                        </button>
+                      </div>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
                         setEditingCustomFood(null);
-                        setCustomFoodInitialName(trimmedQuery);
+                        setCustomFoodInitialName(barcodeQueryCode ? '' : trimmedQuery);
+                        setCustomFoodInitialBarcode(barcodeQueryCode ?? '');
                         setCustomFoodModalOpen(true);
                       }}
                       className="btn-volt"
@@ -5825,12 +6011,14 @@ export function AddMealDrawer({
                     >
                       <Plus size={14} />
                       <span>
-                        {trimmedQuery
+                        {barcodeQueryCode
+                          ? 'הוסף כמוצר חדש עם הברקוד הזה'
+                          : trimmedQuery
                           ? `הוסף "${trimmedQuery}" כמוצר אישי`
                           : 'הוסף מוצר אישי חדש'}
                       </span>
                     </button>
-                    {trimmedQuery.length >= 2 && (
+                    {trimmedQuery.length >= 2 && !barcodeQueryCode && (
                       <button
                         type="button"
                         onClick={() => void runManualLiveExpand()}
@@ -5873,7 +6061,9 @@ export function AddMealDrawer({
                         )
                           ? food.sourceSiteName
                           : undefined;
-                        const matchTok = trimmedQuery.split(/\s+/).find((w) => w.length >= 2);
+                        const matchTok = barcodeQueryCode
+                          ? undefined
+                          : trimmedQuery.split(/\s+/).find((w) => w.length >= 2);
                         const highlightParts =
                           matchTok && food.name
                             ? food.name.split(
@@ -5884,9 +6074,25 @@ export function AddMealDrawer({
                               )
                             : null;
 
+                        const exactCount = barcodeSections?.exact.length ?? 0;
+                        const isExactBarcodeMatch = Boolean(barcodeSections) && idx < exactCount;
+                        const sectionHeadingStyle: React.CSSProperties = {
+                          gridColumn: '1 / -1',
+                          fontSize: 12.5,
+                          fontWeight: 800,
+                          color: 'var(--text-2)',
+                          padding: '4px 2px 0',
+                        };
+
                         return (
+                          <React.Fragment key={`${food.id}-${idx}`}>
+                          {barcodeSections && idx === 0 && exactCount > 0 && (
+                            <div style={sectionHeadingStyle}>נמצא לפי ברקוד · {exactCount}</div>
+                          )}
+                          {barcodeSections && idx === exactCount && barcodeSections.similar.length > 0 && (
+                            <div style={sectionHeadingStyle}>מוצרים דומים</div>
+                          )}
                           <div
-                            key={`${food.id}-${idx}`}
                             style={{
                               borderRadius: 18,
                               border: isSelected || isKeyboardActive
@@ -5998,6 +6204,34 @@ export function AddMealDrawer({
                                         : 'var(--text-muted)',
                                   }}
                                 >
+                                  {isExactBarcodeMatch && (
+                                    <span
+                                      style={{
+                                        padding: '0 6px',
+                                        borderRadius: 999,
+                                        background: 'rgba(16, 185, 129, 0.16)',
+                                        color: '#10b981',
+                                        fontWeight: 700,
+                                        fontSize: 11.5,
+                                      }}
+                                    >
+                                      התאמה מדויקת
+                                    </span>
+                                  )}
+                                  {food.incomplete && (
+                                    <span
+                                      style={{
+                                        padding: '0 6px',
+                                        borderRadius: 999,
+                                        background: 'rgba(239, 68, 68, 0.14)',
+                                        color: 'var(--danger-text)',
+                                        fontWeight: 700,
+                                        fontSize: 11.5,
+                                      }}
+                                    >
+                                      חסרים ערכים תזונתיים
+                                    </span>
+                                  )}
                                   {displayBrand && (
                                     <span
                                       style={{
@@ -6012,12 +6246,8 @@ export function AddMealDrawer({
                                       {displayBrand}
                                     </span>
                                   )}
-                                  {histInfo.useCount && (
-                                    <span>
-                                      {histInfo.actionKind === 'barcode'
-                                        ? 'נסרק לאחרונה'
-                                        : `נבחר ×${histInfo.useCount}`}
-                                    </span>
+                                  {histInfo.useCount && histInfo.actionKind === 'barcode' && (
+                                    <span>נסרק לאחרונה</span>
                                   )}
                                   {visibleSourceName && visibleSourceName !== displayBrand && (
                                     <span
@@ -6068,6 +6298,7 @@ export function AddMealDrawer({
                               <Heart size={14} fill={isFav ? 'currentColor' : 'none'} />
                             </button>
                           </div>
+                          </React.Fragment>
                         );
                       })}
                     </div>
@@ -6086,7 +6317,9 @@ export function AddMealDrawer({
                           cursor: 'pointer',
                         }}
                       >
-                        {canShowScraperSources
+                        {barcodeQueryCode
+                          ? 'בדוק גם במקורות נוספים (Open Food Facts, שופרסל, ויקטורי)'
+                          : canShowScraperSources
                           ? 'הרחב חיפוש בזמן אמת באתרי הסופרים'
                           : 'חפש עוד מוצרי מדף ומותגים אונליין'}
                       </button>
@@ -8044,6 +8277,11 @@ export function AddMealDrawer({
                   <span>
                     ל-100 גרם: {selectedFood.per100g.calories} קק״ל · ח׳ {selectedFood.per100g.protein}g
                   </span>
+                  {selectedFood.incomplete && (
+                    <span style={{ color: 'var(--danger-text)', fontWeight: 700 }}>
+                      במקור הזה חסרים ערכים תזונתיים — כדאי להשלים כמוצר אישי.
+                    </span>
+                  )}
                   {selectedFood.barcode && (
                     <span
                       dir="ltr"
@@ -8648,6 +8886,7 @@ export function AddMealDrawer({
         traineeName={traineeName}
         initialFood={editingCustomFood}
         initialName={customFoodInitialName}
+        initialBarcode={customFoodInitialBarcode}
         defaultScope="trainee"
         zIndex={280}
         onSaved={(res) => {
@@ -8743,44 +8982,20 @@ export function AddMealDrawer({
             onClose();
           }
         }}
-        onProductFound={(product) => {
-          const wasStandalone = barcodeStandaloneRef.current;
+        onDetected={(code) => {
+          // A scan is just a search: the code lands in the search bar and the results below do the rest.
           barcodeStandaloneRef.current = false;
-          void handleSelectCatalogFood(product, false);
-          const defaultUnit = product.units[0] || {
-            label: '100 גרם',
-            grams: 100,
-          };
-          trackFoodInteraction(product, 'barcode', defaultUnit.label, defaultUnit.grams);
-          const macros = calculateMacrosForGrams(
-            product.per100g,
-            defaultUnit.grams
-          );
-          appendItemsSmart([
-            {
-              id: `bc-${Date.now()}`,
-              name: (() => {
-                const b = getDisplayBrandForFood(product);
-                return b && !product.name.includes(b)
-                  ? `${product.name} (${b})`
-                  : product.name;
-              })(),
-              unitLabel: defaultUnit.label,
-              quantity: 1,
-              grams: defaultUnit.grams,
-              per100g: { ...product.per100g },
-              macros,
-              source: 'barcode',
-              inputConfidence: 'catalog',
-            },
-          ]);
-          setAiSummary({ msg: `נוסף מסורק ברקוד: ${product.name}` });
-          if (wasStandalone) {
-            setTabHistory(['meal-items']);
-            setActiveTab('meal-items');
-          } else {
-            navigateTab('meal-items');
-          }
+          setBarcodeModalOpen(false);
+          setSelectedFood(null);
+          setSourceGroup('all');
+          setRetailSubSite('all');
+          setSelectedBrand('all');
+          if (activeTab !== 'hub' && activeTab !== 'catalog') navigateTab('catalog');
+          setSearchQuery(code);
+          trackClientEvent('ui_action', 'barcode_scan_to_search', {
+            screen: 'catalog',
+            details: { codeLen: code.length },
+          });
         }}
       />
 

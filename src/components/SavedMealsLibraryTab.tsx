@@ -1342,20 +1342,6 @@ export function SavedMealsLibraryTab({
                       <div style={{ minWidth: 0 }}>
                         <div style={{ fontSize: 13, fontWeight: 800, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                           <span>{preset.title}</span>
-                          {preset.useCount > 0 && (
-                            <span
-                              className="num-mono"
-                              style={{
-                                fontSize: 12,
-                                padding: '1px 6px',
-                                borderRadius: 999,
-                                background: 'var(--line)',
-                                color: 'var(--text-secondary)',
-                              }}
-                            >
-                              נבחר {preset.useCount}×
-                            </span>
-                          )}
                           {(preset.isAiFallback !== undefined || preset.aiEngine) && (
                             <span
                               style={{

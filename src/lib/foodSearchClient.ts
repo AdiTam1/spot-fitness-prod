@@ -6,6 +6,16 @@ import {
   scoreSynonymTextMatch,
 } from '@/lib/foodSynonyms';
 
+/** Server answer for a barcode query: exact matches first, then similar products. */
+export interface BarcodeSearchPayload {
+  code: string;
+  checksumValid: boolean;
+  exact: FoodCatalogItem[];
+  similar: FoodCatalogItem[];
+  /** false => the live (external sources) phase has not run yet. */
+  liveDone: boolean;
+}
+
 export type SemanticSourceGroup = 'all' | 'favorites_recent' | 'custom_only' | 'retail' | 'moh_gov';
 
 export interface SearchCachePayload {
@@ -18,6 +28,7 @@ export interface SearchCachePayload {
   totalAvailable?: number;
   usedSemanticRrf?: boolean;
   semanticSearchEnabled?: boolean;
+  barcodeSearch?: BarcodeSearchPayload | null;
   storedAt: number;
 }
 

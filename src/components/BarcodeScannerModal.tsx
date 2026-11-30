@@ -1,108 +1,285 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Modal, Stack, Text, Button, Group, Alert } from '@mantine/core';
 import {
-  Modal,
-  Stack,
-  Text,
-  Button,
-  Group,
-  TextInput,
-  Alert,
-} from '@mantine/core';
-import { Barcode, Camera, Check, Image as ImageIcon, Search, AlertCircle } from 'lucide-react';
-import { FoodCatalogItem } from '@/types/nutrition';
+  AlertCircle,
+  Barcode,
+  Camera,
+  Flashlight,
+  FlashlightOff,
+  Image as ImageIcon,
+  RefreshCw,
+} from 'lucide-react';
+import { isValidGtinChecksum, normalizeBarcodeInput } from '@/lib/barcode';
+import { trackClientEvent } from '@/lib/telemetry/clientTracker';
 
+/**
+ * Decode-only barcode scanner. It never looks anything up: a valid scan is handed to the
+ * parent (`onDetected`), which puts the code in the search bar so a barcode behaves like a search.
+ */
 interface BarcodeScannerModalProps {
   opened: boolean;
   onClose: () => void;
-  onProductFound: (item: FoodCatalogItem) => void;
+  onDetected: (code: string) => void;
 }
 
-export function BarcodeScannerModal({
-  opened,
-  onClose,
-  onProductFound,
-}: BarcodeScannerModalProps) {
-  const [manualCode, setManualCode] = useState('');
-  const [loading, setLoading] = useState(false);
+const CAMERA_STORAGE_KEY = 'spot_barcode_camera_id_v1';
+const HINT_AFTER_MS = 3500;
+const FRONT_CAMERA_LABEL = /front|user|face|selfie|קדמית/i;
+
+function readSavedCameraId(): string | null {
+  try {
+    return window.localStorage.getItem(CAMERA_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+function saveCameraId(id: string | null) {
+  try {
+    if (id) window.localStorage.setItem(CAMERA_STORAGE_KEY, id);
+    else window.localStorage.removeItem(CAMERA_STORAGE_KEY);
+  } catch {
+    // private mode / blocked storage: the choice just is not remembered
+  }
+}
+
+/** Only checksum-valid GTINs are accepted from the camera: a misread must never become a search. */
+function acceptScanned(raw: string): string | null {
+  const code = normalizeBarcodeInput(raw);
+  if (!code) return null;
+  return isValidGtinChecksum(code) ? code : null;
+}
+
+async function waitForElement(id: string, timeoutMs = 1500): Promise<HTMLElement | null> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    const el = document.getElementById(id);
+    if (el) return el;
+    await new Promise((r) => requestAnimationFrame(() => r(null)));
+  }
+  return null;
+}
+
+export function BarcodeScannerModal({ opened, onClose, onDetected }: BarcodeScannerModalProps) {
   const [error, setError] = useState<string | null>(null);
   const [cameraActive, setCameraActive] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [showHint, setShowHint] = useState(false);
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
+  const [backCameras, setBackCameras] = useState<Array<{ id: string; label: string }>>([]);
+  const [cameraId, setCameraId] = useState<string | null>(null);
+
   const scannerRef = useRef<unknown>(null);
-  const lookingUpRef = useRef(false);
-  // Scan result stage (design: Barcode): the product is shown before it is added to the meal.
-  const [found, setFound] = useState<FoodCatalogItem | null>(null);
+  const detectedRef = useRef(false);
+  const startSeqRef = useRef(0);
+  const startedAtRef = useRef(0);
+  const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const trackInfoRef = useRef<{ width?: number; height?: number; facingMode?: string }>({});
+  const lensCountRef = useRef(0);
 
-  const lookupBarcode = async (code: string) => {
-    const clean = code.trim();
-    if (!clean || lookingUpRef.current) return;
-    lookingUpRef.current = true;
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetch(`/api/food/barcode?code=${encodeURIComponent(clean)}`);
-      const data = await res.json();
-      if (!res.ok || !data.item) {
-        setError(data.error || 'המוצר לא נמצא לפי הברקוד שהוזן');
-      } else {
-        await stopCamera();
-        setFound(data.item as FoodCatalogItem);
-      }
-    } catch {
-      setError('שגיאה בחיפוש הברקוד');
-    } finally {
-      lookingUpRef.current = false;
-      setLoading(false);
-    }
+  const clearHintTimer = () => {
+    if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
+    hintTimerRef.current = null;
   };
 
-  const startCamera = async () => {
-    setError(null);
-    setCameraActive(true);
-    try {
-      const { Html5Qrcode } = await import('html5-qrcode');
-      setTimeout(async () => {
-        const el = document.getElementById('spot-barcode-reader');
-        if (!el) return;
-        const scanner = new Html5Qrcode('spot-barcode-reader');
-        scannerRef.current = scanner;
-        try {
-          await scanner.start(
-            { facingMode: 'environment' },
-            { fps: 10, qrbox: { width: 240, height: 120 } },
-            (decodedText: string) => {
-              lookupBarcode(decodedText);
-            },
-            () => {}
-          );
-        } catch {
-          setCameraActive(false);
-          setError('לא ניתן לגשת למצלמה בדפדפן זה. ניתן להעלות תמונה מהגלריה או להזין ברקוד ידנית.');
-        }
-      }, 150);
-    } catch {
-      setCameraActive(false);
-    }
-  };
-
-  const stopCamera = async () => {
+  const stopCamera = useCallback(async () => {
+    clearHintTimer();
+    startSeqRef.current += 1;
     const scanner = scannerRef.current as { stop?: () => Promise<void>; clear?: () => void } | null;
-    if (scanner && scanner.stop) {
+    scannerRef.current = null;
+    if (scanner?.stop) {
       try {
         await scanner.stop();
         scanner.clear?.();
       } catch {
-        // ignore if not started
+        // already stopped
       }
     }
-    scannerRef.current = null;
     setCameraActive(false);
-  };
+    setTorchOn(false);
+    setTorchSupported(false);
+    setShowHint(false);
+  }, []);
+
+  const handleDecoded = useCallback(
+    async (raw: string, via: 'camera' | 'gallery') => {
+      const code = acceptScanned(raw);
+      if (!code || detectedRef.current) return false;
+      detectedRef.current = true;
+      trackClientEvent('performance', 'barcode_scan', {
+        screen: 'barcode_scanner',
+        details: {
+          via,
+          timeToDecodeMs: via === 'camera' ? Math.max(0, Date.now() - startedAtRef.current) : undefined,
+          width: trackInfoRef.current.width,
+          height: trackInfoRef.current.height,
+          lensCount: lensCountRef.current,
+        },
+      });
+      await stopCamera();
+      try {
+        navigator.vibrate?.(40);
+      } catch {
+        // vibration is optional
+      }
+      onDetected(code);
+      return true;
+    },
+    [onDetected, stopCamera]
+  );
+
+  const startCamera = useCallback(
+    async (preferredCameraId: string | null) => {
+      const seq = ++startSeqRef.current;
+      setError(null);
+      setLoading(true);
+      setCameraActive(true);
+      detectedRef.current = false;
+      try {
+        const { Html5Qrcode, Html5QrcodeSupportedFormats } = await import('html5-qrcode');
+        const el = await waitForElement('spot-barcode-reader');
+        if (!el || seq !== startSeqRef.current) return;
+
+        // Grocery products only: restricting the formats removes QR/2D work from every frame.
+        const scanner = new Html5Qrcode('spot-barcode-reader', {
+          verbose: false,
+          formatsToSupport: [
+            Html5QrcodeSupportedFormats.EAN_13,
+            Html5QrcodeSupportedFormats.EAN_8,
+            Html5QrcodeSupportedFormats.UPC_A,
+            Html5QrcodeSupportedFormats.UPC_E,
+          ],
+          useBarCodeDetectorIfSupported: true,
+        });
+        scannerRef.current = scanner;
+
+        const baseVideo: MediaTrackConstraints = {
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30 },
+          // Ignored (not an error) where focus control is unsupported, e.g. iOS Safari.
+          advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+        };
+        // When videoConstraints is given the library ignores the first argument; it still must be valid.
+        const startWith = (video: MediaTrackConstraints) =>
+          scanner.start(
+            { facingMode: 'environment' },
+            {
+              fps: 15,
+              // Wide, low box: a 1D code needs width, not height. The library crops frames to it.
+              qrbox: (vw: number, vh: number) => ({
+                width: Math.max(120, Math.floor(vw * 0.92)),
+                height: Math.max(80, Math.floor(Math.min(vh, vw) * 0.45)),
+              }),
+              // Mirrored-QR retries are wasted work for 1D grocery codes.
+              disableFlip: true,
+              videoConstraints: video,
+            },
+            (decoded: string) => {
+              void handleDecoded(decoded, 'camera');
+            },
+            () => {}
+          );
+
+        try {
+          await startWith(
+            preferredCameraId
+              ? { ...baseVideo, deviceId: { exact: preferredCameraId } }
+              : { ...baseVideo, facingMode: { ideal: 'environment' } }
+          );
+        } catch (firstErr) {
+          if (!preferredCameraId) throw firstErr;
+          // A remembered camera that no longer exists must not break scanning.
+          saveCameraId(null);
+          setCameraId(null);
+          await startWith({ ...baseVideo, facingMode: { ideal: 'environment' } });
+        }
+        if (seq !== startSeqRef.current) {
+          await stopCamera();
+          return;
+        }
+
+        startedAtRef.current = Date.now();
+        clearHintTimer();
+        hintTimerRef.current = setTimeout(() => setShowHint(true), HINT_AFTER_MS);
+
+        const s = scanner as unknown as {
+          getRunningTrackSettings?: () => MediaTrackSettings;
+          getRunningTrackCameraCapabilities?: () => { torchFeature: () => { isSupported: () => boolean } };
+        };
+        try {
+          const settings = (s.getRunningTrackSettings?.() || {}) as MediaTrackSettings;
+          trackInfoRef.current = {
+            width: settings.width,
+            height: settings.height,
+            facingMode: settings.facingMode,
+          };
+          // Remember which device actually opened (not persisted) so "switch lens" cycles from it.
+          if (!preferredCameraId && settings.deviceId) setCameraId(settings.deviceId);
+        } catch {
+          // diagnostics only
+        }
+        try {
+          setTorchSupported(Boolean(s.getRunningTrackCameraCapabilities?.().torchFeature().isSupported()));
+        } catch {
+          setTorchSupported(false);
+        }
+
+        // Lens list: labels are only filled after permission, so enumerate once the stream runs.
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const backs = devices
+            .filter((d) => d.kind === 'videoinput' && d.deviceId && !FRONT_CAMERA_LABEL.test(d.label))
+            .map((d, i) => ({ id: d.deviceId, label: d.label || `מצלמה ${i + 1}` }));
+          lensCountRef.current = backs.length;
+          setBackCameras(backs);
+        } catch {
+          lensCountRef.current = 0;
+          setBackCameras([]);
+        }
+      } catch {
+        if (seq !== startSeqRef.current) return;
+        setCameraActive(false);
+        setError('לא ניתן לגשת למצלמה בדפדפן זה. ניתן להעלות תמונה מהגלריה או להקליד את הברקוד בשורת החיפוש.');
+      } finally {
+        if (seq === startSeqRef.current) setLoading(false);
+      }
+    },
+    [handleDecoded, stopCamera]
+  );
+
+  const switchLens = useCallback(async () => {
+    if (backCameras.length < 2) return;
+    const currentIdx = cameraId ? backCameras.findIndex((c) => c.id === cameraId) : -1;
+    const next = backCameras[(currentIdx + 1) % backCameras.length];
+    saveCameraId(next.id);
+    setCameraId(next.id);
+    await stopCamera();
+    await startCamera(next.id);
+  }, [backCameras, cameraId, startCamera, stopCamera]);
+
+  const toggleTorch = useCallback(async () => {
+    const s = scannerRef.current as {
+      getRunningTrackCameraCapabilities?: () => {
+        torchFeature: () => { apply: (v: boolean) => Promise<void> };
+      };
+    } | null;
+    try {
+      const next = !torchOn;
+      await s?.getRunningTrackCameraCapabilities?.().torchFeature().apply(next);
+      setTorchOn(next);
+    } catch {
+      setTorchSupported(false);
+    }
+  }, [torchOn]);
 
   const handleScanFromGalleryFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || lookingUpRef.current) return;
+    if (!file) return;
     await stopCamera();
     setError(null);
     setLoading(true);
@@ -116,7 +293,7 @@ export function BarcodeScannerModal({
             };
           }).BarcodeDetector;
           const detector = new BarcodeDetectorCtor({
-            formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'itf', 'qr_code'],
+            formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e'],
           });
           const bitmap = await createImageBitmap(file);
           try {
@@ -126,7 +303,7 @@ export function BarcodeScannerModal({
             bitmap.close?.();
           }
         } catch {
-          // fallback to html5-qrcode
+          // fall back to html5-qrcode
         }
       }
       if (!decoded) {
@@ -142,36 +319,39 @@ export function BarcodeScannerModal({
           }
         }
       }
-      if (!decoded) {
-        setError('לא זוהה ברקוד בתמונה שנבחרה. נסה תמונה ברורה יותר או הקלד את המספר ידנית.');
-        return;
+      detectedRef.current = false;
+      if (!decoded || !(await handleDecoded(decoded, 'gallery'))) {
+        setError('לא זוהה ברקוד תקין בתמונה. נסה תמונה ברורה יותר או הקלד את המספר בשורת החיפוש.');
       }
-      setManualCode(decoded);
-      await lookupBarcode(decoded);
     } catch {
-      setError('לא הצלחנו לפענח ברקוד מהתמונה שנבחרה. נסה לצלם מקרוב או להזין ידנית.');
+      setError('לא הצלחנו לפענח ברקוד מהתמונה שנבחרה. נסה לצלם מקרוב או להקליד את המספר בשורת החיפוש.');
     } finally {
       setLoading(false);
     }
   };
 
+  // Open => start the camera right away (the user already tapped "scan"); close => release it.
   useEffect(() => {
-    if (!opened) {
-      setFound(null);
-      stopCamera();
+    if (opened) {
+      setBackCameras([]);
+      const saved = readSavedCameraId();
+      setCameraId(saved);
+      void startCamera(saved);
+    } else {
+      void stopCamera();
       setError(null);
-      setManualCode('');
     }
     return () => {
-      stopCamera();
+      void stopCamera();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opened]);
 
   return (
     <Modal
       opened={opened}
       onClose={() => {
-        stopCamera();
+        void stopCamera();
         onClose();
       }}
       zIndex={250}
@@ -186,17 +366,6 @@ export function BarcodeScannerModal({
       radius="lg"
       size="md"
     >
-      {found ? (
-        <FoundProduct
-          item={found}
-          onAdd={() => {
-            onProductFound(found);
-            setFound(null);
-            onClose();
-          }}
-          onRescan={() => setFound(null)}
-        />
-      ) : (
       <Stack gap="md">
         <div
           style={{
@@ -216,46 +385,9 @@ export function BarcodeScannerModal({
         >
           {!cameraActive ? (
             <>
-              {/* Viewfinder: corner brackets + a single orange scan line (active indicator). */}
-              <div aria-hidden style={{ position: 'relative', width: 220, height: 96 }}>
-                {(['top', 'bottom'] as const).flatMap((v) =>
-                  (['insetInlineStart', 'insetInlineEnd'] as const).map((h) => (
-                    <span
-                      key={`${v}-${h}`}
-                      style={{
-                        position: 'absolute',
-                        [v]: 0,
-                        [h]: 0,
-                        width: 28,
-                        height: 28,
-                        [v === 'top' ? 'borderTop' : 'borderBottom']: '3px solid #fff',
-                        [h === 'insetInlineStart' ? 'borderInlineStart' : 'borderInlineEnd']: '3px solid #fff',
-                        borderRadius:
-                          v === 'top'
-                            ? h === 'insetInlineStart'
-                              ? '14px 0 0 0'
-                              : '0 14px 0 0'
-                            : h === 'insetInlineStart'
-                              ? '0 0 0 14px'
-                              : '0 0 14px 0',
-                      }}
-                    />
-                  ))
-                )}
-                <span
-                  style={{
-                    position: 'absolute',
-                    insetInline: 14,
-                    top: '50%',
-                    height: 2,
-                    background: 'var(--accent)',
-                    boxShadow: '0 0 12px var(--accent)',
-                  }}
-                />
-                <Camera size={30} color="#fff" style={{ position: 'absolute', inset: 0, margin: 'auto', opacity: 0.35 }} />
-              </div>
+              <Camera size={30} color="#fff" style={{ opacity: 0.45 }} />
               <Text size="sm" style={{ color: 'rgba(255,255,255,.8)' }}>
-                כוון את מצלמת הטלפון לברקוד שעל אריזת המוצר לטעינה אוטומטית של הקלוריות והמאקרו
+                כוון את מצלמת הטלפון לברקוד שעל האריזה. התוצאה תופיע כחיפוש.
               </Text>
               <Group gap="xs" justify="center" wrap="wrap">
                 <Button
@@ -263,11 +395,11 @@ export function BarcodeScannerModal({
                   radius="xl"
                   size="md"
                   leftSection={<Camera size={16} />}
-                  onClick={startCamera}
+                  onClick={() => void startCamera(cameraId)}
                   disabled={loading}
                   style={{ minHeight: 44 }}
                 >
-                  הפעל מצלמה לסריקת ברקוד
+                  הפעל מצלמה
                 </Button>
                 <label
                   style={{
@@ -305,42 +437,54 @@ export function BarcodeScannerModal({
                 id="spot-barcode-reader"
                 style={{ width: '100%', minHeight: 200, borderRadius: 16, overflow: 'hidden' }}
               />
-              <Button variant="subtle" color="gray" size="sm" onClick={stopCamera} style={{ minHeight: 44 }}>
-                סגור מצלמה
-              </Button>
+              {showHint && (
+                <Text size="xs" style={{ color: 'rgba(255,255,255,.85)' }} role="status">
+                  לא מזהה? התקרב או התרחק קצת, הוסף אור, והחזק את הברקוד ישר בתוך המסגרת.
+                </Text>
+              )}
+              <Group gap="xs" justify="center" wrap="wrap">
+                {backCameras.length > 1 && (
+                  <Button
+                    variant="light"
+                    color="gray"
+                    size="sm"
+                    leftSection={<RefreshCw size={14} />}
+                    onClick={() => void switchLens()}
+                    style={{ minHeight: 44 }}
+                  >
+                    החלף עדשה
+                  </Button>
+                )}
+                {torchSupported && (
+                  <Button
+                    variant="light"
+                    color="gray"
+                    size="sm"
+                    leftSection={torchOn ? <FlashlightOff size={14} /> : <Flashlight size={14} />}
+                    onClick={() => void toggleTorch()}
+                    style={{ minHeight: 44 }}
+                  >
+                    {torchOn ? 'כבה פנס' : 'הדלק פנס'}
+                  </Button>
+                )}
+                <Button
+                  variant="subtle"
+                  color="gray"
+                  size="sm"
+                  onClick={() => void stopCamera()}
+                  style={{ minHeight: 44 }}
+                >
+                  סגור מצלמה
+                </Button>
+              </Group>
             </Stack>
           )}
         </div>
         <div id="spot-barcode-file-reader" style={{ display: 'none' }} aria-hidden />
 
-        <Group align="flex-end" gap="xs">
-          <TextInput
-            style={{ flex: 1 }}
-            dir="ltr"
-            inputMode="numeric"
-            label="או הזן מספר ברקוד ידנית"
-            placeholder="למשל: 7290000066318"
-            value={manualCode}
-            disabled={loading}
-            onChange={(e) => setManualCode(e.currentTarget.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                lookupBarcode(manualCode);
-              }
-            }}
-          />
-          <Button
-            className="btn-volt"
-            style={{ minHeight: 44 }}
-            disabled={loading || !manualCode.trim()}
-            onClick={() => lookupBarcode(manualCode)}
-            loading={loading}
-            leftSection={<Search size={16} />}
-          >
-            {loading ? 'מחפש...' : 'חפש'}
-          </Button>
-        </Group>
+        <Text size="xs" c="dimmed">
+          אפשר גם להקליד או להדביק מספר ברקוד ישירות בשורת החיפוש.
+        </Text>
 
         {error && (
           <Alert color="red" radius="md" icon={<AlertCircle size={16} />}>
@@ -348,78 +492,6 @@ export function BarcodeScannerModal({
           </Alert>
         )}
       </Stack>
-      )}
     </Modal>
-  );
-}
-
-function FoundProduct({
-  item,
-  onAdd,
-  onRescan,
-}: {
-  item: FoodCatalogItem;
-  onAdd: () => void;
-  onRescan: () => void;
-}) {
-  const unit = item.units[0] || { label: '100 גרם', grams: 100 };
-  const k = unit.grams / 100;
-  const kcal = Math.round(item.per100g.calories * k);
-  const macro = (v: number) => Math.round(v * k * 10) / 10;
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-        <span
-          aria-hidden
-          style={{
-            width: 52,
-            height: 52,
-            borderRadius: 16,
-            background: 'var(--surface-2)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            flex: 'none',
-          }}
-        >
-          <Barcode size={22} />
-        </span>
-        <span style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
-          <span style={{ fontSize: 12, color: 'var(--text-2)' }}>
-            נמצא במאגר
-            {item.barcode ? (
-              <>
-                {' · '}
-                <bdi dir="ltr" className="ltr-num">{item.barcode}</bdi>
-              </>
-            ) : null}
-          </span>
-          <span style={{ fontSize: 17, fontWeight: 700 }}>{item.name}</span>
-        </span>
-      </div>
-      <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 10 }}>
-        <span>
-          <bdi dir="ltr" className="num-mono ltr-num" style={{ fontSize: 32, fontWeight: 700 }}>
-            {kcal}
-          </bdi>{' '}
-          <span style={{ fontSize: 13, color: 'var(--text-2)' }}>קק״ל</span>
-        </span>
-        <span style={{ fontSize: 13, color: 'var(--text-2)' }}>
-          <span style={{ color: 'var(--macro-protein)' }}>ח׳ <bdi dir="ltr" className="ltr-num">{macro(item.per100g.protein)}</bdi></span>
-          {' · '}
-          <span style={{ color: 'var(--macro-carbs)' }}>פ׳ <bdi dir="ltr" className="ltr-num">{macro(item.per100g.carbs)}</bdi></span>
-          {' · '}
-          <span style={{ color: 'var(--macro-fat)' }}>ש׳ <bdi dir="ltr" className="ltr-num">{macro(item.per100g.fat)}</bdi></span>
-          {' · '}
-          {unit.label}
-        </span>
-      </div>
-      <Button className="btn-volt" radius="xl" style={{ height: 56, fontSize: 16 }} leftSection={<Check size={18} />} onClick={onAdd}>
-        הוסף לארוחה
-      </Button>
-      <Button className="glass" radius="xl" variant="default" style={{ height: 52, fontSize: 15 }} onClick={onRescan}>
-        סרוק מוצר אחר
-      </Button>
-    </div>
   );
 }
