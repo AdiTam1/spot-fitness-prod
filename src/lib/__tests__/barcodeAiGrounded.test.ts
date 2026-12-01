@@ -7,6 +7,7 @@ const realFetch = globalThis.fetch;
 afterEach(() => {
   globalThis.fetch = realFetch;
   delete env.BARCODE_AI_MODELS;
+  delete env.BARCODE_AI_URL_CONTEXT;
 });
 
 function gemini(text: string, queries: string[] = [], sources: string[] = []) {
@@ -61,5 +62,76 @@ describe('callGeminiGrounded', () => {
     const r = await callGeminiGrounded('key', 'prompt');
     assert.ok('error' in r);
     assert.match((r as { error: string }).error, /no_search/);
+  });
+
+  it('sends url_context with search and treats retrieved pages as sources (no groundingMetadata needed)', async () => {
+    env.BARCODE_AI_MODELS = 'only-model';
+    let tools: unknown;
+    globalThis.fetch = (async (_url: string, init: { body: string }) => {
+      tools = JSON.parse(init.body).tools;
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: { parts: [{ text: '{"no_data": false, "candidates": [{"name":"x"}]}' }] },
+              finishReason: 'STOP',
+              urlContextMetadata: {
+                urlMetadata: [
+                  { retrievedUrl: 'https://compee.co.il/p/1', urlRetrievalStatus: 'URL_RETRIEVAL_STATUS_SUCCESS' },
+                  { retrievedUrl: 'https://blocked.example/x', urlRetrievalStatus: 'URL_RETRIEVAL_STATUS_ERROR' },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }) as unknown as typeof fetch;
+    const { callGeminiGrounded, urlMatchesGrounding } = await import('../barcodeAi');
+    const r = await callGeminiGrounded('key', 'prompt');
+    assert.ok(!('error' in r));
+    assert.deepEqual(tools, [{ google_search: {} }, { url_context: {} }]);
+    const sources = (r as { sources: Array<{ uri: string; title: string }> }).sources;
+    assert.ok(urlMatchesGrounding('https://www.compee.co.il/p/7296073294825', sources));
+    assert.ok(!urlMatchesGrounding('https://blocked.example/x', sources), 'failed retrievals are not evidence');
+    assert.deepEqual((r as { attempts: Array<{ urlsRetrieved?: string[] }> }).attempts[0].urlsRetrieved, ['https://compee.co.il/p/1']);
+  });
+
+  it('a no_data answer with only retrieved pages is accepted (the model did read something)', async () => {
+    env.BARCODE_AI_MODELS = 'only-model';
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: { parts: [{ text: '{"no_data": true, "candidates": []}' }] },
+              urlContextMetadata: { urlMetadata: [{ retrievedUrl: 'https://a.com/x', urlRetrievalStatus: 'URL_RETRIEVAL_STATUS_SUCCESS' }] },
+            },
+          ],
+        }),
+        { status: 200 }
+      )) as unknown as typeof fetch;
+    const { callGeminiGrounded } = await import('../barcodeAi');
+    assert.ok(!('error' in (await callGeminiGrounded('key', 'prompt'))));
+  });
+
+  it('retries the same model without url_context after an HTTP 400, and honors the kill switch', async () => {
+    env.BARCODE_AI_MODELS = 'only-model';
+    const seen: unknown[] = [];
+    globalThis.fetch = (async (_url: string, init: { body: string }) => {
+      const tools = JSON.parse(init.body).tools as Array<Record<string, unknown>>;
+      seen.push(tools.map((t) => Object.keys(t)[0]));
+      if (tools.some((t) => 'url_context' in t)) return new Response('{}', { status: 400 });
+      return gemini('{"no_data": false, "candidates": [{"name":"x"}]}', ['q'], ['a.com']);
+    }) as unknown as typeof fetch;
+    const { callGeminiGrounded } = await import('../barcodeAi');
+    const r = await callGeminiGrounded('key', 'prompt');
+    assert.ok(!('error' in r));
+    assert.deepEqual(seen, [['google_search', 'url_context'], ['google_search']]);
+
+    seen.length = 0;
+    env.BARCODE_AI_URL_CONTEXT = '0';
+    await callGeminiGrounded('key', 'prompt');
+    assert.deepEqual(seen, [['google_search']]);
   });
 });

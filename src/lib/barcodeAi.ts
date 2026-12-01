@@ -55,6 +55,10 @@ export interface GroundedAttempt {
   errorKind?: string;
   usage?: GeminiUsageMeta;
   searchQueries: string[];
+  /** Pages the url_context tool actually retrieved (status SUCCESS). */
+  urlsRetrieved?: string[];
+  /** True when the request was sent with the url_context tool. */
+  urlContext?: boolean;
   finishReason?: string;
 }
 
@@ -400,6 +404,16 @@ export function getBarcodeAiModels(): string[] {
 }
 
 /**
+ * The url_context tool lets the model read the pages it found, and reports which pages it really retrieved.
+ * That report is our evidence for a cited source: gemini-3.x flash searches during its thinking phase and then
+ * returns NO groundingMetadata, so grounding chunks alone cannot verify anything on those models.
+ * Kill switch: BARCODE_AI_URL_CONTEXT=0.
+ */
+export function isUrlContextEnabled(): boolean {
+  return !/^(0|false|no|off)$/i.test(String(process.env.BARCODE_AI_URL_CONTEXT || '').trim());
+}
+
+/**
  * Moderate "thinking": default (high) thinking timed out, but `low` made gemini-3.6-flash answer in 23 tokens
  * WITHOUT running any web search ({"no_data": true}). `medium` keeps it deciding to search without the long wait.
  */
@@ -426,7 +440,12 @@ export async function callGeminiGrounded(
   const startedAt = Date.now();
   const errors: string[] = [];
   const attempts: GroundedAttempt[] = [];
-  for (const model of getBarcodeAiModels()) {
+  const models = getBarcodeAiModels();
+  let useUrlContext = isUrlContextEnabled();
+  for (let modelIndex = 0; modelIndex < models.length; modelIndex++) {
+    const model = models[modelIndex];
+    const sentWithUrlContext = useUrlContext;
+    let urlsRetrieved: string[] = [];
     const remaining = TOTAL_BUDGET_MS - (Date.now() - startedAt);
     if (remaining < 6_000) break;
     const controller = new AbortController();
@@ -453,6 +472,8 @@ export async function callGeminiGrounded(
         errorKind: info.errorKind,
         usage: info.usage,
         searchQueries: queries,
+        urlsRetrieved,
+        urlContext: sentWithUrlContext,
         finishReason: info.finishReason,
       });
       recordAiUsage({
@@ -474,6 +495,8 @@ export async function callGeminiGrounded(
           finishReason: info.finishReason,
           webSearchQueries: queries.slice(0, 8).map((q) => q.slice(0, 100)),
           sourceDomains: (info.sources ?? []).map((src) => src.title || src.uri).slice(0, 10),
+          urlContext: sentWithUrlContext,
+          urlsRetrieved: urlsRetrieved.map((u) => u.slice(0, 160)).slice(0, 6),
           attemptIndex: attempts.length,
         },
       });
@@ -484,7 +507,7 @@ export async function callGeminiGrounded(
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
         body: JSON.stringify({
           contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          tools: [{ google_search: {} }],
+          tools: sentWithUrlContext ? [{ google_search: {} }, { url_context: {} }] : [{ google_search: {} }],
           generationConfig: {
             temperature: 0.1,
             ...(thinkingConfigFor(model) ? { thinkingConfig: thinkingConfigFor(model) } : {}),
@@ -495,6 +518,12 @@ export async function callGeminiGrounded(
       if (!res.ok) {
         record(false, { errorKind: `http_${res.status}`, httpStatus: res.status });
         errors.push(`${model}:${res.status}`);
+        if (res.status === 400 && sentWithUrlContext) {
+          // This model may not accept url_context together with search: retry it (and the rest) without it.
+          useUrlContext = false;
+          modelIndex--;
+          continue;
+        }
         if (res.status === 401 || res.status === 403) break; // key problem: other models will fail the same way
         continue;
       }
@@ -502,6 +531,10 @@ export async function callGeminiGrounded(
         candidates?: Array<{
           content?: { parts?: Array<{ text?: string }> };
           finishReason?: string;
+          urlContextMetadata?: {
+            urlMetadata?: Array<{ retrievedUrl?: string; urlRetrievalStatus?: string }>;
+            url_metadata?: Array<{ retrieved_url?: string; url_retrieval_status?: string }>;
+          };
           groundingMetadata?: {
             groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
             webSearchQueries?: string[];
@@ -515,6 +548,17 @@ export async function callGeminiGrounded(
       const sources: GroundingSource[] = (cand?.groundingMetadata?.groundingChunks ?? [])
         .map((ch) => ({ uri: ch.web?.uri ?? '', title: ch.web?.title ?? '' }))
         .filter((src) => src.uri || src.title);
+      // Pages the url_context tool really retrieved count as sources (verifiable even when grounding chunks are missing).
+      const urlMeta = cand?.urlContextMetadata?.urlMetadata ?? [];
+      const urlMetaSnake = cand?.urlContextMetadata?.url_metadata ?? [];
+      urlsRetrieved = [
+        ...urlMeta.filter((u) => /SUCCESS/i.test(String(u.urlRetrievalStatus || ''))).map((u) => String(u.retrievedUrl || '')),
+        ...urlMetaSnake.filter((u) => /SUCCESS/i.test(String(u.url_retrieval_status || ''))).map((u) => String(u.retrieved_url || '')),
+      ].filter((u) => /^https?:\/\//i.test(u));
+      for (const u of urlsRetrieved) {
+        const host = hostOf(u);
+        if (host && !sources.some((src) => src.uri === u)) sources.push({ uri: u, title: host });
+      }
       const finishReason = cand?.finishReason ? String(cand.finishReason) : undefined;
       if (!text.trim()) {
         // The call (and its searches) may still have been billed.

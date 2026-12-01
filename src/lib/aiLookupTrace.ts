@@ -120,14 +120,19 @@ export function buildAiLookupTrace(input: AiLookupTraceInput) {
         status: 'info',
         timestamp: stamp(offset),
         summary: `המודל הריץ ${d.searchQueries.length} חיפושים ברשת והתבסס על ${d.sources.length} מקורות`,
-        details: { queries: d.searchQueries, sources: d.sources },
+        details: {
+          queries: d.searchQueries,
+          sources: d.sources,
+          pagesRead: d.attempts.flatMap((a) => a.urlsRetrieved ?? []),
+          urlContextSent: d.attempts.some((a) => a.urlContext),
+        },
       });
     } else if (d.attempts.some((a) => a.ok)) {
       steps.push({
         stage: 'web_search',
         status: 'warn',
         timestamp: stamp(offset),
-        summary: 'לא דווח על חיפוש ברשת או על מקורות: ייתכן שהמודל ענה מהזיכרון',
+        summary: 'לא דווח על חיפוש ברשת או על מקורות: ייתכן שהמודל ענה מהזיכרון, או שחיפש בשלב החשיבה (בדגמי 3.x המטא־דאטה לעיתים חסרה גם אז). לא ניתן לאמת',
       });
     }
 
