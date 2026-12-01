@@ -495,3 +495,78 @@ export async function updateAdminAiTraceFlags(params: {
   writeLocalTraces({ traces: next });
   return { ok: true };
 }
+
+export interface AiTraceExportRow {
+  id: string;
+  createdAt: string;
+  mealDate?: string;
+  mealSlotId?: string;
+  model?: string;
+  mode?: string;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  promptText?: string;
+  parsedItems?: LoggedFoodItem[];
+  rawResponseSummary?: string;
+}
+
+/**
+ * Admin export helper: traces of ONE trainee for a date range, WITHOUT thumbnails and without the
+ * steps timeline / forensics blobs (only the payload keys we export are projected by PostgREST).
+ * Only the newest ~250 history + 100 crashed traces exist (FIFO), so older meals have no trace.
+ */
+export async function listAiTracesForExport(params: {
+  userId: string;
+  from: string;
+  to: string;
+  limit?: number;
+}): Promise<AiTraceExportRow[]> {
+  const limit = Math.min(300, Math.max(1, params.limit ?? 150));
+  if (isSupabaseConfigured && supabase) {
+    const { data, error } = await supabase
+      .from('ai_trace_conversations')
+      .select(
+        'id, created_at, meal_date, meal_slot_id, model, mode, error_code, error_message, prompt_text:payload->>promptText, parsed_items:payload->parsedItems, raw:payload->>rawResponseSummary'
+      )
+      .eq('user_id', params.userId)
+      .gte('meal_date', params.from)
+      .lte('meal_date', params.to)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (error || !Array.isArray(data)) return [];
+    return data.map((r) => {
+      const row = r as unknown as Record<string, unknown>;
+      return {
+        id: String(row.id),
+        createdAt: String(row.created_at),
+        mealDate: row.meal_date ? String(row.meal_date) : undefined,
+        mealSlotId: row.meal_slot_id ? String(row.meal_slot_id) : undefined,
+        model: row.model ? String(row.model) : undefined,
+        mode: row.mode ? String(row.mode) : undefined,
+        errorCode: row.error_code ? String(row.error_code) : null,
+        errorMessage: row.error_message ? String(row.error_message) : null,
+        promptText: typeof row.prompt_text === 'string' ? row.prompt_text : undefined,
+        parsedItems: Array.isArray(row.parsed_items) ? (row.parsed_items as LoggedFoodItem[]) : undefined,
+        rawResponseSummary: typeof row.raw === 'string' ? row.raw.slice(0, 4000) : undefined,
+      };
+    });
+  }
+  return readLocalTraces()
+    .traces.filter(
+      (t) => t.userId === params.userId && t.mealDate && t.mealDate >= params.from && t.mealDate <= params.to
+    )
+    .slice(0, limit)
+    .map((t) => ({
+      id: t.id,
+      createdAt: t.createdAt,
+      mealDate: t.mealDate,
+      mealSlotId: t.mealSlotId,
+      model: t.model,
+      mode: t.mode,
+      errorCode: t.errorCode,
+      errorMessage: t.errorMessage,
+      promptText: t.promptText,
+      parsedItems: t.parsedItems,
+      rawResponseSummary: t.rawResponseSummary?.slice(0, 4000),
+    }));
+}

@@ -28,6 +28,7 @@ import {
   AdminAiTracesInspector,
   type AiTraceQueueBucket,
 } from './AdminAiTracesInspector';
+import { AdminMealsExportSection } from './AdminMealsExportSection';
 import type { RateLimitAnalyticsPayload } from '@/lib/rateLimitAnalytics';
 import type { UserDiagnosticsPayload } from '@/lib/telemetry/diagnosticsSummary';
 import type { CoachProfile, TraineeProfile } from '@/types/nutrition';
@@ -36,7 +37,7 @@ interface AdminMonitoringPanelProps {
   trainees: TraineeProfile[];
   coaches: CoachProfile[];
   onNotify: (msg: string, isError?: boolean) => void;
-  requestedTab?: 'diagnostics' | 'ai' | 'aiCost' | 'rateLimits' | 'audit' | 'api' | 'client';
+  requestedTab?: 'diagnostics' | 'ai' | 'aiCost' | 'mealExport' | 'rateLimits' | 'audit' | 'api' | 'client';
   requestedTabNonce?: number;
 }
 
@@ -237,7 +238,7 @@ export function AdminMonitoringPanel({
   requestedTabNonce,
 }: AdminMonitoringPanelProps) {
   const [hours, setHours] = useState<string>('168');
-  const [viewTab, setViewTab] = useState<'diagnostics' | 'ai' | 'aiCost' | 'rateLimits' | 'audit' | 'api' | 'client'>(
+  const [viewTab, setViewTab] = useState<'diagnostics' | 'ai' | 'aiCost' | 'mealExport' | 'rateLimits' | 'audit' | 'api' | 'client'>(
     requestedTab || 'ai'
   );
   useEffect(() => {
@@ -819,7 +820,7 @@ export function AdminMonitoringPanel({
         value={viewTab}
         onChange={(v) => {
           setPage(0);
-          setViewTab(v as 'diagnostics' | 'ai' | 'aiCost' | 'rateLimits' | 'audit' | 'api' | 'client');
+          setViewTab(v as 'diagnostics' | 'ai' | 'aiCost' | 'mealExport' | 'rateLimits' | 'audit' | 'api' | 'client');
         }}
         options={[
           {
@@ -828,6 +829,7 @@ export function AdminMonitoringPanel({
           },
           { value: 'ai', label: `מרכז AI (${totalAiCalls})` },
           { value: 'aiCost', label: 'עלויות AI' },
+          { value: 'mealExport', label: 'ייצוא ארוחות' },
           { value: 'rateLimits', label: `חסימות ומכסות (${rateLimitedTotalBadges})` },
           { value: 'audit', label: `יומן פעילות (${auditEvents.length})` },
           { value: 'api', label: `לוגי API (${apiLogs.length})` },
@@ -846,6 +848,8 @@ export function AdminMonitoringPanel({
           }}
         />
       )}
+
+      {viewTab === 'mealExport' && <AdminMealsExportSection trainees={trainees} onNotify={onNotify} />}
 
       {viewTab === 'aiCost' && (
         <AdminAiCostSection hours={hours} windowLabel={windowLabel} resolveActorName={resolveActorName} />
