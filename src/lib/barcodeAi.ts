@@ -200,6 +200,7 @@ STEP 2 - Use Google Search to read the nutrition facts PER 100 g (or per 100 ml)
 ${SHARED_RULES}
 - confidence "sourced": ONLY if you read the calories, protein, carbohydrates and fat for this food on a page you cite in source_urls. Do not round, average or infer. (barcode_on_page is not required for text searches; set it to false.)
 - confidence "estimate": use this when you know what the food is but could NOT read exact values from a reliable source. Estimate from the food type and typical recipe/ingredients and say so in "note".
+- For a text search you must ALWAYS return at least one candidate when the text names a food, dish or drink (an estimate is better than nothing). Return {"no_data": true} only if the text is not food at all.
 
 ${JSON_SHAPE}`;
 }
