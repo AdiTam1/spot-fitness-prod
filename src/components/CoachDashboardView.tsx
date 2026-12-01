@@ -97,6 +97,7 @@ import { CustomFoodsLibraryPanel } from './CustomFoodsLibraryPanel';
 import type { CustomFoodsMutationResult } from './CustomFoodModal';
 import { CLIENT_WEB_BUILD_ID } from '@/lib/webVersionGuard';
 import { CoachPushModal } from './CoachPushModal';
+import { CoachMealExportModal } from './CoachMealExportModal';
 import { CoachAlertSettingsModal } from './CoachAlertSettingsModal';
 import { AdminScrapersPanel } from './AdminScrapersPanel';
 import { AdminApkUploadPanel } from './AdminApkUploadPanel';
@@ -367,6 +368,7 @@ export function CoachDashboardView({
   const [activeSection, setActiveSection] = useState<
     'roster' | 'templates' | 'inspector' | 'users' | 'coaches' | 'scrapers' | 'monitoring'
   >('roster');
+  const [mealExportOpen, setMealExportOpen] = useState(false);
   const [monitoringTabRequest, setMonitoringTabRequest] = useState<{
     tab: 'diagnostics' | 'ai';
     nonce: number;
@@ -4953,6 +4955,14 @@ export function CoachDashboardView({
                     >
                       העתק דו״ח לוואטסאפ
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setMealExportOpen(true)}
+                      className="btn-surface"
+                      style={{ padding: '5px 10px', fontSize: 13, fontWeight: 700, cursor: 'pointer', color: 'var(--text)' }}
+                    >
+                      ייצוא נתונים / פרומפט AI
+                    </button>
                   </div>
 
                   {(() => {
@@ -8044,6 +8054,14 @@ export function CoachDashboardView({
           </button>
         </form>
       </Modal>
+
+      <CoachMealExportModal
+        opened={mealExportOpen}
+        onClose={() => setMealExportOpen(false)}
+        trainee={selectedTrainee ?? null}
+        todayIso={today}
+        onNotify={(msg, isErr) => showToast(msg, isErr)}
+      />
 
       <CoachPushModal
         opened={Boolean(pushModalTrainee)}
