@@ -129,3 +129,13 @@ Implemented: see `docs/BARCODE_AS_SEARCH_SPEC.md`. These were proposed there and
 | L14 | L | Lookup traces share the 250 (history) / 100 (crashed) FIFO queues with meal-analysis traces, so a burst of product lookups pushes older meal traces out sooner. If that bites, give lookups their own queue/table. | `src/lib/aiLookupTrace.ts` |
 | L15 | M | `barcode_identities` is **not applied in production until `20261202_barcode_identities.sql` is run manually** and the Coolify worker is redeployed (auto-deploy is off); the table fills only as scrapers/OFF dump run (run the dump once to backfill). Not yet exercised against the real database from the app (RPC verified on local Postgres 16: idempotent migration, duplicate barcodes in one batch, 12 h guard). | Needs owner action. |
 | L16 | L | Identity names come from store listings and are never merged across different spellings; no admin UI to review or delete identities, no retention policy (rows are tiny). Name-only identities can carry a stale name if a retailer renames a product (first name wins). | Low value until the table is populated. |
+
+## M. Meal export / AI prompts follow-ups
+| # | Sev | Finding | Where |
+|---|---|---|---|
+| M1 | L | The coach report is a client-generated file shared manually (WhatsApp/email); there is no in-app, persisted report the trainee can open. Persisting would need a table or R2 key (~10-60 KB each), a trainee screen and a retention policy — a product decision. | `CoachMealExportModal.tsx` |
+| M2 | M | Meal timestamps are untrustworthy by nature (backfill; `history` capped at 45 events so `firstEventAt` can be later than the real creation). If accurate entry time matters, store an immutable `createdAt` on the meal at first save. | `LoggedMealEntry`, `mealHistory.ts` |
+| M3 | L | Export rate limit is the in-memory limiter (per serverless instance), like other routes; a burst across instances can exceed it. The 31-day / 1.5 MB per-request caps still bound each response. | `mealExportServer.ts` |
+| M4 | L | `getSingleTraineeOutcomeFromServer` reads the whole `trainees` row (logs of all days) from the DB to serve a 31-day slice. DB→function traffic is not FOT, but it is DB egress/CPU; a JSON-path projection of `logs` would cut it. | `loadSingleTraineeOutcomeFromSupabase` |
+| M5 | L | Raw AI output exists only for the newest ~250 traces (FIFO). Older meals can only be compared via `history[].itemsSnapshot`. Extending retention needs storage decisions. | `aiTracePruning.ts` |
+| M6 | L | Suspicion flags are heuristics (alcohol/fibre break 4/4/9); the HTML report has no automated visual test (only string assertions); the UI components were type-checked and built but not exercised in a browser in this change. | `mealExport.ts`, components |

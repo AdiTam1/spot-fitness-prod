@@ -49,6 +49,9 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
     'src/app/api/ai/recommend-meal/route.ts',
     'src/app/api/admin/scrapers/route.ts',
     'src/app/api/admin/apk-release/route.ts',
+    'src/app/api/export/trainee-meals/route.ts',
+    'src/app/api/admin/meals-export/route.ts',
+    'src/lib/mealExportServer.ts',
     'src/lib/coachAlertEngine.ts',
     'src/lib/traineeMealPushNotifier.ts',
   ];
