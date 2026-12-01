@@ -117,6 +117,7 @@ export interface AiResolveResult {
 // ---------------------------------------------------------------- prompt
 
 const SHARED_RULES = `STRICT RULES
+- You MUST run Google searches before answering (at least 2 different queries). Answering {"no_data": true} without having searched is a failure, not an answer.
 - Never blend flavours, sizes or variants. If several different products could match, return each as a separate candidate (max 3).
 - If you cannot identify the product at all, return {"no_data": true, "candidates": []}. Do not invent a product.
 - Values are per 100 g (or per 100 ml: set basis to "per100ml").
@@ -382,11 +383,11 @@ export function validateAiCandidates(
 // ---------------------------------------------------------------- model call
 
 /** Models tried in order for a grounded call (names live in geminiClient.ts as well). */
-export const BARCODE_AI_MODELS = ['gemini-2.5-flash', 'gemini-3.6-flash', 'gemini-3.8-flash'] as const;
+export const BARCODE_AI_MODELS = ['gemini-3.6-flash', 'gemini-3.8-flash'] as const;
 
 /**
- * Models in the order they are tried. The first production run showed gemini-3.8/3.6-flash both timing
- * out (>28 s each) on a search-grounded call, so the fastest model goes first. Override without a deploy
+ * Models in the order they are tried. Production traces (2026-12-01): gemini-2.5-flash answers HTTP 404
+ * (no longer served) so it is not in the list; with default thinking gemini-3.x timed out (>28 s). Override without a deploy
  * with BARCODE_AI_MODELS="model-a,model-b" (comma separated, tried in that order).
  */
 export function getBarcodeAiModels(): string[] {
@@ -397,10 +398,13 @@ export function getBarcodeAiModels(): string[] {
   return fromEnv.length > 0 ? fromEnv : [...BARCODE_AI_MODELS];
 }
 
-/** Keeps "thinking" short: a lookup is a search + read task, long reasoning only adds latency (and cost). */
+/**
+ * Moderate "thinking": default (high) thinking timed out, but `low` made gemini-3.6-flash answer in 23 tokens
+ * WITHOUT running any web search ({"no_data": true}). `medium` keeps it deciding to search without the long wait.
+ */
 function thinkingConfigFor(model: string): Record<string, unknown> | undefined {
-  if (/^gemini-2\.5/.test(model)) return { thinkingBudget: 1024 };
-  if (/^gemini-3/.test(model)) return { thinkingLevel: 'low' };
+  if (/^gemini-2\.5/.test(model)) return { thinkingBudget: 2048 };
+  if (/^gemini-3/.test(model)) return { thinkingLevel: 'medium' };
   return undefined;
 }
 
@@ -515,6 +519,13 @@ export async function callGeminiGrounded(
         // The call (and its searches) may still have been billed.
         record(false, { errorKind: 'empty', httpStatus: res.status, usage: data.usageMetadata, queries, sources, finishReason });
         errors.push(`${model}:empty`);
+        continue;
+      }
+      // "No data" without a single web search means the model skipped the tool, not that the product is unknown.
+      // Treat it as a failed attempt (next model, short retry window) instead of caching "no data" for 14 days.
+      if (queries.length === 0 && sources.length === 0 && /"no_data"\s*:\s*true/i.test(text)) {
+        record(false, { errorKind: 'no_search', httpStatus: res.status, usage: data.usageMetadata, queries, sources, finishReason });
+        errors.push(`${model}:no_search`);
         continue;
       }
       record(true, { httpStatus: res.status, usage: data.usageMetadata, queries, sources, finishReason });
