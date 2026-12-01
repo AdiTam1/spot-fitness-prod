@@ -125,6 +125,7 @@ const SHARED_RULES = `STRICT RULES
 - Never blend flavours, sizes or variants. If several different products could match, return each as a separate candidate (max 3).
 - If you cannot identify the product at all, return {"no_data": true, "candidates": []}. Do not invent a product.
 - Values are per 100 g (or per 100 ml: set basis to "per100ml").
+- Some packages hold SEVERAL components with a separate nutrition table each (for example pancakes + a syrup sachet). NEVER add up or mix the per-100 g columns of different tables. Either describe the main component only and say so in "note", or give the whole package as sold: add each component's per-serving amounts, divide by the total package weight and multiply by 100. The package total (e.g. "176 kcal per pack") must agree with what you return.
 - units: list ONLY the household measures that make sense for THIS product so a user can log it quickly, each with its weight in grams: for example a teaspoon (about 5 g of sugar/powder), a tablespoon (about 15 g), one unit/piece if the product is individually portioned, the serving size printed on the label, the whole package weight. Use Hebrew labels such as "כפית", "כף", "יחידה", "מנה", "חבילה שלמה". Omit measures that do not fit (no teaspoon for a bar of chocolate).
 - Hebrew for name, brand, category, note, unit labels. Keep the product name as sold in Israel.`;
 
@@ -277,11 +278,15 @@ function num(v: unknown): number {
   return Number.isFinite(n) ? n : NaN;
 }
 
-/** kcal must roughly match 4P + 4C + 9F (fibre, polyols and alcohol explain small gaps). */
+/**
+ * kcal must roughly match 4P + 4C + 9F. The label is allowed to be much LOWER than that sum: fibre and polyols
+ * (sorbitol, maltitol...) are counted inside "carbohydrates" but give 0-2.4 kcal/g (a real protein pancake label:
+ * 316 kcal vs 466 by 4/4/9, 32 % lower). A label ABOVE the sum is not explained by anything, so that side stays tight.
+ */
 function isEnergyConsistent(m: MacroTargets): boolean {
   const expected = 4 * m.protein + 4 * m.carbs + 9 * m.fat;
-  const tolerance = Math.max(40, 0.3 * Math.max(m.calories, expected));
-  return Math.abs(m.calories - expected) <= tolerance;
+  if (m.calories >= expected) return m.calories - expected <= Math.max(40, 0.3 * m.calories);
+  return expected - m.calories <= Math.max(40, 0.45 * expected);
 }
 
 export function validateAiCandidatesDetailed(
@@ -319,7 +324,9 @@ export function validateAiCandidatesDetailed(
 
     if (name.length < 2) return drop('שם חסר או קצר מדי');
     if (!isValidMacroSet(macros)) return drop('ערכים תזונתיים לא תקינים או אפס');
-    if (macros.protein + macros.carbs + macros.fat > 105) return drop('סכום חלבון+פחמימה+שומן גבוה מ-105 ל-100 גרם');
+    // Printed labels can exceed 100 g slightly (a real protein-pancake label sums to 110.7 g per 100 g); mixed
+    // columns of different tables overshoot far more (and carbs/protein/fat > 100 are already rejected above).
+    if (macros.protein + macros.carbs + macros.fat > 115) return drop('סכום חלבון+פחמימה+שומן גבוה מ-115 ל-100 גרם');
     if (!isEnergyConsistent(macros)) {
       return drop(`אי-התאמה אנרגטית: ${macros.calories} קק״ל מול ${Math.round(4 * macros.protein + 4 * macros.carbs + 9 * macros.fat)} לפי 4/4/9`);
     }
