@@ -12,6 +12,7 @@ import {
 } from '@mantine/core';
 import { ThemeMetaSync } from '@/components/ui/ThemeMetaSync';
 import { InteractionLayer } from '@/components/ui/InteractionLayer';
+import { ConflictDecisionHost } from '@/components/ui/ConflictDecisionHost';
 import { Notifications } from '@mantine/notifications';
 import type { Metadata, Viewport } from 'next';
 
@@ -134,6 +135,7 @@ export default async function RootLayout({
             <ThemeMetaSync />
             <InteractionLayer />
             <Notifications position="top-center" zIndex={300} />
+            <ConflictDecisionHost />
             {children}
           </MantineProvider>
         </DirectionProvider>

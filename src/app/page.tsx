@@ -2,6 +2,7 @@
 
 import { applyWeighIn } from '@/lib/weightHistory';
 import { conflictBaseForSave } from '@/lib/mealHistoryMerge';
+import { requestDecision } from '@/lib/decisionPrompt';
 import {
   coachConflictKey,
   recentCoachConflictChoice,
@@ -23,6 +24,7 @@ import {
   generateOutboxItemId,
   getOfflineOutboxItems,
   pruneOutboxItemsNotOwnedBy,
+  removeOfflineOutboxItem,
   retryDeadLetterOutboxItems,
   subscribeOfflineOutboxChanges,
   subscribeOutboxEvictions,
@@ -156,25 +158,6 @@ import {
   syncExistingWebPushIfGranted,
   unregisterWebPushOnLogout,
 } from '@/lib/webPushClient';
-
-/** Who changed the meal behind the user's back: 'coach' (seen by a trainee) or 'trainee' (seen by a coach/admin). */
-type ConflictEditor = 'coach' | 'trainee';
-
-/** The user decides what happens when someone else changed the meal before the user's change was saved. */
-function askKeepMineOverConcurrentEdit(what: string, editor: ConflictEditor): 'keep_mine' | 'take_theirs' | 'defer' {
-  // a dialog nobody can see (background tab) is auto-dismissed as "cancel": never let that discard a change
-  if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return 'defer';
-  const who = editor === 'coach' ? 'המאמן' : 'המתאמן';
-  const theirs = editor === 'coach' ? 'המאמן' : 'המתאמן';
-  const keep =
-    typeof window !== 'undefined' &&
-    window.confirm(
-      `${who} ערך את ${what} (או הוסיף משוב) לפני שהשינוי שלך נשמר.\n\n` +
-        `אישור — לשמור את השינוי שלי (זה ידרוס את השינוי של ${theirs}).\n` +
-        `ביטול — לטעון את גרסת ${theirs} (השינוי שלך לא יישמר).`
-    );
-  return keep ? 'keep_mine' : 'take_theirs';
-}
 
 export default function HomePage() {
   const [currentUser, setCurrentUser] = useState<AuthSessionUser | null>(null);
@@ -528,11 +511,18 @@ export default function HomePage() {
             autoClose: 8000,
           });
         },
+        // the blocking dialog (ConflictDecisionHost); same key as the online save path, so one question is asked once
         onEditConflict: (item, info) =>
-          askKeepMineOverConcurrentEdit(
-            item.label ? `"${item.label}"` : 'הארוחה',
-            info.code === 'MEAL_EDITED_BY_COACH' ? 'coach' : 'trainee'
-          ),
+          requestDecision({
+            key: coachConflictKey(
+              item.traineeId,
+              item.date,
+              item.mealSlotId || String(item.payload?.mealSlotId || ''),
+              info.eventId
+            ),
+            editor: info.code === 'MEAL_EDITED_BY_COACH' ? 'coach' : 'trainee',
+            mealLabel: item.label,
+          }),
         onDeadLetter: (item, errorMsg) => {
           notifications.show({
             title: `שמירת ${item.label || 'הנתונים'} נכשלה לאחר מספר ניסיונות`,
@@ -1947,7 +1937,10 @@ export default function HomePage() {
     const granularSlotId =
       granular.kind === 'upsert-meal-slot' ? granular.mealSlotId : undefined;
 
-    const tryQueueOfflineFallback = async (reasonMsg: string): Promise<boolean> => {
+    const tryQueueOfflineFallback = async (
+      reasonMsg: string,
+      queueOpts?: { silent?: boolean; noRetryTimer?: boolean }
+    ): Promise<boolean> => {
       if (!isGranularOutboxEligible || !idemKey || !actorUserId) return false;
       const queued = await enqueueOfflineOutboxItem({
         id: idemKey,
@@ -1962,13 +1955,16 @@ export default function HomePage() {
       });
       if (!queued) return false;
       await refreshOutboxCount(actorUserId);
-      notifications.show({
-        title: 'נשמר מקומית (תור אופליין)',
-        message: `${reasonMsg} — השינוי יסתנכרן אוטומטית כשהחיבור יתייצב.`,
-        color: 'yellow',
-        autoClose: 5000,
-      });
+      if (!queueOpts?.silent) {
+        notifications.show({
+          title: 'נשמר מקומית (תור אופליין)',
+          message: `${reasonMsg} — השינוי יסתנכרן אוטומטית כשהחיבור יתייצב.`,
+          color: 'yellow',
+          autoClose: 5000,
+        });
+      }
       if (
+        !queueOpts?.noRetryTimer &&
         typeof window !== 'undefined' &&
         window.navigator.onLine &&
         !outboxRetryTimerRef.current
@@ -2024,6 +2020,7 @@ export default function HomePage() {
       }
     }
 
+    let conflictPersisted = false;
     let posted = await postDataActionDetailed(
       requestPayload,
       idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
@@ -2040,10 +2037,28 @@ export default function HomePage() {
           granular.mealSlotId,
           String(conflict.conflictEventId || '')
         );
+        // Safety net: persist the unsaved change BEFORE asking, so leaving or killing the app while the
+        // dialog is open loses nothing (the offline queue asks again next time the user is back).
+        conflictPersisted = await tryQueueOfflineFallback('', { silent: true, noRetryTimer: true });
+        const remembered = recentCoachConflictChoice(decisionKey);
         const choice =
-          recentCoachConflictChoice(decisionKey) ??
-          askKeepMineOverConcurrentEdit('הארוחה', conflict.code === 'MEAL_EDITED_BY_COACH' ? 'coach' : 'trainee');
-        if (choice !== 'defer') rememberCoachConflictChoice(decisionKey, choice);
+          remembered ??
+          (await requestDecision({
+            key: decisionKey,
+            editor: conflict.code === 'MEAL_EDITED_BY_COACH' ? 'coach' : 'trainee',
+            mealLabel: contextMeta?.mealSlotName,
+          }));
+        if (choice !== 'defer' && !remembered) rememberCoachConflictChoice(decisionKey, choice);
+        if (choice === 'defer' && conflictPersisted) {
+          // nobody could answer (app in the background / dialog withdrawn): the change stays queued
+          notifications.show({
+            title: 'ההחלטה נדחתה',
+            message: 'השינוי שלך שמור במכשיר ונשאל שוב כשתחזור לאפליקציה.',
+            color: 'yellow',
+            autoClose: 6000,
+          });
+          return;
+        }
         if (choice === 'keep_mine') {
           // explicit override chosen by the user; kept on the payload so a queued retry of this same request
           // does not ask again
@@ -2053,10 +2068,20 @@ export default function HomePage() {
             idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
           );
           if (posted.res?.ok) {
+            if (conflictPersisted) {
+              await removeOfflineOutboxItem(idemKey);
+              conflictPersisted = false;
+              await refreshOutboxCount(actorUserId);
+            }
             // learn the other side's events (one refetch, only after a resolved conflict) so the next save is not stale
             lastSyncVersionRef.current = null;
             void fetchAuthorizedData({ force: true });
           }
+        } else if (conflictPersisted) {
+          // "take theirs": the change is dropped on purpose, so it must not stay queued
+          await removeOfflineOutboxItem(idemKey);
+          conflictPersisted = false;
+          await refreshOutboxCount(actorUserId);
         }
       }
     }
@@ -2087,6 +2112,12 @@ export default function HomePage() {
         }
       }
 
+      if (conflictPersisted) {
+        // the safety copy of a conflicting change must not outlive a definitive failure
+        await removeOfflineOutboxItem(idemKey);
+        conflictPersisted = false;
+        await refreshOutboxCount(actorUserId);
+      }
       const errInfo = await parseApiErrorDetails(
         res,
         'שגיאה בשמירת הנתונים בשרת',
