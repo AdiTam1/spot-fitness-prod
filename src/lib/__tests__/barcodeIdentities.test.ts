@@ -213,7 +213,7 @@ describe('AI lookup whose candidates are all dropped', () => {
         candidates: [{
           name: 'זוג פנקייק חלבון בתוספת סירופ', brand: 'פרוטאין מקס', size: '60 גרם', category: 'חטיפים',
           confidence: 'sourced', basis: 'per100g',
-          per100: { calories: 496, protein: 48, carbs: 130, fat: 4.7 }, // two tables added up: impossible per 100 g
+          per100: { calories: 0, protein: 0, carbs: 0, fat: 0 }, // nothing usable at all (implausible numbers are flagged instead)
           units: [{ label: 'חבילה שלמה', grams: 60 }], barcode_on_page: true,
           source_urls: ['https://foodpedia.co.il/p/1'], note: '', ...over,
         }],

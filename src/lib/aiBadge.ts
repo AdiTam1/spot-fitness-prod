@@ -1,7 +1,7 @@
 import type { FoodCatalogItem } from '@/types/nutrition';
 
 /** AI-resolved products: sourced from a reliable page ("AI") or guessed ("השערת AI"). */
-export type AiBadgeKind = 'sourced' | 'estimate';
+export type AiBadgeKind = 'sourced' | 'estimate' | 'invalid';
 
 export function aiOriginOf(
   item: Pick<FoodCatalogItem, 'aiOrigin' | 'sourceSiteId'>
@@ -13,10 +13,13 @@ export function aiOriginOf(
 }
 
 export function aiBadgeFor(
-  item: Pick<FoodCatalogItem, 'aiOrigin' | 'sourceSiteId'>
+  item: Pick<FoodCatalogItem, 'aiOrigin' | 'sourceSiteId' | 'aiReview'>
 ): { kind: AiBadgeKind; label: string } | null {
+  if ((item as Pick<FoodCatalogItem, 'aiReview'>).aiReview === 'flagged') {
+    return { kind: 'invalid', label: 'ערכים לא תקינים' };
+  }
   const kind = aiOriginOf(item);
-  if (!kind) return null;
+  if (!kind || kind === 'invalid') return null;
   return { kind, label: kind === 'sourced' ? 'AI' : 'השערת AI' };
 }
 

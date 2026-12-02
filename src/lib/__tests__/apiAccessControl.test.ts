@@ -79,6 +79,8 @@ const PROTECTED: Array<[string, string, string]> = [
   ['admin/apk-release', 'GET', '/api/admin/apk-release'],
   ['admin/apk-release', 'POST', '/api/admin/apk-release'],
   ['admin/ai-usage', 'GET', '/api/admin/ai-usage'],
+  ['admin/ai-review', 'GET', '/api/admin/ai-review'],
+  ['admin/ai-review', 'POST', '/api/admin/ai-review'],
   ['admin/monitoring', 'GET', '/api/admin/monitoring'],
   ['admin/monitoring', 'POST', '/api/admin/monitoring'],
   ['admin/scrapers', 'GET', '/api/admin/scrapers'],
@@ -110,6 +112,8 @@ const ADMIN_OR_COACH_ONLY: Array<[string, string, string]> = [
   ['admin/apk-release', 'GET', '/api/admin/apk-release'],
   ['admin/apk-release', 'POST', '/api/admin/apk-release'],
   ['admin/ai-usage', 'GET', '/api/admin/ai-usage'],
+  ['admin/ai-review', 'GET', '/api/admin/ai-review'],
+  ['admin/ai-review', 'POST', '/api/admin/ai-review'],
   ['admin/monitoring', 'GET', '/api/admin/monitoring'],
   ['admin/monitoring', 'POST', '/api/admin/monitoring'],
   ['admin/scrapers', 'GET', '/api/admin/scrapers'],
@@ -164,6 +168,7 @@ describe('admin session', () => {
     for (const [mod, method, url] of [
       ['admin/apk-release', 'GET', '/api/admin/apk-release'],
       ['admin/ai-usage', 'GET', '/api/admin/ai-usage'],
+      ['admin/ai-review', 'GET', '/api/admin/ai-review'],
       ['admin/monitoring', 'GET', '/api/admin/monitoring'],
       ['admin/scrapers', 'GET', '/api/admin/scrapers'],
     ] as const) {

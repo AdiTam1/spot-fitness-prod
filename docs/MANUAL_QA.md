@@ -76,6 +76,12 @@ What it **cannot** cover is below. Check each on the target devices; note the re
 - [ ] An unknown barcode with no identity still says "המוצר שחיפשת לא קיים במאגר שלנו".
 - [ ] `--dry-run` of the OFF dump leaves `barcode_identities` unchanged.
 
+## Flagged AI products (invalid values)
+- [ ] Apply `20261203_ai_product_review.sql`. Search a barcode whose AI answer has impossible values (e.g. 7290020398758): the AI section shows the product with the red badge "ערכים לא תקינים", the banner explains it waits for an admin, and tapping it does nothing (cannot be added).
+- [ ] As admin: the tab "מוצרי AI לבדיקה" lists it with the values, the reason and the cited sources. "אשר כאמין" is disabled for impossible values; "ערוך" lets you correct name/brand/macros and "שמור כאמין" makes it a normal exact match for everyone (search the barcode as a trainee).
+- [ ] "חסום" hides it from every user and the same barcode does not call the AI again.
+- [ ] A trainee/coach cannot open the tab's API (`/api/admin/ai-review` -> 403).
+
 ## AI usage / cost monitoring (admin "עלויות AI" tab)
 - [ ] After applying `20261201_ai_usage_events.sql`, use the app (meal analysis, a search that triggers semantic expansion, an unknown barcode): the tab shows calls, tokens, estimated cost by module / model / day / user, and the calls log lists each call with its detail (expand a row).
 - [ ] Without the migration the tab says the table is missing and the data lives only in server memory.

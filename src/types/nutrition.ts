@@ -224,6 +224,9 @@ export interface FoodCatalogItem {
   aiNote?: string;
   /** True once a coach/admin or 3 different users confirmed an AI product (it then also lives in the catalog). */
   aiTrusted?: boolean;
+  /** AI values that failed the plausibility checks: shown with a badge, not addable until an admin reviews them. */
+  aiReview?: 'flagged';
+  aiReviewReason?: string;
 }
 
 export type CustomFoodScope =

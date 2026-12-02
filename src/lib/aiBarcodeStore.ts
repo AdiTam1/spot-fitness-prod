@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { canonicalBarcode } from '@/lib/barcode';
-import { normalizeFoodKey, normalizeFoodSearchQuery } from '@/lib/scrapers/helpers';
+import { isValidMacroSet, normalizeFoodKey, normalizeFoodSearchQuery } from '@/lib/scrapers/helpers';
 import { supabase, upsertFoodCatalogItemsToSupabase } from '@/lib/supabase';
 import type { FoodCatalogItem, FoodUnit, MacroTargets, UserRole } from '@/types/nutrition';
 
@@ -66,6 +66,12 @@ export interface AiBarcodeRow {
   confirmUserIds: string[];
   trusted: boolean;
   trustedBy?: string | null;
+  /** 'flagged': failed the plausibility checks, waits for an admin. 'blocked': hidden from every user. */
+  reviewStatus?: 'flagged' | 'blocked' | null;
+  reviewReason?: string | null;
+  reviewedBy?: string | null;
+  reviewedAt?: string | null;
+  createdAt?: string;
 }
 
 export type AiLookupStatus = 'found' | 'no_data' | 'error';
@@ -114,6 +120,11 @@ function toRow(r: Record<string, unknown>): AiBarcodeRow {
     confirmUserIds: Array.isArray(r.confirm_user_ids) ? (r.confirm_user_ids as string[]) : [],
     trusted: Boolean(r.trusted),
     trustedBy: r.trusted_by ? String(r.trusted_by) : null,
+    reviewStatus: r.review_status === 'flagged' || r.review_status === 'blocked' ? r.review_status : null,
+    reviewReason: r.review_reason ? String(r.review_reason) : null,
+    reviewedBy: r.reviewed_by ? String(r.reviewed_by) : null,
+    reviewedAt: r.reviewed_at ? String(r.reviewed_at) : null,
+    createdAt: r.created_at ? String(r.created_at) : undefined,
   };
 }
 
@@ -139,6 +150,16 @@ function toDb(row: AiBarcodeRow): Record<string, unknown> {
     trusted: row.trusted,
     trusted_by: row.trustedBy ?? null,
     updated_at: new Date().toISOString(),
+    // Review columns are written only when a review state exists, so ordinary rows keep saving even before
+    // migration 20261203_ai_product_review.sql is applied.
+    ...(row.reviewStatus || row.reviewedAt
+      ? {
+          review_status: row.reviewStatus ?? null,
+          review_reason: row.reviewReason ?? null,
+          reviewed_by: row.reviewedBy ?? null,
+          reviewed_at: row.reviewedAt ?? null,
+        }
+      : {}),
   };
 }
 
@@ -160,11 +181,22 @@ export function aiRowToCatalogItem(row: AiBarcodeRow): FoodCatalogItem {
     aiSourceUrls: row.sourceUrls,
     ...(row.note ? { aiNote: row.note } : {}),
     aiTrusted: row.trusted,
+    ...(row.reviewStatus === 'flagged'
+      ? { aiReview: 'flagged' as const, aiReviewReason: row.reviewReason || 'הערכים לא עברו בדיקת תקינות' }
+      : {}),
   };
 }
 
-/** All AI rows of a barcode (trusted and not). Never throws. */
-export async function listAiRows(key: AiKey): Promise<AiBarcodeRow[]> {
+/**
+ * All AI rows of a barcode / text (trusted and not). Blocked rows are hidden unless `includeBlocked`.
+ * Never throws.
+ */
+export async function listAiRows(key: AiKey, opts: { includeBlocked?: boolean } = {}): Promise<AiBarcodeRow[]> {
+  const rows = await listAiRowsRaw(key);
+  return opts.includeBlocked ? rows : rows.filter((r) => r.reviewStatus !== 'blocked');
+}
+
+async function listAiRowsRaw(key: AiKey): Promise<AiBarcodeRow[]> {
   const memRows = Array.from(mem().rows.values()).filter((r) => rowMatchesKey(r, key));
   if (!supabase) return memRows;
   try {
@@ -192,11 +224,12 @@ export async function saveAiRows(
     Pick<AiBarcodeRow, 'name' | 'brand' | 'category' | 'per100g' | 'units' | 'confidence' | 'sourceUrls' | 'note'> & {
       model?: string;
       createdBy?: string;
+      review?: { status: 'flagged'; reason: string };
     }
   >
 ): Promise<AiBarcodeRow[]> {
   if (candidates.length === 0) return [];
-  const existing = await listAiRows(key);
+  const existing = await listAiRows(key, { includeBlocked: true });
   const seen = new Set(existing.map((r) => `${normalizeFoodKey(r.name)}:${Math.round(r.per100g.calories)}`));
   let n = existing.reduce((max, r) => Math.max(max, Number(r.id.split('-').pop()) || 0), 0);
   const created: AiBarcodeRow[] = [];
@@ -205,8 +238,10 @@ export async function saveAiRows(
     if (seen.has(dedupe)) continue;
     seen.add(dedupe);
     n += 1;
+    const { review, ...plain } = c;
     created.push({
-      ...c,
+      ...plain,
+      ...(review ? { reviewStatus: review.status, reviewReason: review.reason } : {}),
       id: `ai-${key.idPrefix}-${n}`,
       barcode: key.barcode,
       queryKey: key.queryKey,
@@ -315,6 +350,10 @@ export async function confirmAiBarcodeRow(
     }
   }
   if (!row) return { found: false, trusted: false, newlyTrusted: false, confirmations: 0 };
+  // A product under review (or blocked) can never become trusted through user confirmations: only an admin can.
+  if (row.reviewStatus) {
+    return { found: true, trusted: false, newlyTrusted: false, confirmations: row.confirmUserIds.length };
+  }
 
   const wasTrusted = row.trusted;
   const confirmUserIds = row.confirmUserIds.includes(actor.id) ? row.confirmUserIds : [...row.confirmUserIds, actor.id];
@@ -346,4 +385,136 @@ export async function confirmAiBarcodeRow(
     await upsertFoodCatalogItemsToSupabase([aiRowToCatalogItem(updated)]).catch(() => undefined);
   }
   return { found: true, trusted, newlyTrusted, confirmations: confirmUserIds.length };
+}
+
+
+// ------------------------------------------------------------------ admin review
+
+/** Per-100 g plausibility that an admin cannot override (physically impossible values). */
+export function adminValuesAcceptable(m: MacroTargets): boolean {
+  return isValidMacroSet(m) && m.protein + m.carbs + m.fat <= 115;
+}
+
+export interface FlaggedAiList {
+  items: AiBarcodeRow[];
+  /** True when the review columns do not exist yet (migration 20261203_ai_product_review.sql not applied). */
+  setupRequired: boolean;
+}
+
+/** AI products waiting for an admin (flagged), newest first. */
+export async function listFlaggedAiRows(limit = 50): Promise<FlaggedAiList> {
+  const memFlagged = Array.from(mem().rows.values()).filter((r) => r.reviewStatus === 'flagged');
+  if (!supabase) return { items: memFlagged.slice(0, limit), setupRequired: false };
+  try {
+    const { data, error } = await supabase
+      .from('ai_barcode_products')
+      .select('*')
+      .eq('review_status', 'flagged')
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (error) {
+      const missing = /review_status|does not exist|schema cache/i.test(String(error.message || ''));
+      return { items: memFlagged.slice(0, limit), setupRequired: missing };
+    }
+    const dbRows = ((data || []) as Array<Record<string, unknown>>).map(toRow);
+    const ids = new Set(dbRows.map((r) => r.id));
+    return { items: [...dbRows, ...memFlagged.filter((r) => !ids.has(r.id))].slice(0, limit), setupRequired: false };
+  } catch {
+    return { items: memFlagged.slice(0, limit), setupRequired: false };
+  }
+}
+
+export type AiReviewAction = 'approve' | 'edit' | 'block';
+export interface AiReviewEdit {
+  name?: string;
+  brand?: string;
+  per100g?: MacroTargets;
+}
+export type AiReviewResult =
+  | { ok: true; row: AiBarcodeRow }
+  | { ok: false; code: 'not_found' | 'not_flagged' | 'invalid_values' | 'save_failed'; message: string };
+
+/**
+ * Admin decision on a flagged AI product:
+ *  - approve: the values are what the product really has (label-accurate); marks it trusted;
+ *  - edit: corrected values/name are saved and the product is trusted;
+ *  - block: hidden from every user for good (the row stays so the same answer is not stored again).
+ * Approved / edited products are copied into the shared catalog like any trusted AI product.
+ */
+export async function reviewAiRow(
+  id: string,
+  action: AiReviewAction,
+  admin: { id: string },
+  edit?: AiReviewEdit
+): Promise<AiReviewResult> {
+  const m = mem();
+  let row: AiBarcodeRow | undefined = m.rows.get(id);
+  let inDb = false;
+  if (!row && supabase) {
+    try {
+      const { data, error } = await supabase.from('ai_barcode_products').select('*').eq('id', id).maybeSingle();
+      if (!error && data) {
+        row = toRow(data as Record<string, unknown>);
+        inDb = true;
+      }
+    } catch {
+      // not found
+    }
+  }
+  if (!row) return { ok: false, code: 'not_found', message: 'המוצר לא נמצא' };
+  if (row.reviewStatus !== 'flagged') {
+    return { ok: false, code: 'not_flagged', message: 'המוצר אינו ממתין לבדיקה' };
+  }
+
+  const reviewedAt = new Date().toISOString();
+  const reviewedBy = `admin:${admin.id}`;
+  let updated: AiBarcodeRow;
+  if (action === 'block') {
+    updated = { ...row, reviewStatus: 'blocked', trusted: false, trustedBy: null, reviewedBy, reviewedAt };
+  } else {
+    const per100g = action === 'edit' && edit?.per100g ? edit.per100g : row.per100g;
+    if (!adminValuesAcceptable(per100g)) {
+      return {
+        ok: false,
+        code: 'invalid_values',
+        message: 'הערכים בלתי אפשריים ל-100 גרם (מרכיב מעל 100, סכום מעל 115 או קלוריות מעל 950). יש לערוך אותם לפני אישור',
+      };
+    }
+    const name = action === 'edit' && edit?.name ? edit.name : row.name;
+    const brand = action === 'edit' && edit?.brand !== undefined ? edit.brand : row.brand;
+    updated = {
+      ...row,
+      name,
+      brand,
+      per100g,
+      // An admin checked the values against the product: no longer a guess.
+      confidence: 'sourced',
+      note: `${row.note ? row.note + ' · ' : ''}${action === 'edit' ? 'נערך ואומת ע״י מנהל' : 'אומת ע״י מנהל'}`.slice(0, 200),
+      reviewStatus: null,
+      reviewReason: null,
+      reviewedBy,
+      reviewedAt,
+      trusted: true,
+      trustedBy: reviewedBy,
+    };
+  }
+
+  let saved = false;
+  if (inDb && supabase) {
+    try {
+      const { error } = await supabase.from('ai_barcode_products').update(toDb(updated)).eq('id', id);
+      saved = !error;
+    } catch {
+      saved = false;
+    }
+    if (!saved) return { ok: false, code: 'save_failed', message: 'השמירה נכשלה (האם המיגרציה 20261203 הורצה?)' };
+  } else {
+    m.rows.set(id, updated);
+    saved = true;
+  }
+
+  if (action !== 'block') {
+    await upsertFoodCatalogItemsToSupabase([aiRowToCatalogItem(updated)]).catch(() => undefined);
+  }
+  return { ok: true, row: updated };
 }

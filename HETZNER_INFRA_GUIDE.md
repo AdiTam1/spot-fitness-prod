@@ -138,6 +138,7 @@ docker exec -it supabase-db-jfwl29eyeub8bbnui5xcknrb psql -U postgres -d postgre
 11. [supabase/migrations/20261201_ai_barcode_products.sql](supabase/migrations/20261201_ai_barcode_products.sql) *(AI-resolved barcode products + lookup log; the app degrades to "AI step unavailable" if it is not applied yet)*
 12. [supabase/migrations/20261201_ai_usage_events.sql](supabase/migrations/20261201_ai_usage_events.sql) *(one row per AI model call: tokens, web searches, latency, per-call detail + `get_ai_usage_stats`; feeds the admin "עלויות AI" tab; the app keeps working without it, recording to server memory only)*
 13. [supabase/migrations/20261202_barcode_identities.sql](supabase/migrations/20261202_barcode_identities.sql) *(barcode + product name even without nutrition values, `upsert_barcode_identities` batch RPC; fed by scrapers / OFF dump / live lookups, read by barcode search and the AI lookup; the app keeps working without it)*
+14. [supabase/migrations/20261203_ai_product_review.sql](supabase/migrations/20261203_ai_product_review.sql) *(review state of AI products: values that fail the plausibility checks are kept as `flagged` for an admin to approve / edit / block instead of being dropped; without it flagged products only live in server memory)*
 
 בנוסף הורצה ב-SQL Editor הגדלת Timeout ל-PostgREST:
 ```sql

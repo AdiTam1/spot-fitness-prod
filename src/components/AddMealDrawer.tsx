@@ -1849,6 +1849,8 @@ export function AddMealDrawer({
   };
 
   const handleSelectCatalogFood = async (food: FoodCatalogItem, openPortion = true) => {
+    // AI values that failed the plausibility checks wait for an admin and cannot be logged meanwhile.
+    if (food.aiReview === 'flagged') return;
     if (!openPortion) {
       setSelectedFood(null);
       return;
@@ -6118,7 +6120,9 @@ export function AddMealDrawer({
                           : 'המוצר שחיפשת לא קיים במאגר שלנו.'}
                       </span>
                       <span style={{ fontSize: 13, color: 'var(--text-2)' }}>
-                        {barcodeSections.ai.length > 0
+                        {barcodeSections.ai.length > 0 && barcodeSections.ai.every((x) => x.aiReview === 'flagged')
+                          ? 'AI זיהה את המוצר אבל הערכים שמצא לא עוברים בדיקת תקינות (למטה, מסומנים "ערכים לא תקינים"). הם הועברו לבדיקת מנהל ולא ניתן להוסיף אותם כרגע. אפשר להוסיף את המוצר כמוצר אישי עם הערכים מהאריזה.'
+                          : barcodeSections.ai.length > 0
                           ? 'AI מצא התאמות ברשת (למטה, מסומנות). ערכי AI לא מאומתים — כדאי לוודא מול האריזה, ובחירת מוצר מהן תעזור לאמת אותו עבור כולם.'
                           : aiFetched?.status === 'quota'
                           ? aiFetched.message || 'הגעת למכסת זיהוי המוצרים ב-AI כרגע.'
@@ -6343,7 +6347,9 @@ export function AddMealDrawer({
                             <div style={sectionHeadingStyle}>
                               נמצא ע״י AI · {aiSection.count}
                               <span style={{ display: 'block', fontWeight: 500, color: 'var(--text-muted)', marginTop: 2 }}>
-                                ערכים משוערים שנמצאו ברשת — כדאי לוודא מול האריזה
+                                {barcodeSections?.ai.some((x) => x.aiReview === 'flagged')
+                                  ? 'מוצרים עם סימון "ערכים לא תקינים" ממתינים לבדיקת מנהל ולא ניתן להוסיף אותם כרגע'
+                                  : 'ערכים משוערים שנמצאו ברשת — כדאי לוודא מול האריזה'}
                               </span>
                             </div>
                           )}
@@ -6369,6 +6375,12 @@ export function AddMealDrawer({
                               role="option"
                               aria-selected={isSelected}
                               onClick={() => void handleSelectCatalogFood(food)}
+                              aria-disabled={food.aiReview === 'flagged' || undefined}
+                              title={
+                                food.aiReview === 'flagged'
+                                  ? 'הערכים לא עברו בדיקת תקינות וממתינים לבדיקת מנהל — לא ניתן להוסיף כרגע'
+                                  : undefined
+                              }
                               style={{
                                 flex: 1,
                                 minWidth: 0,
@@ -6376,7 +6388,8 @@ export function AddMealDrawer({
                                 background: 'transparent',
                                 border: 'none',
                                 textAlign: 'right',
-                                cursor: 'pointer',
+                                cursor: food.aiReview === 'flagged' ? 'not-allowed' : 'pointer',
+                                opacity: food.aiReview === 'flagged' ? 0.78 : 1,
                                 color: 'inherit',
                                 fontFamily: 'inherit',
                                 display: 'flex',
@@ -6482,8 +6495,17 @@ export function AddMealDrawer({
                                         padding: '0 6px',
                                         borderRadius: 999,
                                         background:
-                                          aiBadge.kind === 'sourced' ? 'rgba(59, 130, 246, 0.16)' : 'rgba(245, 158, 11, 0.18)',
-                                        color: aiBadge.kind === 'sourced' ? '#60a5fa' : '#f59e0b',
+                                          aiBadge.kind === 'sourced'
+                                            ? 'rgba(59, 130, 246, 0.16)'
+                                            : aiBadge.kind === 'invalid'
+                                            ? 'rgba(239, 68, 68, 0.16)'
+                                            : 'rgba(245, 158, 11, 0.18)',
+                                        color:
+                                          aiBadge.kind === 'sourced'
+                                            ? '#60a5fa'
+                                            : aiBadge.kind === 'invalid'
+                                            ? 'var(--danger-text)'
+                                            : '#f59e0b',
                                         fontWeight: 700,
                                         fontSize: 11.5,
                                       }}

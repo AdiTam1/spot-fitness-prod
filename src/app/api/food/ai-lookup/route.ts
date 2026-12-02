@@ -86,9 +86,14 @@ export const GET = withTelemetryHandler('/api/food/ai-lookup', async (request: N
   }
 
   // 2. Earlier AI answers (shared by all users).
-  const rows = (await listAiRows(key)).filter((r) => !r.trusted);
+  const allRows = await listAiRows(key, { includeBlocked: true });
+  const rows = allRows.filter((r) => !r.trusted && r.reviewStatus !== 'blocked');
   if (rows.length > 0) {
     return json('cached', rows.map(aiRowToCatalogItem));
+  }
+  // An admin blocked what the AI found: do not ask the model again for the same thing.
+  if (allRows.some((r) => r.reviewStatus === 'blocked')) {
+    return json('no_data');
   }
   const prev = await getAiLookup(key);
   if (isAiLookupFresh(prev)) {
