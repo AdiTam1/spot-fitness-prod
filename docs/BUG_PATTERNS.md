@@ -4,7 +4,7 @@ Bug **types** found so far in the history module (GAPS §N, items N1–N9), each
 
 Rule for maintaining this file: the list is by *type*. If a new bug is of a new type, add a new section with exactly five common sibling bugs (so N types always means 5×N entries). If it fits an existing type, add it to "Found here" only.
 
-Currently: **11 types → 55 patterns**.
+Currently: **11 types → 55 patterns**. Results of scanning the whole app for them: `docs/GAPS.md` §O.
 
 "Common" is a judgement based on practitioner write-ups (see Sources) plus our own experience; the sources are mostly blog posts, not rankings, so treat the order inside each type as approximate. Only the first line of each type ("Found here") is verified against this repo.
 

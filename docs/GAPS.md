@@ -157,3 +157,44 @@ Implemented: see `docs/BARCODE_AS_SEARCH_SPEC.md`. These were proposed there and
 | # | Sev | Finding | Where |
 |---|---|---|---|
 | N9 | H | **After "החזר למצב זה" the open `AddMealDrawer` keeps its stale local `items` and only appends.** The server rollback is correct, but the drawer's effect (`lastOpenedKeyRef` unchanged, no unacked adjust job) only adds server items whose `id` is not already in local state (`!existingIds.has(i.id) && !deletedLocalIdsRef.has(i.id)`); it never replaces or removes. If the edit/AI-adjust produced new item ids, the rolled-back items are appended next to the current ones (item count grows with every rollback to a snapshot with other ids; repeated clicks on the same snapshot do nothing), so the UI looks unchanged/duplicated, and a save from the drawer writes the inflated list back and undoes the rollback. Deleting all items locally and rolling back again works, because nothing is left to merge into. Simulated (10 current + 10 snapshot → 20, + 5 older snapshot → 25); not reproduced in a browser. The same path affects restoring a coach-deleted item. Fix: after a successful rollback (or any server-initiated replace), set `items` to `existingEntry.items` instead of merging (e.g. detect a new `history[0]` of kind `rollback_snapshot`/`restore_deleted`, or reset local state from the `onRollbackToEntry` callback). Check meals that were rolled back and saved from the drawer for duplicated items. | `src/components/AddMealDrawer.tsx` effect at ~L661–841 (merge branch ~L799–806), `MealHistoryPanel` rollback button |
+
+## O. Whole-app scan against `docs/BUG_PATTERNS.md` (Dec 2026)
+Method: repo-wide `grep` for the 11 bug types (55 patterns) plus a pass for more severe classes (injection, XSS sinks, IDOR/authorization, CSRF, fail-open limiters, unawaited server work), then reading the matching code. **Not a line-by-line review**: `src/` is ~121k lines (the largest files — `AddMealDrawer.tsx` 9.8k, `CoachDashboardView.tsx` 8k, `page.tsx` 5.4k, `data/route.ts` 4.9k — were only pattern-scanned), nothing was run in a browser, and findings below were not reproduced unless stated. `npm run test:guards`: 22/22 pass. Result: **no new high/critical bug found in this pass**; the open high item in this area is still N9.
+
+### O.1 Findings (all new, all low/medium; code read, behaviour not reproduced)
+| # | Sev | Type | Finding | Where |
+|---|---|---|---|---|
+| O1 | M | T9 | **Fire-and-forget DB writes without `waitUntil` in routes that run on Vercel.** `authenticateActiveSession` fires `void touchUserLastSeenOnServer(...)` on every authenticated request, and the push heartbeat does the same; the query-embedding cache upsert and the barcode-identity queue (timer/`void flush`) are also unawaited. After the response is sent a serverless function can be frozen, so these writes can be silently dropped (last-seen, embedding cache, identities). `serverLogger` and `analyze-meal` do use `waitUntil`, so the pattern is known here but not applied consistently. Not tested on Vercel. | `lib/liveAuth.ts` ~L178, `app/api/push/register/route.ts` ~L74, `lib/supabase.ts` ~L4021, `lib/barcodeIdentities.ts` ~L108 |
+| O2 | L | T9 | **Silent error swallowing is the default style**: 153 one-line `.catch(() => {})` / `.catch(() => null)` and many `catch {` blocks (e.g. `supabase.ts` 36, `offlineOutbox.ts` 24, `israeliScrapers.ts` 20, `page.tsx` 18). Only the sites in this document were read; the rest were not reviewed one by one, so some of them hide real failures. Review the ones in write paths first (`offlineOutbox.ts`, `data/route.ts`, `supabase.ts` writes). | repo-wide |
+| O3 | L | T4 | **Index keys on lists whose items can be removed/edited**: photo list with per-photo inputs (`lbl-input-${idx}` and `key={idx}`), AI-learned preferences, serving-tool images. Removing a middle item can leave the next item showing the removed item's local input state. Not verified to produce a visible bug. | `AddMealDrawer.tsx` ~L6670/6860, `CoachDashboardView.tsx` ~L4743, `ServingToolsManagerModal.tsx` ~L485 |
+| O4 | L | T7 | **UTC "today" in the admin meals export**: `new Date().toISOString().slice(0, 10)` defaults the export range to the previous day between 00:00 and ~02:00/03:00 Israel time. (Other date code uses `T12:00:00Z` correctly.) | `components/AdminMealsExportSection.tsx` ~L33 |
+| O5 | L | T1 | **`Number(x) \|\| default` turns an explicit 0 into the default** for onboarding `defaultTolerancePercent` (→10) and `defaultWaterGoal` (→12). Whether the UI can send 0 was not checked. | `app/api/data/route.ts` ~L3058, ~L3062 |
+| O6 | L | T10 | **Random fallback ids in scrapers**: `rec.smlmitzrach \|\| rec._id \|\| Math.random()` and `entry.id \|\| entry.slug \|\| Math.random()` create a new catalog id on every run for records without a code, so such records would be duplicated each scrape. Not checked whether such records occur. | `lib/scrapers/israeliScrapers.ts` ~L1236, ~L1419 |
+| O7 | L | T8 | **Malformed JSON body**: 16 routes call `await request.json()` without a local `.catch`; only the `/api/data` handler was confirmed to have it inside `try`. Others probably return a generic 500 through `withTelemetryHandler` instead of a 400. Not verified per route. | `app/api/**/route.ts` |
+| O8 | L | convention | **7 routes are not wrapped in `withTelemetryHandler`** (CLAUDE.md convention): `admin/monitoring`, `telemetry/events`, `profile`, `media/view`, `push/register`, `push/coach-alerts`, `app-version`. All except `app-version` (public GET) and `telemetry/events` (cookie signature only, in-memory 30/min limit, so a revoked-but-signed session can still write telemetry rows) do live-session auth and CSRF on POST, so the gap is mostly observability. | listed routes |
+| O9 | L | T11 | **Input state seeded from props**: `useState(trainee.name)` and similar do not follow later prop changes (e.g. a name changed elsewhere and refreshed). Mostly initial-value-by-design; only `TraineeProfileView` is plausibly affected. Not verified. | `TraineeProfileView.tsx` ~L90, `TraineeOnboardingWizard.tsx` ~L161 |
+| O10 | L | security note | `verifyCsrfOrigin` returns `true` when neither `Sec-Fetch-Site` nor `Origin` is present (non-browser or old clients), so CSRF protection relies on `SameSite=Lax` cookies. Acceptable for a browser-driven app; recorded so it is a conscious choice. Rate-limit fail-open behaviour is already tracked in A7. | `lib/serverAuth.ts` ~L427 |
+
+### O.2 Checked and not found (do not re-scan without a reason)
+- **Authorization / IDOR**: all 12 coach actions in `/api/data` that read `body.traineeId` go through `requireAccessibleTraineeForCoach` (status change is primary-owner only); trainee paths force `session.id`; `food/custom` and `media/sign-upload` authorize the target trainee. Not exhaustive over all ~4.9k lines of `data/route.ts`.
+- **Filter injection**: every interpolated `.or(...)` in `supabase.ts` is built from digit-validated input (`/^[0-9]{6,16}$/`, `gtinCandidates`); `ilike` uses `escapeSqlLikePattern`.
+- **XSS sinks**: no `dangerouslySetInnerHTML`, `innerHTML`, `eval` or `new Function` in `src/`.
+- **T3 sorting**: the 14 `.sort()` calls without a comparator all sort ISO date strings or string signatures (correct); no in-place sort of props/state found.
+- **Journal date math** uses `T12:00:00Z` + UTC setters (correct); only O4 is wrong.
+- **Non-null assertions** are rare (3 `find/get()!` sites).
+- Coach notices: the client never clears `pendingCoachDeletedItems` by omitting the key, so the "undefined is dropped by JSON" variant of T1 does not resurrect them.
+
+### O.3 Coverage per type
+| Type | Result |
+|---|---|
+| T1 optional vs explicit | N1, N4 (earlier); O5 new; `??`-reset pattern checked in meal merge, not elsewhere |
+| T2 lost update | N2 (earlier); trainee writes go through CAS (guards pass); whole-row upserts in `supabase.ts` not individually reviewed |
+| T3 ordering | N3 (earlier); no new |
+| T4 index lookup | N5 (earlier); O3 new |
+| T5 encoding | N5 (earlier); not scanned repo-wide (needs a list of every rendered stored string) |
+| T6 null access | N6 (earlier); only partially scanned (`.name.trim()` sites listed, not each verified) |
+| T7 inconsistent logic | N6 (earlier); O4 new; duplicate-logic search not done |
+| T8 validation | N7 (earlier); O7 new |
+| T9 silent failure | N7 (earlier); O1, O2 new |
+| T10 collisions | N8 (earlier); O6 new |
+| T11 stale UI state | N9 (earlier); O9 new; effects with merge-only syncing outside `AddMealDrawer` not scanned |
