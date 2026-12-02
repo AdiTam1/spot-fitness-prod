@@ -9,7 +9,7 @@ import {
   verifyCsrfOrigin,
 } from '@/lib/serverAuth';
 import { authenticateActiveSession } from '@/lib/liveAuth';
-import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
+import { BadJsonBodyError, withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 import { updateTraineeAtomic } from '@/lib/serverStore';
 
 export const POST = withTelemetryHandler('/api/profile', async (request: NextRequest) => {
@@ -59,6 +59,9 @@ export const POST = withTelemetryHandler('/api/profile', async (request: NextReq
     });
     return attachSessionCookie(res, updatedUser);
   } catch (error) {
+    if (error instanceof BadJsonBodyError) {
+      return NextResponse.json({ error: 'גוף הבקשה אינו תקין' }, { status: 400 });
+    }
     console.error('Update trainee profile error:', error);
     return NextResponse.json(
       { error: 'שגיאה בעדכון פרטי הפרופיל' },

@@ -662,9 +662,12 @@ export function AddMealDrawer({
   // After a server-side rollback the server meal is the source of truth: REPLACE the local draft.
   // (The sync effect below only appends unseen items, so without this a rolled-back meal is shown
   // merged with the current items and saving it writes the inflated list back.)
-  const adoptServerMealAfterRollback = () => {
+  const adoptServerMealAfterRollback = (onlyIfRolledBack = false) => {
     const fresh = existingEntryRef.current;
     if (!fresh) return;
+    // The rollback answer is patched into the page state without any network wait afterwards, so this ref can still
+    // be the pre-rollback meal here: then the sync effect (it sees the new rollback event) adopts it on the next render.
+    if (onlyIfRolledBack && fresh.history?.[0]?.kind !== 'rollback_snapshot') return;
     const adopted = adoptServerMealState(fresh, mealSlot?.timeHint || '');
     deletedLocalIdsRef.current.clear();
     itemScaleBaseRef.current = {};
@@ -1495,6 +1498,10 @@ export function AddMealDrawer({
         }
         const dbBrands = (Array.isArray(data.availableBrands) ? data.availableBrands : []) as string[];
         const needsLive = Boolean(data.needsLiveFallback) && cleanLen >= 3;
+        if (data.dbDegraded) {
+          // the full catalog could not be queried: say so instead of silently showing fewer results
+          setSearchError('המאגר המלא לא זמין כרגע — מוצגות תוצאות חלקיות מהמאגר המקומי. אפשר לנסות שוב בעוד רגע.');
+        }
         const mCount = data.mohCount || 0;
         const sCount = data.scraperCount || data.syncedCount || 0;
         const semOn = typeof data.semanticSearchEnabled === 'boolean'
@@ -8234,7 +8241,7 @@ export function AddMealDrawer({
                           mealSlotId: mealSlot.id,
                           historyEntryId,
                         });
-                        if (!res || !res.error) adoptServerMealAfterRollback();
+                        if (!res || !res.error) adoptServerMealAfterRollback(true);
                         return res;
                       }
                     : undefined

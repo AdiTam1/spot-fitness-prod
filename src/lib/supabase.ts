@@ -3055,7 +3055,7 @@ export async function searchFoodCatalogSql(opts: {
   queryEmbeddingText?: string | null;
   semanticWeight?: number;
   limit?: number;
-}): Promise<{ items: FoodCatalogItem[]; tableReady: boolean; usedHybridRpc?: boolean; usedSemanticRrf?: boolean }> {
+}): Promise<{ items: FoodCatalogItem[]; tableReady: boolean; usedHybridRpc?: boolean; usedSemanticRrf?: boolean; dbError?: boolean }> {
   if (!supabase) return { items: [], tableReady: false };
   const limit = Math.min(60, Math.max(1, opts.limit || 36));
   const qRaw = (opts.query || '').trim();
@@ -3262,7 +3262,7 @@ export async function searchFoodCatalogSql(opts: {
       const { data, error } = await req.order('updated_at', { ascending: false }).limit(limit);
       if (error) {
         if (!isMissingFoodTableError(error)) warnDbErrorThrottled('searchFoodCatalogSql', error);
-        return { items: [], tableReady: !isMissingFoodTableError(error) };
+        return { items: [], tableReady: !isMissingFoodTableError(error), dbError: !isMissingFoodTableError(error) };
       }
       const items = (data || [])
         .map((r) => mapSqlRowToFoodCatalogItem(r as Record<string, unknown>))
@@ -3274,7 +3274,7 @@ export async function searchFoodCatalogSql(opts: {
       const { data, error } = await runFilteredQuery('retail_only', limit);
       if (error) {
         if (!isMissingFoodTableError(error)) warnDbErrorThrottled('searchFoodCatalogSql', error);
-        return { items: [], tableReady: !isMissingFoodTableError(error) };
+        return { items: [], tableReady: !isMissingFoodTableError(error), dbError: !isMissingFoodTableError(error) };
       }
       const items = (data || [])
         .map((r) => mapSqlRowToFoodCatalogItem(r as Record<string, unknown>))
@@ -3299,7 +3299,7 @@ export async function searchFoodCatalogSql(opts: {
     return { items, tableReady: true, usedHybridRpc: false };
   } catch (err) {
     warnDbErrorThrottled('searchFoodCatalogSql', err);
-    return { items: [], tableReady: false };
+    return { items: [], tableReady: false, dbError: true };
   }
 }
 

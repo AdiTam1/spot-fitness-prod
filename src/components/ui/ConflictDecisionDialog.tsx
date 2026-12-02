@@ -19,8 +19,10 @@ export function formatDayHe(value?: string): string {
   const d = /^\d{4}-\d{2}-\d{2}$/.test(value) ? new Date(`${value}T12:00:00Z`) : new Date(value);
   if (Number.isNaN(d.getTime())) return '';
   const weekday = d.toLocaleDateString('he-IL', { weekday: 'short', timeZone: TZ });
-  const date = d.toLocaleDateString('he-IL', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: TZ });
-  return `${weekday} ${date}`;
+  // assembled from parts so every WebView prints the same DD.MM.YYYY
+  const parts = new Intl.DateTimeFormat('he-IL', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: TZ }).formatToParts(d);
+  const pick = (t: string) => parts.find((p) => p.type === t)?.value || '';
+  return `${weekday} ${pick('day')}.${pick('month')}.${pick('year')}`;
 }
 
 /** "10:42" in Israel time for an ISO timestamp. */

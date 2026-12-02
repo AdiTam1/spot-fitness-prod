@@ -3780,6 +3780,39 @@ export default function HomePage() {
     [coachPreviewTraineeId, forceRollbackRefresh]
   );
 
+  /**
+   * Patches ONE meal returned by a rollback / restore into the local state (no full download). Returns false when the
+   * answer carries no meal (older server): the caller then falls back to a forced refresh.
+   */
+  const applyServerMeal = (json: {
+    traineeId?: string;
+    date?: string;
+    mealSlotId?: string;
+    meal?: LoggedMealEntry | null;
+  } | null): boolean => {
+    if (!json?.meal || !json.traineeId || !json.date || !json.mealSlotId) return false;
+    const { traineeId, date, mealSlotId, meal } = json as Required<Pick<typeof json, 'traineeId' | 'date' | 'mealSlotId'>> & { meal: LoggedMealEntry };
+    const patch = (list: TraineeProfile[]): TraineeProfile[] =>
+      list.map((t) => {
+        if (t.id !== traineeId) return t;
+        const day = t.logs?.[date] ?? {
+          date,
+          dayType: 'workout' as const,
+          waterCups: 0,
+          waterGoal: 12,
+          weightKg: t.currentWeight,
+          meals: {},
+        };
+        return {
+          ...t,
+          logs: { ...t.logs, [date]: { ...day, meals: { ...(day.meals || {}), [mealSlotId]: meal } } },
+        };
+      });
+    traineesRef.current = patch(traineesRef.current);
+    setTrainees(patch);
+    return true;
+  };
+
   const handleRestoreCoachDeletedItem = async (params: {
     date: string;
     mealSlotId: string;
@@ -3802,12 +3835,7 @@ export default function HomePage() {
       return { error: errMsg };
     }
     const json = await res.json().catch(() => null);
-    if (json?.trainee) {
-      setTrainees((prev) =>
-        prev.map((t) => (t.id === json.trainee.id ? json.trainee : t))
-      );
-    }
-    await forceRollbackRefresh();
+    if (!applyServerMeal(json)) await forceRollbackRefresh();
     return {};
   };
 
@@ -3832,12 +3860,7 @@ export default function HomePage() {
       return { error: errMsg };
     }
     const json = await res.json().catch(() => null);
-    if (json?.trainee) {
-      setTrainees((prev) =>
-        prev.map((t) => (t.id === json.trainee.id ? json.trainee : t))
-      );
-    }
-    await forceRollbackRefresh();
+    if (!applyServerMeal(json)) await forceRollbackRefresh();
     return {};
   };
 

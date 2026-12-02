@@ -351,3 +351,43 @@ describe('review findings: feedback, unchanged coach saves, missing meals', () =
     assert.equal(ev.mealTimeSnapshot, '07:45');
   });
 });
+
+describe('slim answers, duplicate discards, malformed bodies', () => {
+  it('rollback and restore answer with only the changed meal (no whole trainee)', async () => {
+    await traineeSave('g1', [it0('a', 'אורז', 200)], { baseCoachEventId: '' });
+    await coachSave('g1', [it0('c', 'עוף', 300)]);
+    await traineeSave('g1', [it0('a', 'אורז', 200), it0('b', 'תפוח', 80)], { baseCoachEventId: '', overrideConcurrentEdit: true });
+    const target = (await readMeal('g1')).history.find((h: any) => h.kind === 'conflict_override');
+    const res = await data.POST(mk('/api/data', 'POST', tc, { action: 'rollback-meal-history', date: DATE, mealSlotId: 'g1', historyEntryId: target.id }));
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    const body = JSON.parse(text);
+    assert.equal(body.trainee, undefined, 'the whole trainee is no longer returned');
+    assert.equal(body.traineeId, tid);
+    assert.equal(body.date, DATE);
+    assert.equal(body.mealSlotId, 'g1');
+    assert.deepEqual(body.meal.items.map((i: any) => i.name), ['עוף']);
+    assert.ok(text.length < 8000, `compact answer (${text.length} bytes)`);
+  });
+
+  it('setting the same version aside twice in a row records it once', async () => {
+    await traineeSave('g2', [it0('a', 'אורז', 200)], { baseCoachEventId: '' });
+    await coachSave('g2', [it0('c', 'עוף', 300)]);
+    const discard = () =>
+      traineeSave('g2', [it0('a', 'אורז', 200), it0('b', 'תפוח', 80)], { baseCoachEventId: '', discardConflictingEdit: true });
+    assert.equal((await discard()).status, 200);
+    assert.equal((await discard()).status, 200);
+    assert.equal((await readMeal('g2')).history.filter((h: any) => h.kind === 'conflict_discard').length, 1);
+  });
+
+  it('a malformed JSON body is a 400 for /api/data', async () => {
+    const res = await data.POST(
+      new NextRequest('http://localhost/api/data', {
+        method: 'POST',
+        headers: { cookie: tc, 'content-type': 'application/json', 'x-real-ip': '192.0.7.1' },
+        body: '{oops',
+      })
+    );
+    assert.equal(res.status, 400);
+  });
+});

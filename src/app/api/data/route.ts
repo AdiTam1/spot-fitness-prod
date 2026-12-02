@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { waitUntil } from '@vercel/functions';
 import {
   ApiTelemetryContext,
+  BadJsonBodyError,
   withTelemetryHandler,
 } from '@/lib/telemetry/withApiTelemetry';
 import { mapDataActionToAudit } from '@/lib/telemetry/dataActionAudit';
@@ -85,7 +86,7 @@ import {
 } from '@/lib/mealHistory';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
 import { sortIsoWeighIns } from '@/lib/weightHistory';
-import { buildServerConflictDetail, type ConflictServerDetail } from '@/lib/conflictDetail';
+import { buildServerConflictDetail, toLiteItems, type ConflictServerDetail } from '@/lib/conflictDetail';
 import {
   isStaleAgainstCoachEdit,
   isStaleAgainstTraineeEdit,
@@ -2310,9 +2311,14 @@ async function handleDataPost(
         );
       }
 
+      // Only the changed meal goes back (the client patches it in): the whole trainee used to be returned and then
+      // downloaded again by the client, which is real Fast Origin Transfer for a one-meal change.
       return NextResponse.json({
         ok: true,
-        trainee: sanitizeTraineeForClient(updated),
+        traineeId: updated.id,
+        date: dateKey,
+        mealSlotId,
+        meal: updated.logs?.[dateKey]?.meals?.[mealSlotId] ?? null,
       });
     }
 
@@ -2427,7 +2433,10 @@ async function handleDataPost(
 
       return NextResponse.json({
         ok: true,
-        trainee: sanitizeTraineeForClient(updated),
+        traineeId: updated.id,
+        date: dateKey,
+        mealSlotId,
+        meal: updated.logs?.[dateKey]?.meals?.[mealSlotId] ?? null,
       });
     }
 
@@ -2769,6 +2778,13 @@ async function handleDataPost(
             // The other side may have removed the meal meanwhile: it then stays empty (their version) and only
             // carries the user's version in its history, so nothing is lost and nothing is "saved" against the choice.
             const meal: LoggedMealEntry = storedMeal ?? ({ mealSlotId, items: [], updatedAt: '' } as LoggedMealEntry);
+            // the very same version set aside again right after itself (a retry without the idempotency key) adds nothing
+            const lastEv = meal.history?.[0];
+            const sameAsLast =
+              lastEv?.kind === 'conflict_discard' &&
+              lastEv.actorId === conflictActor.id &&
+              JSON.stringify(toLiteItems(lastEv.itemsSnapshot)) === JSON.stringify(toLiteItems(ev.itemsSnapshot)) &&
+              (lastEv.mealTimeSnapshot ?? '') === (ev.mealTimeSnapshot ?? '');
             discardRecorded = true;
             return {
               ...t,
@@ -2776,7 +2792,7 @@ async function handleDataPost(
                 ...t.logs,
                 [dateKey]: {
                   ...day,
-                  meals: { ...(day.meals || {}), [mealSlotId]: { ...meal, history: prependHistoryEvent(meal.history, ev) } },
+                  meals: { ...(day.meals || {}), [mealSlotId]: { ...meal, history: sameAsLast ? meal.history : prependHistoryEvent(meal.history, ev) } },
                 },
               },
               ...(idemScopeKey
@@ -5055,6 +5071,10 @@ async function handleDataPost(
 
     return NextResponse.json({ error: 'פעולה לא חוקית' }, { status: 400 });
   } catch (err) {
+    if (err instanceof BadJsonBodyError) {
+      ctx.setErrorCode('BAD_JSON_BODY', 'גוף הבקשה אינו JSON תקין');
+      return NextResponse.json({ error: 'גוף הבקשה אינו תקין' }, { status: 400 });
+    }
     console.error('[POST /api/data Error]:', err);
     const rawMsg = err instanceof Error ? err.message : '';
     const isConflict = rawMsg.includes('CONCURRENT_CONFLICT');
