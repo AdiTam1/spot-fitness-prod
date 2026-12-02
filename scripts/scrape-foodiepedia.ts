@@ -130,6 +130,18 @@ async function main() {
     /* first run */
   }
 
+  // Ctrl+C: save progress at once (state is otherwise written every 25 pages). JS is single-threaded, so the
+  // handler never runs between "item appended" and "page marked visited".
+  process.on('SIGINT', () => {
+    try {
+      fs.writeFileSync(statePath + '.tmp', JSON.stringify(state));
+      fs.renameSync(statePath + '.tmp', statePath);
+      console.error('\nInterrupted — progress saved. Run the same command to resume.');
+    } finally {
+      process.exit(130);
+    }
+  });
+
   const summary = await runFoodiepediaCrawl({
     sitemapXml,
     state,
