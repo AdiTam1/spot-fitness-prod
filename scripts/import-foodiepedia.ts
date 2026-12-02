@@ -15,7 +15,9 @@ import path from 'node:path';
 import {
   importFoodiepediaLines,
   parseFoodiepediaJsonl,
+  parseFoodiepediaPartialJsonl,
   parseFoodiepediaRejectedJsonl,
+  partialToIdentity,
   rejectedToQueueRow,
 } from '../src/lib/scrapers/foodiepediaImport';
 
@@ -23,12 +25,15 @@ const apply = process.argv.includes('--apply');
 const file = path.resolve(process.argv.find((a) => a.startsWith('--file='))?.slice(7) ?? '.data/foodiepedia/items.jsonl');
 
 const rejectedFile = path.join(path.dirname(file), 'rejected.jsonl');
+const partialFile = path.join(path.dirname(file), 'partial.jsonl');
 
 async function main() {
   const { lines, skipped } = parseFoodiepediaJsonl(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
   const { rows: rejected, skipped: rejectedSkipped } = parseFoodiepediaRejectedJsonl(
     fs.existsSync(rejectedFile) ? fs.readFileSync(rejectedFile, 'utf8') : ''
   );
+  const { rows: partial } = parseFoodiepediaPartialJsonl(fs.existsSync(partialFile) ? fs.readFileSync(partialFile, 'utf8') : '');
+  console.log(`${partial.length} calories-only products (kept as barcode identities only)`);
   console.log(`${lines.length} unique products (${skipped} malformed/foreign lines skipped) in ${file}`);
   console.log(`${rejected.length} rejected products waiting for admin review (${rejectedSkipped} malformed lines skipped)`);
   if (!apply) {
@@ -37,6 +42,7 @@ async function main() {
   }
   const { supabase, isSupabaseConfigured, upsertFoodCatalogItemsToSupabase } = await import('../src/lib/supabase');
   const { queueRejectedItems } = await import('../src/lib/catalogReviewQueue');
+  const { queueBarcodeIdentity, flushBarcodeIdentities } = await import('../src/lib/barcodeIdentities');
   if (!isSupabaseConfigured || !supabase) {
     console.error('SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are not set.');
     process.exit(2);
@@ -48,8 +54,10 @@ async function main() {
       return error ? { ok: false, saved: 0, error: error.message } : { ok: true, saved: Number(data) || 0 };
     },
   });
+  for (const p of partial) queueBarcodeIdentity(partialToIdentity(p));
+  const identities = await flushBarcodeIdentities();
   const queued = await queueRejectedItems(rejected.map(rejectedToQueueRow));
-  console.log(JSON.stringify({ ...res, rejectedQueued: queued.saved, rejectedError: queued.error }, null, 2));
+  console.log(JSON.stringify({ ...res, rejectedQueued: queued.saved, partialIdentities: identities, rejectedError: queued.error }, null, 2));
   if (res.error || !queued.ok) process.exit(1);
 }
 

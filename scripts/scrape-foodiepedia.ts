@@ -6,7 +6,8 @@
  *
  * Output (git-ignored, under .data/foodiepedia/):
  *   items.jsonl   one {item, details} per line (append-only; dedupe by item.id when importing)
- *   rejected.jsonl  pages with an unusable nutrition block (for the admin review queue)
+ *   rejected.jsonl  pages with all/most macros but unusable values (admin review queue)
+ *   partial.jsonl   calories-only pages (kept as barcode identities; nothing to approve)
  *   state.json    visited URLs (resumable; pages are re-checked only after --recheck-days)
  *   sitemap.xml   cached sitemap (refetched after 24 h)
  *
@@ -94,6 +95,7 @@ async function main() {
   const statePath = path.join(outDir, 'state.json');
   const itemsPath = path.join(outDir, 'items.jsonl');
   const rejectedPath = path.join(outDir, 'rejected.jsonl');
+  const partialPath = path.join(outDir, 'partial.jsonl');
   const sitemapPath = path.join(outDir, 'sitemap.xml');
 
   let sitemapXml = '';
@@ -128,6 +130,7 @@ async function main() {
     deadlineMs: maxMinutes ? Date.now() + maxMinutes * 60_000 : undefined,
     recheckDays,
     onItem: (item, details) => fs.appendFileSync(itemsPath, JSON.stringify({ item, details }) + '\n'),
+    onPartial: (p) => fs.appendFileSync(partialPath, JSON.stringify(p) + '\n'),
     onRejected: (r) => fs.appendFileSync(rejectedPath, JSON.stringify(r) + '\n'),
     onCheckpoint: (s) => {
       fs.writeFileSync(statePath + '.tmp', JSON.stringify(s));

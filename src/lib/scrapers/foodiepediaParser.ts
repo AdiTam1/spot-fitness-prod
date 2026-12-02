@@ -61,10 +61,13 @@ function readJsonLdProduct(html: string): Record<string, unknown> | null {
   return null;
 }
 
+const BIDI_MARKS = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const stripBidi = (v: string) => v.replace(BIDI_MARKS, '');
+
 function nameOf(v: unknown): string {
-  if (typeof v === 'string') return v.trim();
+  if (typeof v === 'string') return stripBidi(v).trim();
   if (v && typeof v === 'object' && typeof (v as { name?: unknown }).name === 'string') {
-    return String((v as { name: string }).name).trim();
+    return stripBidi(String((v as { name: string }).name)).trim();
   }
   return '';
 }
@@ -169,7 +172,7 @@ function h3Block(sectionHtml: string, title: string): string {
   return next < 0 ? rest : rest.slice(0, next);
 }
 
-const text = (html: string) => decodeHtmlEntities(stripHtmlTags(html)).replace(/\s+/g, ' ').trim();
+const text = (html: string) => stripBidi(decodeHtmlEntities(stripHtmlTags(html))).replace(/\s+/g, ' ').trim();
 const spans = (html: string) =>
   [...html.matchAll(/<span[^>]*>([^<]+)<\/span>/g)].map((m) => text(m[1])).filter(Boolean);
 
@@ -205,7 +208,9 @@ function readDetails(
     kosher: para('כשרות'),
     storage: para('אחסון'),
     sizeText,
-    sizeGrams: sizeText ? (extractPackageGramsFromText(sizeText) ?? undefined) : undefined,
+    sizeGrams: sizeText && /(גרם|ג'|ג"|ק"ג|ק״ג|קג)/.test(sizeText) && !/(מ"ל|מ״ל|מל|ליטר)/.test(sizeText)
+      ? (extractPackageGramsFromText(sizeText) ?? undefined)
+      : undefined,
     categoryPath: category,
     ingredients: para('רכיבים'),
     allergensContain: spans(h3Block(label, 'מכיל')),
@@ -231,12 +236,30 @@ export interface FoodiepediaRejected {
   details: FoodCatalogDetails;
 }
 
+/**
+ * The page lists calories only (no protein / carbs / fat) — typical for imported products.
+ * Nothing an admin could approve, so it is NOT queued for review; only barcode + name + brand + size are
+ * kept (barcode_identities), the rest of the page is still saved in `details`.
+ */
+export interface FoodiepediaPartial {
+  kind: 'partial';
+  id: string;
+  name: string;
+  barcode?: string;
+  brand?: string;
+  sizeText?: string;
+  sourceUrl: string;
+  extractedMacros: { calories?: number; protein?: number; carbs?: number; fat?: number };
+  details: FoodCatalogDetails;
+}
+
 export type FoodiepediaParseOutcome =
   | { kind: 'item'; item: FoodCatalogItem; details: FoodCatalogDetails }
   /** Valid product page without a nutrition block (price-only product, category page, ...). */
   | { kind: 'no_nutrition' }
   /** Nutrition block exists but is not usable as per-100g macros (wrong basis, impossible values). */
-  | FoodiepediaRejected;
+  | FoodiepediaRejected
+  | FoodiepediaPartial;
 
 export function parseFoodiepediaProduct(html: string, url: string): FoodiepediaParseOutcome {
   const ld = readJsonLdProduct(html);
@@ -275,6 +298,20 @@ export function parseFoodiepediaProduct(html: string, url: string): FoodiepediaP
   // The block must be explicitly "per 100 g"; anything else (per serving) would corrupt the catalog.
   const basis = decodeHtmlEntities(stripHtmlTags(section));
   if (!/ל-?\s*100\s*גרם/.test(basis)) return reject('not_per_100g');
+  if (protein === undefined && carbs === undefined && fat === undefined) {
+    const r = reject('missing_macro_labels');
+    return {
+      kind: 'partial',
+      id: r.id,
+      name: r.name,
+      ...(r.barcode ? { barcode: r.barcode } : {}),
+      ...(r.brand ? { brand: r.brand } : {}),
+      ...(r.details.sizeText ? { sizeText: r.details.sizeText } : {}),
+      sourceUrl: url,
+      extractedMacros: r.extractedMacros,
+      details: r.details,
+    };
+  }
   if (calories === undefined || protein === undefined || carbs === undefined || fat === undefined) {
     return reject('missing_macro_labels');
   }

@@ -5,7 +5,7 @@
  * Both writers are injected so the logic is unit-tested without a database.
  */
 import type { FoodCatalogItem } from '@/types/nutrition';
-import type { FoodCatalogDetails, FoodiepediaRejected } from './foodiepediaParser';
+import type { FoodCatalogDetails, FoodiepediaPartial, FoodiepediaRejected } from './foodiepediaParser';
 
 export interface FoodiepediaLine {
   item: FoodCatalogItem;
@@ -97,5 +97,37 @@ export function rejectedToQueueRow(r: FoodiepediaRejected) {
     extracted: r.extractedMacros,
     rawRows: r.rawNutritionRows,
     details: r.details,
+  };
+}
+
+/** Parses partial.jsonl (calories-only pages); keeps the LAST line per id. */
+export function parseFoodiepediaPartialJsonl(raw: string): { rows: FoodiepediaPartial[]; skipped: number } {
+  const byId = new Map<string, FoodiepediaPartial>();
+  let skipped = 0;
+  for (const row of raw.split('\n')) {
+    if (!row.trim()) continue;
+    try {
+      const v = JSON.parse(row) as Partial<FoodiepediaPartial>;
+      if (v?.kind !== 'partial' || !v.id || !v.name || !v.id.startsWith('foodiepedia-')) {
+        skipped++;
+        continue;
+      }
+      byId.set(v.id, v as FoodiepediaPartial);
+    } catch {
+      skipped++;
+    }
+  }
+  return { rows: [...byId.values()], skipped };
+}
+
+/** Input for `queueBarcodeIdentity` (it validates length/checksum itself and drops invalid barcodes). */
+export function partialToIdentity(p: FoodiepediaPartial) {
+  return {
+    barcode: p.barcode ?? '',
+    name: p.name,
+    brand: p.brand,
+    sizeText: p.sizeText,
+    sourceUrl: p.sourceUrl,
+    source: 'foodiepedia',
   };
 }

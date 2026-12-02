@@ -17,7 +17,9 @@ import {
 import {
   importFoodiepediaLines,
   parseFoodiepediaJsonl,
+  parseFoodiepediaPartialJsonl,
   parseFoodiepediaRejectedJsonl,
+  partialToIdentity,
   rejectedToQueueRow,
 } from '../scrapers/foodiepediaImport';
 import { buildApprovedCatalogItem, macroCalorieMismatch, parseApproveMacros, type CatalogReviewEntry } from '../catalogReviewQueue';
@@ -280,6 +282,72 @@ describe('foodiepedia import', () => {
     }, 2);
     assert.equal(bad.error, 'boom');
     assert.equal(bad.items, 2);
+  });
+});
+
+describe('foodiepedia calories-only pages and Israeli-first ordering', () => {
+  // real shape from the first 20 pages: the nutrition grid has the calories tile only
+  const caloriesOnly = productHtml
+    .replace(/<div class="overflow-hidden[^>]*>(?:(?!<div class="overflow-hidden)[\s\S])*?(?:חלבון|פחמימות|סוכר|שומן|נתרן)[^<]*<\/div><\/div><\/div>/g, '');
+
+  it('a calories-only page is partial: not an item, not a review-queue row', () => {
+    const out = parseFoodiepediaProduct(caloriesOnly, PRODUCT_URL);
+    assert.equal(out.kind, 'partial');
+    if (out.kind !== 'partial') return;
+    assert.deepEqual(out.extractedMacros, { calories: 374, protein: undefined, carbs: undefined, fat: undefined });
+    assert.equal(out.barcode, '7290116936024');
+    assert.equal(out.details.manufacturer, 'נוטרישן גרופ פי.אל.סי');
+  });
+
+  it('some-but-not-all macros still goes to the review queue', () => {
+    const noFat = productHtml.replace('שומן (גרם)', 'משהו אחר');
+    assert.equal(parseFoodiepediaProduct(noFat, PRODUCT_URL).kind, 'invalid');
+  });
+
+  it('crawl routes partial pages to onPartial and records them', async () => {
+    const got: string[] = [];
+    const state = emptyFoodiepediaState();
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap([PRODUCT_URL]),
+      state, delayMs: 0, sleep: async () => {},
+      fetchPage: async () => ({ status: 200, text: caloriesOnly }),
+      onItem: () => assert.fail('not an item'),
+      onRejected: () => assert.fail('not a review row'),
+      onPartial: (p) => { got.push(p.id); },
+    });
+    assert.deepEqual(got, ['foodiepedia-7290116936024']);
+    assert.equal(s.partial, 1);
+    assert.equal(state.visited[PRODUCT_URL].result, 'partial');
+  });
+
+  it('crawls Israeli barcodes (729...) first, keeping order inside each group', () => {
+    const f = (b: string, n: string) => `https://foodiepedia.co.il/מחירים/${n}-${b}/`;
+    const urls = [f('11182700954', 'a'), f('1220000750166', 'b'), f('7290000000011', 'c'), f('7290000000028', 'd')];
+    assert.deepEqual(selectPendingFoodiepediaUrls(sitemap(urls), emptyFoodiepediaState(), Date.now()), [urls[2], urls[3], urls[0], urls[1]]);
+  });
+
+  it('strips invisible bidi marks and does not call ml/litre sizes grams', () => {
+    const html = productHtml
+      .replace('>תנובה<', '>תנובה\u200f<')
+      .replace('62 גרם', '360 מ"ל');
+    const out = parseFoodiepediaProduct(html, PRODUCT_URL);
+    assert.equal(out.kind, 'item');
+    if (out.kind !== 'item') return;
+    assert.equal(out.details.brand, 'תנובה');
+    assert.equal(out.details.sizeText, '360 מ"ל');
+    assert.equal(out.details.sizeGrams, undefined);
+  });
+
+  it('partial.jsonl round trip feeds the barcode-identity queue input', () => {
+    const out = parseFoodiepediaProduct(caloriesOnly, PRODUCT_URL);
+    assert.equal(out.kind, 'partial');
+    if (out.kind !== 'partial') return;
+    const { rows, skipped } = parseFoodiepediaPartialJsonl([JSON.stringify(out), 'bad'].join('\n'));
+    assert.equal(rows.length, 1);
+    assert.equal(skipped, 1);
+    const id = partialToIdentity(rows[0]);
+    assert.equal(id.barcode, '7290116936024');
+    assert.equal(id.source, 'foodiepedia');
   });
 });
 

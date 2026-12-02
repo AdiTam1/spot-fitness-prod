@@ -5,13 +5,13 @@
  */
 import type { FoodCatalogItem } from '@/types/nutrition';
 import { parseXmlSitemapEntries } from './catalogHash';
-import { isFoodiepediaProductUrl, parseFoodiepediaProduct, type FoodCatalogDetails, type FoodiepediaRejected } from './foodiepediaParser';
+import { foodiepediaBarcodeFromUrl, isFoodiepediaProductUrl, parseFoodiepediaProduct, type FoodCatalogDetails, type FoodiepediaPartial, type FoodiepediaRejected } from './foodiepediaParser';
 
 /** Hard floor: never faster than one request per 3 s, whatever the caller passes. */
 export const FOODIEPEDIA_MIN_DELAY_MS = 3000;
 export const FOODIEPEDIA_DEFAULT_RECHECK_DAYS = 90;
 
-export type FoodiepediaVisitResult = 'item' | 'no_nutrition' | 'invalid' | 'gone';
+export type FoodiepediaVisitResult = 'item' | 'no_nutrition' | 'invalid' | 'partial' | 'gone';
 
 export interface FoodiepediaState {
   version: 1;
@@ -28,6 +28,7 @@ export interface FoodiepediaCrawlSummary {
   items: number;
   noNutrition: number;
   invalid: number;
+  partial: number;
   gone: number;
   pendingAfter: number;
   lastStatus?: number;
@@ -39,6 +40,8 @@ export interface FoodiepediaCrawlOptions {
   fetchPage: (url: string) => Promise<{ status: number; text: string }>;
   onItem: (item: FoodCatalogItem, details: FoodCatalogDetails) => void | Promise<void>;
   /** Pages with an unusable nutrition block — kept for manual admin review, never silently dropped. */
+  /** Calories-only pages (no protein/carbs/fat): kept as barcode identities, never queued for review. */
+  onPartial?: (partial: FoodiepediaPartial) => void | Promise<void>;
   onRejected?: (rejected: FoodiepediaRejected) => void | Promise<void>;
   /** Called every `checkpointEvery` requests and at the end — persist `state` here. */
   onCheckpoint?: (state: FoodiepediaState) => void | Promise<void>;
@@ -58,7 +61,7 @@ export function selectPendingFoodiepediaUrls(
   recheckDays = FOODIEPEDIA_DEFAULT_RECHECK_DAYS
 ): string[] {
   const maxAge = recheckDays * 86_400_000;
-  return parseXmlSitemapEntries(sitemapXml)
+  const pending = parseXmlSitemapEntries(sitemapXml)
     .map((e) => e.url)
     .filter(isFoodiepediaProductUrl)
     .filter((url) => {
@@ -67,6 +70,10 @@ export function selectPendingFoodiepediaUrls(
       const age = nowMs - Date.parse(v.at);
       return !(Number.isFinite(age) && age < maxAge);
     });
+  // The sitemap is sorted by barcode, so foreign imports (short barcodes, usually calories-only) come first.
+  // Israeli products (729...) are what users scan here: crawl them first. Order inside each group is kept.
+  const israeli = (u: string) => (foodiepediaBarcodeFromUrl(u) ?? '').startsWith('729');
+  return [...pending.filter(israeli), ...pending.filter((u) => !israeli(u))];
 }
 
 export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promise<FoodiepediaCrawlSummary> {
@@ -82,6 +89,7 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
     items: 0,
     noNutrition: 0,
     invalid: 0,
+    partial: 0,
     gone: 0,
     pendingAfter: pending.length,
   };
@@ -124,6 +132,10 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
         await opts.onItem(out.item, out.details);
         opts.state.visited[url] = { at, result: 'item' };
         s.items++;
+      } else if (out.kind === 'partial') {
+        await opts.onPartial?.(out);
+        opts.state.visited[url] = { at, result: 'partial' };
+        s.partial++;
       } else if (out.kind === 'invalid') {
         await opts.onRejected?.(out);
         opts.state.visited[url] = { at, result: 'invalid', reason: out.reason };
