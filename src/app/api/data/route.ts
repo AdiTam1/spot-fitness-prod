@@ -2862,6 +2862,7 @@ async function handleDataPost(
             date: dateKey,
             mealSlotId,
             conflictEventId: conflict.eventId,
+            ...(byCoach ? { coachEventId: conflict.eventId } : {}), // field name of earlier client builds
           },
           { status: 412 }
         );
@@ -2990,7 +2991,7 @@ async function handleDataPost(
           ),
           weightHistory:
             !todayBlocked && Array.isArray(traineeInput.weightHistory)
-              ? sortIsoWeighIns(sanitizeWeightHistory(traineeInput.weightHistory.slice(-60)))
+              ? sortIsoWeighIns(sanitizeWeightHistory(traineeInput.weightHistory.slice(-400))).slice(-60)
               : existing.weightHistory,
           measurementsHistory:
             !todayBlocked && Array.isArray(traineeInput.measurementsHistory)

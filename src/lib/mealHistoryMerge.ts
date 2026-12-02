@@ -7,8 +7,11 @@ export const MAX_MEAL_HISTORY_ENTRIES_MERGED = 45;
  * rollback events are written by the server, so a NEW event of any other kind from a trainee is rejected.
  */
 const TRAINEE_CLIENT_KINDS = new Set<string>(['manual_add', 'manual_edit', 'manual_remove']);
-/** A new client event dated further ahead than this is rejected (it would push real events out of the 45-event cap). */
-const MAX_FUTURE_EVENT_MS = 24 * 60 * 60 * 1000;
+/** A new client event dated further ahead than this is rejected (a fast device clock would otherwise stay "newest" and hide later conflicts). */
+const MAX_FUTURE_EVENT_MS = 10 * 60 * 1000;
+
+/** Events that record an attempt but change nothing in the meal must never raise a stale-save conflict. */
+const NON_CONTENT_KINDS = new Set<string>(['ai_failed']);
 
 function isUsableEvent(ev: unknown): ev is MealHistoryEntry {
   const e = ev as Partial<MealHistoryEntry> | null | undefined;
@@ -88,7 +91,7 @@ export function newestNonTraineeEventId(history: MealHistoryEntry[] | undefined)
   let best: MealHistoryEntry | undefined;
   let bestTs = -Infinity;
   for (const e of history) {
-    if (!e || typeof e.id !== 'string' || e.actorRole === 'trainee') continue;
+    if (!e || typeof e.id !== 'string' || e.actorRole === 'trainee' || NON_CONTENT_KINDS.has(e.kind)) continue;
     const ts = Date.parse(e.timestamp || '');
     const rank = Number.isFinite(ts) ? ts : -1;
     // by time, not array position (the server re-sorts by timestamp); the first of equal times wins
@@ -106,7 +109,7 @@ export function newestTraineeEventId(history: MealHistoryEntry[] | undefined): s
   let best: MealHistoryEntry | undefined;
   let bestTs = -Infinity;
   for (const e of history) {
-    if (!e || typeof e.id !== 'string' || e.actorRole !== 'trainee') continue;
+    if (!e || typeof e.id !== 'string' || e.actorRole !== 'trainee' || NON_CONTENT_KINDS.has(e.kind)) continue;
     const ts = Date.parse(e.timestamp || '');
     const rank = Number.isFinite(ts) ? ts : -1;
     if (!best || rank > bestTs) {
@@ -128,6 +131,22 @@ export function knownCoachEventIdForSave(meal: { history?: MealHistoryEntry[] } 
 
 export function knownTraineeEventIdForSave(meal: { history?: MealHistoryEntry[] } | undefined): string | undefined {
   return Array.isArray(meal?.history) ? newestTraineeEventId(meal!.history) : undefined;
+}
+
+/**
+ * The conflict marker a client attaches to `upsert-meal-slot`, from the meal as it was BEFORE the edit.
+ * - slot was empty -> id '' (nothing seen yet; any event on the server is news)
+ * - meal exists but carries no history (slim roster copy) -> null: the client cannot know, so no check
+ * - otherwise the newest event of the OTHER side that the client holds
+ */
+export function conflictBaseForSave(
+  actorRole: string,
+  before: { history?: MealHistoryEntry[] } | undefined
+): { field: 'baseCoachEventId' | 'baseTraineeEventId'; id: string } | null {
+  const field = actorRole === 'trainee' ? 'baseCoachEventId' : 'baseTraineeEventId';
+  if (!before) return { field, id: '' };
+  const id = actorRole === 'trainee' ? knownCoachEventIdForSave(before) : knownTraineeEventIdForSave(before);
+  return id === undefined ? null : { field, id };
 }
 
 function isStaleAgainstEvents(

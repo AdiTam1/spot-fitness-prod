@@ -1,7 +1,7 @@
 ﻿'use client';
 
 import { applyWeighIn } from '@/lib/weightHistory';
-import { knownCoachEventIdForSave, knownTraineeEventIdForSave } from '@/lib/mealHistoryMerge';
+import { conflictBaseForSave } from '@/lib/mealHistoryMerge';
 import {
   coachConflictKey,
   recentCoachConflictChoice,
@@ -1911,14 +1911,13 @@ export default function HomePage() {
         ? 'trainee-self-update'
         : 'coach-update-trainee-log';
 
-    // taken from the full local meal (not the slimmed granular one) so saves that did not touch the history are checked too
-    const knownEventForBase: { field: '' | 'baseCoachEventId' | 'baseTraineeEventId'; id?: string } = (() => {
-      if (granular.kind !== 'upsert-meal-slot') return { field: '' };
-      const fullMeal = updatedProfile.logs?.[granular.date]?.meals?.[granular.mealSlotId];
-      const id = actorRole === 'trainee' ? knownCoachEventIdForSave(fullMeal) : knownTraineeEventIdForSave(fullMeal);
-      if (id === undefined) return { field: '' };
-      return { field: actorRole === 'trainee' ? 'baseCoachEventId' : 'baseTraineeEventId', id };
-    })();
+    // What this client had seen of the meal BEFORE the edit (the full local meal, not the slimmed granular one).
+    // A meal copy that exists but carries no history (slim roster copy) sends no base at all: it cannot know,
+    // so it must not claim "I have seen no events". '' is sent only when the slot was empty before the edit.
+    const knownEventForBase =
+      granular.kind === 'upsert-meal-slot' && prevProfile
+        ? conflictBaseForSave(actorRole, prevProfile.logs?.[granular.date]?.meals?.[granular.mealSlotId])
+        : null;
 
     const requestPayload: Record<string, unknown> =
       granular.kind === 'patch-day-metrics'
@@ -1936,7 +1935,7 @@ export default function HomePage() {
             mealSlotId: granular.mealSlotId,
             meal: granular.meal,
             // lets the server detect that the OTHER side (coach <-> trainee) changed this meal after we last saw it
-            ...(knownEventForBase.field ? { [knownEventForBase.field]: knownEventForBase.id } : {}),
+            ...(knownEventForBase ? { [knownEventForBase.field]: knownEventForBase.id } : {}),
           }
         : {
             action,

@@ -285,3 +285,44 @@ test('P5: the newest coach event is chosen by timestamp, not by array position',
   assert.equal(newestNonTraineeEventId([mk('older-first', 5), mk('newest', 30), mk('mid', 20)]), 'newest');
   assert.equal(newestNonTraineeEventId([{ ...hev('no-ts', 'coach'), timestamp: '' } as MealHistoryEntry, mk('dated', 1)]), 'dated');
 });
+
+import { conflictBaseForSave, knownTraineeEventIdForSave, sanitizeTraineeClientHistory as sanitizeHist } from '@/lib/mealHistoryMerge';
+
+test('P5 (review): a meal copy without history never claims "seen nothing"', () => {
+  const at = (min: number) => new Date(Date.UTC(2026, 11, 1, 10, min)).toISOString();
+  const withEvents = {
+    history: [
+      { ...hev('t2', 'trainee'), timestamp: at(20) },
+      { ...hev('c1', 'coach'), timestamp: at(10) },
+      { ...hev('t1', 'trainee'), timestamp: at(5) },
+    ] as MealHistoryEntry[],
+  };
+  assert.deepEqual(conflictBaseForSave('trainee', withEvents), { field: 'baseCoachEventId', id: 'c1' });
+  assert.deepEqual(conflictBaseForSave('coach', withEvents), { field: 'baseTraineeEventId', id: 't2' });
+  assert.deepEqual(conflictBaseForSave('admin', withEvents), { field: 'baseTraineeEventId', id: 't2' });
+  assert.equal(conflictBaseForSave('coach', {}), null, 'slim roster copy: no check');
+  assert.deepEqual(conflictBaseForSave('coach', undefined), { field: 'baseTraineeEventId', id: '' }, 'empty slot');
+  assert.deepEqual(conflictBaseForSave('trainee', { history: [] }), { field: 'baseCoachEventId', id: '' });
+});
+
+test('P5 (review): failed AI attempts never count as someone else\'s edit; clock tolerance is 10 minutes', () => {
+  const failed = { ...hev('f1', 'coach'), kind: 'ai_failed' } as MealHistoryEntry;
+  assert.equal(newestNonTraineeEventId([failed]), '');
+  assert.equal(isStaleAgainstCoachEdit([failed], '', []), false);
+  const traineeFailed = { ...hev('f2', 'trainee'), kind: 'ai_failed' } as MealHistoryEntry;
+  assert.equal(knownTraineeEventIdForSave({ history: [traineeFailed] }), '');
+  const now = Date.now();
+  const mk = (id: string, delta: number) =>
+    ({ ...hev(id, 'trainee'), kind: 'manual_edit', timestamp: new Date(now + delta).toISOString() }) as MealHistoryEntry;
+  const clean = sanitizeHist([mk('ok', 5 * 60_000), mk('too-far', 30 * 60_000)], [], { id: 'u', name: 'U' })!;
+  assert.deepEqual(clean.map((e) => e.id), ['ok']);
+});
+
+test('P5 (review): a coach save that changes nothing keeps the trainee\'s newest stored events', () => {
+  const stored = [{ ...hev('t-new', 'trainee'), timestamp: '2026-12-01T12:00:00Z' }, { ...hev('t-old', 'trainee'), timestamp: '2026-12-01T10:00:00Z' }] as MealHistoryEntry[];
+  const stale = [{ ...hev('t-old', 'trainee'), timestamp: '2026-12-01T10:00:00Z' }] as MealHistoryEntry[];
+  const prev = { ...meal([item('a')], '08:30'), history: stored };
+  const out = applyCoachDiffToMeal({ prevMeal: prev, nextMeal: { ...prev, history: stale }, coachId: 'c', coachName: 'C' });
+  assert.equal(out.changed, false);
+  assert.deepEqual(out.meal.history?.map((e) => e.id), ['t-new', 't-old']);
+});

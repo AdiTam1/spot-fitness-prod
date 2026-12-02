@@ -1,3 +1,4 @@
+import { mergeHistoryLists } from '@/lib/mealHistoryMerge';
 import {
   CoachDeletedItemNotice,
   LoggedFoodItem,
@@ -386,7 +387,8 @@ export function applyCoachDiffToMeal(params: {
                   : fallbackPhotos,
             }
           : { photoDataUrl: undefined, photoDataUrls: [] }),
-        history: nextMeal.history?.length ? nextMeal.history : prevMeal?.history,
+        // union with the stored history (server copy wins): a stale coach copy must not drop the trainee's newest events
+        history: nextMeal.history?.length ? mergeHistoryLists(prevMeal?.history, nextMeal.history) : prevMeal?.history,
         photoStore: nextMeal.photoStore || prevMeal?.photoStore,
         photoMetas: nextMeal.photoMetas || prevMeal?.photoMetas,
         coachEditState: nextMeal.coachEditState ?? prevMeal?.coachEditState,

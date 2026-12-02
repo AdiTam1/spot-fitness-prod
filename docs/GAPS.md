@@ -311,3 +311,27 @@ How it works: a trainee client sends `baseCoachEventId` with `upsert-meal-slot` 
 Found by the independent review and fixed: false conflicts at the 45-event cap, repeated dialogs after "keep mine", a second dialog for the pre-save queue flush, a failed override retry losing its flag, a background tab auto-dismissing the dialog (which would have discarded the change).
 
 Known gaps (open): saves that do not change the meal history (photo-only, photo-note-only, extras-only, "mark coach badges read") still send the full items array and are not checked; the same stale-overwrite exists in the other direction (a coach saving from an old view overwrites trainee changes) and is not checked; a blocking `confirm` freezes the 20 s storage-mutex timers while it is open (an enqueue in flight could be reported as failed); "newest coach event" relies on the history order (the server re-sorts by timestamp on trainee merges).
+
+### R.6 Fourth implementation round — remaining gaps (Dec 2026)
+`npm test`: 22 guards + 544 unit tests green; `tsc` clean; `next build` OK (main page First Load JS 514 kB, shared 103 kB; unchanged). Reviewed by a second model; its confirmed finding (false "trainee changed the meal" prompts for a coach whose roster copy has no history) is fixed.
+
+| Item | Status | What was done / what remains |
+|---|---|---|
+| P5, coach direction | **fixed** | Coach/admin saves send `baseTraineeEventId`; the server answers 412 `MEAL_EDITED_BY_TRAINEE`; same dialog / outbox handling as the other direction. A meal copy with no history (slim roster copy) sends no marker (`conflictBaseForSave`), `ai_failed` events never count as an edit, device-clock tolerance for new trainee events is 10 min, a "keep mine" coach save that changes nothing keeps the stored trainee events. |
+| P5, saves without history changes | **fixed** | The marker comes from the pre-edit local meal, and the server compares by id when no history was submitted, so photo-only / extras-only saves are checked too. |
+| P5, residual | open | Coach saves through other actions (`coach-update-trainee-log` full delta, `add-coach-feedback`, `rollback-meal-history`, coach `analyze-meal`) and coach-vs-coach staleness are not checked. The JSON-body wrapper turns any `request.json()` failure into a 400; handlers with their own try/catch (`/api/data`, `/api/profile`, `/api/push/coach-alerts`) still answer 500 for a malformed body. |
+| R1 | mitigated | The storage mutex gives a frozen page (blocking dialog) one extra period before calling an operation hung. A genuinely hung operation that finishes late can still write a stale list (rare). |
+| O1 | mostly fixed | Last-seen writes, the embedding-cache write and the size-triggered barcode-identity flush use `runInBackground`; the timer-triggered identity flush (batching by `setTimeout`) can still be lost on a frozen function. |
+| O3 | **not a bug** | The index-keyed lists use controlled inputs (`value` comes from state), so no input text is lost when an item is removed; only focus/animation could glitch. |
+| O7 | **fixed centrally** | A malformed request body is a 400 for every route wrapped in `withTelemetryHandler` (only body-parse failures; other JSON errors stay 500). |
+| O8 | partly fixed | `/api/profile` and `/api/push/coach-alerts` are wrapped. Intentionally NOT wrapped: `push/register` (foreground heartbeat, would write a telemetry row each time), `media/view` (hot, streaming), `admin/monitoring` (reads the telemetry itself), `telemetry/events` (the telemetry intake), `app-version` (polled). |
+| N3 | **fixed** | Unsorted stored weigh-ins are sorted on the next full save (`trainee-self-update`, sorted before the 60-entry cut). |
+| N6 | **fixed** | Component order no longer shows up as an "update" in the diff. |
+| Q2 | **fixed** | AI suggestions the server provided earlier and later removed leave the list; local-only suggestions are untouched. |
+| Q3 | **mitigated** | Without the DB lease RPC a process never runs the same source twice at once (in-process lease). Cross-process overlap still needs the migration. |
+| Q4 | partly | DB errors in the catalog search are now logged (once a minute); the search still falls back to the local catalog without telling the user. |
+| P4 `photoStore` cap | accepted | Bounded by the platform request-size limit; no separate cap. |
+| N7 status code | accepted | `/api/food/history` still answers 200 with `ok:false` on a DB error (fire-and-forget on the client). |
+| O2 | open | ~150 swallowed errors; only the ones in this document were reviewed. |
+| O10 | accepted | `verifyCsrfOrigin` allows requests with neither `Origin` nor `Sec-Fetch-Site` (relies on `SameSite=Lax`). |
+| Rollback refresh | open (FOT) | After a rollback the client refetches the whole data set in addition to the rollback response, which itself carries the full trainee. Only on user-initiated rollbacks. |
