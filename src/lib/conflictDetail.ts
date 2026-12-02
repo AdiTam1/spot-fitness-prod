@@ -126,12 +126,19 @@ export function diffLite(base: ConflictItemLite[], next: ConflictItemLite[]): Co
 export function buildServerConflictDetail(
   stored: LoggedMealEntry | undefined,
   clientHistory: MealHistoryEntry[] | undefined,
-  viewer: 'trainee' | 'coach'
+  viewer: 'trainee' | 'coach' | 'staff',
+  selfId = ''
 ): ConflictServerDetail {
   const seen = new Set((Array.isArray(clientHistory) ? clientHistory : []).map((e) => e?.id));
   const events = (stored?.history || [])
     .filter((e) => e && !seen.has(e.id) && !NON_CONTENT.has(e.kind))
-    .filter((e) => (viewer === 'trainee' ? e.actorRole !== 'trainee' : e.actorRole === 'trainee'))
+    .filter((e) =>
+      viewer === 'trainee'
+        ? e.actorRole !== 'trainee'
+        : viewer === 'coach'
+        ? e.actorRole === 'trainee'
+        : e.actorRole !== 'trainee' && e.actorId !== selfId
+    )
     .slice(0, MAX_EVENTS)
     .map<ConflictEventLite>((e) => ({
       id: e.id,

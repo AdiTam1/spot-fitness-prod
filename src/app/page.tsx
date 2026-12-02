@@ -1,7 +1,7 @@
 ﻿'use client';
 
 import { applyWeighIn } from '@/lib/weightHistory';
-import { conflictBaseForSave } from '@/lib/mealHistoryMerge';
+import { conflictBasesForSave } from '@/lib/mealHistoryMerge';
 import { requestDecision } from '@/lib/decisionPrompt';
 import { buildConflictDialogDetail, toLiteItems, type ConflictServerDetail } from '@/lib/conflictDetail';
 import {
@@ -160,6 +160,14 @@ import {
   syncExistingWebPushIfGranted,
   unregisterWebPushOnLogout,
 } from '@/lib/webPushClient';
+
+type ConflictEditor = 'coach' | 'trainee' | 'other_coach';
+function editorForConflictCode(code: string): ConflictEditor {
+  return code === 'MEAL_EDITED_BY_COACH' ? 'coach' : code === 'MEAL_EDITED_BY_OTHER_COACH' ? 'other_coach' : 'trainee';
+}
+function otherSideLabel(editor: ConflictEditor): string {
+  return editor === 'coach' ? 'המאמן' : editor === 'other_coach' ? 'מאמן אחר' : 'המתאמן';
+}
 
 export default function HomePage() {
   const [currentUser, setCurrentUser] = useState<AuthSessionUser | null>(null);
@@ -523,7 +531,7 @@ export default function HomePage() {
               item.mealSlotId || String(item.payload?.mealSlotId || ''),
               info.eventId
             ),
-            editor: info.code === 'MEAL_EDITED_BY_COACH' ? 'coach' : 'trainee',
+            editor: editorForConflictCode(info.code),
             mealLabel: item.label,
             detail: buildConflictDialogDetail({
               mealName: item.label,
@@ -536,8 +544,8 @@ export default function HomePage() {
             }),
           });
         },
-        onConflictResolved: (item, outcome) => {
-          const other = item.actorRole === 'trainee' ? 'המאמן' : 'המתאמן';
+        onConflictResolved: (_item, outcome, code) => {
+          const other = otherSideLabel(editorForConflictCode(code));
           notifications.show({
             title: outcome === 'kept_mine' ? 'נשמרה הגרסה שלך' : `נטענה הגרסה של ${other}`,
             message:
@@ -1929,10 +1937,14 @@ export default function HomePage() {
     // What this client had seen of the meal BEFORE the edit (the full local meal, not the slimmed granular one).
     // A meal copy that exists but carries no history (slim roster copy) sends no base at all: it cannot know,
     // so it must not claim "I have seen no events". '' is sent only when the slot was empty before the edit.
-    const knownEventForBase =
+    const knownEventBases =
       granular.kind === 'upsert-meal-slot' && prevProfile
-        ? conflictBaseForSave(actorRole, prevProfile.logs?.[granular.date]?.meals?.[granular.mealSlotId])
-        : null;
+        ? conflictBasesForSave(
+            actorRole,
+            prevProfile.logs?.[granular.date]?.meals?.[granular.mealSlotId],
+            String(currentUser?.id || '')
+          )
+        : [];
 
     const requestPayload: Record<string, unknown> =
       granular.kind === 'patch-day-metrics'
@@ -1950,7 +1962,7 @@ export default function HomePage() {
             mealSlotId: granular.mealSlotId,
             meal: granular.meal,
             // lets the server detect that the OTHER side (coach <-> trainee) changed this meal after we last saw it
-            ...(knownEventForBase ? { [knownEventForBase.field]: knownEventForBase.id } : {}),
+            ...Object.fromEntries(knownEventBases.map((b) => [b.field, b.id])),
           }
         : {
             action,
@@ -2064,7 +2076,11 @@ export default function HomePage() {
         conflictEventId?: string;
         detail?: ConflictServerDetail | null;
       } | null;
-      if (conflict?.code === 'MEAL_EDITED_BY_COACH' || conflict?.code === 'MEAL_EDITED_BY_TRAINEE') {
+      if (
+        conflict?.code === 'MEAL_EDITED_BY_COACH' ||
+        conflict?.code === 'MEAL_EDITED_BY_TRAINEE' ||
+        conflict?.code === 'MEAL_EDITED_BY_OTHER_COACH'
+      ) {
         const decisionKey = coachConflictKey(
           granular.traineeId,
           granular.date,
@@ -2076,8 +2092,8 @@ export default function HomePage() {
         conflictPersisted = await tryQueueOfflineFallback('', { silent: true, noRetryTimer: true });
         // while this path waits for the user, the queue flush must not act on the same item
         const releaseClaim = conflictPersisted ? claimOutboxItem(idemKey) : () => {};
-        const editor: 'coach' | 'trainee' = conflict.code === 'MEAL_EDITED_BY_COACH' ? 'coach' : 'trainee';
-        const otherLabel = editor === 'coach' ? 'המאמן' : 'המתאמן';
+        const editor = editorForConflictCode(conflict.code);
+        const otherLabel = otherSideLabel(editor);
         try {
           const remembered = recentCoachConflictChoice(decisionKey);
           const choice =

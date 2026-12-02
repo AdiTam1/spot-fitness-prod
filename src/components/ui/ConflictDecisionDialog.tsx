@@ -228,8 +228,8 @@ function VersionPanel({
 }
 
 function copyFor(req: DecisionRequest) {
-  const coach = req.editor === 'coach';
-  const other = coach ? 'המאמן' : 'המתאמן';
+  const coach = req.editor === 'coach' || req.editor === 'other_coach';
+  const other = req.editor === 'coach' ? 'המאמן' : req.editor === 'other_coach' ? 'מאמן אחר' : 'המתאמן';
   return {
     other,
     title: `${other} עדכן את הארוחה בזמן שערכת אותה`,

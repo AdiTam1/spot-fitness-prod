@@ -28,6 +28,10 @@ export interface OfflineOutboxItem {
   lastError?: string;
 }
 
+export type MealConflictCode = 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE' | 'MEAL_EDITED_BY_OTHER_COACH';
+
+const MEAL_CONFLICT_CODES = new Set<string>(['MEAL_EDITED_BY_COACH', 'MEAL_EDITED_BY_TRAINEE', 'MEAL_EDITED_BY_OTHER_COACH']);
+
 export interface FlushOfflineOutboxResult {
   synced: number;
   remaining: number;
@@ -898,14 +902,14 @@ export function flushOfflineOutbox(opts?: {
   onEditConflict?: (
     item: OfflineOutboxItem,
     info: {
-      code: 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE';
+      code: MealConflictCode;
       eventId: string;
       /** The stored version and the other side's edits, from the 412 answer. */
       detail?: ConflictServerDetail | null;
     }
   ) => Promise<'keep_mine' | 'take_theirs' | 'defer'> | 'keep_mine' | 'take_theirs' | 'defer';
   /** A conflict was resolved: the version that was not chosen is now saved in the meal history. */
-  onConflictResolved?: (item: OfflineOutboxItem, outcome: 'kept_mine' | 'took_theirs') => void;
+  onConflictResolved?: (item: OfflineOutboxItem, outcome: 'kept_mine' | 'took_theirs', code: MealConflictCode) => void;
 }): Promise<FlushOfflineOutboxResult> {
   if (typeof window === 'undefined') {
     return Promise.resolve({
@@ -988,6 +992,7 @@ export function flushOfflineOutbox(opts?: {
 
         try {
           let overrideSent = false;
+          let resolvedConflictCode: MealConflictCode | null = null;
           let res = await doFetch('/api/data', {
             method: 'POST',
             headers: {
@@ -1005,7 +1010,8 @@ export function flushOfflineOutbox(opts?: {
               conflictEventId?: string;
               detail?: ConflictServerDetail | null;
             } | null;
-            if (conflict?.code === 'MEAL_EDITED_BY_COACH' || conflict?.code === 'MEAL_EDITED_BY_TRAINEE') {
+            if (conflict?.code && MEAL_CONFLICT_CODES.has(conflict.code)) {
+              resolvedConflictCode = conflict.code as MealConflictCode;
               const decisionKey = coachConflictKey(
                 item.traineeId,
                 item.date,
@@ -1018,7 +1024,7 @@ export function flushOfflineOutbox(opts?: {
                 let answered = false;
                 try {
                   const answer = await opts.onEditConflict?.(item, {
-                    code: conflict.code as 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE',
+                    code: conflict.code as MealConflictCode,
                     eventId: String(conflict.conflictEventId || ''),
                     detail: conflict.detail ?? null,
                   });
@@ -1096,7 +1102,7 @@ export function flushOfflineOutbox(opts?: {
                 await removeOfflineOutboxItem(item.id);
                 reconcileNeeded = true;
                 try {
-                  opts?.onConflictResolved?.(item, 'took_theirs');
+                  opts?.onConflictResolved?.(item, 'took_theirs', conflict.code as MealConflictCode);
                 } catch {
                   // a callback error must not break the flush
                 }
@@ -1109,7 +1115,7 @@ export function flushOfflineOutbox(opts?: {
             if (overrideSent) {
               reconcileNeeded = true; // learn the other side's events so the next save is not stale
               try {
-                opts?.onConflictResolved?.(item, 'kept_mine');
+                if (resolvedConflictCode) opts?.onConflictResolved?.(item, 'kept_mine', resolvedConflictCode);
               } catch {
                 // a callback error must not break the flush
               }

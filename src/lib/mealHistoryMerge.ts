@@ -125,6 +125,30 @@ export function newestTraineeEventId(history: MealHistoryEntry[] | undefined): s
  * after the client last saw it: a trainee client sends the newest coach/admin event id it knows, a coach/admin
  * client the newest trainee event id. `undefined` = the client has no history for this meal, so no check.
  */
+/** Id of the newest content event written by a coach/admin OTHER than `selfId` (by timestamp). `''` when none. */
+export function newestOtherStaffEventId(history: MealHistoryEntry[] | undefined, selfId: string): string {
+  if (!Array.isArray(history)) return '';
+  let best: MealHistoryEntry | undefined;
+  let bestTs = -Infinity;
+  for (const e of history) {
+    if (!e || typeof e.id !== 'string' || e.actorRole === 'trainee' || e.actorId === selfId || NON_CONTENT_KINDS.has(e.kind)) continue;
+    const ts = Date.parse(e.timestamp || '');
+    const rank = Number.isFinite(ts) ? ts : -1;
+    if (!best || rank > bestTs) {
+      best = e;
+      bestTs = rank;
+    }
+  }
+  return best ? best.id : '';
+}
+
+export function knownOtherStaffEventIdForSave(
+  meal: { history?: MealHistoryEntry[] } | undefined,
+  selfId: string
+): string | undefined {
+  return Array.isArray(meal?.history) ? newestOtherStaffEventId(meal!.history, selfId) : undefined;
+}
+
 export function knownCoachEventIdForSave(meal: { history?: MealHistoryEntry[] } | undefined): string | undefined {
   return Array.isArray(meal?.history) ? newestNonTraineeEventId(meal!.history) : undefined;
 }
@@ -134,19 +158,34 @@ export function knownTraineeEventIdForSave(meal: { history?: MealHistoryEntry[] 
 }
 
 /**
- * The conflict marker a client attaches to `upsert-meal-slot`, from the meal as it was BEFORE the edit.
+ * The conflict markers a client attaches to `upsert-meal-slot`, from the meal as it was BEFORE the edit.
  * - slot was empty -> id '' (nothing seen yet; any event on the server is news)
- * - meal exists but carries no history (slim roster copy) -> null: the client cannot know, so no check
- * - otherwise the newest event of the OTHER side that the client holds
+ * - meal exists but carries no history (slim roster copy) -> no marker: the client cannot know, so no check
+ * - otherwise the newest event of the OTHER side(s) that the client holds. A trainee watches for coach/admin edits;
+ *   a coach/admin watches for trainee edits AND for edits of another coach/admin.
  */
-export function conflictBaseForSave(
+export function conflictBasesForSave(
   actorRole: string,
-  before: { history?: MealHistoryEntry[] } | undefined
-): { field: 'baseCoachEventId' | 'baseTraineeEventId'; id: string } | null {
-  const field = actorRole === 'trainee' ? 'baseCoachEventId' : 'baseTraineeEventId';
-  if (!before) return { field, id: '' };
-  const id = actorRole === 'trainee' ? knownCoachEventIdForSave(before) : knownTraineeEventIdForSave(before);
-  return id === undefined ? null : { field, id };
+  before: { history?: MealHistoryEntry[] } | undefined,
+  selfId = ''
+): Array<{ field: 'baseCoachEventId' | 'baseTraineeEventId' | 'baseOtherStaffEventId'; id: string }> {
+  if (actorRole === 'trainee') {
+    if (!before) return [{ field: 'baseCoachEventId', id: '' }];
+    const id = knownCoachEventIdForSave(before);
+    return id === undefined ? [] : [{ field: 'baseCoachEventId', id }];
+  }
+  if (!before) {
+    return [
+      { field: 'baseTraineeEventId', id: '' },
+      { field: 'baseOtherStaffEventId', id: '' },
+    ];
+  }
+  const t = knownTraineeEventIdForSave(before);
+  const o = knownOtherStaffEventIdForSave(before, selfId);
+  return [
+    ...(t === undefined ? [] : [{ field: 'baseTraineeEventId' as const, id: t }]),
+    ...(o === undefined ? [] : [{ field: 'baseOtherStaffEventId' as const, id: o }]),
+  ];
 }
 
 function isStaleAgainstEvents(
@@ -191,4 +230,19 @@ export function isStaleAgainstTraineeEdit(
   clientHistory?: MealHistoryEntry[]
 ): boolean {
   return isStaleAgainstEvents(newestTraineeEventId(serverHistory), serverHistory, knownTraineeEventId, clientHistory);
+}
+
+/** A coach/admin client saving over an edit of ANOTHER coach/admin it has not seen. */
+export function isStaleAgainstOtherStaffEdit(
+  serverHistory: MealHistoryEntry[] | undefined,
+  knownOtherStaffEventId: unknown,
+  clientHistory: MealHistoryEntry[] | undefined,
+  selfId: string
+): boolean {
+  return isStaleAgainstEvents(
+    newestOtherStaffEventId(serverHistory, selfId),
+    serverHistory,
+    knownOtherStaffEventId,
+    clientHistory
+  );
 }

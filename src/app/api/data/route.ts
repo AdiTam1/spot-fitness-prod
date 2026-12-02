@@ -85,13 +85,16 @@ import {
   stripTransientCoachBadges,
 } from '@/lib/mealHistory';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
+import { appendOverrideEvents, reconcileIncomingLogs } from '@/lib/staleLogsGuard';
 import { sortIsoWeighIns } from '@/lib/weightHistory';
 import { buildServerConflictDetail, toLiteItems, type ConflictServerDetail } from '@/lib/conflictDetail';
 import {
   isStaleAgainstCoachEdit,
+  isStaleAgainstOtherStaffEdit,
   isStaleAgainstTraineeEdit,
   mergeHistoryLists,
   newestNonTraineeEventId,
+  newestOtherStaffEventId,
   newestTraineeEventId,
   sanitizeTraineeClientHistory,
 } from '@/lib/mealHistoryMerge';
@@ -179,6 +182,8 @@ async function requireAccessibleTraineeForCoach(
   }
   return { ok: true, trainee: outcome.trainee };
 }
+
+type MealConflictCode = 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE' | 'MEAL_EDITED_BY_OTHER_COACH';
 
 async function runBatched<T>(
   items: T[],
@@ -2721,7 +2726,7 @@ async function handleDataPost(
 
       let blockedRejected = false;
       let replayedByDbIdem = false;
-      let editConflict: { code: 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE'; eventId: string } | null = null;
+      let editConflict: { code: MealConflictCode; eventId: string } | null = null;
       let conflictDetail: ConflictServerDetail | null = null;
       let discardRecorded = false;
       // "take their version": nothing is saved except a history event that keeps the caller's version
@@ -2730,6 +2735,7 @@ async function handleDataPost(
       // Sent by the client: the newest event of the OTHER side it had seen for this meal (opt-in marker too).
       const knownCoachEventId = (body as { baseCoachEventId?: unknown }).baseCoachEventId;
       const knownTraineeEventId = (body as { baseTraineeEventId?: unknown }).baseTraineeEventId;
+      const knownOtherStaffEventId = (body as { baseOtherStaffEventId?: unknown }).baseOtherStaffEventId;
       const overrideConcurrentEdit =
         (body as { overrideConcurrentEdit?: unknown }).overrideConcurrentEdit === true ||
         (body as { overrideCoachEdit?: unknown }).overrideCoachEdit === true;
@@ -2804,13 +2810,15 @@ async function handleDataPost(
           // Someone else changed this meal after the client last saw it: refuse (with the details the user needs to
           // choose) instead of silently overwriting it, unless the user explicitly chose to keep their own version.
           const storedHistory = storedMeal?.history;
-          const staleCode: 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE' | null =
+          const staleCode: MealConflictCode | null =
             session.role === 'trainee'
               ? isStaleAgainstCoachEdit(storedHistory, knownCoachEventId, rawMeal.history)
                 ? 'MEAL_EDITED_BY_COACH'
                 : null
               : isStaleAgainstTraineeEdit(storedHistory, knownTraineeEventId, rawMeal.history)
               ? 'MEAL_EDITED_BY_TRAINEE'
+              : isStaleAgainstOtherStaffEdit(storedHistory, knownOtherStaffEventId, rawMeal.history, session.id)
+              ? 'MEAL_EDITED_BY_OTHER_COACH'
               : null;
           if (staleCode && !overrideConcurrentEdit) {
             editConflict = {
@@ -2818,12 +2826,15 @@ async function handleDataPost(
               eventId:
                 staleCode === 'MEAL_EDITED_BY_COACH'
                   ? newestNonTraineeEventId(storedHistory)
-                  : newestTraineeEventId(storedHistory),
+                  : staleCode === 'MEAL_EDITED_BY_TRAINEE'
+                  ? newestTraineeEventId(storedHistory)
+                  : newestOtherStaffEventId(storedHistory, session.id),
             };
             conflictDetail = buildServerConflictDetail(
               storedMeal,
               rawMeal.history,
-              session.role === 'trainee' ? 'trainee' : 'coach'
+              staleCode === 'MEAL_EDITED_BY_COACH' ? 'trainee' : staleCode === 'MEAL_EDITED_BY_TRAINEE' ? 'coach' : 'staff',
+              session.id
             );
             return t;
           }
@@ -2971,15 +2982,19 @@ async function handleDataPost(
         );
       }
 
-      const conflict = editConflict as { code: 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE'; eventId: string } | null;
+      const conflict = editConflict as { code: MealConflictCode; eventId: string } | null;
       if (conflict) {
         const byCoach = conflict.code === 'MEAL_EDITED_BY_COACH';
-        ctx.setErrorCode(conflict.code, byCoach ? 'המאמן ערך את הארוחה לפני השמירה' : 'המתאמן עדכן את הארוחה לפני השמירה');
+        const errorByCode: Record<MealConflictCode, string> = {
+          MEAL_EDITED_BY_COACH:
+            'המאמן ערך את הארוחה (או הוסיף משוב) לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסת המאמן',
+          MEAL_EDITED_BY_TRAINEE: 'המתאמן עדכן את הארוחה לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסת המתאמן',
+          MEAL_EDITED_BY_OTHER_COACH: 'מאמן אחר ערך את הארוחה לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסתו',
+        };
+        ctx.setErrorCode(conflict.code, errorByCode[conflict.code]);
         return NextResponse.json(
           {
-            error: byCoach
-              ? 'המאמן ערך את הארוחה (או הוסיף משוב) לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסת המאמן'
-              : 'המתאמן עדכן את הארוחה לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסת המתאמן',
+            error: errorByCode[conflict.code],
             code: conflict.code,
             conflict: true,
             date: dateKey,
@@ -3095,11 +3110,13 @@ async function handleDataPost(
         prevTraineeSnapshot = existing;
         const todayBlocked = (existing.blockedDates || []).includes(getTodayIso());
         const mergedLogs = mergeLogsPreservingPendingAi(existing, traineeInput.logs, true);
-        const historyAwareLogs = recordTraineeMealDiffsToHistory(
-          existing.logs || {},
-          mergedLogs || {},
-          session.id,
-          existing.name
+        // meals this client never touched but holds in an older version must not overwrite the other side's edit
+        const staleGuard = reconcileIncomingLogs(existing.logs, mergedLogs || {});
+        const historyAwareLogs = appendOverrideEvents(
+          recordTraineeMealDiffsToHistory(existing.logs || {}, staleGuard.logs, session.id, existing.name),
+          staleGuard.overridden,
+          { id: session.id, name: existing.name, role: 'trainee' },
+          new Date().toISOString()
         );
         const updated: TraineeProfile = {
           ...existing,
@@ -3767,7 +3784,9 @@ async function handleDataPost(
         prevSnapshot = t;
         const mergedLogsRaw = mergeLogsPreservingPendingAi(t, traineeInput.logs);
         const nowIso = new Date().toISOString();
-        const coachEditedLogs: Record<string, DailyLog> = { ...(mergedLogsRaw || {}) };
+        // meals this coach client never touched but holds in an older version must not overwrite the trainee's edit
+        const staleGuard = reconcileIncomingLogs(t.logs, mergedLogsRaw || {});
+        const coachEditedLogs: Record<string, DailyLog> = { ...staleGuard.logs };
         const newAlerts: TraineeCoachMealAlert[] = [];
 
         const allDates = new Set([
@@ -3856,7 +3875,12 @@ async function handleDataPost(
               : traineeInput.onboarding?.goal && sanitizeText(traineeInput.onboarding.goal, 120)
               ? sanitizeText(traineeInput.onboarding.goal, 120)
               : t.goal,
-          logs: coachEditedLogs,
+          logs: appendOverrideEvents(
+            coachEditedLogs,
+            staleGuard.overridden,
+            { id: session.id, name: session.name, role: session.role },
+            nowIso
+          ),
           coachMealAlerts: [...newAlerts, ...dedupedPrevAlerts].slice(0, 15),
           currentWeight: traineeInput.currentWeight ?? t.currentWeight,
           targetWeight: traineeInput.targetWeight ?? t.targetWeight,

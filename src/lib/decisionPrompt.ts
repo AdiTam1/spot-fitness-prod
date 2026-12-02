@@ -21,7 +21,7 @@ export interface DecisionRequest {
   id: number;
   /** Identity of the question (meal + the other side's edit): equal keys share one dialog. */
   key: string;
-  editor: 'coach' | 'trainee';
+  editor: 'coach' | 'trainee' | 'other_coach';
   mealLabel?: string;
   /** Everything the dialog shows (both versions, who changed what and when). */
   detail?: ConflictDialogDetail;
@@ -90,7 +90,7 @@ export function deferAllDecisions(): number {
 
 export function requestDecision(input: {
   key: string;
-  editor: 'coach' | 'trainee';
+  editor: 'coach' | 'trainee' | 'other_coach';
   mealLabel?: string;
   detail?: ConflictDialogDetail;
 }): Promise<DecisionResult> {

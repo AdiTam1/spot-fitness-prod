@@ -286,7 +286,7 @@ test('P5: the newest coach event is chosen by timestamp, not by array position',
   assert.equal(newestNonTraineeEventId([{ ...hev('no-ts', 'coach'), timestamp: '' } as MealHistoryEntry, mk('dated', 1)]), 'dated');
 });
 
-import { conflictBaseForSave, knownTraineeEventIdForSave, sanitizeTraineeClientHistory as sanitizeHist } from '@/lib/mealHistoryMerge';
+import { conflictBasesForSave, knownTraineeEventIdForSave, sanitizeTraineeClientHistory as sanitizeHist } from '@/lib/mealHistoryMerge';
 
 test('P5 (review): a meal copy without history never claims "seen nothing"', () => {
   const at = (min: number) => new Date(Date.UTC(2026, 11, 1, 10, min)).toISOString();
@@ -297,12 +297,21 @@ test('P5 (review): a meal copy without history never claims "seen nothing"', () 
       { ...hev('t1', 'trainee'), timestamp: at(5) },
     ] as MealHistoryEntry[],
   };
-  assert.deepEqual(conflictBaseForSave('trainee', withEvents), { field: 'baseCoachEventId', id: 'c1' });
-  assert.deepEqual(conflictBaseForSave('coach', withEvents), { field: 'baseTraineeEventId', id: 't2' });
-  assert.deepEqual(conflictBaseForSave('admin', withEvents), { field: 'baseTraineeEventId', id: 't2' });
-  assert.equal(conflictBaseForSave('coach', {}), null, 'slim roster copy: no check');
-  assert.deepEqual(conflictBaseForSave('coach', undefined), { field: 'baseTraineeEventId', id: '' }, 'empty slot');
-  assert.deepEqual(conflictBaseForSave('trainee', { history: [] }), { field: 'baseCoachEventId', id: '' });
+  assert.deepEqual(conflictBasesForSave('trainee', withEvents, 'me'), [{ field: 'baseCoachEventId', id: 'c1' }]);
+  assert.deepEqual(conflictBasesForSave('coach', withEvents, 'me').find((x) => x.field === 'baseTraineeEventId'), {
+    field: 'baseTraineeEventId',
+    id: 't2',
+  });
+  assert.deepEqual(conflictBasesForSave('admin', withEvents, 'me').find((x) => x.field === 'baseTraineeEventId'), {
+    field: 'baseTraineeEventId',
+    id: 't2',
+  });
+  assert.deepEqual(conflictBasesForSave('coach', {}, 'me'), [], 'slim roster copy: no check');
+  assert.ok(
+    conflictBasesForSave('coach', undefined, 'me').every((x) => x.id === ''),
+    'empty slot: every marker is empty'
+  );
+  assert.deepEqual(conflictBasesForSave('trainee', { history: [] }, ''), [{ field: 'baseCoachEventId', id: '' }]);
 });
 
 test('P5 (review): failed AI attempts never count as someone else\'s edit; clock tolerance is 10 minutes', () => {
