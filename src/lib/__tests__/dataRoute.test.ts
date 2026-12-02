@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { NextRequest } from 'next/server';
+import { buildCardioLog } from '../cardio';
 
 const env = process.env as Record<string, string | undefined>;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'spot-data-it-'));
@@ -335,7 +336,7 @@ describe('walk / run sessions (cardioLog.sessions)', () => {
 
   it('removing the last session clears completed; null removes the log', async () => {
     await patchCardio(A.cookie, { sessions: [] }, undefined, '2026-11-29');
-    assert.deepEqual(await dayOf('2026-11-29'), { completed: false });
+    assert.deepEqual(await dayOf('2026-11-29'), { completed: false, sessions: [] });
     await patchCardio(A.cookie, null, undefined, '2026-11-29');
     assert.equal(await dayOf('2026-11-29'), undefined);
   });
@@ -367,6 +368,20 @@ describe('walk / run sessions (cardioLog.sessions)', () => {
     c = await dayOf(day);
     assert.equal(c.sessions.length, 3);
     assert.equal(c.completed, true);
+  });
+
+  it('the exact payload the UI sends when the LAST session is deleted clears the day (not mistaken for a stale client)', async () => {
+    const day = '2026-11-26';
+    await patchCardio(A.cookie, buildCardioLog([{ id: 'only', intensity: 'fast-walk', durationMinutes: 30, distanceKm: 3 }]), undefined, day);
+    assert.equal((await dayOf(day)).sessions.length, 1);
+    await patchCardio(A.cookie, buildCardioLog([]), undefined, day); // what CardioLogCard sends
+    const c = await dayOf(day);
+    assert.equal(c.completed, false);
+    assert.deepEqual(c.sessions, []);
+    // ...while a bare {completed:false} from a STALE client on a day with sessions is still ignored
+    await patchCardio(A.cookie, buildCardioLog([{ id: 'keep', intensity: 'slow-run', durationMinutes: 20 }]), undefined, day);
+    await patchCardio(A.cookie, { completed: false }, undefined, day);
+    assert.equal((await dayOf(day)).sessions.length, 1);
   });
 
   it('weekly minutes goal 0 means "no goal" and is stored', async () => {

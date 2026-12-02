@@ -47,10 +47,11 @@ describe('normalizeCardioSessions / buildCardioLog', () => {
   });
 
   it('an empty / invalid list means "not completed" and carries no sessions', () => {
-    assert.deepEqual(buildCardioLog([]), { completed: false });
-    assert.deepEqual(buildCardioLog('nope'), { completed: false });
-    assert.deepEqual(buildCardioLog([{ intensity: 'flying', durationMinutes: 30 }]), { completed: false });
-    assert.deepEqual(buildCardioLog([{ intensity: 'fast-walk', durationMinutes: 0 }]), { completed: false });
+    const empty = { completed: false, sessions: [] };
+    assert.deepEqual(buildCardioLog([]), empty);
+    assert.deepEqual(buildCardioLog('nope'), empty);
+    assert.deepEqual(buildCardioLog([{ intensity: 'flying', durationMinutes: 30 }]), empty);
+    assert.deepEqual(buildCardioLog([{ intensity: 'fast-walk', durationMinutes: 0 }]), empty);
   });
 
   it('clamps duration, rounds, and drops an impossible distance but keeps the session', () => {
@@ -136,6 +137,7 @@ describe('weekly totals and target', () => {
       'הליכה מהירה · 40 דק׳ · 4 ק״מ'
     );
     assert.equal(formatCardioSummary({ completed: false }), '');
+    assert.equal(formatCardioSummary(buildCardioLog([])), '');
   });
 });
 

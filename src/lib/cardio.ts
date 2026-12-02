@@ -136,7 +136,9 @@ export function normalizeCardioSessions(raw: unknown): CardioSession[] {
 /** Builds the stored day log from sessions, deriving completed / mode / durationMinutes. */
 export function buildCardioLog(sessions: unknown): DailyCardioLog {
   const clean = normalizeCardioSessions(sessions);
-  if (clean.length === 0) return { completed: false };
+  // An explicit empty `sessions` array (not a bare {completed:false}) is what tells the server
+  // "the user removed everything"; a bare {completed:false} is how a stale client un-toggles.
+  if (clean.length === 0) return { completed: false, sessions: [] };
   return {
     completed: true,
     mode: clean.some((s) => CARDIO_INTENSITY_META[s.intensity].mode === 'run') ? 'run' : 'walk',
