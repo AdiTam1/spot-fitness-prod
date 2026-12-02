@@ -87,16 +87,26 @@ export function selectPendingFoodiepediaUrls(
   mode: FoodiepediaCrawlMode = 'prices'
 ): string[] {
   const maxAge = recheckDays * 86_400_000;
+  const BACKSTOP_MS = 365 * 86_400_000;
   const pending = parseXmlSitemapEntries(sitemapXml)
-    .map((e) => e.url)
-    .filter(mode === 'encyclopedia' ? isFoodiepediaEncyclopediaUrl : isFoodiepediaProductUrl)
-    .filter((url) => {
-      const v = state.visited[url];
+    .filter((e) => (mode === 'encyclopedia' ? isFoodiepediaEncyclopediaUrl(e.url) : isFoodiepediaProductUrl(e.url)))
+    .filter((e) => {
+      const v = opts_visited(state, e.url);
       if (!v) return true;
-      const age = nowMs - Date.parse(v.at);
-      const window = v.result === 'timeout' || v.result === 'http_error' ? FOODIEPEDIA_TIMEOUT_RECHECK_DAYS * 86_400_000 : maxAge;
-      return !(Number.isFinite(age) && age < window);
-    });
+      const visitedAt = Date.parse(v.at);
+      const age = nowMs - visitedAt;
+      if (v.result === 'timeout' || v.result === 'http_error') {
+        return !(Number.isFinite(age) && age < FOODIEPEDIA_TIMEOUT_RECHECK_DAYS * 86_400_000);
+      }
+      if (mode === 'encyclopedia') {
+        // The sitemap carries a real per-page lastmod: update only pages that changed since we visited them
+        // (plus a yearly backstop). A re-run after months then fetches a few hundred pages, not all of them.
+        const changed = e.lastmod ? Date.parse(e.lastmod) > visitedAt : false;
+        return changed || !(Number.isFinite(age) && age < BACKSTOP_MS);
+      }
+      return !(Number.isFinite(age) && age < maxAge);
+    })
+    .map((e) => e.url);
   // Encyclopedia pages have no barcode: keep the sitemap order.
   if (mode === 'encyclopedia') return pending;
   // The sitemap is sorted by barcode, so foreign imports (short barcodes, usually calories-only) come first.
@@ -104,6 +114,8 @@ export function selectPendingFoodiepediaUrls(
   const israeli = (u: string) => (foodiepediaBarcodeFromUrl(u) ?? '').startsWith('729');
   return [...pending.filter(israeli), ...pending.filter((u) => !israeli(u))];
 }
+
+const opts_visited = (state: FoodiepediaState, url: string) => state.visited[url];
 
 function isTimeoutError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;

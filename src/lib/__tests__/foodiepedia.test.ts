@@ -762,3 +762,40 @@ describe('foodiepedia crawl: a page that makes the parser throw', () => {
     assert.equal(s.pendingAfter, 0);
   });
 });
+
+describe('foodiepedia incremental updates (sitemap lastmod)', () => {
+  const A = 'https://foodiepedia.co.il/product/א/';
+  const B = 'https://foodiepedia.co.il/product/ב/';
+  const C = 'https://foodiepedia.co.il/product/ג/';
+  const xml = (m: Record<string, string>) =>
+    `<urlset>${Object.entries(m).map(([u, l]) => `<url><loc>${u}</loc><lastmod>${l}</lastmod></url>`).join('')}</urlset>`;
+  const now = Date.parse('2027-03-01T00:00:00Z');
+  const state = () => ({
+    version: 1 as const,
+    visited: {
+      [A]: { at: '2026-12-03T00:00:00Z', result: 'item' as const },
+      [B]: { at: '2026-12-03T00:00:00Z', result: 'item' as const },
+    },
+  });
+
+  it('only new pages and pages changed after our visit are fetched again', () => {
+    const pending = selectPendingFoodiepediaUrls(
+      xml({ [A]: '2026-11-01T00:00:00Z', [B]: '2027-02-10T00:00:00Z', [C]: '2023-01-01T00:00:00Z' }),
+      state(), now, 90, 'encyclopedia'
+    );
+    assert.deepEqual(pending, [B, C]);
+  });
+
+  it('pages without lastmod are not re-fetched before the yearly backstop', () => {
+    const noLm = `<urlset><url><loc>${A}</loc></url></urlset>`;
+    assert.deepEqual(selectPendingFoodiepediaUrls(noLm, state(), now, 90, 'encyclopedia'), []);
+    assert.deepEqual(selectPendingFoodiepediaUrls(noLm, state(), Date.parse('2028-01-01T00:00:00Z'), 90, 'encyclopedia'), [A]);
+  });
+
+  it('price mode keeps the age rule', () => {
+    const u = U(1);
+    const st = { version: 1 as const, visited: { [u]: { at: '2026-12-03T00:00:00Z', result: 'item' as const } } };
+    assert.deepEqual(selectPendingFoodiepediaUrls(sitemap([u]), st, Date.parse('2027-04-01T00:00:00Z'), 90), [u]);
+    assert.deepEqual(selectPendingFoodiepediaUrls(sitemap([u]), st, Date.parse('2026-12-10T00:00:00Z'), 90), []);
+  });
+});
