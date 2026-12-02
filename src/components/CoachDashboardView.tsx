@@ -3084,7 +3084,7 @@ export function CoachDashboardView({
                         }}
                       >
                         הליכה/ריצה (7 ימים): {cardio7.minutes} /{' '}
-                        {weekCardioTargetMinutes} דק׳
+                        {weekCardioTargetMinutes > 0 ? weekCardioTargetMinutes : '—'} דק׳
                         {cardio7.km > 0 ? ` · ${formatKm(cardio7.km)} ק״מ` : ''}
                       </span>
                       <span
@@ -3157,14 +3157,14 @@ export function CoachDashboardView({
                     />
                     <NumberInput
                       size="xs"
-                      label="יעד דקות הליכה / ריצה בשבוע"
+                      label="יעד דקות הליכה / ריצה בשבוע (0 = ללא יעד)"
                       placeholder="120"
                       clampBehavior="none"
                       value={getNumDraft(
                         `act:${selectedTrainee.id}:cardioWeekMin`,
                         weekCardioTargetMinutes
                       )}
-                      min={10}
+                      min={0}
                       max={2000}
                       step={15}
                       allowDecimal={false}
@@ -3177,7 +3177,7 @@ export function CoachDashboardView({
                               ...act,
                               weeklyCardioMinutesTarget: num,
                             }),
-                          { min: 10, max: 2000, integer: true }
+                          { min: 0, max: 2000, integer: true }
                         )
                       }
                     />

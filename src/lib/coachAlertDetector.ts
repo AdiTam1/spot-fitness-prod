@@ -133,7 +133,7 @@ export function detectTraineeActivityEvents(
       });
     }
 
-    // אימון אירובי (הליכה / ריצה): מתריע על כל פעילות חדשה או שהשתנתה, לא על מחיקות
+    // אימון אירובי (הליכה / ריצה): מתריע רק על פעילות חדשה, לא על עריכה או מחיקה
     const nextCardioIsLegacy =
       Boolean(newDay.cardioLog?.completed) && !Array.isArray(newDay.cardioLog?.sessions);
     const cPrevSessions = getCardioSessions(prevDay?.cardioLog);
@@ -141,12 +141,7 @@ export function detectTraineeActivityEvents(
     const cPrevById = new Map(cPrevSessions.map((s) => [s.id, s]));
     const cAdded = cNextSessions.filter((s) => {
       const p = cPrevById.get(s.id);
-      return (
-        !p ||
-        p.intensity !== s.intensity ||
-        p.durationMinutes !== s.durationMinutes ||
-        p.distanceKm !== s.distanceKm
-      );
+      return !p; // edits of an existing session do not re-alert the coach
     });
     if (cAdded.length > 0) {
       events.push({

@@ -349,6 +349,36 @@ describe('walk / run sessions (cardioLog.sessions)', () => {
     assert.equal((await dayOf('2026-11-28')).sessions[0].id, 'c1');
   });
 
+  it('a stale client sending the legacy shape never wipes existing sessions', async () => {
+    const day = '2026-11-30';
+    await patchCardio(A.cookie, { sessions: [
+      { id: 'r1', intensity: 'fast-run', durationMinutes: 30, distanceKm: 5 },
+      { id: 'w1', intensity: 'slow-walk', durationMinutes: 40 },
+    ] }, undefined, day);
+    // old UI sees nothing selected and taps "ריצה (25 דק׳)": adds one session, keeps the rest
+    await patchCardio(A.cookie, { completed: true, mode: 'run', label: 'ריצה (25 דק׳)', durationMinutes: 25 }, undefined, day);
+    let c = await dayOf(day);
+    assert.equal(c.sessions.length, 3);
+    assert.deepEqual(c.sessions.slice(0, 2).map((s: { id: string }) => s.id), ['r1', 'w1']);
+    assert.equal(c.sessions[0].distanceKm, 5, 'km of the original session survives');
+    assert.equal(c.durationMinutes, 95);
+    // an "un-complete" tap from the stale client is ignored
+    await patchCardio(A.cookie, { completed: false }, undefined, day);
+    c = await dayOf(day);
+    assert.equal(c.sessions.length, 3);
+    assert.equal(c.completed, true);
+  });
+
+  it('weekly minutes goal 0 means "no goal" and is stored', async () => {
+    const res = await postData(adminCookie, {
+      action: 'coach-update-activity-targets', traineeId: A.id,
+      activityTargets: { weeklyWorkoutsTarget: 4, weeklyCardioTarget: 3, cardioTargetMinutes: 35, dailySleepTargetHours: 7.5, weeklyCardioMinutesTarget: 0 },
+    });
+    assert.equal(res.status, 200);
+    const t = (await (await getData(adminCookie, `?traineeId=${A.id}`)).json()).trainee;
+    assert.equal(t.activityTargets.weeklyCardioMinutesTarget, 0);
+  });
+
   it('a coach can set the weekly minutes goal; junk values are not stored', async () => {
     const save = (weeklyCardioMinutesTarget: unknown) =>
       postData(adminCookie, {

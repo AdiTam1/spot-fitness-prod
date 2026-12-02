@@ -12,7 +12,8 @@ import {
   getWeeklyCardioMinutesTarget,
   normalizeCardioSessions,
 } from '../cardio';
-import type { DailyCardioLog } from '../../types/nutrition';
+import type { DailyCardioLog, TraineeProfile } from '../../types/nutrition';
+import { detectTraineeActivityEvents } from '../coachAlertDetector';
 
 describe('cardio speed / pace', () => {
   it('computes km/h and m:ss pace', () => {
@@ -125,6 +126,8 @@ describe('weekly totals and target', () => {
     assert.equal(getWeeklyCardioMinutesTarget({ weeklyCardioTarget: 3, cardioTargetMinutes: 35 }), 105);
     assert.equal(getWeeklyCardioMinutesTarget({ weeklyCardioTarget: 3, cardioTargetMinutes: 35, weeklyCardioMinutesTarget: 200 }), 200);
     assert.equal(getWeeklyCardioMinutesTarget(undefined), 105);
+    assert.equal(getWeeklyCardioMinutesTarget({ weeklyCardioMinutesTarget: 0 }), 0, 'explicit 0 = no goal');
+    assert.equal(getWeeklyCardioMinutesTarget({ weeklyCardioMinutesTarget: null as unknown as number }), 105, 'null = not set');
   });
 
   it('formats a one-line summary for alerts / exports', () => {
@@ -133,5 +136,32 @@ describe('weekly totals and target', () => {
       'הליכה מהירה · 40 דק׳ · 4 ק״מ'
     );
     assert.equal(formatCardioSummary({ completed: false }), '');
+  });
+});
+
+describe('coach alerts for cardio', () => {
+  const mk = (cardioLog?: DailyCardioLog) =>
+    ({ id: 't', name: 'T', logs: { '2026-12-01': { date: '2026-12-01', dayType: 'workout', waterCups: 0, waterGoal: 12, meals: {}, ...(cardioLog ? { cardioLog } : {}) } } }) as unknown as TraineeProfile;
+  const cardioEvents = (a: TraineeProfile, b: TraineeProfile) =>
+    detectTraineeActivityEvents(a, b).filter((e) => e.emoji === '🏃');
+
+  it('alerts once for a new session, not when the same session is edited or removed', () => {
+    const one = buildCardioLog([{ id: 'a', intensity: 'fast-walk', durationMinutes: 30 }]);
+    const edited = buildCardioLog([{ id: 'a', intensity: 'fast-walk', durationMinutes: 30, distanceKm: 3 }]);
+    const two = buildCardioLog([
+      { id: 'a', intensity: 'fast-walk', durationMinutes: 30 },
+      { id: 'b', intensity: 'slow-run', durationMinutes: 20 },
+    ]);
+    const added = cardioEvents(mk(), mk(one));
+    assert.equal(added.length, 1);
+    assert.match(added[0].text, /הליכה מהירה · 30 דק׳/);
+    assert.equal(cardioEvents(mk(one), mk(edited)).length, 0, 'km added later: no second push');
+    assert.equal(cardioEvents(mk(one), mk(two)).length, 1);
+    assert.equal(cardioEvents(mk(two), mk(one)).length, 0, 'removal: no alert');
+  });
+
+  it('a legacy entry left unchanged does not alert', () => {
+    const legacy: DailyCardioLog = { completed: true, mode: 'walk', label: 'הליכה (35 דק׳)', durationMinutes: 35 };
+    assert.equal(cardioEvents(mk(legacy), mk({ ...legacy })).length, 0);
   });
 });

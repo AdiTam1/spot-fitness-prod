@@ -152,6 +152,18 @@ function inferLegacyIntensity(log: DailyCardioLog): CardioIntensity {
 
 export const LEGACY_CARDIO_SESSION_ID = 'legacy';
 
+/** Maps a legacy single-entry payload (stale client) to a session, or null if unusable. */
+export function legacyEntryToSession(raw: Record<string, unknown>, id: string): CardioSession | null {
+  const log: DailyCardioLog = {
+    completed: Boolean(raw.completed),
+    mode: raw.mode === 'run' ? 'run' : 'walk',
+    label: typeof raw.label === 'string' ? raw.label : undefined,
+  };
+  const durationMinutes = clampInt(raw.durationMinutes ?? 30, MIN_CARDIO_MINUTES, MAX_CARDIO_SESSION_MINUTES);
+  if (durationMinutes === null) return null;
+  return { id, intensity: inferLegacyIntensity(log), durationMinutes };
+}
+
 /** Sessions of a day; pre-sessions logs map to a single legacy session so totals still count. */
 export function getCardioSessions(log?: DailyCardioLog | null): CardioSession[] {
   if (!log) return [];
@@ -200,8 +212,12 @@ export function getWeeklyCardioMinutesTarget(
     Pick<TraineeActivityTargets, 'weeklyCardioTarget' | 'cardioTargetMinutes' | 'weeklyCardioMinutesTarget'>
   > | null
 ): number {
-  const explicit = Number(targets?.weeklyCardioMinutesTarget);
-  if (Number.isFinite(explicit) && explicit > 0) return Math.round(explicit);
+  // An explicit 0 means "no weekly goal"; null / undefined mean "not set, derive it".
+  const rawExplicit = targets?.weeklyCardioMinutesTarget;
+  const explicit = Number(rawExplicit);
+  if (rawExplicit !== null && rawExplicit !== undefined && Number.isFinite(explicit) && explicit >= 0) {
+    return Math.round(explicit);
+  }
   const perWeek = Number(targets?.weeklyCardioTarget ?? 3);
   const perSession = Number(targets?.cardioTargetMinutes ?? 35);
   return Math.max(0, Math.round((Number.isFinite(perWeek) ? perWeek : 3) * (Number.isFinite(perSession) ? perSession : 35)));

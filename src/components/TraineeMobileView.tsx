@@ -1897,7 +1897,7 @@ export function TraineeMobileView({
 
               const rings: { key: string; label: string; value: string; current: number; target: number }[] = [
                 { key: 'w', label: 'אימונים', value: `${workoutsThisWeek}/${actTargets.weeklyWorkoutsTarget}`, current: workoutsThisWeek, target: actTargets.weeklyWorkoutsTarget },
-                { key: 'c', label: 'הליכה / ריצה', value: `${Math.min(100, Math.round((cardioWeek.minutes / Math.max(1, weekCardioTargetMinutes)) * 100))}%`, current: cardioWeek.minutes, target: Math.max(1, weekCardioTargetMinutes) },
+                ...(weekCardioTargetMinutes > 0 ? [{ key: 'c', label: 'הליכה / ריצה', value: `${Math.min(100, Math.round((cardioWeek.minutes / Math.max(1, weekCardioTargetMinutes)) * 100))}%`, current: cardioWeek.minutes, target: weekCardioTargetMinutes }] : []),
                 ...(hasSyncedSteps || currentSteps > 0
                   ? [{ key: 's', label: 'צעדים', value: `${Math.min(100, Math.round((currentSteps / Math.max(1, dailyStepsTarget)) * 100))}%`, current: currentSteps, target: dailyStepsTarget }]
                   : []),

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Pencil, Plus, X } from 'lucide-react';
 import type { CardioIntensity, CardioSession, DailyCardioLog } from '@/types/nutrition';
 import {
@@ -53,6 +53,14 @@ export function CardioLogCard({
   const [kmText, setKmText] = useState('');
   const [saving, setSaving] = useState(false);
 
+  // The day may become blocked while the form is open (data refresh): close it.
+  useEffect(() => {
+    if (isBlockedDay) {
+      setOpen(false);
+      setEditingId(null);
+    }
+  }, [isBlockedDay]);
+
   const dayMinutes = sessions.reduce((sum, s) => sum + s.durationMinutes, 0);
   const dayKm = sessions.reduce((sum, s) => sum + (s.distanceKm ?? 0), 0);
   const startDefault = Math.min(300, Math.max(5, Math.round(defaultMinutes || 30)));
@@ -76,7 +84,9 @@ export function CardioLogCard({
   };
 
   const minutes = minutesText === '' ? NaN : Number(minutesText);
-  const kmRaw = kmText.trim() === '' ? undefined : parseOptionalDecimal(kmText);
+  const kmParsed = kmText.trim() === '' ? undefined : parseOptionalDecimal(kmText);
+  // Same 2-decimal rounding the server applies, so validation matches what gets stored.
+  const kmRaw = kmParsed === undefined ? undefined : Math.round(kmParsed * 100) / 100;
   const otherMinutes = sessions
     .filter((s) => s.id !== editingId)
     .reduce((sum, s) => sum + s.durationMinutes, 0);
@@ -86,7 +96,7 @@ export function CardioLogCard({
     error = `משך הפעילות חייב להיות בין 1 ל-${MAX_CARDIO_SESSION_MINUTES} דקות`;
   } else if (otherMinutes + minutes > MAX_CARDIO_DAY_MINUTES) {
     error = 'סך הדקות ביום חורג מ-24 שעות';
-  } else if (kmText.trim() !== '' && (kmRaw === undefined || !(kmRaw > 0) || kmRaw > MAX_CARDIO_DISTANCE_KM)) {
+  } else if (kmText.trim() !== '' && (kmRaw === undefined || kmRaw < 0.1 || kmRaw > MAX_CARDIO_DISTANCE_KM)) {
     error = `מרחק חייב להיות בין 0.1 ל-${MAX_CARDIO_DISTANCE_KM} ק״מ`;
   } else if (
     sessions.length >= MAX_CARDIO_SESSIONS_PER_DAY &&
@@ -198,7 +208,7 @@ export function CardioLogCard({
         <span style={{ fontSize: 12, color: 'var(--text-2)' }}>
           השבוע{' '}
           <bdi dir="ltr" className="num-mono ltr-num">
-            {weekMinutes}/{weekTargetMinutes}
+            {weekTargetMinutes > 0 ? `${weekMinutes}/${weekTargetMinutes}` : weekMinutes}
           </bdi>{' '}
           דק׳
           {weekKm > 0 && (
@@ -445,7 +455,7 @@ export function CardioLogCard({
           <div style={{ display: 'flex', gap: 8 }}>
             <button
               type="button"
-              disabled={Boolean(error) || saving}
+              disabled={Boolean(error) || saving || isBlockedDay}
               onClick={() => void handleSave()}
               className="btn-volt"
               style={{ flex: 1, height: 48, fontSize: 15, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, cursor: error || saving ? 'not-allowed' : 'pointer', opacity: error ? 0.55 : 1 }}

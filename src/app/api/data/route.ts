@@ -20,7 +20,7 @@ import {
 } from '@/lib/serverAuth';
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import { normalizeHhMmTime } from '@/lib/numericInput';
-import { buildCardioLog } from '@/lib/cardio';
+import { buildCardioLog, getCardioSessions, legacyEntryToSession } from '@/lib/cardio';
 import { MIN_PASSWORD_LENGTH, PASSWORD_TOO_SHORT_MESSAGE_HE } from '@/lib/passwordPolicy';
 import {
   buildCoachDirectory,
@@ -2560,6 +2560,17 @@ async function handleDataPost(
             nextDay.cardioLog = buildCardioLog(rawCl.sessions);
           } else {
             // Legacy single-entry format (stale PWA clients still sending the old shape).
+            const existingSessions = Array.isArray(curDay.cardioLog?.sessions)
+              ? getCardioSessions(curDay.cardioLog)
+              : [];
+            if (existingSessions.length > 0) {
+              // The day already has sessions that a stale client cannot see: never wipe them.
+              // A "completed" tap adds one session; an "un-complete" tap is ignored.
+              const added = rawCl.completed
+                ? legacyEntryToSession(rawCl, `lg${Date.now().toString(36)}`)
+                : null;
+              nextDay.cardioLog = buildCardioLog(added ? [...existingSessions, added] : existingSessions);
+            } else
             nextDay.cardioLog = {
               completed: Boolean(rawCl.completed),
               ...(rawCl.mode === 'walk' || rawCl.mode === 'run'
@@ -3318,11 +3329,14 @@ async function handleDataPost(
           35
         ),
         // Optional: when absent the client derives it from weeklyCardioTarget × cardioTargetMinutes.
-        ...(Number.isFinite(Number(incoming.weeklyCardioMinutesTarget)) &&
-        Number(incoming.weeklyCardioMinutesTarget) > 0
+        // 0 is a valid explicit value meaning "no weekly cardio goal".
+        ...(incoming.weeklyCardioMinutesTarget !== null &&
+        incoming.weeklyCardioMinutesTarget !== undefined &&
+        incoming.weeklyCardioMinutesTarget !== '' &&
+        Number.isFinite(Number(incoming.weeklyCardioMinutesTarget))
           ? {
               weeklyCardioMinutesTarget: Math.round(
-                sanitizeNumber(incoming.weeklyCardioMinutesTarget, 10, 2000, 120)
+                sanitizeNumber(incoming.weeklyCardioMinutesTarget, 0, 2000, 0)
               ),
             }
           : {}),
