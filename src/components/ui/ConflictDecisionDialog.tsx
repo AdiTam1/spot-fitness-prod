@@ -136,7 +136,8 @@ function VersionPanel({
   changes: ConflictChangeLite[];
 }) {
   const totals = sumLite(items);
-  const kindByName = new Map(changes.map((c) => [c.name, c.kind]));
+  const kindById = new Map(changes.filter((c) => c.id).map((c) => [c.id as string, c.kind]));
+  const kindByName = new Map(changes.filter((c) => !c.id).map((c) => [c.name, c.kind]));
   const removed = changes.filter((c) => c.kind === 'removed');
   const border = tone === 'mine' ? '1.5px solid var(--accent)' : '1px solid var(--line-2)';
   return (
@@ -146,12 +147,12 @@ function VersionPanel({
         {badge && <span style={{ fontSize: 11.5, color: 'var(--text-3)' }}>{badge}</span>}
       </div>
       {mealTime && <span style={{ fontSize: 12, color: 'var(--text-3)' }}>שעת הארוחה: {mealTime}</span>}
-      {items.length === 0 ? (
+      {items.length === 0 && removed.length === 0 ? (
         <span style={{ fontSize: 13, color: 'var(--text-3)' }}>הארוחה ריקה בגרסה הזו</span>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column' }}>
           {items.map((it, idx) => {
-            const kind = base ? kindByName.get(it.name) : undefined;
+            const kind = base ? kindById.get(it.id) ?? kindByName.get(it.name) : undefined;
             return (
               <div
                 key={`${it.id}-${idx}`}
@@ -192,7 +193,7 @@ function VersionPanel({
           {removed.map((c, i) => (
             <div
               key={`rm-${c.name}-${i}`}
-              style={{ padding: '6px 0', borderTop: '1px solid var(--line)', fontSize: 12.5, color: 'var(--danger-text)', textDecoration: 'line-through' }}
+              style={{ padding: '6px 0', borderTop: items.length === 0 && i === 0 ? 'none' : '1px solid var(--line)', fontSize: 12.5, color: 'var(--danger-text)', textDecoration: 'line-through' }}
             >
               <bdi>{c.name}</bdi>{' '}<span style={{ textDecoration: 'none', display: 'inline-block' }}>(הוסר בגרסה הזו)</span>
             </div>
@@ -405,6 +406,19 @@ export function ConflictDecisionDialog({
                 title={`מה שינה ${copy.other}`}
                 hint={detail.events.length > 0 ? 'מהעריכה האחרונה לראשונה' : undefined}
               >
+                {detail.theirs.feedback && (
+                  <div style={{ ...box, display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 8 }}>
+                    <strong style={{ fontSize: 12.5 }}>
+                      משוב המאמן{detail.theirs.feedback.author ? ` (${detail.theirs.feedback.author})` : ''}
+                    </strong>
+                    <span style={{ fontSize: 13, color: 'var(--text-2)', lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
+                      <bdi>{detail.theirs.feedback.text}</bdi>
+                    </span>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                      המשוב נשאר בארוחה בכל מקרה.
+                    </span>
+                  </div>
+                )}
                 {detail.events.length > 0 ? (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                     {detail.events.map((ev) => (

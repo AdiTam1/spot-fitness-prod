@@ -2163,6 +2163,14 @@ export default function HomePage() {
                 color: 'yellow',
                 autoClose: 6000,
               });
+              if (typeof window !== 'undefined' && !outboxRetryTimerRef.current) {
+                outboxRetryTimerRef.current = setTimeout(() => {
+                  outboxRetryTimerRef.current = null;
+                  if (currentUserRef.current?.id && window.navigator.onLine) {
+                    void flushPendingOutboxNow({ ignoreBackoff: true });
+                  }
+                }, 15000);
+              }
               return;
             }
             posted = discard;

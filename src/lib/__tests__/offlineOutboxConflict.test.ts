@@ -118,6 +118,8 @@ describe('outbox flush on a coach-edit conflict', () => {
       assert.equal(left.length, 1, 'kept so the remembered answer can finish the job');
       assert.equal(left[0].status, 'pending');
       assert.equal(left[0].serverFailures, 0);
+      assert.equal(left[0].attempts, 1);
+      assert.ok((left[0].nextRetryAt ?? 0) > Date.now() + 20_000, 'backs off instead of retrying on every flush');
     }
   });
 

@@ -127,3 +127,13 @@ describe('back lock owners', () => {
     assert.equal(isBackLocked(), false);
   });
 });
+
+describe('review findings: detail', () => {
+  it('changes carry the item id (items can share a name) and the server detail carries the coach feedback', () => {
+    const changes = diffLite(toLiteItems([food('a', 'אורז', 100, 130), food('b', 'אורז', 50, 65)]), toLiteItems([food('a', 'אורז', 200, 260), food('b', 'אורז', 50, 65)]));
+    assert.deepEqual(changes.map((c) => [c.id, c.kind]), [['a', 'updated']]);
+    const stored = { mealSlotId: 'm', items: [], coachFeedback: '  תוסיף חלבון  ', coachFeedbackAuthor: 'דנה', coachFeedbackAt: '10:42', history: [] } as unknown as LoggedMealEntry;
+    assert.deepEqual(buildServerConflictDetail(stored, [], 'trainee').feedback, { text: 'תוסיף חלבון', author: 'דנה', at: '10:42' });
+    assert.equal(buildServerConflictDetail({ ...stored, coachFeedback: '  ' } as LoggedMealEntry, [], 'trainee').feedback, undefined);
+  });
+});

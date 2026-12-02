@@ -19,6 +19,8 @@ export interface ConflictItemLite {
 }
 
 export interface ConflictChangeLite {
+  /** Item id when known (items can share a name). */
+  id?: string;
   name: string;
   kind: 'added' | 'updated' | 'removed';
   summary: string;
@@ -36,8 +38,16 @@ export interface ConflictEventLite {
 }
 
 /** What the server sends with the 412: the current stored version and the other side's events the client has not seen. */
+export interface ConflictFeedbackLite {
+  text: string;
+  author?: string;
+  at?: string;
+}
+
 export interface ConflictServerDetail {
   mealTime?: string;
+  /** The coach's written feedback on the meal, which a trainee save can never replace but should see. */
+  feedback?: ConflictFeedbackLite;
   items: ConflictItemLite[];
   updatedAt?: string;
   events: ConflictEventLite[];
@@ -50,7 +60,7 @@ export interface ConflictDialogDetail {
   /** Version the user last saw (before anyone's edit). Absent when it is unknown (e.g. a very old queued item). */
   base?: { items: ConflictItemLite[]; mealTime?: string };
   mine: { items: ConflictItemLite[]; mealTime?: string; editedAt?: string };
-  theirs: { items: ConflictItemLite[]; mealTime?: string; updatedAt?: string };
+  theirs: { items: ConflictItemLite[]; mealTime?: string; updatedAt?: string; feedback?: ConflictFeedbackLite };
   /** The other side's edits since the user's version, newest first, with who / when / what. */
   events: ConflictEventLite[];
   /** The user's own changes against `base`. */
@@ -101,6 +111,7 @@ export function diffLite(base: ConflictItemLite[], next: ConflictItemLite[]): Co
   return computeMealItemChanges(base.map(liteToFood), next.map(liteToFood))
     .slice(0, MAX_CHANGES)
     .map((c) => ({
+      id: c.itemId,
       name: c.name,
       kind: c.changeKind,
       summary: c.summary,
@@ -130,14 +141,25 @@ export function buildServerConflictDetail(
       kind: e.kind,
       summary: String(e.summary || '').slice(0, 240),
       changes: (e.itemChanges || []).slice(0, MAX_CHANGES).map((c) => ({
+        id: c.itemId,
         name: String(c.name || '').slice(0, 120),
         kind: c.changeKind,
         summary: String(c.summary || '').slice(0, 160),
         ...(c.prevSummary ? { prevSummary: String(c.prevSummary).slice(0, 160) } : {}),
       })),
     }));
+  const feedbackText = String(stored?.coachFeedback || '').trim();
   return {
     mealTime: stored?.mealTime,
+    ...(feedbackText
+      ? {
+          feedback: {
+            text: feedbackText.slice(0, 600),
+            ...(stored?.coachFeedbackAuthor ? { author: String(stored.coachFeedbackAuthor).slice(0, 80) } : {}),
+            ...(stored?.coachFeedbackAt ? { at: String(stored.coachFeedbackAt).slice(0, 40) } : {}),
+          },
+        }
+      : {}),
     items: toLiteItems(stored?.items),
     updatedAt: stored?.updatedAt,
     events,
@@ -171,7 +193,12 @@ export function buildConflictDialogDetail(params: {
     date: params.date,
     base,
     mine: { items: mine, mealTime: params.mineMealTime, editedAt: params.mineEditedAt },
-    theirs: { items: theirs, mealTime: params.server?.mealTime, updatedAt: params.server?.updatedAt },
+    theirs: {
+      items: theirs,
+      mealTime: params.server?.mealTime,
+      updatedAt: params.server?.updatedAt,
+      ...(params.server?.feedback ? { feedback: params.server.feedback } : {}),
+    },
     events: params.server?.events ?? [],
     mineChanges: base ? diffLite(base.items, mine) : [],
     theirsChanges: base ? diffLite(base.items, theirs) : [],

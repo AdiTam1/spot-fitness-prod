@@ -179,7 +179,15 @@ function normalizeStoredItem(raw: unknown): OfflineOutboxItem | null {
     ...(r.conflictBase &&
     typeof r.conflictBase === 'object' &&
     Array.isArray((r.conflictBase as { items?: unknown }).items)
-      ? { conflictBase: r.conflictBase as OfflineOutboxItem['conflictBase'] }
+      ? {
+          conflictBase: {
+            ...(r.conflictBase as OfflineOutboxItem['conflictBase']),
+            // display-only data from local storage: drop anything that is not an item object
+            items: ((r.conflictBase as { items: unknown[] }).items).filter(
+              (it): it is ConflictItemLite => Boolean(it) && typeof it === 'object'
+            ),
+          } as NonNullable<OfflineOutboxItem['conflictBase']>,
+        }
       : {}),
     status: r.status === 'dead_letter' ? 'dead_letter' : 'pending',
     attempts: typeof r.attempts === 'number' && r.attempts >= 0 ? r.attempts : 0,
@@ -1074,7 +1082,17 @@ export function flushOfflineOutbox(opts?: {
                   if (discardTimer) clearTimeout(discardTimer);
                 }
                 blockedLanes.add(lane); // later queued edits of the same meal were built on top of the set-aside version
-                if (!recorded) continue;
+                if (!recorded) {
+                  // try again in a while instead of on every flush (the item never counts as dead: nothing is lost)
+                  await updateOutboxItemMetadata({
+                    ...item,
+                    attempts: item.attempts + 1,
+                    lastAttemptAt: Date.now(),
+                    nextRetryAt: Date.now() + 30_000,
+                    lastError: 'שמירת הגרסה שלך בהיסטוריה ממתינה לחיבור',
+                  });
+                  continue;
+                }
                 await removeOfflineOutboxItem(item.id);
                 reconcileNeeded = true;
                 try {

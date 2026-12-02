@@ -286,3 +286,68 @@ describe('what the user sees and what history keeps', () => {
     assert.ok(!(await readMeal('d5')).history.some((h: any) => h.id === 'forged-cf'));
   });
 });
+
+describe('review findings: feedback, unchanged coach saves, missing meals', () => {
+  const addFeedback = (slot: string, text: string) =>
+    data.POST(mk('/api/data', 'POST', ac, { action: 'add-coach-feedback', traineeId: tid, date: DATE, mealSlotId: slot, feedback: text }));
+
+  it('a trainee save never erases the coach\'s feedback text (keep mine, and a normal stale save)', async () => {
+    await traineeSave('f1', [it0('a', 'אורז', 200)], { baseCoachEventId: '' });
+    assert.equal((await addFeedback('f1', 'תוסיף חלבון בארוחה הזו')).status, 200);
+    const stored = await readMeal('f1');
+    assert.equal(stored.coachFeedback, 'תוסיף חלבון בארוחה הזו');
+
+    // stale trainee copy (no feedback in it), explicit "keep mine"
+    const stale = await traineeSave('f1', [it0('a', 'אורז', 250)], { baseCoachEventId: '' });
+    assert.equal(stale.status, 412);
+    const { detail } = await stale.json();
+    assert.equal(detail.feedback?.text, 'תוסיף חלבון בארוחה הזו', 'the 412 shows the feedback so the user knows what is at stake');
+    assert.equal((await traineeSave('f1', [it0('a', 'אורז', 250)], { baseCoachEventId: '', overrideConcurrentEdit: true })).status, 200);
+    assert.equal((await readMeal('f1')).coachFeedback, 'תוסיף חלבון בארוחה הזו');
+
+    // a trainee copy that simply does not have the feedback and does not conflict (legacy client)
+    assert.equal((await traineeSave('f1', [it0('a', 'אורז', 260)])).status, 200);
+    const after = await readMeal('f1');
+    assert.equal(after.coachFeedback, 'תוסיף חלבון בארוחה הזו');
+    assert.ok(after.coachFeedbackAuthor);
+  });
+
+  it('a coach save that changes no content keeps the trainee\'s set-aside version in the history', async () => {
+    await traineeSave('f2', [it0('a', 'אורז', 200)], { baseCoachEventId: '' });
+    await coachSave('f2', [it0('c', 'עוף', 300)]);
+    const coachView = await readMeal('f2');
+    const post = () =>
+      data.POST(
+        mk('/api/data', 'POST', tc, {
+          action: 'upsert-meal-slot', date: DATE, mealSlotId: 'f2',
+          meal: { mealSlotId: 'f2', items: [it0('a', 'אורז', 200), it0('b', 'תפוח', 80)], updatedAt: '09:00', history: [evt('mh-f2')] },
+          baseCoachEventId: '', discardConflictingEdit: true,
+        })
+      );
+    assert.equal((await post()).status, 200);
+    assert.ok((await readMeal('f2')).history.some((h: any) => h.kind === 'conflict_discard'));
+    // the coach saves from the view loaded BEFORE that, changing nothing
+    const unchanged = await data.POST(
+      mk('/api/data', 'POST', ac, { action: 'upsert-meal-slot', traineeId: tid, date: DATE, mealSlotId: 'f2', meal: { ...coachView, updatedAt: '10:00' } })
+    );
+    assert.equal(unchanged.status, 200);
+    assert.ok((await readMeal('f2')).history.some((h: any) => h.kind === 'conflict_discard'), 'the set-aside version is still there');
+  });
+
+  it('take theirs when the other side removed the meal: the meal stays empty and carries the user\'s version in its history', async () => {
+    const res = await data.POST(
+      mk('/api/data', 'POST', tc, {
+        action: 'upsert-meal-slot', date: DATE, mealSlotId: 'f3',
+        meal: { mealSlotId: 'f3', items: [it0('a', 'אורז', 200)], mealTime: '07:45', updatedAt: '09:00', history: [evt('mh-f3')] },
+        baseCoachEventId: '', discardConflictingEdit: true,
+      })
+    );
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).discarded, true);
+    const m = await readMeal('f3');
+    assert.deepEqual(m.items, [], 'not saved against the user\'s own choice');
+    const ev = m.history.find((h: any) => h.kind === 'conflict_discard');
+    assert.deepEqual(ev.itemsSnapshot.map((i: any) => i.name), ['אורז']);
+    assert.equal(ev.mealTimeSnapshot, '07:45');
+  });
+});

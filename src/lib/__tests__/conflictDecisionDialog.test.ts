@@ -132,4 +132,19 @@ describe('ConflictDecisionDialog details', () => {
     assert.ok(out.includes('לא התקבל פירוט של העריכה'));
     assert.ok(!out.includes('מה שהיה לפני העריכות'));
   });
+
+  it('shows the coach feedback that stays in the meal, and tags same-name items by id', () => {
+    const d = buildConflictDialogDetail({
+      date: '2026-12-02',
+      baseMeal: { items: [food('a', 'אורז', 100, 130), food('b', 'אורז', 50, 65)] },
+      mineItems: [food('a', 'אורז', 200, 260), food('b', 'אורז', 50, 65)],
+      server: { items: [], events: [], feedback: { text: 'תוסיף חלבון', author: 'דנה' } },
+    });
+    const out = renderToStaticMarkup(
+      React.createElement(ConflictDecisionDialog, { request: { id: 3, key: 'k3', editor: 'coach', detail: d }, waiting: 0, busy: false, onAnswer: () => {} })
+    );
+    assert.ok(out.includes('משוב המאמן (דנה)'));
+    assert.ok(out.includes('המשוב נשאר בארוחה בכל מקרה'));
+    assert.equal((out.match(/>שונה</g) || []).length, 1, 'only the changed one of the two same-name items is tagged');
+  });
 });

@@ -189,6 +189,16 @@ async function runBatched<T>(
   }
 }
 
+/** The stored coach feedback of a meal (coaches are the only authors), to carry over a trainee save. */
+function keepStoredCoachFeedback(prevMeal: LoggedMealEntry | undefined): Partial<LoggedMealEntry> {
+  if (!prevMeal) return {};
+  return {
+    coachFeedback: prevMeal.coachFeedback,
+    coachFeedbackAuthor: prevMeal.coachFeedbackAuthor,
+    coachFeedbackAt: prevMeal.coachFeedbackAt,
+  };
+}
+
 function recordTraineeMealDiffsToHistory(
   existingLogs: Record<string, DailyLog>,
   nextLogs: Record<string, DailyLog>,
@@ -251,6 +261,7 @@ function recordTraineeMealDiffsToHistory(
         ? {
             ...nextMeal,
             items: finalNextItems,
+            ...keepStoredCoachFeedback(prevMeal),
             photoDataUrl: mergedPrimaryPhoto,
             photoDataUrls: explicitPhotoArrayProvided
               ? mergedMealPhotos
@@ -340,8 +351,19 @@ function recordTraineeMealDiffsToHistory(
           Array.isArray(cleanClientHist) &&
           (cleanClientHist.length !== rawHist.length || cleanClientHist.some((e, i) => e !== rawHist[i]));
         const itemsChanged = !Array.isArray(nextMeal.items) || finalNextItems !== nextMeal.items;
-        if (historyChanged || itemsChanged) {
-          nextMeals[slotId] = { ...nextMeal, items: finalNextItems, history: mergedHist };
+        // feedback is written by coaches only: a stale trainee copy must not erase or replace it
+        const feedbackChanged =
+          Boolean(prevMeal) &&
+          ((nextMeal.coachFeedback ?? '') !== (prevMeal?.coachFeedback ?? '') ||
+            (nextMeal.coachFeedbackAuthor ?? '') !== (prevMeal?.coachFeedbackAuthor ?? '') ||
+            (nextMeal.coachFeedbackAt ?? '') !== (prevMeal?.coachFeedbackAt ?? ''));
+        if (historyChanged || itemsChanged || feedbackChanged) {
+          nextMeals[slotId] = {
+            ...nextMeal,
+            items: finalNextItems,
+            ...keepStoredCoachFeedback(prevMeal),
+            history: mergedHist,
+          };
           dayMutated = true;
         } else {
           nextMeals[slotId] = baseMeal;
@@ -2728,7 +2750,7 @@ async function handleDataPost(
 
           // The caller chose the OTHER side's version: keep the stored meal exactly as it is and only record the
           // caller's own version in the history, so it can still be restored.
-          if (discardConflictingEdit && storedMeal) {
+          if (discardConflictingEdit) {
             const ev = buildConflictHistoryEvent({
               kind: 'conflict_discard',
               nowIso: conflictNowIso,
@@ -2736,7 +2758,17 @@ async function handleDataPost(
               discardedItems: clampLoggedItems(rawMeal.items),
               discardedMealTime: rawMeal.mealTime,
             });
-            const day = t.logs[dateKey];
+            const day: DailyLog = t.logs?.[dateKey] || {
+              date: dateKey,
+              dayType: 'workout',
+              waterCups: 0,
+              waterGoal: 12,
+              weightKg: t.currentWeight,
+              meals: {},
+            };
+            // The other side may have removed the meal meanwhile: it then stays empty (their version) and only
+            // carries the user's version in its history, so nothing is lost and nothing is "saved" against the choice.
+            const meal: LoggedMealEntry = storedMeal ?? ({ mealSlotId, items: [], updatedAt: '' } as LoggedMealEntry);
             discardRecorded = true;
             return {
               ...t,
@@ -2744,7 +2776,7 @@ async function handleDataPost(
                 ...t.logs,
                 [dateKey]: {
                   ...day,
-                  meals: { ...day.meals, [mealSlotId]: { ...storedMeal, history: prependHistoryEvent(storedMeal.history, ev) } },
+                  meals: { ...(day.meals || {}), [mealSlotId]: { ...meal, history: prependHistoryEvent(meal.history, ev) } },
                 },
               },
               ...(idemScopeKey
@@ -2888,7 +2920,7 @@ async function handleDataPost(
               ...curDay,
               meals: {
                 ...(curDay.meals || {}),
-                [mealSlotId]: diffRes.changed ? diffRes.meal : incomingMeal,
+                [mealSlotId]: diffRes.changed ? diffRes.meal : { ...incomingMeal, history: diffRes.meal.history },
               },
             },
           },
