@@ -685,3 +685,18 @@ export function filterUnacceptedSuggestedExtras(
   }
   return filtered;
 }
+
+/**
+ * State a meal editor should hold after the SERVER replaced the meal (rollback to a history
+ * snapshot): the server copy is the source of truth, so the local draft is replaced, never merged.
+ * Returns fresh arrays so callers can hand them straight to React state.
+ */
+export function adoptServerMealState(
+  meal: Pick<LoggedMealEntry, 'items' | 'mealTime'> | undefined | null,
+  fallbackMealTime = ''
+): { items: LoggedFoodItem[]; mealTime: string } {
+  return {
+    items: Array.isArray(meal?.items) ? [...meal!.items] : [],
+    mealTime: meal?.mealTime || fallbackMealTime,
+  };
+}

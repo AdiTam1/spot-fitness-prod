@@ -19,9 +19,10 @@ const nf = (n: number | undefined, digits = 0): string =>
     ? '—'
     : n.toLocaleString('he-IL', { maximumFractionDigits: digits, minimumFractionDigits: 0 });
 
+/** Dates come from trainee-stored data (check-ins, weigh-ins), so the result is HTML-escaped. */
 function fmtDate(iso: string): string {
-  const [y, m, d] = iso.split('-');
-  return `${d}/${m}/${y}`;
+  const [y, m, d] = String(iso ?? '').split('-');
+  return escapeHtml(`${d}/${m}/${y}`);
 }
 
 function fmtDateTime(iso?: string): string {
@@ -104,7 +105,7 @@ function dayHtml(day: ExportDay): string {
     day.weightKg !== undefined ? `משקל: ${nf(day.weightKg, 1)} ק"ג` : '',
     day.steps !== undefined ? `צעדים: ${nf(day.steps)}` : '',
     day.sleepHours !== undefined ? `שינה: ${nf(day.sleepHours, 1)} ש'` : '',
-    day.waterCups !== undefined ? `מים: ${day.waterCups}/${day.waterGoal ?? '—'}` : '',
+    day.waterCups !== undefined ? `מים: ${escapeHtml(day.waterCups)}/${escapeHtml(day.waterGoal ?? '—')}` : '',
     day.workout?.completed ? `אימון: ${escapeHtml(day.workout.type || 'בוצע')}` : '',
     day.cardio?.completed ? `אירובי: ${escapeHtml(day.cardio.mode || 'בוצע')}` : '',
     day.isObservationDay ? 'יום תשקיף' : '',
@@ -137,7 +138,7 @@ export function buildReportHtml(data: MealExportChunk): string {
   const check = (data.weeklyCheckIns || [])
     .map(
       (c) =>
-        `<tr><td>${fmtDate(c.date)}</td><td class="n">${nf(c.weightKg, 1)}</td><td class="n">${c.energy}/5</td><td class="n">${c.hunger}/5</td><td class="n">${c.sleep}/5</td><td>${escapeHtml(c.note || '')}</td></tr>`
+        `<tr><td>${fmtDate(c.date)}</td><td class="n">${nf(c.weightKg, 1)}</td><td class="n">${escapeHtml(c.energy)}/5</td><td class="n">${escapeHtml(c.hunger)}/5</td><td class="n">${escapeHtml(c.sleep)}/5</td><td>${escapeHtml(c.note || '')}</td></tr>`
     )
     .join('');
   const info = [

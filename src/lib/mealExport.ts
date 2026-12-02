@@ -559,10 +559,10 @@ export function buildMealExportChunk(
       .filter((c) => c && c.date >= from && c.date <= to)
       .map((c) => ({
         date: c.date,
-        weightKg: c.weightKg,
-        energy: c.energyLevel,
-        hunger: c.hungerLevel,
-        sleep: c.sleepQuality,
+        weightKg: num(c.weightKg),
+        energy: num(c.energyLevel),
+        hunger: num(c.hungerLevel),
+        sleep: num(c.sleepQuality),
         note: opts.anonymize ? undefined : c.note,
       }));
     chunk.measurements = (Array.isArray(trainee.measurementsHistory) ? trainee.measurementsHistory : [])

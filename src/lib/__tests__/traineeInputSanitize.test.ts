@@ -1,0 +1,110 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  sanitizeMeasurementsHistory,
+  sanitizeWeeklyCheckIns,
+  sanitizeWeightHistory,
+} from '../traineeHistorySanitize';
+import { mergeHistoryLists, sanitizeTraineeClientHistory } from '../mealHistoryMerge';
+import type { MealHistoryEntry } from '@/types/nutrition';
+
+const evil = '<img src=x onerror=alert(1)>';
+
+describe('trainee-submitted array validation', () => {
+  it('keeps valid weigh-ins (including the start label and ISO datetimes) and drops junk', () => {
+    const out = sanitizeWeightHistory([
+      { date: 'התחלה', weight: 80 },
+      { date: '2026-11-20', weight: '79.5' },
+      { date: '2026-11-01T10:20:00.000Z', weight: 78 },
+      { date: '2026-11-21', weight: 'abc' },
+      { date: '', weight: 70 },
+      null,
+      'x',
+    ]);
+    assert.deepEqual(out, [
+      { date: 'התחלה', weight: 80 },
+      { date: '2026-11-20', weight: 79.5 },
+      { date: '2026-11-01T10:20:00.000Z', weight: 78 },
+    ]);
+  });
+
+  it('strips markup from dates and rejects non-array input', () => {
+    const out = sanitizeWeightHistory([{ date: `2026-11-20${evil}`, weight: 80 }]);
+    assert.ok(!out[0].date.includes('<') && !out[0].date.includes('>'));
+    assert.deepEqual(sanitizeWeightHistory('nope'), []);
+  });
+
+  it('coerces check-in ratings to 1..5 integers and never keeps non-numeric values', () => {
+    const [c] = sanitizeWeeklyCheckIns([
+      { id: 'c1', date: '2026-12-01', weightKg: 80, energyLevel: evil, hungerLevel: 9, sleepQuality: 4.4, note: `hi${evil}` },
+    ]);
+    assert.equal(c.energyLevel, 3);
+    assert.equal(c.hungerLevel, 3);
+    assert.equal(c.sleepQuality, 4);
+    assert.ok(!(c.note || '').includes('<'));
+  });
+
+  it('drops check-ins without id/date and keeps well-formed ones unchanged', () => {
+    const good = { id: 'c1', date: '2026-12-01', weightKg: 80, energyLevel: 4, hungerLevel: 2, sleepQuality: 5, note: 'ok' };
+    assert.deepEqual(sanitizeWeeklyCheckIns([good, { date: '2026-12-02' }, { id: 'x' }]), [good]);
+  });
+
+  it('measurements keep only known numeric fields within range', () => {
+    const out = sanitizeMeasurementsHistory([
+      { date: '2026-12-01', chestCm: 100, waistNavelCm: '85', armCm: -5, thighCm: evil, weightKg: 80, extra: 'x' },
+    ]);
+    assert.deepEqual(out, [{ date: '2026-12-01', chestCm: 100, waistNavelCm: 85, weightKg: 80 }]);
+  });
+});
+
+const ev = (id: string, ts: string, extra: Partial<MealHistoryEntry> = {}): MealHistoryEntry =>
+  ({
+    id,
+    timestamp: ts,
+    timeLabel: '10:00',
+    kind: 'manual_edit',
+    actorId: 'u1',
+    actorName: 'U',
+    actorRole: 'trainee',
+    summary: 's',
+    ...extra,
+  }) as MealHistoryEntry;
+
+describe('meal history merge', () => {
+  it('server copy wins on id collision (stored events are immutable)', () => {
+    const merged = mergeHistoryLists([ev('e1', '2026-12-01T10:00:00Z', { summary: 'server' })], [
+      ev('e1', '2026-12-01T10:00:00Z', { summary: 'FORGED' }),
+    ]);
+    assert.equal(merged?.length, 1);
+    assert.equal(merged?.[0].summary, 'server');
+  });
+
+  it('sorts newest first, caps at 45, tolerates missing timestamps', () => {
+    const many = Array.from({ length: 60 }, (_, i) => ev(`e${i}`, `2026-12-01T10:${String(i).padStart(2, '0')}:00Z`));
+    const merged = mergeHistoryLists([], many)!;
+    assert.equal(merged.length, 45);
+    assert.equal(merged[0].id, 'e59');
+    assert.doesNotThrow(() => mergeHistoryLists([{ id: 'x' } as MealHistoryEntry], [ev('y', '2026-12-01T10:00:00Z')]));
+  });
+
+  it('trainee-supplied new events cannot pose as coach events and are attributed to the trainee', () => {
+    const server = [ev('s1', '2026-12-01T09:00:00Z', { kind: 'coach_edit', actorRole: 'coach', actorName: 'Coach' })];
+    const client = [
+      ev('s1', '2026-12-01T09:00:00Z', { kind: 'coach_edit', actorRole: 'coach', actorName: 'Coach' }),
+      ev('n1', '2026-12-01T11:00:00Z', { kind: 'coach_feedback', actorRole: 'coach', actorName: 'Coach' }),
+      ev('n2', '2026-12-01T12:00:00Z', { kind: 'manual_edit', actorRole: 'coach', actorId: 'someone', actorName: 'Boss' }),
+      { id: 'bad' } as MealHistoryEntry,
+    ];
+    const clean = sanitizeTraineeClientHistory(client, server, { id: 'tr-1', name: 'Trainee' })!;
+    assert.deepEqual(clean.map((e) => e.id), ['s1', 'n2']);
+    const n2 = clean.find((e) => e.id === 'n2')!;
+    assert.equal(n2.actorRole, 'trainee');
+    assert.equal(n2.actorId, 'tr-1');
+    assert.equal(n2.actorName, 'Trainee');
+    assert.equal(clean.find((e) => e.id === 's1')!.actorRole, 'coach', 'existing server events are untouched');
+  });
+
+  it('passes undefined history through', () => {
+    assert.equal(sanitizeTraineeClientHistory(undefined, [], { id: 'a', name: 'b' }), undefined);
+  });
+});

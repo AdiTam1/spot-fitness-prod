@@ -157,7 +157,7 @@ import {
   handlePossibleAuthRejection,
   useSpotUnsavedEditing,
 } from '@/lib/webVersionGuard';
-import { resolveMealPhotos } from '@/lib/mealHistory';
+import { adoptServerMealState, resolveMealPhotos } from '@/lib/mealHistory';
 import {
   getClientRuntimeContext,
   trackClientEvent,
@@ -652,6 +652,33 @@ export function AddMealDrawer({
   const dismissedExtrasKeysRef = useRef<Set<string>>(new Set());
   const itemsRef = useRef<LoggedFoodItem[]>(items);
   itemsRef.current = items;
+  const existingEntryRef = useRef(existingEntry);
+  existingEntryRef.current = existingEntry;
+
+  // After a server-side rollback the server meal is the source of truth: REPLACE the local draft.
+  // (The sync effect below only appends unseen items, so without this a rolled-back meal is shown
+  // merged with the current items and saving it writes the inflated list back.)
+  const adoptServerMealAfterRollback = () => {
+    const fresh = existingEntryRef.current;
+    if (!fresh) return;
+    const adopted = adoptServerMealState(fresh, mealSlot?.timeHint || '');
+    deletedLocalIdsRef.current.clear();
+    itemScaleBaseRef.current = {};
+    setItems(adopted.items);
+    setItemFieldDrafts({});
+    setEditingItemId(null);
+    setSelectionMode(false);
+    setSelectedIds(new Set());
+    setPreCorrectionItems(null);
+    setMealTime(adopted.mealTime);
+    setSuggestedExtras(
+      filterUnacceptedSuggestedExtras(
+        fresh.aiSuggestedExtras,
+        adopted.items,
+        dismissedExtrasKeysRef.current
+      )
+    );
+  };
   const isSlotBgProcessing = Boolean(slotBgProcessingJob);
   const progressTicker = useAiProgressMessage(
     aiLoading || isSlotBgProcessing,
@@ -8175,11 +8202,14 @@ export function AddMealDrawer({
                 }
                 onRollbackToEntry={
                   onRollbackMealHistory
-                    ? (historyEntryId) =>
-                        onRollbackMealHistory({
+                    ? async (historyEntryId) => {
+                        const res = await onRollbackMealHistory({
                           mealSlotId: mealSlot.id,
                           historyEntryId,
-                        })
+                        });
+                        if (!res || !res.error) adoptServerMealAfterRollback();
+                        return res;
+                      }
                     : undefined
                 }
               />

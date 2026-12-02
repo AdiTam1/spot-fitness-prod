@@ -81,6 +81,12 @@ import {
   resolveMealPhotos,
   stripTransientCoachBadges,
 } from '@/lib/mealHistory';
+import { mergeHistoryLists, sanitizeTraineeClientHistory } from '@/lib/mealHistoryMerge';
+import {
+  sanitizeMeasurementsHistory,
+  sanitizeWeeklyCheckIns,
+  sanitizeWeightHistory,
+} from '@/lib/traineeHistorySanitize';
 import { diagnoseSupabaseError } from '@/lib/supabase';
 import {
   AccountStatus,
@@ -171,24 +177,6 @@ async function runBatched<T>(
   }
 }
 
-function mergeHistoryLists(
-  serverHist?: MealHistoryEntry[],
-  clientHist?: MealHistoryEntry[]
-): MealHistoryEntry[] | undefined {
-  const sList = Array.isArray(serverHist) ? serverHist : [];
-  const cList = Array.isArray(clientHist) ? clientHist : [];
-  if (sList.length === 0 && cList.length === 0) return undefined;
-  const byId = new Map<string, MealHistoryEntry>();
-  for (const ev of [...cList, ...sList]) {
-    if (ev && ev.id && !byId.has(ev.id)) {
-      byId.set(ev.id, ev);
-    }
-  }
-  return Array.from(byId.values())
-    .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-    .slice(0, 45);
-}
-
 function recordTraineeMealDiffsToHistory(
   existingLogs: Record<string, DailyLog>,
   nextLogs: Record<string, DailyLog>,
@@ -221,7 +209,13 @@ function recordTraineeMealDiffsToHistory(
       const nextMeal = nextMeals[slotId];
       if (!prevMeal && !nextMeal) continue;
 
-      const mergedHist = mergeHistoryLists(prevMeal?.history, nextMeal?.history);
+      const mergedHist = mergeHistoryLists(
+        prevMeal?.history,
+        sanitizeTraineeClientHistory(nextMeal?.history, prevMeal?.history, {
+          id: actorId,
+          name: actorName,
+        })
+      );
       const clientAddedOwnEvent =
         Array.isArray(nextMeal?.history) &&
         nextMeal.history.length > 0 &&
@@ -2926,14 +2920,14 @@ async function handleDataPost(
           ),
           weightHistory:
             !todayBlocked && Array.isArray(traineeInput.weightHistory)
-              ? traineeInput.weightHistory.slice(-60)
+              ? sanitizeWeightHistory(traineeInput.weightHistory.slice(-60))
               : existing.weightHistory,
           measurementsHistory:
             !todayBlocked && Array.isArray(traineeInput.measurementsHistory)
-              ? traineeInput.measurementsHistory.slice(-60)
+              ? sanitizeMeasurementsHistory(traineeInput.measurementsHistory.slice(-60))
               : existing.measurementsHistory,
           weeklyCheckIns: Array.isArray(traineeInput.weeklyCheckIns)
-            ? traineeInput.weeklyCheckIns.slice(-52)
+            ? sanitizeWeeklyCheckIns(traineeInput.weeklyCheckIns.slice(-52))
             : existing.weeklyCheckIns,
           onboarding: traineeInput.onboarding || existing.onboarding,
           favoriteFoodIds: Array.isArray(traineeInput.favoriteFoodIds)

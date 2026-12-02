@@ -43,16 +43,41 @@ const OUTBOX_ITEM_REQUEST_TIMEOUT_MS = 15_000;
 
 let activeFlushPromise: Promise<FlushOfflineOutboxResult> | null = null;
 let inFlightItemId: string | null = null;
-let storageMutexChain: Promise<unknown> = Promise.resolve();
 
-function withStorageMutex<T>(fn: () => Promise<T>): Promise<T> {
-  const next = storageMutexChain.then(fn, fn);
-  storageMutexChain = next.then(
-    () => undefined,
-    () => undefined
-  );
-  return next;
+/** One storage operation must never stall the whole outbox (a hung IndexedDB transaction used to). */
+export const STORAGE_OP_TIMEOUT_MS = 20_000;
+
+/**
+ * Serialises storage operations. An operation that does not settle within `timeoutMs` is abandoned:
+ * the queue moves on and the caller gets `undefined` (callers treat that as "not done / empty").
+ */
+export function createStorageMutex(timeoutMs: number = STORAGE_OP_TIMEOUT_MS) {
+  let chain: Promise<unknown> = Promise.resolve();
+  return function run<T>(fn: () => Promise<T>): Promise<T | undefined> {
+    const guarded = () =>
+      new Promise<T | undefined>((resolve, reject) => {
+        const timer = setTimeout(() => resolve(undefined), timeoutMs);
+        fn().then(
+          (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          }
+        );
+      });
+    const next = chain.then(guarded, guarded);
+    chain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  };
 }
+
+const withStorageMutex = createStorageMutex();
 
 export function generateOutboxItemId(): string {
   try {
@@ -200,6 +225,12 @@ function readLsFallback(): OfflineOutboxItem[] {
   }
 }
 
+/** Which item to drop first when the fallback store is full: already-failed (dead-letter) items, then the oldest. */
+export function pickOutboxEvictionVictim(items: OfflineOutboxItem[]): OfflineOutboxItem | undefined {
+  const ordered = [...items].sort((a, b) => a.queuedAt - b.queuedAt);
+  return ordered.find((it) => it.status === 'dead_letter') ?? ordered[0];
+}
+
 function writeLsFallback(items: OfflineOutboxItem[]): boolean {
   if (typeof window === 'undefined' || !window.localStorage) return false;
   try {
@@ -207,15 +238,24 @@ function writeLsFallback(items: OfflineOutboxItem[]): boolean {
       window.localStorage.removeItem(FALLBACK_LS_KEY);
       return true;
     }
-    const sorted = [...items].sort((a, b) => a.queuedAt - b.queuedAt);
-    let candidate = sorted.slice(-MAX_OUTBOX_ITEMS);
+    let candidate = [...items].sort((a, b) => a.queuedAt - b.queuedAt);
+    let dropped = 0;
+    const dropOne = () => {
+      const victim = pickOutboxEvictionVictim(candidate);
+      candidate = candidate.filter((it) => it !== victim);
+      dropped += 1;
+    };
+    while (candidate.length > MAX_OUTBOX_ITEMS) dropOne();
     while (candidate.length > 0) {
       try {
         window.localStorage.setItem(FALLBACK_LS_KEY, JSON.stringify(candidate));
+        if (dropped > 0) {
+          console.warn(`[offlineOutbox] storage full: dropped ${dropped} queued item(s)`);
+        }
         return true;
       } catch {
-        // Evict oldest items on quota pressure
-        candidate = candidate.slice(1);
+        // Quota pressure: evict failed items first, then the oldest
+        dropOne();
       }
     }
     return false;
@@ -285,6 +325,7 @@ async function readAllMergedUnsafe(): Promise<{
           resolve(rows);
         };
         getAllReq.onerror = () => resolve([]);
+        tx.onabort = () => resolve([]);
       } catch {
         resolve([]);
       }
@@ -344,7 +385,7 @@ export async function getOfflineOutboxItems(
       }
       return true;
     });
-  });
+  }).then((items) => items ?? []);
 }
 
 function mergeCoalescedPayload(
@@ -468,6 +509,7 @@ export async function enqueueOfflineOutboxItem(input: {
           store.put(finalRecord);
           tx.oncomplete = () => resolve(true);
           tx.onerror = () => resolve(false);
+          tx.onabort = () => resolve(false);
         } catch {
           resolve(false);
         }
@@ -490,7 +532,7 @@ export async function enqueueOfflineOutboxItem(input: {
   });
 
   if (ok) notifyOutboxChanged();
-  return ok;
+  return Boolean(ok);
 }
 
 async function updateOutboxItemMetadata(
@@ -505,6 +547,7 @@ async function updateOutboxItemMetadata(
           tx.objectStore(STORE_NAME).put(updated);
           tx.oncomplete = () => resolve(true);
           tx.onerror = () => resolve(false);
+          tx.onabort = () => resolve(false);
         } catch {
           resolve(false);
         }
@@ -536,6 +579,7 @@ export async function removeOfflineOutboxItem(id: string): Promise<void> {
           tx.objectStore(STORE_NAME).delete(id);
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
         } catch {
           resolve();
         }
@@ -562,6 +606,7 @@ export async function clearOfflineOutbox(actorUserId?: string): Promise<void> {
             tx.objectStore(STORE_NAME).clear();
             tx.oncomplete = () => resolve();
             tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
           } catch {
             resolve();
           }
@@ -582,6 +627,7 @@ export async function clearOfflineOutbox(actorUserId?: string): Promise<void> {
           for (const item of toDelete) store.delete(item.id);
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
         } catch {
           resolve();
         }
@@ -610,6 +656,7 @@ export async function pruneOutboxItemsNotOwnedBy(actorUserId: string): Promise<n
           for (const item of foreign) store.delete(item.id);
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
         } catch {
           resolve();
         }
@@ -655,6 +702,7 @@ export async function retryDeadLetterOutboxItems(actorUserId: string): Promise<n
           for (const item of revived) store.put(item);
           tx.oncomplete = () => resolve(true);
           tx.onerror = () => resolve(false);
+          tx.onabort = () => resolve(false);
         } catch {
           resolve(false);
         }
@@ -695,6 +743,7 @@ export async function discardDeadLetterOutboxItems(actorUserId: string): Promise
           for (const old of deadItems) store.delete(old.id);
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
         } catch {
           resolve();
         }
