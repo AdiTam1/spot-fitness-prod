@@ -414,10 +414,11 @@ export function getBarcodeAiModels(): string[] {
  * The url_context tool lets the model read the pages it found, and reports which pages it really retrieved.
  * That report is our evidence for a cited source: gemini-3.x flash searches during its thinking phase and then
  * returns NO groundingMetadata, so grounding chunks alone cannot verify anything on those models.
- * Kill switch: BARCODE_AI_URL_CONTEXT=0.
+ * OFF by default (opt-in with BARCODE_AI_URL_CONTEXT=1): the first production runs with it on timed out twice
+ * (>24 s per model) where the same lookup without it answered in ~19 s.
  */
 export function isUrlContextEnabled(): boolean {
-  return !/^(0|false|no|off)$/i.test(String(process.env.BARCODE_AI_URL_CONTEXT || '').trim());
+  return /^(1|true|yes|on)$/i.test(String(process.env.BARCODE_AI_URL_CONTEXT || '').trim());
 }
 
 /**

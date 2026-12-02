@@ -64,8 +64,9 @@ describe('callGeminiGrounded', () => {
     assert.match((r as { error: string }).error, /no_search/);
   });
 
-  it('sends url_context with search and treats retrieved pages as sources (no groundingMetadata needed)', async () => {
+  it('sends url_context with search (opt-in) and treats retrieved pages as sources', async () => {
     env.BARCODE_AI_MODELS = 'only-model';
+    env.BARCODE_AI_URL_CONTEXT = '1';
     let tools: unknown;
     globalThis.fetch = (async (_url: string, init: { body: string }) => {
       tools = JSON.parse(init.body).tools;
@@ -99,6 +100,7 @@ describe('callGeminiGrounded', () => {
 
   it('a no_data answer with only retrieved pages is accepted (the model did read something)', async () => {
     env.BARCODE_AI_MODELS = 'only-model';
+    env.BARCODE_AI_URL_CONTEXT = '1';
     globalThis.fetch = (async () =>
       new Response(
         JSON.stringify({
@@ -115,8 +117,9 @@ describe('callGeminiGrounded', () => {
     assert.ok(!('error' in (await callGeminiGrounded('key', 'prompt'))));
   });
 
-  it('retries the same model without url_context after an HTTP 400, and honors the kill switch', async () => {
+  it('retries the same model without url_context after an HTTP 400, and is off unless opted in', async () => {
     env.BARCODE_AI_MODELS = 'only-model';
+    env.BARCODE_AI_URL_CONTEXT = '1';
     const seen: unknown[] = [];
     globalThis.fetch = (async (_url: string, init: { body: string }) => {
       const tools = JSON.parse(init.body).tools as Array<Record<string, unknown>>;
@@ -130,7 +133,7 @@ describe('callGeminiGrounded', () => {
     assert.deepEqual(seen, [['google_search', 'url_context'], ['google_search']]);
 
     seen.length = 0;
-    env.BARCODE_AI_URL_CONTEXT = '0';
+    delete env.BARCODE_AI_URL_CONTEXT;
     await callGeminiGrounded('key', 'prompt');
     assert.deepEqual(seen, [['google_search']]);
   });
