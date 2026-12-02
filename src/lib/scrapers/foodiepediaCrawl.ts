@@ -6,6 +6,7 @@
 import type { FoodCatalogItem } from '@/types/nutrition';
 import { parseXmlSitemapEntries } from './catalogHash';
 import { foodiepediaBarcodeFromUrl, isFoodiepediaProductUrl, parseFoodiepediaProduct, type FoodCatalogDetails, type FoodiepediaPartial, type FoodiepediaRejected } from './foodiepediaParser';
+import { isFoodiepediaEncyclopediaUrl, parseFoodiepediaEncyclopediaPage, type FoodiepediaCrawlMode } from './foodiepediaEncyclopedia';
 
 /** Hard floor: never faster than one request per 3 s, whatever the caller passes. */
 export const FOODIEPEDIA_MIN_DELAY_MS = 3000;
@@ -56,6 +57,8 @@ export interface FoodiepediaCrawlOptions {
   onRejected?: (rejected: FoodiepediaRejected) => void | Promise<void>;
   /** Called every `checkpointEvery` requests and at the end — persist `state` here. */
   onCheckpoint?: (state: FoodiepediaState) => void | Promise<void>;
+  /** 'encyclopedia' = /product/<slug>/ nutrition pages (the real data); 'prices' = /מחירים/ price pages. Library default 'prices'; the CLI defaults to 'encyclopedia'. */
+  mode?: FoodiepediaCrawlMode;
   delayMs?: number;
   /** Visit only N pages spread evenly over the whole pending list (an unbiased estimate of the hit rate). */
   sample?: number;
@@ -73,12 +76,13 @@ export function selectPendingFoodiepediaUrls(
   sitemapXml: string,
   state: FoodiepediaState,
   nowMs: number,
-  recheckDays = FOODIEPEDIA_DEFAULT_RECHECK_DAYS
+  recheckDays = FOODIEPEDIA_DEFAULT_RECHECK_DAYS,
+  mode: FoodiepediaCrawlMode = 'prices'
 ): string[] {
   const maxAge = recheckDays * 86_400_000;
   const pending = parseXmlSitemapEntries(sitemapXml)
     .map((e) => e.url)
-    .filter(isFoodiepediaProductUrl)
+    .filter(mode === 'encyclopedia' ? isFoodiepediaEncyclopediaUrl : isFoodiepediaProductUrl)
     .filter((url) => {
       const v = state.visited[url];
       if (!v) return true;
@@ -86,6 +90,8 @@ export function selectPendingFoodiepediaUrls(
       const window = v.result === 'timeout' || v.result === 'http_error' ? FOODIEPEDIA_TIMEOUT_RECHECK_DAYS * 86_400_000 : maxAge;
       return !(Number.isFinite(age) && age < window);
     });
+  // Encyclopedia pages have no barcode: keep the sitemap order.
+  if (mode === 'encyclopedia') return pending;
   // The sitemap is sorted by barcode, so foreign imports (short barcodes, usually calories-only) come first.
   // Israeli products (729...) are what users scan here: crawl them first. Order inside each group is kept.
   const israeli = (u: string) => (foodiepediaBarcodeFromUrl(u) ?? '').startsWith('729');
@@ -113,7 +119,7 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const delay = Math.max(opts.delayMs ?? FOODIEPEDIA_MIN_DELAY_MS, 0);
   const checkpointEvery = Math.max(1, opts.checkpointEvery ?? 25);
-  const allPending = selectPendingFoodiepediaUrls(opts.sitemapXml, opts.state, now(), opts.recheckDays);
+  const allPending = selectPendingFoodiepediaUrls(opts.sitemapXml, opts.state, now(), opts.recheckDays, opts.mode);
   const pending = opts.sample ? evenlySpaced(allPending, opts.sample) : allPending;
 
   const s: FoodiepediaCrawlSummary = {
@@ -202,7 +208,7 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
       opts.state.visited[url] = { at, result: 'gone' };
       s.gone++;
     } else if (res.status >= 200 && res.status < 300) {
-      const out = parseFoodiepediaProduct(res.text, url);
+      const out = opts.mode === 'encyclopedia' ? parseFoodiepediaEncyclopediaPage(res.text, url) : parseFoodiepediaProduct(res.text, url);
       if (out.kind === 'item') {
         await opts.onItem(out.item, out.details);
         opts.state.visited[url] = { at, result: 'item' };

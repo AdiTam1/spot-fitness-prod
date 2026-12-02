@@ -8,6 +8,7 @@ import {
   isFoodiepediaProductUrl,
   parseFoodiepediaProduct,
 } from '../scrapers/foodiepediaParser';
+import { isFoodiepediaEncyclopediaUrl, parseFoodiepediaEncyclopediaPage } from '../scrapers/foodiepediaEncyclopedia';
 import {
   FOODIEPEDIA_DEFAULT_STOP_AFTER_TIMEOUTS,
   FOODIEPEDIA_MIN_DELAY_MS,
@@ -587,5 +588,112 @@ describe('foodiepedia rejected products + admin review', () => {
   it('flags calories that do not match the macros (warning only)', () => {
     assert.equal(macroCalorieMismatch({ calories: 316, protein: 48, carbs: 58, fat: 4.7 }), true); // 4*48+4*58+9*4.7 = 466
     assert.equal(macroCalorieMismatch({ calories: 466, protein: 48, carbs: 58, fat: 4.7 }), false);
+  });
+});
+
+describe('foodiepedia nutrition encyclopedia (/product/<slug>/)', () => {
+  const pasta = fx('foodiepedia-encyclopedia-pasta.html');
+  const brownies = fx('foodiepedia-encyclopedia-brownies.html');
+  const PASTA_URL = 'https://foodiepedia.co.il/product/פסטה-פוסילי/';
+  const BROWNIES_URL = 'https://foodiepedia.co.il/product/חטיפי-בראוניז-פקאן/';
+
+  it('recognises only /product/<slug>/ pages', () => {
+    assert.equal(isFoodiepediaEncyclopediaUrl(PASTA_URL), true);
+    assert.equal(isFoodiepediaEncyclopediaUrl('https://foodiepedia.co.il/product/%D7%A4%D7%A1%D7%98%D7%94/'), true);
+    for (const u of [
+      'https://foodiepedia.co.il/product/',
+      'https://foodiepedia.co.il/product/a/b/',
+      'https://foodiepedia.co.il/company/x/',
+      'https://foodiepedia.co.il/מחירים/מוצר-7290116936024/',
+      'https://evil.example/product/x/',
+    ]) assert.equal(isFoodiepediaEncyclopediaUrl(u), false, u);
+  });
+
+  it('parses a full page: macros, extra nutrients, servings, ingredients, chips', () => {
+    const out = parseFoodiepediaEncyclopediaPage(pasta, PASTA_URL);
+    assert.equal(out.kind, 'item');
+    if (out.kind !== 'item') return;
+    assert.equal(out.item.id, 'foodiepedia-p-פסטה-פוסילי');
+    assert.equal(out.item.name, 'פסטה פוסילי');
+    assert.equal(out.item.brand, 'מוטלו');
+    assert.equal(out.item.barcode, undefined);
+    assert.deepEqual(out.item.per100g, { calories: 354, protein: 11, carbs: 74, fat: 1.1 });
+    assert.ok(out.item.units?.some((u) => u.grams === 500));
+    assert.ok(out.item.units?.some((u) => u.grams === 50));
+    assert.deepEqual(out.details.nutrients, {
+      calories_kcal: 354, protein_g: 11, carbs_g: 74, sugar_g: 2.4, fiber_g: 2, fat_g: 1.1, sodium_mg: 5,
+    });
+    assert.equal(out.details.originCountry, 'תורכיה');
+    assert.equal(out.details.sizeGrams, 500);
+    assert.match(out.details.kosher ?? '', /פרווה/);
+    assert.match(out.details.kosher ?? '', /חתם סופר/);
+    assert.match(out.details.ingredients ?? '', /סמולינה/);
+  });
+
+  it('keeps saturated fat and cholesterol (nothing dropped)', () => {
+    const out = parseFoodiepediaEncyclopediaPage(brownies, BROWNIES_URL);
+    assert.equal(out.kind, 'item');
+    if (out.kind !== 'item') return;
+    assert.deepEqual(out.item.per100g, { calories: 392, protein: 4.4, carbs: 55, fat: 17.3 });
+    assert.equal(out.details.nutrients.saturated_fat_g, 1.5);
+    assert.equal(out.details.nutrients.cholesterol_mg, 0.5);
+    assert.equal(out.details.nutrients.sugar_g, 42);
+    assert.equal(out.details.brand, 'ממה חטיפים');
+  });
+
+  it('a page whose basis is not 100 g goes to review, never into the catalog', () => {
+    const ml = pasta.replace('מחושב ל-100 גרם', 'מחושב ל-100 מ"ל');
+    const out = parseFoodiepediaEncyclopediaPage(ml, PASTA_URL);
+    assert.equal(out.kind, 'invalid');
+    if (out.kind === 'invalid') assert.equal(out.reason, 'not_per_100g');
+  });
+
+  it('a slider that does not start at 100 is rejected', () => {
+    const odd = pasta.replace(/(בחרו כמות[\s\S]{0,600}?)value="100"/, '$1value="250"');
+    assert.equal(parseFoodiepediaEncyclopediaPage(odd, PASTA_URL).kind, 'invalid');
+  });
+
+  it('missing fat row -> review; impossible values -> review; no table -> no_nutrition', () => {
+    const noFat = pasta.replaceAll('font-medium">שומנים<', 'font-medium">משהו אחר<');
+    const a = parseFoodiepediaEncyclopediaPage(noFat, PASTA_URL);
+    assert.equal(a.kind, 'invalid');
+    if (a.kind === 'invalid') assert.equal(a.reason, 'missing_macro_labels');
+    const bad = pasta.replaceAll('<span class="num">74</span>', '<span class="num">740</span>');
+    const b = parseFoodiepediaEncyclopediaPage(bad, PASTA_URL);
+    assert.equal(b.kind, 'invalid');
+    assert.equal(parseFoodiepediaEncyclopediaPage('<html><body>nothing</body></html>', PASTA_URL).kind, 'no_nutrition');
+    assert.equal(parseFoodiepediaEncyclopediaPage(pasta, 'https://foodiepedia.co.il/search/').kind, 'no_nutrition');
+  });
+
+  it('the nutrient label map handles the plural/short forms used on this site', () => {
+    assert.equal(nutrientKey('חלבונים (ג\')'), 'protein_g');
+    assert.equal(nutrientKey('שומנים (ג\')'), 'fat_g');
+    assert.equal(nutrientKey('מתוכם רווי (ג\')'), 'saturated_fat_g');
+    assert.equal(nutrientKey('נתרן (מ"ג)'), 'sodium_mg');
+  });
+
+  it('crawl in encyclopedia mode visits only /product/ URLs, in sitemap order, and routes outcomes', async () => {
+    const urls = [PASTA_URL, BROWNIES_URL, 'https://foodiepedia.co.il/מחירים/מוצר-1-7290116930001/'];
+    const pages: Record<string, string> = { [encodeURI(PASTA_URL)]: pasta, [encodeURI(BROWNIES_URL)]: brownies };
+    const asked: string[] = [];
+    const ids: string[] = [];
+    const state = emptyFoodiepediaState();
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap(urls), state, mode: 'encyclopedia', delayMs: 0, sleep: async () => {},
+      fetchPage: async (u) => { asked.push(u); return { status: 200, text: pages[u] ?? '' }; },
+      onItem: (item) => { ids.push(item.id); },
+    });
+    assert.equal(s.stopReason, 'done');
+    assert.equal(s.items, 2);
+    assert.deepEqual(asked, [encodeURI(PASTA_URL), encodeURI(BROWNIES_URL)]);
+    assert.equal(ids.length, 2);
+    assert.equal(s.pendingAfter, 0);
+  });
+
+  it('default library mode is still the price pages (existing behaviour unchanged)', () => {
+    const pending = selectPendingFoodiepediaUrls(sitemap([PASTA_URL, U(1)]), emptyFoodiepediaState(), Date.now());
+    assert.deepEqual(pending, [U(1)]);
+    const enc = selectPendingFoodiepediaUrls(sitemap([PASTA_URL, U(1)]), emptyFoodiepediaState(), Date.now(), 90, 'encyclopedia');
+    assert.deepEqual(enc, [PASTA_URL]);
   });
 });
