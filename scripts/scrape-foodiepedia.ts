@@ -14,6 +14,7 @@
  * Safety: >= 3 s between requests, no concurrency, no retries, stops on the first 403/429/5xx (a page that times out is skipped and the run slows down; it stops only after 500 timeouts in a row; change with --stop-after-timeouts=N, 0 = never).
  *
  * Options:
+ *   --sample=N   visit N pages spread evenly over the whole list (estimate the hit rate before a full run)
  *   --max=N  --max-minutes=M  --delay-ms=4000 (min 3000)  --recheck-days=90  --out=DIR
  *   --stop-after-timeouts=N   stop after N timeouts in a row (default 500; 0 = never; waits longer after each timeout)
  *   --timeout-ms=60000   per-page timeout (pages of popular products can take a while to render)
@@ -45,6 +46,7 @@ const outDir = path.resolve(arg('out', '.data/foodiepedia')!);
 const delayMs = Math.max(Number(arg('delay-ms', '4000')) || 4000, FOODIEPEDIA_MIN_DELAY_MS);
 const timeoutMs = Math.max(Number(arg('timeout-ms', '60000')) || 60_000, 5_000);
 const stopAfterTimeouts = Number(arg('stop-after-timeouts', String(FOODIEPEDIA_DEFAULT_STOP_AFTER_TIMEOUTS))) || 0;
+const sample = arg('sample') ? Number(arg('sample')) : undefined;
 const maxRequests = arg('max') ? Number(arg('max')) : undefined;
 const maxMinutes = arg('max-minutes') ? Number(arg('max-minutes')) : undefined;
 const recheckDays = Number(arg('recheck-days', String(FOODIEPEDIA_DEFAULT_RECHECK_DAYS)));
@@ -131,6 +133,7 @@ async function main() {
     state,
     fetchPage: get,
     delayMs,
+    sample,
     maxConsecutiveTimeouts: stopAfterTimeouts,
     maxRequests,
     deadlineMs: maxMinutes ? Date.now() + maxMinutes * 60_000 : undefined,

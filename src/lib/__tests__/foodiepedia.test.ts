@@ -12,6 +12,7 @@ import {
   FOODIEPEDIA_DEFAULT_STOP_AFTER_TIMEOUTS,
   FOODIEPEDIA_MIN_DELAY_MS,
   emptyFoodiepediaState,
+  evenlySpaced,
   runFoodiepediaCrawl,
   selectPendingFoodiepediaUrls,
 } from '../scrapers/foodiepediaCrawl';
@@ -352,6 +353,22 @@ describe('foodiepedia crawl', () => {
     });
     assert.equal(s.stopReason, 'deadline');
     assert.ok(s.requests < 3);
+  });
+
+  it('sample mode visits N pages spread evenly over the whole list and keeps the pending count honest', async () => {
+    const urls = Array.from({ length: 100 }, (_, i) => U(i + 1));
+    assert.deepEqual(evenlySpaced([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 5), [1, 3, 5, 7, 9]);
+    assert.equal(evenlySpaced([1, 2, 3], 10).length, 3);
+    const seen: string[] = [];
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap(urls), state: emptyFoodiepediaState(), delayMs: 0, sleep: noSleep, sample: 4,
+      fetchPage: async (u) => (seen.push(u), { status: 404, text: '' }),
+      onItem: () => {},
+    });
+    assert.equal(seen.length, 4);
+    assert.ok(seen[3].includes(String(urls[75].match(/\d{13}/)![0])), 'last sampled page is ~3/4 through the list');
+    assert.equal(s.pendingAfter, 96);
+    assert.equal(s.stopReason, 'done');
   });
 
   it('the CLI stops only after 500 consecutive timeouts', () => {

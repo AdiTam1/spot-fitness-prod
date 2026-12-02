@@ -55,6 +55,8 @@ export interface FoodiepediaCrawlOptions {
   /** Called every `checkpointEvery` requests and at the end — persist `state` here. */
   onCheckpoint?: (state: FoodiepediaState) => void | Promise<void>;
   delayMs?: number;
+  /** Visit only N pages spread evenly over the whole pending list (an unbiased estimate of the hit rate). */
+  sample?: number;
   /** Stop after this many timeouts in a row. 0 (library default) = never stop, slow down instead. The CLI uses 500. */
   maxConsecutiveTimeouts?: number;
   maxRequests?: number;
@@ -98,12 +100,19 @@ function isTimeoutError(err: unknown): boolean {
   );
 }
 
+/** N indexes spread evenly over [0, total). */
+export function evenlySpaced<T>(list: T[], n: number): T[] {
+  if (n <= 0 || n >= list.length) return list;
+  return Array.from({ length: n }, (_, i) => list[Math.floor((i * list.length) / n)]);
+}
+
 export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promise<FoodiepediaCrawlSummary> {
   const now = opts.now ?? Date.now;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const delay = Math.max(opts.delayMs ?? FOODIEPEDIA_MIN_DELAY_MS, 0);
   const checkpointEvery = Math.max(1, opts.checkpointEvery ?? 25);
-  const pending = selectPendingFoodiepediaUrls(opts.sitemapXml, opts.state, now(), opts.recheckDays);
+  const allPending = selectPendingFoodiepediaUrls(opts.sitemapXml, opts.state, now(), opts.recheckDays);
+  const pending = opts.sample ? evenlySpaced(allPending, opts.sample) : allPending;
 
   const s: FoodiepediaCrawlSummary = {
     stopReason: 'done',
@@ -114,7 +123,7 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
     partial: 0,
     gone: 0,
     timeouts: 0,
-    pendingAfter: pending.length,
+    pendingAfter: allPending.length,
   };
 
   let idx = 0;
@@ -203,7 +212,8 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
     if (s.requests % checkpointEvery === 0) await opts.onCheckpoint?.(opts.state);
   }
 
-  s.pendingAfter = Math.max(0, pending.length - idx);
+  const recorded = s.items + s.noNutrition + s.invalid + s.partial + s.gone + s.timeouts;
+  s.pendingAfter = Math.max(0, allPending.length - recorded);
   await opts.onCheckpoint?.(opts.state);
   return s;
 }
