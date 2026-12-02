@@ -441,6 +441,8 @@ export function AddMealDrawer({
     status: 'loading' | 'found' | 'cached' | 'not_needed' | 'no_data' | 'error' | 'quota' | 'disabled' | 'cancelled';
     items: FoodCatalogItem[];
     message?: string;
+    /** Name-only identification (no nutrition values), from the AI answer or the identity table. */
+    identity?: { name: string; brand?: string; sizeText?: string; sources?: string[] };
   } | null>(null);
   const aiAbortRef = useRef<AbortController | null>(null);
   const [sourceGroup, setSourceGroup] = useState<SemanticSourceGroup>('all');
@@ -1066,7 +1068,10 @@ export function AddMealDrawer({
       ai.push(it);
     }
     const similar = (server ? server.similar : []).filter((it) => !seen.has(it.id));
-    return { exact, ai, similar, identity: server?.identity ?? null, synced: Boolean(server) };
+    const identity =
+      server?.identity ??
+      (aiLookup && aiLookup.key === `bc:${barcodeQueryCode}` ? aiLookup.identity ?? null : null);
+    return { exact, ai, similar, identity, synced: Boolean(server) };
   }, [barcodeQueryCode, barcodeSearch, instantLocalResults, aiLookup]);
 
   const baseSearchResults = useMemo(() => {
@@ -1166,6 +1171,7 @@ export function AddMealDrawer({
           status?: string;
           items?: FoodCatalogItem[];
           message?: string;
+          identity?: { name: string; brand?: string; sizeText?: string; sources?: string[] };
         } | null;
         if (controller.signal.aborted) return;
         const status = (res.ok && data?.status ? data.status : 'error') as NonNullable<typeof aiLookup>['status'];
@@ -1174,6 +1180,7 @@ export function AddMealDrawer({
           status,
           items: Array.isArray(data?.items) ? (data!.items as FoodCatalogItem[]) : [],
           message: data?.message,
+          identity: data?.identity,
         });
       } catch {
         // A user cancel or a newer query replaces the state itself; a network error or the 55 s timeout must
@@ -6107,7 +6114,7 @@ export function AddMealDrawer({
                         {searchError
                           ? 'הבדיקה במקורות החיצוניים לא הושלמה, ולכן ייתכן שהמוצר קיים.'
                           : barcodeSections.identity
-                          ? `המוצר מזוהה: ${[barcodeSections.identity.name, barcodeSections.identity.sizeText].filter(Boolean).join(' · ')}, אבל אין לנו עבורו ערכים תזונתיים.`
+                          ? `המוצר מזוהה${barcodeSections.identity.sources?.includes('ai_lookup') ? ' (זיהוי AI, לא מאומת)' : ''}: ${[barcodeSections.identity.name, barcodeSections.identity.sizeText].filter(Boolean).join(' · ')}, אבל אין לנו עבורו ערכים תזונתיים.`
                           : 'המוצר שחיפשת לא קיים במאגר שלנו.'}
                       </span>
                       <span style={{ fontSize: 13, color: 'var(--text-2)' }}>

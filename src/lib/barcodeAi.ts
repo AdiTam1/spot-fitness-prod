@@ -698,6 +698,31 @@ async function resolveWithAi(
   };
 }
 
+/**
+ * When every candidate was dropped (e.g. impossible macros) the model may still have identified the product.
+ * Returns that identity (name/brand/size) only when the model said the barcode is on a cited page: it is kept
+ * as a name-only hint (never as nutrition data).
+ */
+export function identityHintFromResult(
+  result: AiResolveResult
+): { name: string; brand?: string; sizeText?: string; sourceUrl?: string } | null {
+  const parsed = result.details?.parsedJson as { candidates?: unknown } | undefined;
+  const list = Array.isArray(parsed?.candidates) ? (parsed!.candidates as unknown[]) : [];
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+    const c = raw as Record<string, unknown>;
+    const name = String(c.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const urls = (Array.isArray(c.source_urls) ? (c.source_urls as unknown[]) : [])
+      .map((u) => String(u ?? '').trim())
+      .filter((u) => /^https?:\/\//i.test(u));
+    if (name.length < 3 || c.barcode_on_page !== true || urls.length === 0) continue;
+    const brand = String(c.brand ?? '').trim().slice(0, 80);
+    const size = String(c.size ?? '').trim().slice(0, 40);
+    return { name, ...(brand ? { brand } : {}), ...(size ? { sizeText: size } : {}), sourceUrl: urls[0] };
+  }
+  return null;
+}
+
 export function resolveBarcodeWithAi(code: string, identity?: AiKnownIdentity | null): Promise<AiResolveResult> {
   // The barcode stays the signature even when we know the name: "sourced" still requires the barcode on the cited page.
   return identity
