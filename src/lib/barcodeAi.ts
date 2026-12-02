@@ -125,7 +125,7 @@ const SHARED_RULES = `STRICT RULES
 - Never blend flavours, sizes or variants. If several different products could match, return each as a separate candidate (max 3).
 - If you cannot identify the product at all, return {"no_data": true, "candidates": []}. Do not invent a product.
 - Values are per 100 g (or per 100 ml: set basis to "per100ml").
-- Some packages hold SEVERAL components with a separate nutrition table each (for example pancakes + a syrup sachet). NEVER add up or mix the per-100 g columns of different tables. Either describe the main component only and say so in "note", or give the whole package as sold: add each component's per-serving amounts, divide by the total package weight and multiply by 100. The package total (e.g. "176 kcal per pack") must agree with what you return.
+- If the pack has several components with separate nutrition tables (e.g. pancakes + syrup), use the main component's table only and say so in "note". Never add up columns of different tables.
 - units: list ONLY the household measures that make sense for THIS product so a user can log it quickly, each with its weight in grams: for example a teaspoon (about 5 g of sugar/powder), a tablespoon (about 15 g), one unit/piece if the product is individually portioned, the serving size printed on the label, the whole package weight. Use Hebrew labels such as "כפית", "כף", "יחידה", "מנה", "חבילה שלמה". Omit measures that do not fit (no teaspoon for a bar of chocolate).
 - Hebrew for name, brand, category, note, unit labels. Keep the product name as sold in Israel.`;
 
