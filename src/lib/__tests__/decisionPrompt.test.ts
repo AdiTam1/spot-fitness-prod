@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { setBackLocked } from '../backGuard';
 import {
   __resetDecisionsForTests,
   __setDecisionEnvForTests,
@@ -138,6 +139,17 @@ describe('decision prompt store', () => {
     assert.equal(getDecisionSnapshot().current?.key, 'k1', 'the old hide timer was cancelled');
     answerDecision(getDecisionSnapshot().current!.id, 'take_theirs');
     assert.equal(await p, 'take_theirs');
+  });
+
+  it('nothing is asked while the forced-update gate covers the app', async () => {
+    registerDecisionHost();
+    setBackLocked(true);
+    try {
+      assert.equal(await ask('gate'), 'defer');
+      assert.equal(getDecisionSnapshot().current, null);
+    } finally {
+      setBackLocked(false);
+    }
   });
 
   it('losing the host (unmount) withdraws every open question instead of hanging', async () => {

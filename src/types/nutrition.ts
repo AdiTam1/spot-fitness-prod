@@ -380,7 +380,9 @@ export type MealHistoryEventKind =
   | 'coach_ai'
   | 'coach_feedback'
   | 'restore_deleted'
-  | 'rollback_snapshot';
+  | 'rollback_snapshot'
+  | 'conflict_override'
+  | 'conflict_discard';
 
 export interface MealHistoryItemChange {
   itemId: string;

@@ -1,3 +1,4 @@
+import type { ConflictItemLite, ConflictServerDetail } from './conflictDetail';
 import { coachConflictKey, recentCoachConflictChoice, rememberCoachConflictChoice } from './coachConflictDecision';
 import type { DailyLog, LoggedMealEntry, TraineeProfile } from '../types/nutrition';
 
@@ -14,6 +15,11 @@ export interface OfflineOutboxItem {
   payload: Record<string, unknown>;
   queuedAt: number;
   label?: string;
+  /**
+   * What the user last saw of the meal before this edit (display only, never sent to the server): lets the
+   * conflict dialog show "what was before" even when the question is asked much later, from the queue.
+   */
+  conflictBase?: { items: ConflictItemLite[]; mealTime?: string };
   status: 'pending' | 'dead_letter';
   attempts: number;
   serverFailures: number;
@@ -44,6 +50,18 @@ const OUTBOX_ITEM_REQUEST_TIMEOUT_MS = 15_000;
 
 let activeFlushPromise: Promise<FlushOfflineOutboxResult> | null = null;
 let inFlightItemId: string | null = null;
+const claimedItemIds = new Set<string>();
+
+/**
+ * While the caller that created a queued item is itself waiting for the user (conflict dialog), the flush must
+ * leave that item alone: otherwise both paths would act on the same answer. Returns the release function.
+ */
+export function claimOutboxItem(id: string): () => void {
+  claimedItemIds.add(id);
+  return () => {
+    claimedItemIds.delete(id);
+  };
+}
 
 /** One storage operation must never stall the whole outbox (a hung IndexedDB transaction used to). */
 export const STORAGE_OP_TIMEOUT_MS = 20_000;
@@ -158,6 +176,11 @@ function normalizeStoredItem(raw: unknown): OfflineOutboxItem | null {
     payload,
     queuedAt: typeof r.queuedAt === 'number' && Number.isFinite(r.queuedAt) ? r.queuedAt : 0,
     ...(typeof r.label === 'string' ? { label: r.label } : {}),
+    ...(r.conflictBase &&
+    typeof r.conflictBase === 'object' &&
+    Array.isArray((r.conflictBase as { items?: unknown }).items)
+      ? { conflictBase: r.conflictBase as OfflineOutboxItem['conflictBase'] }
+      : {}),
     status: r.status === 'dead_letter' ? 'dead_letter' : 'pending',
     attempts: typeof r.attempts === 'number' && r.attempts >= 0 ? r.attempts : 0,
     serverFailures:
@@ -461,6 +484,7 @@ export async function enqueueOfflineOutboxItem(input: {
   payload: Record<string, unknown>;
   queuedAt?: number;
   label?: string;
+  conflictBase?: OfflineOutboxItem['conflictBase'];
 }): Promise<boolean> {
   if (typeof window === 'undefined' || !input.actorUserId || !input.traineeId) {
     return false;
@@ -477,6 +501,7 @@ export async function enqueueOfflineOutboxItem(input: {
     payload: input.payload,
     queuedAt: input.queuedAt ?? Date.now(),
     ...(input.label ? { label: input.label } : {}),
+    ...(input.conflictBase ? { conflictBase: input.conflictBase } : {}),
     status: 'pending',
     attempts: 0,
     serverFailures: 0,
@@ -489,6 +514,7 @@ export async function enqueueOfflineOutboxItem(input: {
       (it) =>
         it.status === 'pending' &&
         it.id !== inFlightItemId &&
+        !claimedItemIds.has(it.id) &&
         it.actorUserId === record.actorUserId &&
         it.traineeId === record.traineeId &&
         it.action === record.action &&
@@ -500,6 +526,10 @@ export async function enqueueOfflineOutboxItem(input: {
       ? {
           ...record,
           payload: mergeCoalescedPayload(coalesceTarget, record),
+          // the OLDEST queued edit started from what the user really saw; keep that as the base
+          ...((coalesceTarget.conflictBase || record.conflictBase)
+            ? { conflictBase: coalesceTarget.conflictBase || record.conflictBase }
+            : {}),
         }
       : record;
 
@@ -859,8 +889,15 @@ export function flushOfflineOutbox(opts?: {
    */
   onEditConflict?: (
     item: OfflineOutboxItem,
-    info: { code: 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE'; eventId: string }
+    info: {
+      code: 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE';
+      eventId: string;
+      /** The stored version and the other side's edits, from the 412 answer. */
+      detail?: ConflictServerDetail | null;
+    }
   ) => Promise<'keep_mine' | 'take_theirs' | 'defer'> | 'keep_mine' | 'take_theirs' | 'defer';
+  /** A conflict was resolved: the version that was not chosen is now saved in the meal history. */
+  onConflictResolved?: (item: OfflineOutboxItem, outcome: 'kept_mine' | 'took_theirs') => void;
 }): Promise<FlushOfflineOutboxResult> {
   if (typeof window === 'undefined') {
     return Promise.resolve({
@@ -924,6 +961,11 @@ export function flushOfflineOutbox(opts?: {
         if (blockedLanes.has(lane)) {
           continue;
         }
+        if (claimedItemIds.has(item.id)) {
+          // the save path that queued it is waiting for the user's answer right now
+          blockedLanes.add(lane);
+          continue;
+        }
         const now = Date.now();
         if (!opts.ignoreBackoff && item.nextRetryAt && item.nextRetryAt > now) {
           blockedLanes.add(lane);
@@ -953,6 +995,7 @@ export function flushOfflineOutbox(opts?: {
             const conflict = (await res.clone().json().catch(() => null)) as {
               code?: string;
               conflictEventId?: string;
+              detail?: ConflictServerDetail | null;
             } | null;
             if (conflict?.code === 'MEAL_EDITED_BY_COACH' || conflict?.code === 'MEAL_EDITED_BY_TRAINEE') {
               const decisionKey = coachConflictKey(
@@ -969,6 +1012,7 @@ export function flushOfflineOutbox(opts?: {
                   const answer = await opts.onEditConflict?.(item, {
                     code: conflict.code as 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE',
                     eventId: String(conflict.conflictEventId || ''),
+                    detail: conflict.detail ?? null,
                   });
                   answered = answer !== undefined;
                   choice = answer ?? 'take_theirs';
@@ -1004,23 +1048,54 @@ export function flushOfflineOutbox(opts?: {
                   if (retryTimer) clearTimeout(retryTimer);
                 }
               } else {
+                // "take theirs": the user's version is saved in the meal history on the server (nothing else
+                // changes there), and only then is the queued copy dropped. If that cannot be done now the item
+                // stays queued and the remembered answer finishes the job on the next flush.
+                const discardCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                const discardTimer = discardCtrl
+                  ? setTimeout(() => discardCtrl.abort(), OUTBOX_ITEM_REQUEST_TIMEOUT_MS)
+                  : null;
+                let recorded = false;
+                try {
+                  const dres = await doFetch('/api/data', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'X-Idempotency-Key': item.id,
+                    },
+                    credentials: 'same-origin',
+                    signal: discardCtrl?.signal,
+                    body: JSON.stringify({ ...item.payload, discardConflictingEdit: true }),
+                  });
+                  recorded = dres.ok;
+                } catch {
+                  recorded = false;
+                } finally {
+                  if (discardTimer) clearTimeout(discardTimer);
+                }
+                blockedLanes.add(lane); // later queued edits of the same meal were built on top of the set-aside version
+                if (!recorded) continue;
                 await removeOfflineOutboxItem(item.id);
                 reconcileNeeded = true;
-                // later queued edits of the same meal were built on top of the dropped change
-                blockedLanes.add(lane);
-                opts?.onPermanentReject?.(
-                  item,
-                  conflict.code === 'MEAL_EDITED_BY_COACH'
-                    ? 'המאמן ערך את הארוחה לפני שהשינוי סונכרן — נטענה גרסת המאמן והשינוי המקומי לא נשמר'
-                    : 'המתאמן עדכן את הארוחה לפני שהשינוי סונכרן — נטענה גרסת המתאמן והשינוי המקומי לא נשמר'
-                );
+                try {
+                  opts?.onConflictResolved?.(item, 'took_theirs');
+                } catch {
+                  // a callback error must not break the flush
+                }
                 continue;
               }
             }
           }
 
           if (res.ok) {
-            if (overrideSent) reconcileNeeded = true; // learn the coach's events so the next save is not stale
+            if (overrideSent) {
+              reconcileNeeded = true; // learn the other side's events so the next save is not stale
+              try {
+                opts?.onConflictResolved?.(item, 'kept_mine');
+              } catch {
+                // a callback error must not break the flush
+              }
+            }
             try {
               await removeOfflineOutboxItem(item.id);
             } catch {

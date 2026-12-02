@@ -750,3 +750,46 @@ export function pickHistoryPhotoUrl(params: {
     undefined
   );
 }
+
+/** New history list with `event` first, capped like every other history write. */
+export function prependHistoryEvent(
+  history: MealHistoryEntry[] | undefined,
+  event: MealHistoryEntry
+): MealHistoryEntry[] {
+  return [event, ...(history || [])].slice(0, MAX_MEAL_HISTORY_ENTRIES);
+}
+
+/**
+ * History event for a resolved edit conflict. It stores the version that was NOT kept (items + meal time) as a
+ * snapshot, so it stays in the meal history and can be brought back with "החזר למצב זה".
+ * - 'conflict_override': the actor kept their own version; the other side's version was replaced.
+ * - 'conflict_discard':  the actor took the other side's version; the actor's own version was set aside.
+ */
+export function buildConflictHistoryEvent(params: {
+  kind: 'conflict_override' | 'conflict_discard';
+  nowIso: string;
+  actor: { id: string; name: string; role: UserRole };
+  discardedItems: LoggedFoodItem[];
+  discardedMealTime?: string;
+}): MealHistoryEntry {
+  const other = params.actor.role === 'trainee' ? 'המאמן' : 'המתאמן';
+  const totals = sumMacros(params.discardedItems);
+  const brief = `${(params.discardedItems || []).length} פריטים, ${totals.calories} קק"ל`;
+  const summary =
+    params.kind === 'conflict_override'
+      ? `${params.actor.name} בחר לשמור את הגרסה שלו. הגרסה של ${other} (${brief}) נשמרה בהיסטוריה וניתן להחזיר אותה.`
+      : `${params.actor.name} בחר בגרסה של ${other}. הגרסה שלו (${brief}) נשמרה בהיסטוריה וניתן להחזיר אותה.`;
+  return {
+    id: `mh-cf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: params.nowIso,
+    timeLabel: formatHebrewTimeLabel(params.nowIso),
+    kind: params.kind,
+    actorId: params.actor.id,
+    actorName: params.actor.name,
+    actorRole: params.actor.role,
+    summary,
+    itemsSnapshot: stripTransientCoachBadges(params.discardedItems || []),
+    // '' = no explicit time (JSON drops undefined, which would read as "unknown" on rollback)
+    mealTimeSnapshot: params.discardedMealTime ?? '',
+  };
+}

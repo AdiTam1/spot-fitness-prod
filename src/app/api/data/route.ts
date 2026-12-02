@@ -76,6 +76,8 @@ import {
 } from '@/lib/mediaOffload';
 import {
   appendMealHistoryEntry,
+  buildConflictHistoryEvent,
+  prependHistoryEvent,
   applyCoachDiffToMeal,
   clearCoachEditBadgesOnMeal,
   resolveMealPhotos,
@@ -83,6 +85,7 @@ import {
 } from '@/lib/mealHistory';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
 import { sortIsoWeighIns } from '@/lib/weightHistory';
+import { buildServerConflictDetail, type ConflictServerDetail } from '@/lib/conflictDetail';
 import {
   isStaleAgainstCoachEdit,
   isStaleAgainstTraineeEdit,
@@ -2688,6 +2691,11 @@ async function handleDataPost(
       let blockedRejected = false;
       let replayedByDbIdem = false;
       let editConflict: { code: 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE'; eventId: string } | null = null;
+      let conflictDetail: ConflictServerDetail | null = null;
+      let discardRecorded = false;
+      // "take their version": nothing is saved except a history event that keeps the caller's version
+      const discardConflictingEdit =
+        (body as { discardConflictingEdit?: unknown }).discardConflictingEdit === true;
       // Sent by the client: the newest event of the OTHER side it had seen for this meal (opt-in marker too).
       const knownCoachEventId = (body as { baseCoachEventId?: unknown }).baseCoachEventId;
       const knownTraineeEventId = (body as { baseTraineeEventId?: unknown }).baseTraineeEventId;
@@ -2709,19 +2717,86 @@ async function handleDataPost(
             blockedRejected = true;
             return t;
           }
-          // Someone else changed this meal after the client last saw it: refuse instead of silently overwriting it.
-          if (!overrideConcurrentEdit) {
-            const storedHistory = t.logs?.[dateKey]?.meals?.[mealSlotId]?.history;
-            if (session.role === 'trainee') {
-              if (isStaleAgainstCoachEdit(storedHistory, knownCoachEventId, rawMeal.history)) {
-                editConflict = { code: 'MEAL_EDITED_BY_COACH', eventId: newestNonTraineeEventId(storedHistory) };
-                return t;
-              }
-            } else if (isStaleAgainstTraineeEdit(storedHistory, knownTraineeEventId, rawMeal.history)) {
-              editConflict = { code: 'MEAL_EDITED_BY_TRAINEE', eventId: newestTraineeEventId(storedHistory) };
-              return t;
-            }
+          const storedMeal = t.logs?.[dateKey]?.meals?.[mealSlotId];
+          const conflictNowIso = new Date().toISOString();
+          const conflictActor = {
+            id: session.id,
+            name: session.role === 'trainee' ? t.name : session.name,
+            role: session.role,
+          };
+          discardRecorded = false;
+
+          // The caller chose the OTHER side's version: keep the stored meal exactly as it is and only record the
+          // caller's own version in the history, so it can still be restored.
+          if (discardConflictingEdit && storedMeal) {
+            const ev = buildConflictHistoryEvent({
+              kind: 'conflict_discard',
+              nowIso: conflictNowIso,
+              actor: conflictActor,
+              discardedItems: clampLoggedItems(rawMeal.items),
+              discardedMealTime: rawMeal.mealTime,
+            });
+            const day = t.logs[dateKey];
+            discardRecorded = true;
+            return {
+              ...t,
+              logs: {
+                ...t.logs,
+                [dateKey]: {
+                  ...day,
+                  meals: { ...day.meals, [mealSlotId]: { ...storedMeal, history: prependHistoryEvent(storedMeal.history, ev) } },
+                },
+              },
+              ...(idemScopeKey
+                ? { recentIdempotencyKeys: appendTraineeDbIdempotencyKey(t, idemScopeKey, 'upsert-meal-slot') }
+                : {}),
+            };
           }
+
+          // Someone else changed this meal after the client last saw it: refuse (with the details the user needs to
+          // choose) instead of silently overwriting it, unless the user explicitly chose to keep their own version.
+          const storedHistory = storedMeal?.history;
+          const staleCode: 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE' | null =
+            session.role === 'trainee'
+              ? isStaleAgainstCoachEdit(storedHistory, knownCoachEventId, rawMeal.history)
+                ? 'MEAL_EDITED_BY_COACH'
+                : null
+              : isStaleAgainstTraineeEdit(storedHistory, knownTraineeEventId, rawMeal.history)
+              ? 'MEAL_EDITED_BY_TRAINEE'
+              : null;
+          if (staleCode && !overrideConcurrentEdit) {
+            editConflict = {
+              code: staleCode,
+              eventId:
+                staleCode === 'MEAL_EDITED_BY_COACH'
+                  ? newestNonTraineeEventId(storedHistory)
+                  : newestTraineeEventId(storedHistory),
+            };
+            conflictDetail = buildServerConflictDetail(
+              storedMeal,
+              rawMeal.history,
+              session.role === 'trainee' ? 'trainee' : 'coach'
+            );
+            return t;
+          }
+          // keep-mine: the version that gets replaced stays in the history as a restorable snapshot
+          const overriddenMeal = staleCode && overrideConcurrentEdit ? storedMeal : undefined;
+          const withOverrideEvent = (u: TraineeProfile): TraineeProfile => {
+            const day = u.logs?.[dateKey];
+            const m = day?.meals?.[mealSlotId];
+            if (!overriddenMeal || !day || !m) return u;
+            const ev = buildConflictHistoryEvent({
+              kind: 'conflict_override',
+              nowIso: conflictNowIso,
+              actor: conflictActor,
+              discardedItems: overriddenMeal.items || [],
+              discardedMealTime: overriddenMeal.mealTime,
+            });
+            return {
+              ...u,
+              logs: { ...u.logs, [dateKey]: { ...day, meals: { ...day.meals, [mealSlotId]: { ...m, history: prependHistoryEvent(m.history, ev) } } } },
+            };
+          };
           const curDay: DailyLog = t.logs?.[dateKey] || {
           date: dateKey,
           dayType: 'workout',
@@ -2765,7 +2840,7 @@ async function handleDataPost(
                 }
               : {}),
           };
-          return updated;
+          return withOverrideEvent(updated);
         }
 
         const nowIso = new Date().toISOString();
@@ -2827,7 +2902,7 @@ async function handleDataPost(
               }
             : {}),
         };
-        return updated;
+        return withOverrideEvent(updated);
       });
 
       if (replayedByDbIdem) {
@@ -2862,10 +2937,15 @@ async function handleDataPost(
             date: dateKey,
             mealSlotId,
             conflictEventId: conflict.eventId,
+            detail: conflictDetail,
             ...(byCoach ? { coachEventId: conflict.eventId } : {}), // field name of earlier client builds
           },
           { status: 412 }
         );
+      }
+
+      if (discardRecorded) {
+        return NextResponse.json({ ok: true, discarded: true, date: dateKey, mealSlotId });
       }
 
       if (prevSnap && nextSnap) {

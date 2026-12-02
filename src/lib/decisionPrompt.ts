@@ -8,8 +8,12 @@
  *  - a question still open when the app has been hidden for HIDDEN_DEFER_MS is withdrawn the same way ('defer'),
  *    so an unattended dialog can never block the save queue forever;
  *  - the same question (same key) asked twice shares one dialog and one answer;
- *  - without a mounted host nobody can answer, so requests resolve 'defer' instead of hanging.
+ *  - without a mounted host (or while the forced-update gate covers the app) nobody can answer, so requests
+ *    resolve 'defer' instead of hanging.
  */
+import { isBlockedByGate } from './backGuard';
+import type { ConflictDialogDetail } from './conflictDetail';
+
 export type DecisionChoice = 'keep_mine' | 'take_theirs';
 export type DecisionResult = DecisionChoice | 'defer';
 
@@ -19,6 +23,8 @@ export interface DecisionRequest {
   key: string;
   editor: 'coach' | 'trainee';
   mealLabel?: string;
+  /** Everything the dialog shows (both versions, who changed what and when). */
+  detail?: ConflictDialogDetail;
 }
 
 export interface DecisionSnapshot {
@@ -37,6 +43,7 @@ interface Pending {
 
 const defaultEnv = {
   isVisible: (): boolean => typeof document !== 'undefined' && document.visibilityState === 'visible',
+  isGateUp: (): boolean => isBlockedByGate(),
   now: (): number => Date.now(),
   setTimer: (fn: () => void, ms: number): unknown => setTimeout(fn, ms),
   clearTimer: (h: unknown): void => clearTimeout(h as ReturnType<typeof setTimeout>),
@@ -85,8 +92,10 @@ export function requestDecision(input: {
   key: string;
   editor: 'coach' | 'trainee';
   mealLabel?: string;
+  detail?: ConflictDialogDetail;
 }): Promise<DecisionResult> {
-  if (hostCount === 0 || !env.isVisible()) return Promise.resolve('defer');
+  // not visible / no host / the forced-update gate owns the screen: nobody could answer, keep the change queued
+  if (hostCount === 0 || !env.isVisible() || env.isGateUp()) return Promise.resolve('defer');
   const existing = queue.find((p) => p.req.key === input.key);
   if (existing) return existing.promise;
   let resolve!: (r: DecisionResult) => void;

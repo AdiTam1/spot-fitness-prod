@@ -3,6 +3,7 @@
 import { applyWeighIn } from '@/lib/weightHistory';
 import { conflictBaseForSave } from '@/lib/mealHistoryMerge';
 import { requestDecision } from '@/lib/decisionPrompt';
+import { buildConflictDialogDetail, toLiteItems, type ConflictServerDetail } from '@/lib/conflictDetail';
 import {
   coachConflictKey,
   recentCoachConflictChoice,
@@ -17,6 +18,7 @@ import {
 } from '@/lib/traineeSanitize';
 import {
   applyPendingOutboxOverlayToTrainees,
+  claimOutboxItem,
   clearOfflineOutbox,
   discardDeadLetterOutboxItems,
   enqueueOfflineOutboxItem,
@@ -512,8 +514,9 @@ export default function HomePage() {
           });
         },
         // the blocking dialog (ConflictDecisionHost); same key as the online save path, so one question is asked once
-        onEditConflict: (item, info) =>
-          requestDecision({
+        onEditConflict: (item, info) => {
+          const meal = (item.payload as { meal?: { items?: LoggedFoodItem[]; mealTime?: string } }).meal;
+          return requestDecision({
             key: coachConflictKey(
               item.traineeId,
               item.date,
@@ -522,7 +525,29 @@ export default function HomePage() {
             ),
             editor: info.code === 'MEAL_EDITED_BY_COACH' ? 'coach' : 'trainee',
             mealLabel: item.label,
-          }),
+            detail: buildConflictDialogDetail({
+              mealName: item.label,
+              date: item.date,
+              baseLite: item.conflictBase ?? null,
+              mineItems: meal?.items ?? [],
+              mineMealTime: meal?.mealTime,
+              mineEditedAt: new Date(item.queuedAt).toISOString(),
+              server: info.detail ?? null,
+            }),
+          });
+        },
+        onConflictResolved: (item, outcome) => {
+          const other = item.actorRole === 'trainee' ? 'המאמן' : 'המתאמן';
+          notifications.show({
+            title: outcome === 'kept_mine' ? 'נשמרה הגרסה שלך' : `נטענה הגרסה של ${other}`,
+            message:
+              outcome === 'kept_mine'
+                ? `הגרסה של ${other} נשמרה בהיסטוריית הארוחה וניתן להחזיר אותה.`
+                : 'הגרסה שלך נשמרה בהיסטוריית הארוחה וניתן להחזיר אותה.',
+            color: 'teal',
+            autoClose: 7000,
+          });
+        },
         onDeadLetter: (item, errorMsg) => {
           notifications.show({
             title: `שמירת ${item.label || 'הנתונים'} נכשלה לאחר מספר ניסיונות`,
@@ -1937,6 +1962,13 @@ export default function HomePage() {
     const granularSlotId =
       granular.kind === 'upsert-meal-slot' ? granular.mealSlotId : undefined;
 
+    // what the user last saw of the meal before this edit: shown later by the conflict dialog if the queued edit conflicts
+    const conflictBaseForQueue = (() => {
+      if (granular.kind !== 'upsert-meal-slot' || !prevProfile) return undefined;
+      const before = prevProfile.logs?.[granular.date]?.meals?.[granular.mealSlotId];
+      return before ? { items: toLiteItems(before.items), mealTime: before.mealTime } : undefined;
+    })();
+
     const tryQueueOfflineFallback = async (
       reasonMsg: string,
       queueOpts?: { silent?: boolean; noRetryTimer?: boolean }
@@ -1952,6 +1984,7 @@ export default function HomePage() {
         action: granular.kind as 'patch-day-metrics' | 'upsert-meal-slot',
         payload: requestPayload,
         label: contextMeta?.operationLabel || contextMeta?.mealSlotName || 'נתונים',
+        ...(conflictBaseForQueue ? { conflictBase: conflictBaseForQueue } : {}),
       });
       if (!queued) return false;
       await refreshOutboxCount(actorUserId);
@@ -2029,6 +2062,7 @@ export default function HomePage() {
       const conflict = (await posted.res.clone().json().catch(() => null)) as {
         code?: string;
         conflictEventId?: string;
+        detail?: ConflictServerDetail | null;
       } | null;
       if (conflict?.code === 'MEAL_EDITED_BY_COACH' || conflict?.code === 'MEAL_EDITED_BY_TRAINEE') {
         const decisionKey = coachConflictKey(
@@ -2040,48 +2074,101 @@ export default function HomePage() {
         // Safety net: persist the unsaved change BEFORE asking, so leaving or killing the app while the
         // dialog is open loses nothing (the offline queue asks again next time the user is back).
         conflictPersisted = await tryQueueOfflineFallback('', { silent: true, noRetryTimer: true });
-        const remembered = recentCoachConflictChoice(decisionKey);
-        const choice =
-          remembered ??
-          (await requestDecision({
-            key: decisionKey,
-            editor: conflict.code === 'MEAL_EDITED_BY_COACH' ? 'coach' : 'trainee',
-            mealLabel: contextMeta?.mealSlotName,
-          }));
-        if (choice !== 'defer' && !remembered) rememberCoachConflictChoice(decisionKey, choice);
-        if (choice === 'defer' && conflictPersisted) {
-          // nobody could answer (app in the background / dialog withdrawn): the change stays queued
-          notifications.show({
-            title: 'ההחלטה נדחתה',
-            message: 'השינוי שלך שמור במכשיר ונשאל שוב כשתחזור לאפליקציה.',
-            color: 'yellow',
-            autoClose: 6000,
-          });
-          return;
-        }
-        if (choice === 'keep_mine') {
-          // explicit override chosen by the user; kept on the payload so a queued retry of this same request
-          // does not ask again
-          Object.assign(requestPayload, { overrideConcurrentEdit: true });
-          posted = await postDataActionDetailed(
-            requestPayload,
-            idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
-          );
-          if (posted.res?.ok) {
-            if (conflictPersisted) {
-              await removeOfflineOutboxItem(idemKey);
-              conflictPersisted = false;
-              await refreshOutboxCount(actorUserId);
-            }
-            // learn the other side's events (one refetch, only after a resolved conflict) so the next save is not stale
-            lastSyncVersionRef.current = null;
-            void fetchAuthorizedData({ force: true });
+        // while this path waits for the user, the queue flush must not act on the same item
+        const releaseClaim = conflictPersisted ? claimOutboxItem(idemKey) : () => {};
+        const editor: 'coach' | 'trainee' = conflict.code === 'MEAL_EDITED_BY_COACH' ? 'coach' : 'trainee';
+        const otherLabel = editor === 'coach' ? 'המאמן' : 'המתאמן';
+        try {
+          const remembered = recentCoachConflictChoice(decisionKey);
+          const choice =
+            remembered ??
+            (await requestDecision({
+              key: decisionKey,
+              editor,
+              mealLabel: contextMeta?.mealSlotName,
+              detail: buildConflictDialogDetail({
+                mealName: contextMeta?.mealSlotName,
+                date: granular.date,
+                baseMeal: prevProfile?.logs?.[granular.date]?.meals?.[granular.mealSlotId],
+                mineItems: granular.meal.items,
+                mineMealTime: granular.meal.mealTime,
+                mineEditedAt: new Date().toISOString(),
+                server: conflict.detail ?? null,
+              }),
+            }));
+          if (choice !== 'defer' && !remembered) rememberCoachConflictChoice(decisionKey, choice);
+          if (choice === 'defer' && conflictPersisted) {
+            // nobody could answer (app in the background / dialog withdrawn): the change stays queued
+            notifications.show({
+              title: 'ההחלטה נדחתה',
+              message: 'השינוי שלך שמור במכשיר ונשאל שוב כשתחזור לאפליקציה.',
+              color: 'yellow',
+              autoClose: 6000,
+            });
+            return;
           }
-        } else if (conflictPersisted) {
-          // "take theirs": the change is dropped on purpose, so it must not stay queued
-          await removeOfflineOutboxItem(idemKey);
-          conflictPersisted = false;
-          await refreshOutboxCount(actorUserId);
+          if (choice === 'keep_mine') {
+            // explicit override chosen by the user; kept on the payload so a queued retry of this same request
+            // does not ask again. The server keeps the other side's version in the meal history.
+            Object.assign(requestPayload, { overrideConcurrentEdit: true });
+            posted = await postDataActionDetailed(
+              requestPayload,
+              idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
+            );
+            if (posted.res?.ok) {
+              if (conflictPersisted) {
+                await removeOfflineOutboxItem(idemKey);
+                conflictPersisted = false;
+                await refreshOutboxCount(actorUserId);
+              }
+              notifications.show({
+                title: 'נשמרה הגרסה שלך',
+                message: `הגרסה של ${otherLabel} נשמרה בהיסטוריית הארוחה וניתן להחזיר אותה.`,
+                color: 'teal',
+                autoClose: 7000,
+              });
+              // learn the other side's events (one refetch, only after a resolved conflict) so the next save is not stale
+              lastSyncVersionRef.current = null;
+              void fetchAuthorizedData({ force: true });
+            }
+          } else if (choice === 'take_theirs') {
+            // the user's version goes into the meal history (nothing else changes on the server), then the
+            // other side's version is loaded as the current one
+            const discard = await postDataActionDetailed(
+              { ...requestPayload, discardConflictingEdit: true },
+              idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
+            );
+            if (discard.res?.ok) {
+              if (conflictPersisted) {
+                await removeOfflineOutboxItem(idemKey);
+                conflictPersisted = false;
+                await refreshOutboxCount(actorUserId);
+              }
+              notifications.show({
+                title: `נטענה הגרסה של ${otherLabel}`,
+                message: 'הגרסה שלך נשמרה בהיסטוריית הארוחה וניתן להחזיר אותה.',
+                color: 'teal',
+                autoClose: 7000,
+              });
+              lastSyncVersionRef.current = null;
+              await fetchAuthorizedData({ force: true });
+              return;
+            }
+            if (conflictPersisted) {
+              // could not record the user's version right now: it stays queued and the remembered answer
+              // finishes the job on the next sync, so nothing is lost
+              notifications.show({
+                title: 'הגרסה שלך עדיין לא נשמרה בהיסטוריה',
+                message: 'אין חיבור יציב כרגע. ננסה שוב אוטומטית.',
+                color: 'yellow',
+                autoClose: 6000,
+              });
+              return;
+            }
+            posted = discard;
+          }
+        } finally {
+          releaseClaim();
         }
       }
     }
@@ -2112,7 +2199,7 @@ export default function HomePage() {
         }
       }
 
-      if (conflictPersisted) {
+      if (conflictPersisted && !isTransientOutage) {
         // the safety copy of a conflicting change must not outlive a definitive failure
         await removeOfflineOutboxItem(idemKey);
         conflictPersisted = false;

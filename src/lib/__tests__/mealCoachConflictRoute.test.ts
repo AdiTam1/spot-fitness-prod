@@ -175,3 +175,114 @@ describe('trainee save vs coach edit (412)', () => {
     assert.equal((await coachSave('m4', [it0('e', 'דג', 250)])).status, 200);
   });
 });
+
+describe('what the user sees and what history keeps', () => {
+  const rollbackTo = (ck: string, slot: string, entryId: string) =>
+    data.POST(mk('/api/data', 'POST', ck, { action: 'rollback-meal-history', traineeId: tid, date: DATE, mealSlotId: slot, historyEntryId: entryId }));
+
+  it('the 412 carries the stored (coach) version and the coach events the client has not seen', async () => {
+    await traineeSave('d1', [it0('a', 'אורז', 200)], { baseCoachEventId: '' });
+    await coachSave('d1', [it0('c', 'עוף', 300), it0('e', 'ברוקולי', 40)]);
+    const res = await traineeSave('d1', [it0('a', 'אורז', 200), it0('b', 'תפוח', 80)], { baseCoachEventId: '' });
+    assert.equal(res.status, 412);
+    const { detail } = await res.json();
+    assert.deepEqual(detail.items.map((i: any) => [i.name, i.calories]), [['עוף', 300], ['ברוקולי', 40]]);
+    assert.ok(detail.events.length >= 1);
+    const ev = detail.events[0];
+    assert.notEqual(ev.actorRole, 'trainee');
+    assert.ok(ev.actorName && ev.timestamp && ev.summary);
+    assert.ok(ev.changes.some((c: any) => c.name === 'עוף' && c.kind === 'added'));
+    assert.ok(ev.changes.some((c: any) => c.name === 'אורז' && c.kind === 'removed'));
+    assert.ok(JSON.stringify(detail).length < 6000, 'compact: only sent on a conflict');
+  });
+
+  it('keep mine: the coach version is saved in the history as a restorable snapshot and mine is current', async () => {
+    await traineeSave('d2', [it0('a', 'אורז', 200)], { baseCoachEventId: '' });
+    await coachSave('d2', [it0('c', 'עוף', 300)]);
+    const forced = await traineeSave('d2', [it0('a', 'אורז', 200), it0('b', 'תפוח', 80)], { baseCoachEventId: '', overrideConcurrentEdit: true });
+    assert.equal(forced.status, 200);
+    const m = await readMeal('d2');
+    assert.deepEqual(m.items.map((i: any) => i.name), ['אורז', 'תפוח']);
+    const ev = m.history.find((h: any) => h.kind === 'conflict_override');
+    assert.ok(ev, 'a conflict_override event exists');
+    assert.deepEqual(ev.itemsSnapshot.map((i: any) => i.name), ['עוף'], 'the replaced coach version');
+    assert.equal(ev.actorRole, 'trainee');
+    // and it really can be brought back
+    assert.equal((await rollbackTo(tc, 'd2', ev.id)).status, 200);
+    assert.deepEqual((await readMeal('d2')).items.map((i: any) => i.name), ['עוף']);
+  });
+
+  it('take theirs: nothing but the history changes, and the trainee version is saved there and restorable', async () => {
+    await traineeSave('d3', [it0('a', 'אורז', 200)], { baseCoachEventId: '' });
+    await coachSave('d3', [it0('c', 'עוף', 300)]);
+    const before = await readMeal('d3');
+    const key = { 'x-idempotency-key': 'discard-1' };
+    const post = () =>
+      data.POST(
+        new NextRequest('http://localhost/api/data', {
+          method: 'POST',
+          headers: { cookie: tc, 'content-type': 'application/json', 'x-real-ip': `192.0.6.${(n++ % 250) + 1}`, ...key },
+          body: JSON.stringify({
+            action: 'upsert-meal-slot', date: DATE, mealSlotId: 'd3',
+            meal: { mealSlotId: 'd3', items: [it0('a', 'אורז', 200), it0('b', 'תפוח', 80)], mealTime: '08:15', updatedAt: '09:00', history: [evt('mh-d3')] },
+            baseCoachEventId: '', discardConflictingEdit: true,
+          }),
+        })
+      );
+    const res = await post();
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).discarded, true);
+    const after = await readMeal('d3');
+    assert.deepEqual(after.items, before.items, 'the stored (coach) items are untouched');
+    const ev = after.history.find((h: any) => h.kind === 'conflict_discard');
+    assert.ok(ev, 'a conflict_discard event exists');
+    assert.deepEqual(ev.itemsSnapshot.map((i: any) => i.name), ['אורז', 'תפוח'], 'the trainee version');
+    assert.equal(ev.mealTimeSnapshot, '08:15');
+    const replay = await post();
+    assert.equal(replay.status, 200);
+    assert.equal((await readMeal('d3')).history.filter((h: any) => h.kind === 'conflict_discard').length, 1, 'replay is idempotent');
+    assert.equal((await rollbackTo(tc, 'd3', ev.id)).status, 200);
+    assert.deepEqual((await readMeal('d3')).items.map((i: any) => i.name), ['אורז', 'תפוח']);
+  });
+
+  it('the coach direction keeps the replaced trainee version too, and a discarded coach version is stored', async () => {
+    await traineeSave('d4', [it0('a', 'אורז', 200)], { baseCoachEventId: '' });
+    await sleep(5);
+    const coachView = await readMeal('d4');
+    const known = coachView.history.find((h: any) => h.actorRole === 'trainee').id;
+    await sleep(5);
+    await traineeSave('d4', [it0('a', 'אורז', 200), it0('b', 'תפוח', 80)], { baseCoachEventId: '' });
+    const coachPost = (extra: Record<string, unknown>) =>
+      data.POST(mk('/api/data', 'POST', ac, { action: 'upsert-meal-slot', traineeId: tid, date: DATE, mealSlotId: 'd4', meal: { ...coachView, items: [it0('c', 'עוף', 300)] }, baseTraineeEventId: known, ...extra }));
+    const refused = await coachPost({});
+    assert.equal(refused.status, 412);
+    const { detail } = await refused.json();
+    assert.deepEqual(detail.items.map((i: any) => i.name), ['אורז', 'תפוח'], 'the trainee version is shown to the coach');
+    assert.ok(detail.events.every((e: any) => e.actorRole === 'trainee'));
+
+    assert.equal((await coachPost({ discardConflictingEdit: true })).status, 200);
+    let m = await readMeal('d4');
+    assert.deepEqual(m.items.map((i: any) => i.name), ['אורז', 'תפוח'], 'coach chose the trainee version');
+    const discard = m.history.find((h: any) => h.kind === 'conflict_discard');
+    assert.deepEqual(discard.itemsSnapshot.map((i: any) => i.name), ['עוף']);
+    assert.notEqual(discard.actorRole, 'trainee');
+
+    assert.equal((await coachPost({ overrideConcurrentEdit: true })).status, 200);
+    m = await readMeal('d4');
+    assert.deepEqual(m.items.map((i: any) => i.name), ['עוף']);
+    const override = m.history.find((h: any) => h.kind === 'conflict_override');
+    assert.deepEqual(override.itemsSnapshot.map((i: any) => i.name), ['אורז', 'תפוח'], 'the replaced trainee version is kept');
+  });
+
+  it('a trainee client can never plant conflict events itself', async () => {
+    await traineeSave('d5', [it0('a', 'אורז', 200)], { baseCoachEventId: '' });
+    const res = await data.POST(
+      mk('/api/data', 'POST', tc, {
+        action: 'upsert-meal-slot', date: DATE, mealSlotId: 'd5', baseCoachEventId: '',
+        meal: { mealSlotId: 'd5', items: [it0('a', 'אורז', 250)], updatedAt: '09:00', history: [evt('mh-d5'), { ...evt('forged-cf'), kind: 'conflict_override', itemsSnapshot: [it0('z', 'x', 1)] }] },
+      })
+    );
+    assert.equal(res.status, 200);
+    assert.ok(!(await readMeal('d5')).history.some((h: any) => h.id === 'forged-cf'));
+  });
+});

@@ -61,28 +61,63 @@ describe('outbox flush on a coach-edit conflict', () => {
     assert.equal((await m.getOfflineOutboxItems('u1')).length, 0);
   });
 
-  it('take_theirs (and no handler at all): drops the item, reports it, never overrides', async () => {
+  it('take_theirs (and no handler at all): the user\'s version is recorded in the history first, then the queued copy is dropped', async () => {
     const m = await mod;
-    const handlers: Array<(() => Promise<'take_theirs'>) | undefined> = [
-      async () => 'take_theirs',
-      undefined,
-    ];
+    const handlers: Array<(() => Promise<'take_theirs'>) | undefined> = [async () => 'take_theirs', undefined];
     for (const handler of handlers) {
       store.clear();
       await enqueue();
       const calls: Call[] = [];
+      const resolved: string[] = [];
       const rejected: string[] = [];
       const res = await m.flushOfflineOutbox({
         actorUserId: 'u1',
-        fetchFn: fakeFetch([CONFLICT()], calls),
+        fetchFn: fakeFetch([CONFLICT(), json(200, { ok: true, discarded: true })], calls),
         onEditConflict: handler,
+        onConflictResolved: (_i, outcome) => resolved.push(outcome),
         onPermanentReject: (_i, msg) => rejected.push(msg),
       });
-      assert.equal(calls.length, 1);
+      assert.equal(calls.length, 2);
+      assert.equal(calls[1].body.discardConflictingEdit, true);
+      assert.equal(calls[1].body.overrideConcurrentEdit, undefined, 'never overrides');
+      assert.equal(calls[1].key, 'ob-1');
       assert.equal(res.synced, 0);
-      assert.equal(rejected.length, 1);
-      assert.ok(rejected[0].includes('גרסת המאמן'));
+      assert.deepEqual(resolved, ['took_theirs']);
+      assert.deepEqual(rejected, [], 'not a rejection: the version is saved in the history');
+      assert.equal(res.reconcileNeeded, true);
       assert.equal((await m.getOfflineOutboxItems('u1')).length, 0);
+    }
+  });
+
+  it('take_theirs while the history record cannot be saved: the item stays queued and nothing is reported', async () => {
+    const m = await mod;
+    for (const answer of [json(503, { error: 'busy' }), null]) {
+      store.clear();
+      await enqueue();
+      const resolved: string[] = [];
+      const calls: Call[] = [];
+      const base = fakeFetch([CONFLICT()], calls);
+      const fetchFn = (async (u: unknown, init?: RequestInit) => {
+        if (calls.length >= 1) {
+          calls.push({ body: JSON.parse(String(init?.body)), key: null });
+          if (answer === null) throw new Error('network down');
+          return answer;
+        }
+        return (base as unknown as (u: unknown, i?: RequestInit) => Promise<Response>)(u, init);
+      }) as unknown as typeof fetch;
+      const res = await m.flushOfflineOutbox({
+        actorUserId: 'u1',
+        fetchFn,
+        onEditConflict: () => 'take_theirs',
+        onConflictResolved: (_i, o) => resolved.push(o),
+      });
+      assert.equal(calls.length, 2);
+      assert.deepEqual(resolved, []);
+      assert.equal(res.synced, 0);
+      const left = await m.getOfflineOutboxItems('u1');
+      assert.equal(left.length, 1, 'kept so the remembered answer can finish the job');
+      assert.equal(left[0].status, 'pending');
+      assert.equal(left[0].serverFailures, 0);
     }
   });
 
@@ -92,13 +127,15 @@ describe('outbox flush on a coach-edit conflict', () => {
     const calls: Call[] = [];
     await m.flushOfflineOutbox({
       actorUserId: 'u1',
-      fetchFn: fakeFetch([CONFLICT()], calls),
+      fetchFn: fakeFetch([CONFLICT(), json(200, { ok: true })], calls),
       onEditConflict: () => {
         throw new Error('dialog broke');
       },
     });
-    assert.equal(calls.length, 1);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].body.discardConflictingEdit, true);
     assert.equal((await m.getOfflineOutboxItems('u1')).length, 0);
+    (await decisions).clearCoachConflictChoicesForTests();
 
     store.clear();
     await enqueue();
@@ -188,10 +225,10 @@ describe('outbox flush on a coach-edit conflict', () => {
     const calls: Call[] = [];
     await m.flushOfflineOutbox({
       actorUserId: 'u1',
-      fetchFn: fakeFetch([CONFLICT()], calls),
+      fetchFn: fakeFetch([CONFLICT(), json(200, { ok: true })], calls),
       onEditConflict: () => 'take_theirs',
     });
-    assert.equal(calls.length, 1, 'ob-2 was not sent in the same pass');
+    assert.equal(calls.length, 2, 'conflict + history record; ob-2 was not sent in the same pass');
     assert.deepEqual((await m.getOfflineOutboxItems('u1')).map((i) => i.id), ['ob-2']);
   });
 
@@ -199,18 +236,55 @@ describe('outbox flush on a coach-edit conflict', () => {
     const m = await mod;
     await enqueue();
     const seen: string[] = [];
-    const rejected: string[] = [];
+    const resolved: string[] = [];
     await m.flushOfflineOutbox({
       actorUserId: 'u1',
-      fetchFn: fakeFetch([CONFLICT('t9', 'MEAL_EDITED_BY_TRAINEE')], []),
+      fetchFn: fakeFetch([CONFLICT('t9', 'MEAL_EDITED_BY_TRAINEE'), json(200, { ok: true })], []),
       onEditConflict: (_i, info) => {
         seen.push(`${info.code}:${info.eventId}`);
         return 'take_theirs';
       },
-      onPermanentReject: (_i, msg) => rejected.push(msg),
+      onConflictResolved: (_i, o) => resolved.push(o),
     });
     assert.deepEqual(seen, ['MEAL_EDITED_BY_TRAINEE:t9']);
-    assert.ok(rejected[0].includes('המתאמן'));
+    assert.deepEqual(resolved, ['took_theirs']);
+  });
+
+  it('keep_mine reports the resolution, and the handler gets the server detail from the 412', async () => {
+    const m = await mod;
+    await enqueue();
+    const detail = { mealTime: '08:00', items: [], events: [{ id: 'e1', timestamp: '2026-12-01T10:00:00Z', actorName: 'מאמן', actorRole: 'coach', kind: 'coach_edit', summary: 's', changes: [] }] };
+    let got: unknown;
+    const resolved: string[] = [];
+    await m.flushOfflineOutbox({
+      actorUserId: 'u1',
+      fetchFn: fakeFetch([json(412, { code: 'MEAL_EDITED_BY_COACH', conflict: true, conflictEventId: 'c1', detail }), json(200, { ok: true })], []),
+      onEditConflict: (_i, info) => {
+        got = info.detail;
+        return 'keep_mine';
+      },
+      onConflictResolved: (_i, o) => resolved.push(o),
+    });
+    assert.deepEqual(got, detail);
+    assert.deepEqual(resolved, ['kept_mine']);
+  });
+
+  it('the version the user started from stays with the queued item (the oldest one when edits are merged), never in the request', async () => {
+    const m = await mod;
+    const lite = (name: string) => ({ items: [{ id: 'a', name, grams: 100, calories: 100, protein: 1, carbs: 1, fat: 1 }], mealTime: '08:00' });
+    const add = (conflictBase: ReturnType<typeof lite>, label?: string) =>
+      m.enqueueOfflineOutboxItem({
+        actorUserId: 'u1', actorRole: 'trainee', traineeId: 'u1', date: '2026-12-01', mealSlotId: 'm1',
+        action: 'upsert-meal-slot', payload: { action: 'upsert-meal-slot', mealSlotId: 'm1', meal: { items: [] } }, conflictBase, label,
+      });
+    await add(lite('מה שראיתי'));
+    await add(lite('אחרי העריכה הראשונה'));
+    const items = await m.getOfflineOutboxItems('u1');
+    assert.equal(items.length, 1, 'merged into one item');
+    assert.equal(items[0].conflictBase?.items[0].name, 'מה שראיתי');
+    const calls: Call[] = [];
+    await m.flushOfflineOutbox({ actorUserId: 'u1', fetchFn: fakeFetch([json(200, { ok: true })], calls) });
+    assert.equal(JSON.stringify(calls[0].body).includes('מה שראיתי'), false, 'the base snapshot is never sent to the server');
   });
 
   it('other 412 bodies keep the old behaviour (permanent rejection, no prompt)', async () => {

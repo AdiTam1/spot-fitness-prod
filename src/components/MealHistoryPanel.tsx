@@ -47,6 +47,8 @@ const KIND_LABELS: Record<MealHistoryEntry['kind'], string> = {
   coach_feedback: 'משוב מאמן',
   restore_deleted: 'שחזור פריט',
   rollback_snapshot: 'חזרה למצב קודם (Rollback)',
+  conflict_override: 'התנגשות עריכות — נבחרה הגרסה החדשה',
+  conflict_discard: 'התנגשות עריכות — גרסה שנדחתה (שמורה)',
 };
 
 const ANGLE_BADGE: Record<PhotoAngleKind, string> = {
