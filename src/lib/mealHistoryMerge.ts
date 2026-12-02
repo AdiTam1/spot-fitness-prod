@@ -81,12 +81,23 @@ export function sanitizeTraineeClientHistory(
 
 /**
  * Id of the newest history event written by someone other than the trainee (coach/admin edit, feedback,
- * AI run or rollback by a coach). History is stored newest first. `''` when there is none.
+ * AI run or rollback by a coach), by timestamp. `''` when there is none.
  */
 export function newestNonTraineeEventId(history: MealHistoryEntry[] | undefined): string {
   if (!Array.isArray(history)) return '';
-  const ev = history.find((e) => e && typeof e.id === 'string' && e.actorRole !== 'trainee');
-  return ev ? ev.id : '';
+  let best: MealHistoryEntry | undefined;
+  let bestTs = -Infinity;
+  for (const e of history) {
+    if (!e || typeof e.id !== 'string' || e.actorRole === 'trainee') continue;
+    const ts = Date.parse(e.timestamp || '');
+    const rank = Number.isFinite(ts) ? ts : -1;
+    // by time, not array position (the server re-sorts by timestamp); the first of equal times wins
+    if (!best || rank > bestTs) {
+      best = e;
+      bestTs = rank;
+    }
+  }
+  return best ? best.id : '';
 }
 
 /**

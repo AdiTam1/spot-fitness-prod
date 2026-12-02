@@ -9,9 +9,10 @@ import {
   verifyCsrfOrigin,
 } from '@/lib/serverAuth';
 import { authenticateActiveSession } from '@/lib/liveAuth';
+import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 import { updateTraineeAtomic } from '@/lib/serverStore';
 
-export async function POST(request: NextRequest) {
+export const POST = withTelemetryHandler('/api/profile', async (request: NextRequest) => {
   try {
     if (!verifyCsrfOrigin(request)) {
       return NextResponse.json(
@@ -64,4 +65,4 @@ export async function POST(request: NextRequest) {
       { status: 500 }
     );
   }
-}
+});

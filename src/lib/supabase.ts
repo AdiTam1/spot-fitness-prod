@@ -1,3 +1,4 @@
+import { runInBackground } from './backgroundWork';
 import crypto from 'crypto';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { serializeSyncTimestampRows } from '@/lib/traineeSanitize';
@@ -3374,6 +3375,20 @@ export async function loadCatalogCompareMapFromSupabase(keys: {
   return result;
 }
 
+/** Fallback when the DB lease RPC is missing / Supabase is not configured: at least one process never overlaps itself. */
+const memoryLeases = new Map<string, { owner: string; until: number }>();
+
+export function acquireMemoryLease(sourceId: string, owner: string, ttlSeconds: number, now = Date.now()): boolean {
+  const cur = memoryLeases.get(sourceId);
+  if (cur && cur.until > now && cur.owner !== owner) return false;
+  memoryLeases.set(sourceId, { owner, until: now + Math.max(1, ttlSeconds) * 1000 });
+  return true;
+}
+
+export function releaseMemoryLease(sourceId: string, owner: string): void {
+  if (memoryLeases.get(sourceId)?.owner === owner) memoryLeases.delete(sourceId);
+}
+
 export async function acquireScraperCheckpointLeaseSql(
   sourceId: string,
   lockOwner: string,
@@ -3385,7 +3400,7 @@ export async function acquireScraperCheckpointLeaseSql(
   tableReady: boolean;
 }> {
   if (!supabase) {
-    return { acquired: true, cursorState: {}, cycleCount: 0, tableReady: false };
+    return { acquired: acquireMemoryLease(sourceId, lockOwner, ttlSeconds), cursorState: {}, cycleCount: 0, tableReady: false };
   }
   try {
     const { data, error } = await supabase.rpc('acquire_scraper_checkpoint_lease', {
@@ -3395,7 +3410,8 @@ export async function acquireScraperCheckpointLeaseSql(
     });
     if (error) {
       if (isMissingRpcOrTableError(error)) {
-        return { acquired: true, cursorState: {}, cycleCount: 0, tableReady: false };
+        // migration not applied: no cross-process lock available, but this process still never overlaps itself
+        return { acquired: acquireMemoryLease(sourceId, lockOwner, ttlSeconds), cursorState: {}, cycleCount: 0, tableReady: false };
       }
       return { acquired: false, cursorState: {}, cycleCount: 0, tableReady: true };
     }
@@ -3419,6 +3435,7 @@ export async function releaseScraperCheckpointLeaseSql(
   sourceId: string,
   lockOwner: string
 ): Promise<void> {
+  releaseMemoryLease(sourceId, lockOwner);
   if (!supabase) return;
   try {
     await supabase.rpc('release_scraper_checkpoint_lease', {
@@ -4018,13 +4035,15 @@ export async function getOrCreateQueryEmbeddingText(
   const vecText = formatVectorLiteral(vec);
   const qNorm = normalizeSemanticQueryText(query);
   if (supabase && qNorm) {
-    void Promise.resolve(
-      supabase.rpc('upsert_cached_query_embedding', {
-        p_query_norm: qNorm,
-        p_query_raw: query.trim().slice(0, 160),
-        p_vector_text: vecText,
-      })
-    ).catch(() => undefined);
+    runInBackground(
+      Promise.resolve(
+        supabase.rpc('upsert_cached_query_embedding', {
+          p_query_norm: qNorm,
+          p_query_raw: query.trim().slice(0, 160),
+          p_vector_text: vecText,
+        })
+      )
+    );
   }
   return { vectorText: vecText, cacheHit: false };
 }

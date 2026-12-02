@@ -10,6 +10,7 @@ import {
   verifyCsrfOrigin,
 } from '@/lib/serverAuth';
 import { authenticateActiveSession } from '@/lib/liveAuth';
+import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 import {
   canCoachAccessTrainee,
   canCoachManageGroup,
@@ -26,7 +27,7 @@ import {
 } from '@/types/nutrition';
 import { getTodayIso } from '@/data/israeliFoodCatalog';
 
-export async function POST(request: NextRequest) {
+export const POST = withTelemetryHandler('/api/push/coach-alerts', async (request: NextRequest) => {
   try {
     if (!verifyCsrfOrigin(request)) {
       return NextResponse.json(
@@ -350,4 +351,4 @@ export async function POST(request: NextRequest) {
       { status: 500 }
     );
   }
-}
+});

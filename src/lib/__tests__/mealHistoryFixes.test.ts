@@ -278,3 +278,10 @@ test('P5: the 45-event cap never causes a false conflict; an unseen newer coach 
   // empty client history + a coach event on the server = unseen
   assert.equal(isStaleAgainstCoachEdit(server2, '', []), true);
 });
+
+test('P5: the newest coach event is chosen by timestamp, not by array position', () => {
+  const at = (min: number) => new Date(Date.UTC(2026, 11, 1, 10, min)).toISOString();
+  const mk = (id: string, min: number) => ({ ...hev(id, 'coach'), timestamp: at(min) }) as MealHistoryEntry;
+  assert.equal(newestNonTraineeEventId([mk('older-first', 5), mk('newest', 30), mk('mid', 20)]), 'newest');
+  assert.equal(newestNonTraineeEventId([{ ...hev('no-ts', 'coach'), timestamp: '' } as MealHistoryEntry, mk('dated', 1)]), 'dated');
+});

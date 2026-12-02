@@ -82,6 +82,7 @@ import {
   stripTransientCoachBadges,
 } from '@/lib/mealHistory';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
+import { sortIsoWeighIns } from '@/lib/weightHistory';
 import {
   isStaleAgainstCoachEdit,
   mergeHistoryLists,
@@ -2982,7 +2983,7 @@ async function handleDataPost(
           ),
           weightHistory:
             !todayBlocked && Array.isArray(traineeInput.weightHistory)
-              ? sanitizeWeightHistory(traineeInput.weightHistory.slice(-60))
+              ? sortIsoWeighIns(sanitizeWeightHistory(traineeInput.weightHistory.slice(-60)))
               : existing.weightHistory,
           measurementsHistory:
             !todayBlocked && Array.isArray(traineeInput.measurementsHistory)

@@ -52,12 +52,25 @@ export const STORAGE_OP_TIMEOUT_MS = 20_000;
  * Serialises storage operations. An operation that does not settle within `timeoutMs` is abandoned:
  * the queue moves on and the caller gets `undefined` (callers treat that as "not done / empty").
  */
-export function createStorageMutex(timeoutMs: number = STORAGE_OP_TIMEOUT_MS) {
+export function createStorageMutex(timeoutMs: number = STORAGE_OP_TIMEOUT_MS, now: () => number = Date.now) {
   let chain: Promise<unknown> = Promise.resolve();
   return function run<T>(fn: () => Promise<T>): Promise<T | undefined> {
     const guarded = () =>
       new Promise<T | undefined>((resolve, reject) => {
-        const timer = setTimeout(() => resolve(undefined), timeoutMs);
+        const startedAt = now();
+        let rearmed = false;
+        const arm = (): ReturnType<typeof setTimeout> =>
+          setTimeout(() => {
+            // The timer fired much later than asked: the page itself was frozen (blocking confirm dialog,
+            // suspended tab), so give the operation one more full period before calling it hung.
+            if (!rearmed && now() - startedAt > timeoutMs * 1.5) {
+              rearmed = true;
+              timer = arm();
+              return;
+            }
+            resolve(undefined);
+          }, timeoutMs);
+        let timer = arm();
         fn().then(
           (value) => {
             clearTimeout(timer);

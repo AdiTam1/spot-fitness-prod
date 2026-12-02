@@ -1,3 +1,4 @@
+import { runInBackground } from './backgroundWork';
 import { waitUntil } from '@vercel/functions';
 import { canonicalBarcode, isGtinLength, isValidGtinChecksum } from '@/lib/barcode';
 import { decodeHtmlEntities } from '@/lib/scrapers/helpers';
@@ -105,7 +106,7 @@ export function queueBarcodeIdentity(raw: BarcodeIdentityInput): void {
   // Keep the longer (usually more descriptive) name within one batch.
   if (!existing || item.name.length > existing.name.length) queue.set(item.barcode, item);
   if (queue.size >= FLUSH_AT) {
-    void flushBarcodeIdentities();
+    runInBackground(flushBarcodeIdentities());
     return;
   }
   if (!timer) {

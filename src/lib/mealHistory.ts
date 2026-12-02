@@ -148,6 +148,7 @@ export function formatItemBrief(item: LoggedFoodItem): string {
 function itemContentSignature(item: LoggedFoodItem): string {
   const comps = (item.components || [])
     .map((c) => `${c.id}:${c.name}:${Math.round((Number(c.grams) || 0) * 10)}:${Math.round(Number(c.macros?.calories) || 0)}:${c.itemTime || ''}`)
+    .sort() // order alone is not a change (matches the rollback comparison)
     .join('|');
   return [
     (item.name || '').trim(),
