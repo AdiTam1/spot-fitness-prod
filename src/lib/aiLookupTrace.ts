@@ -153,7 +153,7 @@ export function buildAiLookupTrace(input: AiLookupTraceInput) {
     for (const dec of d.decisions) {
       steps.push({
         stage: 'candidate',
-        status: dec.action === 'kept' ? 'ok' : dec.action === 'downgraded' ? 'warn' : 'error',
+        status: dec.action === 'kept' ? 'ok' : dec.action === 'downgraded' || dec.action === 'flagged' ? 'warn' : 'error',
         timestamp: stamp(offset),
         summary: `${dec.name || `מועמד ${dec.index + 1}`}: ${
           dec.action === 'kept'

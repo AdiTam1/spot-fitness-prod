@@ -13,8 +13,8 @@ import {
   type AiKey,
 } from '@/lib/aiBarcodeStore';
 import { scheduleAiLookupTrace } from '@/lib/aiLookupTrace';
-import { getBarcodeIdentity } from '@/lib/barcodeIdentities';
-import { resolveBarcodeWithAi, resolveTextWithAi, type AiResolveResult } from '@/lib/barcodeAi';
+import { getBarcodeIdentity, identityForClient, queueBarcodeIdentity } from '@/lib/barcodeIdentities';
+import { identityHintFromResult, resolveBarcodeWithAi, resolveTextWithAi, type AiResolveResult } from '@/lib/barcodeAi';
 import { findExactBarcodeMatchesDb } from '@/lib/barcodeSearchServer';
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import { consumeRoleRateLimit } from '@/lib/roleRateLimit';
@@ -86,12 +86,21 @@ export const GET = withTelemetryHandler('/api/food/ai-lookup', async (request: N
   }
 
   // 2. Earlier AI answers (shared by all users).
-  const rows = (await listAiRows(key)).filter((r) => !r.trusted);
+  const allRows = await listAiRows(key, { includeBlocked: true });
+  const rows = allRows.filter((r) => !r.trusted && r.reviewStatus !== 'blocked');
   if (rows.length > 0) {
     return json('cached', rows.map(aiRowToCatalogItem));
   }
+  // An admin blocked what the AI found: do not ask the model again for the same thing.
+  if (allRows.some((r) => r.reviewStatus === 'blocked')) {
+    return json('no_data');
+  }
   const prev = await getAiLookup(key);
   if (isAiLookupFresh(prev)) {
+    if (prev!.status === 'no_data' && barcode) {
+      const known = await getBarcodeIdentity(barcode);
+      return json('no_data', [], known ? { identity: identityForClient(known) } : {});
+    }
     return json(prev!.status === 'no_data' ? 'no_data' : 'error');
   }
 
@@ -160,6 +169,21 @@ export const GET = withTelemetryHandler('/api/food/ai-lookup', async (request: N
   if (result.outcome === 'no_data') {
     await setAiLookup(key, 'no_data');
     trace('no_data');
+    // Nothing usable, but the model may have identified the product: keep the name as a hint (no nutrition values).
+    const hint = key.kind === 'barcode' ? identityHintFromResult(result) : null;
+    if (hint && barcode) {
+      queueBarcodeIdentity({
+        barcode,
+        name: hint.name,
+        brand: hint.brand,
+        sizeText: hint.sizeText,
+        sourceUrl: hint.sourceUrl,
+        source: 'ai_lookup',
+      });
+      return json('no_data', [], {
+        identity: { name: hint.name, ...(hint.brand ? { brand: hint.brand } : {}), ...(hint.sizeText ? { sizeText: hint.sizeText } : {}), sources: ['ai_lookup'] },
+      });
+    }
     return json('no_data');
   }
 

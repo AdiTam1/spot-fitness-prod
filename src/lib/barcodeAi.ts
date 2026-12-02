@@ -29,6 +29,8 @@ export interface AiCandidate {
   confidence: AiConfidence;
   sourceUrls: string[];
   note: string;
+  /** Plausibility checks failed: kept for an admin to approve / edit / block instead of being dropped. */
+  review?: { status: 'flagged'; reason: string };
 }
 
 export interface GroundingSource {
@@ -82,7 +84,7 @@ export type AiResolveOutcome = 'found' | 'no_data' | 'error' | 'disabled';
 export interface CandidateDecision {
   index: number;
   name: string;
-  action: 'kept' | 'downgraded' | 'dropped';
+  action: 'kept' | 'downgraded' | 'dropped' | 'flagged';
   confidence?: AiConfidence;
   reason?: string;
   calories?: number;
@@ -323,12 +325,22 @@ export function validateAiCandidatesDetailed(
       decisions.push({ index, name, action: 'dropped', reason, calories: macros.calories, macros: macroText });
 
     if (name.length < 2) return drop('שם חסר או קצר מדי');
-    if (!isValidMacroSet(macros)) return drop('ערכים תזונתיים לא תקינים או אפס');
+    const nums = [macros.calories, macros.protein, macros.carbs, macros.fat];
+    // Not numbers at all, negative, or everything zero: nothing an admin could review.
+    if (!nums.every((n) => Number.isFinite(n) && n >= 0) || nums.every((n) => n === 0)) {
+      return drop('ערכים תזונתיים חסרים, שליליים או אפס');
+    }
+    // Numbers that fail the plausibility checks are NOT thrown away: they are kept as `flagged` so the user sees
+    // the product with an "invalid values" badge and an admin can approve, correct or block it.
     // Printed labels can exceed 100 g slightly (a real protein-pancake label sums to 110.7 g per 100 g); mixed
-    // columns of different tables overshoot far more (and carbs/protein/fat > 100 are already rejected above).
-    if (macros.protein + macros.carbs + macros.fat > 115) return drop('סכום חלבון+פחמימה+שומן גבוה מ-115 ל-100 גרם');
-    if (!isEnergyConsistent(macros)) {
-      return drop(`אי-התאמה אנרגטית: ${macros.calories} קק״ל מול ${Math.round(4 * macros.protein + 4 * macros.carbs + 9 * macros.fat)} לפי 4/4/9`);
+    // columns of different tables overshoot far more.
+    let flagReason = '';
+    if (!isValidMacroSet(macros)) {
+      flagReason = 'ערך חורג מהטווח האפשרי ל-100 גרם (מעל 100 גרם של מרכיב או מעל 950 קק״ל)';
+    } else if (macros.protein + macros.carbs + macros.fat > 115) {
+      flagReason = 'סכום חלבון+פחמימה+שומן גבוה מ-115 ל-100 גרם';
+    } else if (!isEnergyConsistent(macros)) {
+      flagReason = `אי-התאמה אנרגטית: ${macros.calories} קק״ל מול ${Math.round(4 * macros.protein + 4 * macros.carbs + 9 * macros.fat)} לפי 4/4/9`;
     }
 
     const claimedUrls = (Array.isArray(c.source_urls) ? (c.source_urls as unknown[]) : [])
@@ -336,8 +348,8 @@ export function validateAiCandidatesDetailed(
       .filter((u) => /^https?:\/\//i.test(u))
       .slice(0, 5);
     const groundedUrls = claimedUrls.filter((u) => urlMatchesGrounding(u, sources));
-    let confidence: AiConfidence = c.confidence === 'sourced' ? 'sourced' : 'estimate';
-    const claimedSourced = confidence === 'sourced';
+    let confidence: AiConfidence = c.confidence === 'sourced' && !flagReason ? 'sourced' : 'estimate';
+    const claimedSourced = c.confidence === 'sourced';
     let note = String(c.note ?? '').trim().slice(0, 200);
     let downgradeReason = '';
     if (confidence === 'sourced') {
@@ -355,6 +367,7 @@ export function validateAiCandidatesDetailed(
 
     const basis = c.basis === 'per100ml' ? 'per100ml' : 'per100g';
     out.push({
+      ...(flagReason ? { review: { status: 'flagged' as const, reason: flagReason } } : {}),
       name,
       brand: String(c.brand ?? '').trim().slice(0, 60),
       category: String(c.category ?? '').trim().slice(0, 40),
@@ -367,18 +380,21 @@ export function validateAiCandidatesDetailed(
     decisions.push({
       index,
       name,
-      action: claimedSourced && confidence === 'estimate' ? 'downgraded' : 'kept',
+      action: flagReason ? 'flagged' : claimedSourced && confidence === 'estimate' ? 'downgraded' : 'kept',
       confidence,
-      reason: downgradeReason || (confidence === 'sourced' ? 'מקור אומת' : 'השערה לפי המודל'),
+      reason: flagReason
+        ? `נשמר לבדיקת מנהל (לא מוצג כאמין): ${flagReason}`
+        : downgradeReason || (confidence === 'sourced' ? 'מקור אומת' : 'השערה לפי המודל'),
       calories: macros.calories,
       macros: macroText,
       citedUrls: claimedUrls,
       groundedUrls,
     });
   });
-  // Sourced first, then estimates; at most 3.
+  // Plausible products first (sourced before estimates), flagged ones last; at most 3.
+  const rank = (x: AiCandidate) => (x.review ? 2 : x.confidence === 'sourced' ? 0 : 1);
   return {
-    candidates: out.sort((a, b) => Number(b.confidence === 'sourced') - Number(a.confidence === 'sourced')).slice(0, 3),
+    candidates: out.sort((a, b) => rank(a) - rank(b)).slice(0, 3),
     decisions,
     rawCount: list.length,
   };
@@ -696,6 +712,31 @@ async function resolveWithAi(
       decisions: v.decisions,
     }),
   };
+}
+
+/**
+ * When every candidate was dropped (e.g. impossible macros) the model may still have identified the product.
+ * Returns that identity (name/brand/size) only when the model said the barcode is on a cited page: it is kept
+ * as a name-only hint (never as nutrition data).
+ */
+export function identityHintFromResult(
+  result: AiResolveResult
+): { name: string; brand?: string; sizeText?: string; sourceUrl?: string } | null {
+  const parsed = result.details?.parsedJson as { candidates?: unknown } | undefined;
+  const list = Array.isArray(parsed?.candidates) ? (parsed!.candidates as unknown[]) : [];
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+    const c = raw as Record<string, unknown>;
+    const name = String(c.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const urls = (Array.isArray(c.source_urls) ? (c.source_urls as unknown[]) : [])
+      .map((u) => String(u ?? '').trim())
+      .filter((u) => /^https?:\/\//i.test(u));
+    if (name.length < 3 || c.barcode_on_page !== true || urls.length === 0) continue;
+    const brand = String(c.brand ?? '').trim().slice(0, 80);
+    const size = String(c.size ?? '').trim().slice(0, 40);
+    return { name, ...(brand ? { brand } : {}), ...(size ? { sizeText: size } : {}), sourceUrl: urls[0] };
+  }
+  return null;
 }
 
 export function resolveBarcodeWithAi(code: string, identity?: AiKnownIdentity | null): Promise<AiResolveResult> {
