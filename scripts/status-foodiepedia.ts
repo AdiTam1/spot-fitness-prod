@@ -46,9 +46,19 @@ if (times.length) {
   const last = times[times.length - 1];
   const agoMin = (Date.now() - last) / 60000;
   console.log(`Last page saved: ${new Date(last).toLocaleString()} (${agoMin.toFixed(1)} min ago; progress is saved every 25 pages)`);
-  const spanH = (last - times[0]) / 3_600_000;
-  if (total && done > 50 && spanH > 0.05) {
-    const rate = done / spanH;
-    console.log(`Rate ~${rate.toFixed(0)} pages/hour, ~${(Math.max(total - done, 0) / rate).toFixed(1)} h left`);
+  // Rate from the most recent visits only, ignoring pauses > 5 min (earlier runs, sleep, stops).
+  const recent = times.slice(-200);
+  let activeMs = 0;
+  let steps = 0;
+  for (let i = 1; i < recent.length; i++) {
+    const d = recent[i] - recent[i - 1];
+    if (d > 0 && d <= 300_000) {
+      activeMs += d;
+      steps++;
+    }
+  }
+  if (total && steps >= 20 && activeMs > 0) {
+    const perHour = (steps / activeMs) * 3_600_000;
+    console.log(`Rate ~${perHour.toFixed(0)} pages/hour (recent), ~${(Math.max(total - done, 0) / perHour).toFixed(1)} h left`);
   }
 }
