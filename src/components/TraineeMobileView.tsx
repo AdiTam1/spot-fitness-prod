@@ -80,6 +80,7 @@ import {
 } from '@/lib/dateUtils';
 import { isNativeAndroidApp } from '@/lib/capacitorSteps';
 import { CardioLogCard } from '@/components/CardioLogCard';
+import { StepsHistoryChart } from '@/components/StepsHistoryChart';
 import { cardioTotalsForLogs, formatKm, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
 import { parseOptionalDecimal, sanitizeDecimalInput, normalizeHhMmTime } from '@/lib/numericInput';
 import { AddMealDrawer } from './AddMealDrawer';
@@ -2104,6 +2105,29 @@ export function TraineeMobileView({
                       </span>
                     </button>
                   </div>
+
+                  {/* גרף צעדים + ימי הליכה/ריצה מתועדים (שבוע/חודש). ימים ישנים נטענים רק לפי צורך מנקודת קצה קומפקטית */}
+                  {(hasSyncedSteps ||
+                    Object.values(trainee.logs || {}).some((l) => typeof l?.steps === 'number' && l.steps > 0)) && (
+                    <StepsHistoryChart
+                      key={trainee.id}
+                      logs={trainee.logs}
+                      todayIso={todayIso}
+                      selectedDate={selectedDate}
+                      dailyTarget={dailyStepsTarget}
+                      hasOlderData={Boolean(olderLogsInfo?.hasOlderLogs)}
+                      traineeId={isCoachPreview ? trainee.id : undefined}
+                      canSelectDate={(iso) =>
+                        !olderLogsInfo?.hasOlderLogs ||
+                        !olderLogsInfo.cutoffDateIso ||
+                        iso >= olderLogsInfo.cutoffDateIso
+                      }
+                      onSelectDate={(iso) => {
+                        setSelectedDate(iso);
+                        setJournalSubTab('activity');
+                      }}
+                    />
+                  )}
                 </div>
               );
             })()}
