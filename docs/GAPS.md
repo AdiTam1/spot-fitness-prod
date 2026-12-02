@@ -218,3 +218,23 @@ Continuation of §O: `lib/offlineOutbox.ts` read in full (the offline write queu
 
 ### P.2 Still not scanned
 `supabase.ts` catch blocks (36), the same sync-from-server effect pattern as N9 in `CoachDashboardView`/`TraineeMobileView`/`page.tsx`, full T5 (every place a stored string is rendered) and T7 (duplicate logic) passes.
+
+## Q. Whole-app scan, part 3 — DB error handling, duplicated logic, output sinks (Dec 2026)
+Same method and limits as §O/§P (code read; results marked "script" were measured on the pure function; nothing run against a real DB or in a browser).
+
+| # | Sev | Type | Finding | Where |
+|---|---|---|---|---|
+| Q1 | L | T7 | **The shared `sumMacros` rounds after every addition.** It is the function behind day and meal totals in the trainee and coach views, `recommend-meal` and `compositeDishes`. With unrounded item values it drifts (script: 10 × 10.4 kcal → 100 instead of 104; 30 × 33.4 kcal → 990 instead of 1002; 10 × 1.04 g protein → 10.0 instead of 10.4). `mealHistory.sumMacros` sums first and rounds once, so history deltas / `totalCaloriesAfter` can disagree with the totals shown on screen. Items built by `calculateMacrosForGrams` are already rounded (kcal to integer, macros to 0.1), so typical data is unaffected; whether unrounded items occur (AI output, scaled or manually edited items) was not checked. Fix: accumulate, round once at the end (and reuse one implementation). | `src/data/israeliFoodCatalog.ts` ~L583 vs `lib/mealHistory.ts` ~L116, `lib/mealExport.ts` ~L283 |
+| Q2 | L | T11 | **`aiSuggestedExtras` sync in `AddMealDrawer` is merge-only too** (same pattern as N9): the effect appends server suggestions (`[...prev, ...existingEntry.aiSuggestedExtras]`, deduplicated) but never removes local ones, so a suggestion the server cleared (e.g. after an AI replace) stays visible until the drawer is reopened. Read in code, not seen in the UI. | `components/AddMealDrawer.tsx` ~L809–821 |
+| Q3 | L | T9 | **Scraper lease fails open when its RPC is missing**: `acquireScraperCheckpointLeaseSql` returns `acquired: true` if the table/RPC is not migrated (and when Supabase is not configured), so several workers can run the same source at once until the migration is applied. Related to the "migration not applied" items already tracked. | `lib/supabase.ts` ~L3387–3399 |
+| Q4 | L | T9 | **Most `catch` blocks in `supabase.ts` turn a DB error into an empty/false result** (37 sites mapped to their functions: catalog search, barcode lookups, history, embeddings, scraper checkpoints, stats). The UI then shows "no results" instead of an error, and `getUserFoodHistorySql` / `recordUserFoodHistorySql` hide outages (see N7). The auth-critical loaders are the exception and fail closed (see Q5). | `lib/supabase.ts` |
+
+### Q.1 Checked and OK (corrections to earlier notes included)
+- **Auth state fails closed on DB errors**: `loadTraineeLiveAuthState` / `loadCoachLiveAuthState` return `dbUnavailable: true` (with a placeholder `active`/`sv 1` record), and both callers (`authenticateActiveSession`, `steps/sync` bearer path) check `dbUnavailable` first and answer 503 without clearing the cookie; the login route does the same (`dbUnavailable` at ~L203/L444).
+- **Correction to O7**: `steps/sync` parses its JSON inside `try` and answers 400, so not every route lacks malformed-body handling; the other routes were not individually checked.
+- `addDaysIso` exists twice (`lib/dateUtils.ts`, `lib/mealExport.ts`), but both do UTC date arithmetic and give the same result; `isMissingSchemaError` is duplicated in two files (not compared).
+- No CSV export exists, so no formula-injection risk; HTML strings outside React are only built in `mealExportHtml.ts` (see P3); `window.open` is used only with the fixed `https://wa.me` URL and the admin-configured APK URL.
+- No other `[...prev, ...]` append-from-server patterns in the components besides the `AddMealDrawer` ones above (N9, Q2).
+
+### Q.2 Still not scanned
+Admin panels (`AdminScrapersPanel`, `AdminMonitoringPanel` etc.) beyond pattern greps; `CoachDashboardView` effects beyond the append-pattern grep; T6 on legacy DB rows (which optional fields old rows lack); whether the admin-set APK URL scheme is validated.
