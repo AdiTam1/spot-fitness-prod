@@ -168,6 +168,8 @@ async function main() {
     onPartial: (p) => fs.appendFileSync(partialPath, JSON.stringify(p) + '\n'),
     onRejected: (r) => fs.appendFileSync(rejectedPath, JSON.stringify(r) + '\n'),
     onCheckpoint: (s) => {
+      const n = Object.keys(s.visited).length;
+      console.log(`[${new Date().toLocaleTimeString()}] saved progress: ${n} pages visited this and earlier runs`);
       fs.writeFileSync(statePath + '.tmp', JSON.stringify(s));
       fs.renameSync(statePath + '.tmp', statePath);
     },

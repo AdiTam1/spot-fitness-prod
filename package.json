@@ -15,6 +15,7 @@
     "test:unit": "tsx --test \"src/lib/__tests__/*.test.ts\"",
     "test:unit:compiled": "node scripts/run-unit-tests.mjs",
     "scrape:foodiepedia": "tsx scripts/scrape-foodiepedia.ts",
+    "status:foodiepedia": "tsx scripts/status-foodiepedia.ts",
     "import:foodiepedia": "tsx scripts/import-foodiepedia.ts",
     "cap:sync": "npx cap sync android"
   },
