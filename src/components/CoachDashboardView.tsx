@@ -3126,6 +3126,7 @@ export function CoachDashboardView({
                       display: 'grid',
                       gridTemplateColumns:
                         'repeat(auto-fit, minmax(150px, 1fr))',
+                      alignItems: 'end',
                       gap: 10,
                       marginBottom: 12,
                     }}
@@ -3157,7 +3158,8 @@ export function CoachDashboardView({
                     />
                     <NumberInput
                       size="xs"
-                      label="יעד דקות הליכה / ריצה בשבוע (0 = ללא יעד)"
+                      label="יעד דקות הליכה / ריצה בשבוע"
+                      description="0 = ללא יעד"
                       placeholder="120"
                       clampBehavior="none"
                       value={getNumDraft(

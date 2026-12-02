@@ -176,6 +176,7 @@ export function CardioLogCard({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 5,
+    whiteSpace: 'nowrap',
   });
 
   const quickMinutes = Array.from(new Set([...QUICK_MINUTES, startDefault])).sort((a, b) => a - b);
@@ -380,7 +381,7 @@ export function CardioLogCard({
             <span style={{ fontSize: 13, color: 'var(--text-2)' }}>משך (דקות)</span>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <button type="button" aria-label="פחות דקות" onClick={() => stepMinutes(-5)} style={{ ...chipStyle(false), width: 44, padding: 0, height: 44, borderRadius: 999, opacity: 1, cursor: 'pointer' }}>
-                −5
+                <bdi dir="ltr">−5</bdi>
               </button>
               <input
                 type="text"
@@ -393,7 +394,7 @@ export function CardioLogCard({
                 style={{ ...inputStyle, flex: 1, minWidth: 0 }}
               />
               <button type="button" aria-label="יותר דקות" onClick={() => stepMinutes(5)} style={{ ...chipStyle(false), width: 44, padding: 0, height: 44, borderRadius: 999, opacity: 1, cursor: 'pointer' }}>
-                +5
+                <bdi dir="ltr">+5</bdi>
               </button>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
