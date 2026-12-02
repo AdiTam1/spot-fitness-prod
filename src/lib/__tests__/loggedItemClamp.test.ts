@@ -44,6 +44,12 @@ describe('clampLoggedItems', () => {
     assert.equal(c.macros.calories, 100);
   });
 
+  it('drops null / non-object items and components instead of crashing later code', () => {
+    const out = clampLoggedItems([item(), null, 'x', item({ id: 'i2', components: [null, item({ id: 'c1' })] })] as never);
+    assert.equal(out.length, 2);
+    assert.deepEqual(out[1].components?.map((c) => c.id), ['c1']);
+  });
+
   it('clamps components and caps the list length; tolerates missing/invalid input', () => {
     const comps = clampLoggedItems([item({ components: [item({ id: 'c', grams: 9e9 })] })]);
     assert.equal(comps[0].components?.[0].grams, 50_000);

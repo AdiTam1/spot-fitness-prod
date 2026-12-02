@@ -134,6 +134,14 @@ describe('meal history merge', () => {
     assert.deepEqual(clean.map((e) => e.id), ['ok-skew', 'ok-add', 'ok-rm']);
   });
 
+  it('keeps the SAME event objects when nothing needs to change (so legit saves are not rewritten)', () => {
+    const mine = ev('m1', '2026-12-01T10:00:00Z', { kind: 'manual_add', actorId: 'tr-1', actorName: 'T', actorRole: 'trainee' });
+    const known = ev('s1', '2026-12-01T09:00:00Z', { kind: 'ai_analyze' });
+    const clean = sanitizeTraineeClientHistory([mine, known], [known], { id: 'tr-1', name: 'T' })!;
+    assert.equal(clean[0], mine);
+    assert.equal(clean[1], known);
+  });
+
   it('passes undefined history through', () => {
     assert.equal(sanitizeTraineeClientHistory(undefined, [], { id: 'a', name: 'b' }), undefined);
   });

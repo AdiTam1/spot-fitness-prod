@@ -9,6 +9,8 @@ const LIMITS = {
   macro: 10_000,
 } as const;
 
+const isItemObject = (v: unknown): v is LoggedFoodItem => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
 function clampNumber(value: unknown, max: number): { value: unknown; changed: boolean } {
   if (value === undefined || value === null) return { value, changed: false };
   const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
@@ -55,7 +57,7 @@ function clampItem(item: LoggedFoodItem, depth: number): LoggedFoodItem {
   }
 
   if (depth < 2 && Array.isArray(next.components)) {
-    const comps = (next.components as LoggedFoodItem[]).slice(0, MAX_ITEMS_PER_MEAL);
+    const comps = (next.components as LoggedFoodItem[]).filter(isItemObject).slice(0, MAX_ITEMS_PER_MEAL);
     const clamped = comps.map((c) => clampItem(c, depth + 1));
     if (comps.length !== (next.components as unknown[]).length || clamped.some((c, i) => c !== comps[i])) {
       next.components = clamped;
@@ -72,7 +74,9 @@ function clampItem(item: LoggedFoodItem, depth: number): LoggedFoodItem {
  */
 export function clampLoggedItems(items: LoggedFoodItem[] | undefined): LoggedFoodItem[] {
   if (!Array.isArray(items)) return [];
-  const capped = items.length > MAX_ITEMS_PER_MEAL ? items.slice(0, MAX_ITEMS_PER_MEAL) : items;
+  const allObjects = items.every((it) => isItemObject(it));
+  const valid: LoggedFoodItem[] = allObjects ? items : items.filter((it) => isItemObject(it));
+  const capped = valid.length > MAX_ITEMS_PER_MEAL ? valid.slice(0, MAX_ITEMS_PER_MEAL) : valid;
   let changed = capped !== items;
   const out = capped.map((it) => {
     const c = clampItem(it, 0);

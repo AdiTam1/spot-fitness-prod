@@ -286,3 +286,8 @@ Open, found by the review (not fixed here):
 | R2 | **fixed** | A trainee client may only add new `manual_add` / `manual_edit` / `manual_remove` events (the only kinds the client creates); AI, coach, restore and rollback events from a trainee client are rejected. |
 
 Still open: N7 (status code on DB errors), O2, O3, O6–O10, P2 (user notice), P5, P6, Q2–Q4, R1.
+
+### R.3 Correction after the second independent review
+The review showed that the P4 clamp and the R2 history allow-list were **not applied on the usual save path**: `recordTraineeMealDiffsToHistory` only stores its cleaned meal when it adds its own diff event (`dayMutated`), and a normal save already carries the client's own `manual_*` event, so the raw meal was stored. R.2 therefore wrongly marked P4 (items) and R2 as fixed. Now fixed for real: when the clamp or the history sanitizer changed anything, the cleaned meal (bounded items, sanitized + merged history) is stored; unchanged (legitimate) saves are not touched (the sanitizers return the same objects), so there is no change in what is stored or sent for normal traffic. Null/non-object items and components are dropped (they crashed the diff). Covered by an in-process route test (`traineeMealSanitizeRoute.test.ts`) that fails without the change. `npm test`: 22 guards + 509 unit tests green.
+
+Known and left as is: the full-profile `trainee-self-update` save uses the same function, so it gets the same protection, but it was verified by reading, not by a dedicated route test. Photo-key suffix collisions (`_2`…) are theoretical (49 distinct colliding images). A coach-AI event now keeps `actorRole` of the session (`admin` can appear where `coach` was stored before).

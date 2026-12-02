@@ -68,7 +68,13 @@ export function sanitizeTraineeClientHistory(
     if (!TRAINEE_CLIENT_KINDS.has(ev.kind)) continue;
     const ts = Date.parse(ev.timestamp);
     if (!Number.isFinite(ts) || ts > Date.now() + MAX_FUTURE_EVENT_MS) continue;
-    out.push({ ...ev, actorRole: 'trainee', actorId: actor.id, actorName: actor.name });
+    const alreadyAttributed =
+      ev.actorRole === 'trainee' && ev.actorId === actor.id && ev.actorName === actor.name;
+    out.push(
+      alreadyAttributed
+        ? ev
+        : { ...ev, actorRole: 'trainee', actorId: actor.id, actorName: actor.name }
+    );
   }
   return out;
 }

@@ -321,7 +321,20 @@ function recordTraineeMealDiffsToHistory(
       }
 
       if (nextMeal) {
-        nextMeals[slotId] = baseMeal;
+        // Legit saves are untouched (sanitizers return the same objects). Only when the client's meal
+        // contained something the server rejects/bounds is the cleaned meal stored instead of the raw one.
+        const rawHist = Array.isArray(nextMeal.history) ? nextMeal.history : undefined;
+        const historyChanged =
+          Array.isArray(rawHist) &&
+          Array.isArray(cleanClientHist) &&
+          (cleanClientHist.length !== rawHist.length || cleanClientHist.some((e, i) => e !== rawHist[i]));
+        const itemsChanged = !Array.isArray(nextMeal.items) || finalNextItems !== nextMeal.items;
+        if (historyChanged || itemsChanged) {
+          nextMeals[slotId] = { ...nextMeal, items: finalNextItems, history: mergedHist };
+          dayMutated = true;
+        } else {
+          nextMeals[slotId] = baseMeal;
+        }
       }
     }
 
