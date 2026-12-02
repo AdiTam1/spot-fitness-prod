@@ -20,7 +20,7 @@ export interface FoodiepediaState {
 
 export const emptyFoodiepediaState = (): FoodiepediaState => ({ version: 1, visited: {} });
 
-export type FoodiepediaStopReason = 'done' | 'blocked' | 'server_error' | 'max_requests' | 'deadline';
+export type FoodiepediaStopReason = 'done' | 'blocked' | 'server_error' | 'network_error' | 'max_requests' | 'deadline';
 
 export interface FoodiepediaCrawlSummary {
   stopReason: FoodiepediaStopReason;
@@ -32,6 +32,8 @@ export interface FoodiepediaCrawlSummary {
   gone: number;
   pendingAfter: number;
   lastStatus?: number;
+  /** Set with stopReason 'network_error' (timeout, TLS, DNS ...). */
+  error?: string;
 }
 
 export interface FoodiepediaCrawlOptions {
@@ -108,7 +110,16 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
 
     const url = pending[idx];
     // Sitemap URLs are raw Hebrew; send them percent-encoded.
-    const res = await opts.fetchPage(encodeURI(decodeURI(url)));
+    let res: { status: number; text: string };
+    try {
+      res = await opts.fetchPage(encodeURI(decodeURI(url)));
+    } catch (err) {
+      // Timeout / TLS / DNS: stop cleanly (progress is saved below), no retry. Re-run later to resume.
+      s.requests++;
+      s.stopReason = 'network_error';
+      s.error = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+      break;
+    }
     s.requests++;
     s.lastStatus = res.status;
 

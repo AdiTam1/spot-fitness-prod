@@ -139,7 +139,7 @@ async function main() {
   });
   await browserHandle?.close();
   console.log(JSON.stringify(summary, null, 2));
-  if (summary.stopReason === 'blocked' || summary.stopReason === 'server_error') process.exit(2);
+  if (['blocked', 'server_error', 'network_error'].includes(summary.stopReason)) process.exit(2);
 }
 
 main().catch((e) => {

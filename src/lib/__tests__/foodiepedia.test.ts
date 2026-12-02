@@ -171,6 +171,30 @@ describe('foodiepedia crawl', () => {
     assert.equal(s.pendingAfter, 3);
   });
 
+  it('a network error (timeout) stops cleanly, saves progress and does not retry', async () => {
+    const state = emptyFoodiepediaState();
+    let calls = 0;
+    let checkpoints = 0;
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap([U(1), U(2), U(3)]),
+      state, delayMs: 0, sleep: noSleep,
+      fetchPage: async () => {
+        calls++;
+        if (calls === 2) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+        return { status: 404, text: '' };
+      },
+      onItem: () => {},
+      onCheckpoint: () => { checkpoints++; },
+    });
+    assert.equal(s.stopReason, 'network_error');
+    assert.match(s.error ?? '', /TimeoutError/);
+    assert.equal(calls, 2);
+    assert.equal(s.gone, 1);
+    assert.equal(Object.keys(state.visited).length, 1); // the failed page is not marked visited
+    assert.ok(checkpoints >= 1);
+    assert.equal(s.pendingAfter, 2);
+  });
+
   it('stops on 429 and on 5xx', async () => {
     for (const [status, reason] of [[429, 'blocked'], [503, 'server_error']] as const) {
       const s = await runFoodiepediaCrawl({
