@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, Pencil, Plus, X } from 'lucide-react';
+import { Check, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { CardioIntensity, CardioSession, DailyCardioLog } from '@/types/nutrition';
 import {
   CARDIO_INTENSITIES,
@@ -81,6 +81,16 @@ export function CardioLogCard({
     setMinutesText(String(s.durationMinutes));
     setKmText(s.distanceKm ? String(s.distanceKm) : '');
     setOpen(true);
+  };
+
+  // Tap a saved session to open it for editing; tap the same one again to close the form.
+  const toggleEdit = (s: CardioSession) => {
+    if (open && editingId === s.id) {
+      setOpen(false);
+      setEditingId(null);
+      return;
+    }
+    openEdit(s);
   };
 
   const minutes = minutesText === '' ? NaN : Number(minutesText);
@@ -230,6 +240,7 @@ export function CardioLogCard({
             const sp = cardioSpeedKmh(s.durationMinutes, s.distanceKm);
             const text =
               s.id === LEGACY_CARDIO_SESSION_ID && log?.label ? log.label : formatCardioSession(s);
+            const isEditing = open && editingId === s.id;
             return (
               <li
                 key={s.id}
@@ -240,12 +251,15 @@ export function CardioLogCard({
                   background: 'var(--surface-2)',
                   borderRadius: 14,
                   padding: '4px 6px 4px 10px',
+                  outline: isEditing ? '2px solid var(--accent)' : 'none',
+                  outlineOffset: -2,
                 }}
               >
                 <button
                   type="button"
                   disabled={isBlockedDay || saving}
-                  onClick={() => openEdit(s)}
+                  onClick={() => toggleEdit(s)}
+                  aria-expanded={isEditing}
                   aria-label={`ערוך: ${text}`}
                   style={{
                     flex: 1,
@@ -287,7 +301,7 @@ export function CardioLogCard({
                     borderRadius: 999,
                     border: 0,
                     background: 'transparent',
-                    color: 'var(--text-2)',
+                    color: 'var(--danger-text, #ef4444)',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
@@ -296,7 +310,7 @@ export function CardioLogCard({
                     flex: 'none',
                   }}
                 >
-                  <X size={16} />
+                  <Trash2 size={18} aria-hidden="true" />
                 </button>
               </li>
             );
