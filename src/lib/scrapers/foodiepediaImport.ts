@@ -5,7 +5,7 @@
  * Both writers are injected so the logic is unit-tested without a database.
  */
 import type { FoodCatalogItem } from '@/types/nutrition';
-import type { FoodCatalogDetails } from './foodiepediaParser';
+import type { FoodCatalogDetails, FoodiepediaRejected } from './foodiepediaParser';
 
 export interface FoodiepediaLine {
   item: FoodCatalogItem;
@@ -62,4 +62,40 @@ export async function importFoodiepediaLines(
     details += b.saved;
   }
   return { items, details };
+}
+
+/** Parses rejected.jsonl; keeps the LAST line per id and ignores malformed lines. */
+export function parseFoodiepediaRejectedJsonl(raw: string): { rows: FoodiepediaRejected[]; skipped: number } {
+  const byId = new Map<string, FoodiepediaRejected>();
+  let skipped = 0;
+  for (const row of raw.split('\n')) {
+    if (!row.trim()) continue;
+    try {
+      const v = JSON.parse(row) as Partial<FoodiepediaRejected>;
+      if (v?.kind !== 'invalid' || !v.id || !v.name || !v.id.startsWith('foodiepedia-')) {
+        skipped++;
+        continue;
+      }
+      byId.set(v.id, v as FoodiepediaRejected);
+    } catch {
+      skipped++;
+    }
+  }
+  return { rows: [...byId.values()], skipped };
+}
+
+/** Shape expected by the `upsert_catalog_review_queue` RPC. */
+export function rejectedToQueueRow(r: FoodiepediaRejected) {
+  return {
+    id: r.id,
+    sourceSiteId: 'foodiepedia',
+    sourceUrl: r.sourceUrl,
+    barcode: r.barcode,
+    name: r.name,
+    brand: r.brand,
+    reason: r.reason,
+    extracted: r.extractedMacros,
+    rawRows: r.rawNutritionRows,
+    details: r.details,
+  };
 }

@@ -27,6 +27,7 @@ import {
   ScraperSuiteReport,
 } from '@/types/nutrition';
 import { AdminScraperDiagnosticsCard } from './AdminScraperDiagnosticsCard';
+import { AdminCatalogReviewCard } from './AdminCatalogReviewCard';
 import { AdminWorkerHealthCard } from './AdminWorkerHealthCard';
 import { evaluateWorkerHealth } from '@/lib/scrapers/workerHealth';
 import { buildVercelRunWarning, VercelRunKind } from '@/lib/scrapers/vercelSyncWarning';
@@ -1972,6 +1973,8 @@ export function AdminScrapersPanel({
         onDismissSample={handleDismissSkippedSample}
         onClearSamples={handleClearSkippedSamples}
       />
+
+      <AdminCatalogReviewCard onNotify={onNotify} />
 
       {/* גריד הסקרייפרים */}
       <div

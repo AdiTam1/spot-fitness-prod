@@ -14,7 +14,13 @@ import {
   runFoodiepediaCrawl,
   selectPendingFoodiepediaUrls,
 } from '../scrapers/foodiepediaCrawl';
-import { importFoodiepediaLines, parseFoodiepediaJsonl } from '../scrapers/foodiepediaImport';
+import {
+  importFoodiepediaLines,
+  parseFoodiepediaJsonl,
+  parseFoodiepediaRejectedJsonl,
+  rejectedToQueueRow,
+} from '../scrapers/foodiepediaImport';
+import { buildApprovedCatalogItem, macroCalorieMismatch, parseApproveMacros, type CatalogReviewEntry } from '../catalogReviewQueue';
 import { ALLOWED_SCRAPER_HOSTS } from '../scrapers/helpers';
 import { ISRAELI_SCRAPERS } from '../scrapers/israeliScrapers';
 
@@ -274,5 +280,84 @@ describe('foodiepedia import', () => {
     }, 2);
     assert.equal(bad.error, 'boom');
     assert.equal(bad.items, 2);
+  });
+});
+
+describe('foodiepedia rejected products + admin review', () => {
+  // the real merged-label case: pancake + syrup tables summed on the page (barcode 7290020398765)
+  const merged = productHtml.replace('>374<', '>636<').replace('>34.1<', '>48<').replace('>35.1<', '>130<');
+
+  it('keeps a rejected page with everything the reviewer needs', () => {
+    const out = parseFoodiepediaProduct(merged, PRODUCT_URL);
+    assert.equal(out.kind, 'invalid');
+    if (out.kind !== 'invalid') return;
+    assert.equal(out.reason, 'invalid_macro_values');
+    assert.equal(out.id, 'foodiepedia-7290116936024');
+    assert.deepEqual(out.extractedMacros, { calories: 636, protein: 48, carbs: 130, fat: 8.1 });
+    assert.ok(out.rawNutritionRows.some((r) => r.label.startsWith('נתרן') && r.valueText === '150'));
+    assert.equal(out.details.catalogId, out.id);
+    assert.equal(out.details.manufacturer, 'נוטרישן גרופ פי.אל.סי');
+  });
+
+  it('the crawl hands every rejected page to onRejected and still records it as visited', async () => {
+    const got: string[] = [];
+    const state = emptyFoodiepediaState();
+    const url = PRODUCT_URL;
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap([url]),
+      state,
+      delayMs: 0,
+      sleep: async () => {},
+      fetchPage: async () => ({ status: 200, text: merged }),
+      onItem: () => assert.fail('must not be imported'),
+      onRejected: (r) => { got.push(r.id); },
+    });
+    assert.deepEqual(got, ['foodiepedia-7290116936024']);
+    assert.equal(s.invalid, 1);
+    assert.equal(state.visited[url].result, 'invalid');
+  });
+
+  it('round-trips rejected.jsonl into queue rows (last line per id wins)', () => {
+    const out = parseFoodiepediaProduct(merged, PRODUCT_URL);
+    assert.equal(out.kind, 'invalid');
+    if (out.kind !== 'invalid') return;
+    const raw = [JSON.stringify(out), 'garbage', JSON.stringify({ ...out, name: 'שם מעודכן' }), JSON.stringify({ kind: 'invalid', id: 'victory-1', name: 'x' })].join('\n');
+    const { rows, skipped } = parseFoodiepediaRejectedJsonl(raw);
+    assert.equal(rows.length, 1);
+    assert.equal(skipped, 2);
+    const q = rejectedToQueueRow(rows[0]);
+    assert.equal(q.sourceSiteId, 'foodiepedia');
+    assert.equal(q.name, 'שם מעודכן');
+    assert.equal(q.reason, 'invalid_macro_values');
+  });
+
+  const entry: CatalogReviewEntry = {
+    id: 'foodiepedia-7290116936024', sourceSiteId: 'foodiepedia', sourceUrl: PRODUCT_URL, barcode: '7290116936024',
+    name: 'פרוטאין מקס זוג פנקייק', brand: 'פרוטאין מקס', reason: 'invalid_macro_values', extracted: {}, rawRows: [], status: 'pending',
+  };
+
+  it('approval accepts only plausible per-100g values', () => {
+    assert.equal(parseApproveMacros({ calories: 636, protein: 48, carbs: 130, fat: 4.7 }), null);
+    assert.equal(parseApproveMacros({ calories: 316, protein: 48, carbs: 58, fat: '' }), null);
+    assert.equal(parseApproveMacros({ calories: 'abc', protein: 1, carbs: 1, fat: 1 }), null);
+    assert.equal(parseApproveMacros(null), null);
+    assert.deepEqual(parseApproveMacros({ calories: '316', protein: '48', carbs: '58', fat: '4.7' }), {
+      calories: 316, protein: 48, carbs: 58, fat: 4.7,
+    });
+  });
+
+  it('builds a catalog item keeping the id, barcode, brand and source', () => {
+    const item = buildApprovedCatalogItem(entry, { calories: 316, protein: 48, carbs: 58, fat: 4.7 });
+    assert.ok(item);
+    assert.equal(item.id, 'foodiepedia-7290116936024');
+    assert.equal(item.barcode, '7290116936024');
+    assert.equal(item.brand, 'פרוטאין מקס');
+    assert.equal(item.sourceSiteId, 'foodiepedia');
+    assert.equal(item.sourceUrl, PRODUCT_URL);
+  });
+
+  it('flags calories that do not match the macros (warning only)', () => {
+    assert.equal(macroCalorieMismatch({ calories: 316, protein: 48, carbs: 58, fat: 4.7 }), true); // 4*48+4*58+9*4.7 = 466
+    assert.equal(macroCalorieMismatch({ calories: 466, protein: 48, carbs: 58, fat: 4.7 }), false);
   });
 });

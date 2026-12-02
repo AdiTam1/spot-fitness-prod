@@ -139,6 +139,7 @@ docker exec -it supabase-db-jfwl29eyeub8bbnui5xcknrb psql -U postgres -d postgre
 12. [supabase/migrations/20261201_ai_usage_events.sql](supabase/migrations/20261201_ai_usage_events.sql) *(one row per AI model call: tokens, web searches, latency, per-call detail + `get_ai_usage_stats`; feeds the admin "עלויות AI" tab; the app keeps working without it, recording to server memory only)*
 13. [supabase/migrations/20261202_barcode_identities.sql](supabase/migrations/20261202_barcode_identities.sql) *(barcode + product name even without nutrition values, `upsert_barcode_identities` batch RPC; fed by scrapers / OFF dump / live lookups, read by barcode search and the AI lookup; the app keeps working without it)*
 14. [supabase/migrations/20261203_food_catalog_details.sql](supabase/migrations/20261203_food_catalog_details.sql) *(1:1 side table with extra nutrients / ingredients / allergens / kosher / storage / origin / size / category path, `upsert_food_catalog_details` batch RPC; first feeder: Foodiepedia local pull; never read by search, the app works without it)*
+15. [supabase/migrations/20261204_catalog_review_queue.sql](supabase/migrations/20261204_catalog_review_queue.sql) *(admin review queue for scraped products whose nutrition values were rejected: approve with corrected per-100g macros or dismiss; `upsert_catalog_review_queue` never resets a reviewed row; the app works without it)*
 
 בנוסף הורצה ב-SQL Editor הגדלת Timeout ל-PostgREST:
 ```sql

@@ -6,6 +6,7 @@
  *
  * Output (git-ignored, under .data/foodiepedia/):
  *   items.jsonl   one {item, details} per line (append-only; dedupe by item.id when importing)
+ *   rejected.jsonl  pages with an unusable nutrition block (for the admin review queue)
  *   state.json    visited URLs (resumable; pages are re-checked only after --recheck-days)
  *   sitemap.xml   cached sitemap (refetched after 24 h)
  *
@@ -44,6 +45,7 @@ async function main() {
   fs.mkdirSync(outDir, { recursive: true });
   const statePath = path.join(outDir, 'state.json');
   const itemsPath = path.join(outDir, 'items.jsonl');
+  const rejectedPath = path.join(outDir, 'rejected.jsonl');
   const sitemapPath = path.join(outDir, 'sitemap.xml');
 
   let sitemapXml = '';
@@ -78,6 +80,7 @@ async function main() {
     deadlineMs: maxMinutes ? Date.now() + maxMinutes * 60_000 : undefined,
     recheckDays,
     onItem: (item, details) => fs.appendFileSync(itemsPath, JSON.stringify({ item, details }) + '\n'),
+    onRejected: (r) => fs.appendFileSync(rejectedPath, JSON.stringify(r) + '\n'),
     onCheckpoint: (s) => {
       fs.writeFileSync(statePath + '.tmp', JSON.stringify(s));
       fs.renameSync(statePath + '.tmp', statePath);

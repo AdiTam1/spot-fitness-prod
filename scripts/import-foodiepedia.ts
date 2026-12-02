@@ -7,23 +7,36 @@
  *   npm run import:foodiepedia -- --apply
  *   npm run import:foodiepedia -- --file=path/to/items.jsonl --apply
  *
- * Apply migration supabase/migrations/20261203_food_catalog_details.sql first.
+ * Also loads rejected.jsonl into the admin review queue (dashboard -> סקרייפרים -> אישור מוצרים שנדחו).
+ * Apply migrations 20261203_food_catalog_details.sql and 20261204_catalog_review_queue.sql first.
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { importFoodiepediaLines, parseFoodiepediaJsonl } from '../src/lib/scrapers/foodiepediaImport';
+import {
+  importFoodiepediaLines,
+  parseFoodiepediaJsonl,
+  parseFoodiepediaRejectedJsonl,
+  rejectedToQueueRow,
+} from '../src/lib/scrapers/foodiepediaImport';
 
 const apply = process.argv.includes('--apply');
 const file = path.resolve(process.argv.find((a) => a.startsWith('--file='))?.slice(7) ?? '.data/foodiepedia/items.jsonl');
 
+const rejectedFile = path.join(path.dirname(file), 'rejected.jsonl');
+
 async function main() {
-  const { lines, skipped } = parseFoodiepediaJsonl(fs.readFileSync(file, 'utf8'));
+  const { lines, skipped } = parseFoodiepediaJsonl(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
+  const { rows: rejected, skipped: rejectedSkipped } = parseFoodiepediaRejectedJsonl(
+    fs.existsSync(rejectedFile) ? fs.readFileSync(rejectedFile, 'utf8') : ''
+  );
   console.log(`${lines.length} unique products (${skipped} malformed/foreign lines skipped) in ${file}`);
+  console.log(`${rejected.length} rejected products waiting for admin review (${rejectedSkipped} malformed lines skipped)`);
   if (!apply) {
     console.log('Dry run — pass --apply to write.');
     return;
   }
   const { supabase, isSupabaseConfigured, upsertFoodCatalogItemsToSupabase } = await import('../src/lib/supabase');
+  const { queueRejectedItems } = await import('../src/lib/catalogReviewQueue');
   if (!isSupabaseConfigured || !supabase) {
     console.error('SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are not set.');
     process.exit(2);
@@ -35,8 +48,9 @@ async function main() {
       return error ? { ok: false, saved: 0, error: error.message } : { ok: true, saved: Number(data) || 0 };
     },
   });
-  console.log(JSON.stringify(res, null, 2));
-  if (res.error) process.exit(1);
+  const queued = await queueRejectedItems(rejected.map(rejectedToQueueRow));
+  console.log(JSON.stringify({ ...res, rejectedQueued: queued.saved, rejectedError: queued.error }, null, 2));
+  if (res.error || !queued.ok) process.exit(1);
 }
 
 main().catch((e) => {

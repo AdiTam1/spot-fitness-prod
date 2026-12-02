@@ -5,7 +5,7 @@
  */
 import type { FoodCatalogItem } from '@/types/nutrition';
 import { parseXmlSitemapEntries } from './catalogHash';
-import { isFoodiepediaProductUrl, parseFoodiepediaProduct, type FoodCatalogDetails } from './foodiepediaParser';
+import { isFoodiepediaProductUrl, parseFoodiepediaProduct, type FoodCatalogDetails, type FoodiepediaRejected } from './foodiepediaParser';
 
 /** Hard floor: never faster than one request per 3 s, whatever the caller passes. */
 export const FOODIEPEDIA_MIN_DELAY_MS = 3000;
@@ -38,6 +38,8 @@ export interface FoodiepediaCrawlOptions {
   state: FoodiepediaState;
   fetchPage: (url: string) => Promise<{ status: number; text: string }>;
   onItem: (item: FoodCatalogItem, details: FoodCatalogDetails) => void | Promise<void>;
+  /** Pages with an unusable nutrition block — kept for manual admin review, never silently dropped. */
+  onRejected?: (rejected: FoodiepediaRejected) => void | Promise<void>;
   /** Called every `checkpointEvery` requests and at the end — persist `state` here. */
   onCheckpoint?: (state: FoodiepediaState) => void | Promise<void>;
   delayMs?: number;
@@ -123,6 +125,7 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
         opts.state.visited[url] = { at, result: 'item' };
         s.items++;
       } else if (out.kind === 'invalid') {
+        await opts.onRejected?.(out);
         opts.state.visited[url] = { at, result: 'invalid', reason: out.reason };
         s.invalid++;
       } else {

@@ -214,12 +214,29 @@ function readDetails(
   };
 }
 
+/** A page that has a nutrition block we cannot trust as per-100g macros; kept for manual admin review. */
+export interface FoodiepediaRejected {
+  kind: 'invalid';
+  reason: 'not_per_100g' | 'missing_macro_labels' | 'invalid_macro_values';
+  /** Catalog id this product would get if approved (`foodiepedia-<barcode>`). */
+  id: string;
+  name: string;
+  barcode?: string;
+  brand?: string;
+  sourceUrl: string;
+  /** Macros found on the page (any may be undefined), exactly as scraped. */
+  extractedMacros: { calories?: number; protein?: number; carbs?: number; fat?: number };
+  /** Every nutrition tile as shown on the page, for the reviewer. */
+  rawNutritionRows: Array<{ label: string; valueText: string }>;
+  details: FoodCatalogDetails;
+}
+
 export type FoodiepediaParseOutcome =
   | { kind: 'item'; item: FoodCatalogItem; details: FoodCatalogDetails }
   /** Valid product page without a nutrition block (price-only product, category page, ...). */
   | { kind: 'no_nutrition' }
   /** Nutrition block exists but is not usable as per-100g macros (wrong basis, impossible values). */
-  | { kind: 'invalid'; reason: string; barcode?: string; name?: string };
+  | FoodiepediaRejected;
 
 export function parseFoodiepediaProduct(html: string, url: string): FoodiepediaParseOutcome {
   const ld = readJsonLdProduct(html);
@@ -233,23 +250,34 @@ export function parseFoodiepediaProduct(html: string, url: string): FoodiepediaP
     (typeof ld.gtin13 === 'string' && /^\d{8,14}$/.test(ld.gtin13) ? ld.gtin13 : undefined) ||
     foodiepediaBarcodeFromUrl(url);
 
-  // The block must be explicitly "per 100 g"; anything else (per serving) would corrupt the catalog.
-  const basis = decodeHtmlEntities(stripHtmlTags(section));
-  if (!/ל-?\s*100\s*גרם/.test(basis)) {
-    return { kind: 'invalid', reason: 'not_per_100g', barcode, name };
-  }
-
   const tiles = readNutritionTiles(section);
   const calories = pick(tiles, 'קלוריות');
   const protein = pick(tiles, 'חלבון');
   const carbs = pick(tiles, 'פחמימות');
   const fat = pick(tiles, 'שומן');
-  if (calories === undefined || protein === undefined || carbs === undefined || fat === undefined) {
-    return { kind: 'invalid', reason: 'missing_macro_labels', barcode, name };
-  }
-
   const nutrients: Record<string, number> = {};
   for (const [label, val] of tiles) nutrients[nutrientKey(label)] = val;
+  const id = `${FOODIEPEDIA_SOURCE_ID}-${barcode || name.slice(0, 42)}`;
+
+  const reject = (reason: FoodiepediaRejected['reason']): FoodiepediaRejected => ({
+    kind: 'invalid',
+    reason,
+    id,
+    name,
+    ...(barcode ? { barcode } : {}),
+    ...(nameOf(ld.brand) ? { brand: nameOf(ld.brand) } : {}),
+    sourceUrl: url,
+    extractedMacros: { calories, protein, carbs, fat },
+    rawNutritionRows: [...tiles].map(([label, val]) => ({ label, valueText: String(val) })),
+    details: readDetails(html, { catalogId: id, url, barcode, ld, nutrients }),
+  });
+
+  // The block must be explicitly "per 100 g"; anything else (per serving) would corrupt the catalog.
+  const basis = decodeHtmlEntities(stripHtmlTags(section));
+  if (!/ל-?\s*100\s*גרם/.test(basis)) return reject('not_per_100g');
+  if (calories === undefined || protein === undefined || carbs === undefined || fat === undefined) {
+    return reject('missing_macro_labels');
+  }
 
   const category = nameOf(ld.category).split('>')[0].trim() || 'מאגר ישראלי';
   const item = makeCatalogItem({
@@ -264,7 +292,7 @@ export function parseFoodiepediaProduct(html: string, url: string): FoodiepediaP
     sourceUrl: url,
   });
   // makeCatalogItem returns null on impossible macros (e.g. >100 g carbs per 100 g, kcal > 950)
-  if (!item) return { kind: 'invalid', reason: 'invalid_macro_values', barcode, name };
+  if (!item) return reject('invalid_macro_values');
   return {
     kind: 'item',
     item,
