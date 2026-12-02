@@ -1,0 +1,278 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  foodiepediaBarcodeFromUrl,
+  nutrientKey,
+  isFoodiepediaProductUrl,
+  parseFoodiepediaProduct,
+} from '../scrapers/foodiepediaParser';
+import {
+  FOODIEPEDIA_MIN_DELAY_MS,
+  emptyFoodiepediaState,
+  runFoodiepediaCrawl,
+  selectPendingFoodiepediaUrls,
+} from '../scrapers/foodiepediaCrawl';
+import { importFoodiepediaLines, parseFoodiepediaJsonl } from '../scrapers/foodiepediaImport';
+import { ALLOWED_SCRAPER_HOSTS } from '../scrapers/helpers';
+import { ISRAELI_SCRAPERS } from '../scrapers/israeliScrapers';
+
+const fx = (n: string) => fs.readFileSync(path.join(__dirname, 'fixtures', n), 'utf8');
+const productHtml = fx('foodiepedia-product-go.html');
+const categoryHtml = fx('foodiepedia-category.html');
+const PRODUCT_URL = 'https://foodiepedia.co.il/מחירים/חטיף-חלבון-go-בטעם-עוגיות-ושוקולד-לבן-21-גרם-חלבו-7290116936024/';
+
+describe('foodiepedia parser', () => {
+  it('extracts a per-100g product from the real page structure', () => {
+    const out = parseFoodiepediaProduct(productHtml, PRODUCT_URL);
+    assert.equal(out.kind, 'item');
+    if (out.kind !== 'item') return;
+    assert.equal(out.item.barcode, '7290116936024');
+    assert.equal(out.item.id, 'foodiepedia-7290116936024');
+    assert.equal(out.item.sourceSiteId, 'foodiepedia');
+    assert.deepEqual(out.item.per100g, { calories: 374, protein: 34.1, carbs: 35.1, fat: 8.1 });
+    assert.match(out.item.name, /חטיף חלבון GO/);
+  });
+
+  it('keeps every nutrient tile plus ingredients, allergens, kosher, storage, origin, size and category path', () => {
+    const out = parseFoodiepediaProduct(productHtml, PRODUCT_URL);
+    assert.equal(out.kind, 'item');
+    if (out.kind !== 'item') return;
+    const d = out.details;
+    assert.equal(d.catalogId, out.item.id);
+    assert.deepEqual(d.nutrients, {
+      calories_kcal: 374, protein_g: 34.1, carbs_g: 35.1, sugar_g: 2.6, fat_g: 8.1, sodium_mg: 150,
+    });
+    assert.equal(d.brand, 'תנובה');
+    assert.equal(d.manufacturer, 'נוטרישן גרופ פי.אל.סי');
+    assert.equal(d.originCountry, 'אנגליה');
+    assert.equal(d.sizeText, '62 גרם');
+    assert.equal(d.sizeGrams, 62);
+    assert.equal(d.kosher, 'הרבנות הראשית לישראל');
+    assert.equal(d.storage, 'להחזיק במקום קריר ויבש.');
+    assert.deepEqual(d.categoryPath, ['ויטמינים ותוספים', 'פארם טבעי', 'ספורטאים']);
+    assert.match(d.ingredients ?? '', /^תערובת חלבונים/);
+    assert.deepEqual(d.allergensContain, ['גלוטן חיטה', 'גלוטן שיבולת שועל', 'גלוטן שיפון', 'גלוטן שעורה', 'חלב', 'סויה', 'סולפיט']);
+    assert.ok(d.allergensMayContain.includes('בוטנים') && d.allergensMayContain.length === 9);
+  });
+
+  it('keeps unknown nutrient labels instead of dropping them', () => {
+    const extra = productHtml.replace('מתוכן סוכר (גרם)', 'אומגה 3 (מ״ג)');
+    const out = parseFoodiepediaProduct(extra, PRODUCT_URL);
+    assert.equal(out.kind === 'item' && out.details.nutrients['אומגה 3_mg'], 2.6);
+  });
+
+  it('maps nutrient labels to stable keys', () => {
+    assert.equal(nutrientKey('נתרן (מ״ג)'), 'sodium_mg');
+    assert.equal(nutrientKey('קלוריות'), 'calories_kcal');
+    assert.equal(nutrientKey('מתוכן סוכר (גרם)'), 'sugar_g');
+    assert.equal(nutrientKey('שומן רווי (גרם)'), 'saturated_fat_g');
+    assert.equal(nutrientKey('שומן (גרם)'), 'fat_g');
+  });
+
+  it('survives a page without the ingredients / facts sections', () => {
+    const slim = productHtml.replace(/<section aria-labelledby="label-h"[\s\S]*?<\/section>/, '').replace(/<section aria-labelledby="facts-h"[\s\S]*?<\/section>/, '');
+    const out = parseFoodiepediaProduct(slim, PRODUCT_URL);
+    assert.equal(out.kind, 'item');
+    if (out.kind === 'item') {
+      assert.equal(out.details.ingredients, undefined);
+      assert.deepEqual(out.details.allergensContain, []);
+      assert.equal(out.details.brand, 'תנובה'); // still from JSON-LD
+    }
+  });
+
+  it('treats a category / price-only page as no_nutrition', () => {
+    assert.equal(parseFoodiepediaProduct(categoryHtml, 'https://foodiepedia.co.il/מחירים/קטגוריה/x/').kind, 'no_nutrition');
+  });
+
+  it('rejects impossible per-100g values (merged two-table label: 130 g carbs)', () => {
+    const bad = productHtml.replace('>374<', '>636<').replace('>34.1<', '>48<').replace('>35.1<', '>130<');
+    const out = parseFoodiepediaProduct(bad, PRODUCT_URL);
+    assert.equal(out.kind, 'invalid');
+    if (out.kind === 'invalid') assert.equal(out.barcode, '7290116936024');
+  });
+
+  it('rejects a nutrition block that is not explicitly per 100 g', () => {
+    const out = parseFoodiepediaProduct(productHtml.replace('ל-100 גרם', 'למנה'), PRODUCT_URL);
+    assert.deepEqual(out.kind === 'invalid' && out.reason, 'not_per_100g');
+  });
+
+  it('rejects a block with a missing macro label', () => {
+    const out = parseFoodiepediaProduct(productHtml.replace('שומן (גרם)', 'משהו אחר'), PRODUCT_URL);
+    assert.deepEqual(out.kind === 'invalid' && out.reason, 'missing_macro_labels');
+  });
+
+  it('recognises product URLs only (not manufacturer/chain/category/nutrient pages)', () => {
+    assert.equal(foodiepediaBarcodeFromUrl(PRODUCT_URL), '7290116936024');
+    assert.equal(isFoodiepediaProductUrl(PRODUCT_URL), true);
+    assert.equal(isFoodiepediaProductUrl(encodeURI(PRODUCT_URL)), true);
+    for (const u of [
+      'https://foodiepedia.co.il/מחירים/יצרן/נוטרישן-גרופ/',
+      'https://foodiepedia.co.il/מחירים/רשת/שופרסל/',
+      'https://foodiepedia.co.il/ערכים-תזונתיים/קלוריות/',
+      'https://evil.example/מחירים/x-7290116936024/',
+    ]) {
+      assert.equal(isFoodiepediaProductUrl(u), false, u);
+    }
+  });
+});
+
+const sitemap = (urls: string[]) =>
+  `<?xml version="1.0"?><urlset>${urls.map((u) => `<url><loc>${u}</loc></url>`).join('')}</urlset>`;
+const U = (n: number) => `https://foodiepedia.co.il/מחירים/מוצר-${n}-729011693${String(n).padStart(4, '0')}/`;
+
+describe('foodiepedia crawl', () => {
+  const noSleep = async () => {};
+
+  it('is not wired into any Vercel-reachable scraper list', () => {
+    assert.equal(ISRAELI_SCRAPERS.some((s) => String(s.meta.id) === 'foodiepedia'), false);
+  });
+
+  it('is not an approved host for live enrichment (/api/food/enrich must never fetch it)', () => {
+    assert.equal('foodiepedia' in ALLOWED_SCRAPER_HOSTS, false);
+    assert.equal(Object.values(ALLOWED_SCRAPER_HOSTS).flat().some((h) => /foodiepedia/.test(h)), false);
+  });
+
+  it('is not referenced by any Vercel route (src/app) or the worker entry', () => {
+    const root = path.join(__dirname, '..', '..');
+    const walk = (d: string): string[] =>
+      fs.readdirSync(d, { withFileTypes: true }).flatMap((e) =>
+        e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]
+      );
+    const offenders = [...walk(path.join(root, 'app')), path.join(root, 'workers', 'catalogSyncEntry.ts')].filter((f) =>
+      /foodiepedia/i.test(fs.readFileSync(f, 'utf8'))
+    );
+    assert.deepEqual(offenders, []);
+  });
+
+  it('stops immediately on the first 403 and does not retry', async () => {
+    const calls: string[] = [];
+    const state = emptyFoodiepediaState();
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap([U(1), U(2), U(3)]),
+      state,
+      delayMs: 0,
+      sleep: noSleep,
+      fetchPage: async (u) => (calls.push(u), { status: 403, text: 'Forbidden' }),
+      onItem: () => assert.fail('no item expected'),
+    });
+    assert.equal(s.stopReason, 'blocked');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(state.visited, {});
+    assert.equal(s.pendingAfter, 3);
+  });
+
+  it('stops on 429 and on 5xx', async () => {
+    for (const [status, reason] of [[429, 'blocked'], [503, 'server_error']] as const) {
+      const s = await runFoodiepediaCrawl({
+        sitemapXml: sitemap([U(1), U(2)]),
+        state: emptyFoodiepediaState(),
+        delayMs: 0,
+        sleep: noSleep,
+        fetchPage: async () => ({ status, text: '' }),
+        onItem: () => {},
+      });
+      assert.equal(s.stopReason, reason);
+      assert.equal(s.requests, 1);
+    }
+  });
+
+  it('records results, resumes, and skips already-visited pages', async () => {
+    const state = emptyFoodiepediaState();
+    const items: string[] = [];
+    const xml = sitemap([U(1), U(2), U(3)]);
+    const fetchPage = async (u: string) => {
+      if (u.endsWith('0001/')) return { status: 200, text: productHtml };
+      if (u.endsWith('0002/')) return { status: 200, text: categoryHtml };
+      return { status: 404, text: '' };
+    };
+    const first = await runFoodiepediaCrawl({
+      sitemapXml: xml, state, delayMs: 0, sleep: noSleep, fetchPage, maxRequests: 2,
+      onItem: (i) => { items.push(i.id); },
+    });
+    assert.equal(first.stopReason, 'max_requests');
+    assert.equal(first.requests, 2);
+    assert.equal(first.pendingAfter, 1);
+
+    const second = await runFoodiepediaCrawl({
+      sitemapXml: xml, state, delayMs: 0, sleep: noSleep, fetchPage,
+      onItem: (i) => { items.push(i.id); },
+    });
+    assert.equal(second.requests, 1);
+    assert.equal(second.gone, 1);
+    assert.equal(second.stopReason, 'done');
+    assert.equal(items.length, 1);
+    assert.equal(selectPendingFoodiepediaUrls(xml, state, Date.now()).length, 0);
+  });
+
+  it('re-checks pages only after the recheck window', () => {
+    const state = emptyFoodiepediaState();
+    const now = Date.now();
+    state.visited[U(1)] = { at: new Date(now - 10 * 86_400_000).toISOString(), result: 'item' };
+    state.visited[U(2)] = { at: new Date(now - 200 * 86_400_000).toISOString(), result: 'item' };
+    const pending = selectPendingFoodiepediaUrls(sitemap([U(1), U(2), U(3)]), state, now, 90);
+    assert.deepEqual(pending, [U(2), U(3)]);
+  });
+
+  it('honours a deadline', async () => {
+    let t = 1_000;
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap([U(1), U(2), U(3)]),
+      state: emptyFoodiepediaState(),
+      delayMs: 0, sleep: noSleep,
+      now: () => (t += 500),
+      deadlineMs: 2_100,
+      fetchPage: async () => ({ status: 404, text: '' }),
+      onItem: () => {},
+    });
+    assert.equal(s.stopReason, 'deadline');
+    assert.ok(s.requests < 3);
+  });
+
+  it('exposes a hard minimum delay of 3 s for the CLI', () => {
+    assert.equal(FOODIEPEDIA_MIN_DELAY_MS, 3000);
+  });
+});
+
+describe('foodiepedia import', () => {
+  const sample = () => {
+    const out = parseFoodiepediaProduct(productHtml, PRODUCT_URL);
+    assert.equal(out.kind, 'item');
+    if (out.kind !== 'item') throw new Error('unreachable');
+    return { item: out.item, details: out.details };
+  };
+
+  it('parses JSONL, drops malformed/foreign lines and keeps the last line per id', () => {
+    const a = sample();
+    const b = { ...a, item: { ...a.item, name: 'שם חדש' } };
+    const raw = [JSON.stringify(a), 'not json', JSON.stringify({ item: { id: 'x', sourceSiteId: 'victory' }, details: {} }), JSON.stringify(b), ''].join('\n');
+    const { lines, skipped } = parseFoodiepediaJsonl(raw);
+    assert.equal(lines.length, 1);
+    assert.equal(skipped, 2);
+    assert.equal(lines[0].item.name, 'שם חדש');
+  });
+
+  it('writes items then details in batches and stops on the first failure', async () => {
+    const l = sample();
+    const lines = Array.from({ length: 5 }, (_, i) => ({
+      item: { ...l.item, id: `foodiepedia-${i}` },
+      details: { ...l.details, catalogId: `foodiepedia-${i}` },
+    }));
+    const order: string[] = [];
+    const ok = await importFoodiepediaLines(lines, {
+      saveItems: async (xs) => (order.push(`items${xs.length}`), { ok: true, savedCount: xs.length }),
+      saveDetails: async (xs) => (order.push(`details${xs.length}`), { ok: true, saved: xs.length }),
+    }, 2);
+    assert.deepEqual(order, ['items2', 'details2', 'items2', 'details2', 'items1', 'details1']);
+    assert.deepEqual(ok, { items: 5, details: 5 });
+
+    let n = 0;
+    const bad = await importFoodiepediaLines(lines, {
+      saveItems: async (xs) => (++n === 2 ? { ok: false, savedCount: 0, error: 'boom' } : { ok: true, savedCount: xs.length }),
+      saveDetails: async (xs) => ({ ok: true, saved: xs.length }),
+    }, 2);
+    assert.equal(bad.error, 'boom');
+    assert.equal(bad.items, 2);
+  });
+});

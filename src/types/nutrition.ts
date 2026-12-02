@@ -47,6 +47,8 @@ export type ScraperSourceId =
 export type FoodCatalogSourceId =
   | ScraperSourceId
   | 'shufersal'
+  /** Local low-rate pull only (see scripts/scrape-foodiepedia.ts) — NOT in ISRAELI_SCRAPERS. */
+  | 'foodiepedia'
   | 'openfoodfacts'
   | 'local'
   /** Found on the web by the AI from a reliable source (badge "AI"). */

@@ -1,0 +1,65 @@
+/**
+ * Imports `{item, details}` lines produced by `scripts/scrape-foodiepedia.ts`:
+ *  - items   -> food_catalog_items  (existing `upsertFoodCatalogItemsToSupabase`, atomic batch RPC)
+ *  - details -> food_catalog_details (`upsert_food_catalog_details`, migration 20261203)
+ * Both writers are injected so the logic is unit-tested without a database.
+ */
+import type { FoodCatalogItem } from '@/types/nutrition';
+import type { FoodCatalogDetails } from './foodiepediaParser';
+
+export interface FoodiepediaLine {
+  item: FoodCatalogItem;
+  details: FoodCatalogDetails;
+}
+
+export const FOODIEPEDIA_IMPORT_BATCH = 200;
+
+/** Parses JSONL, skips malformed / foreign lines, keeps the LAST line per item id. */
+export function parseFoodiepediaJsonl(raw: string): { lines: FoodiepediaLine[]; skipped: number } {
+  const byId = new Map<string, FoodiepediaLine>();
+  let skipped = 0;
+  for (const row of raw.split('\n')) {
+    if (!row.trim()) continue;
+    try {
+      const v = JSON.parse(row) as Partial<FoodiepediaLine>;
+      if (
+        !v?.item?.id ||
+        v.item.sourceSiteId !== 'foodiepedia' ||
+        !v.details ||
+        v.details.catalogId !== v.item.id
+      ) {
+        skipped++;
+        continue;
+      }
+      byId.set(v.item.id, v as FoodiepediaLine);
+    } catch {
+      skipped++;
+    }
+  }
+  return { lines: [...byId.values()], skipped };
+}
+
+export interface FoodiepediaImportDeps {
+  saveItems: (items: FoodCatalogItem[]) => Promise<{ ok: boolean; savedCount: number; error?: string }>;
+  saveDetails: (details: FoodCatalogDetails[]) => Promise<{ ok: boolean; saved: number; error?: string }>;
+}
+
+export async function importFoodiepediaLines(
+  lines: FoodiepediaLine[],
+  deps: FoodiepediaImportDeps,
+  batch = FOODIEPEDIA_IMPORT_BATCH
+): Promise<{ items: number; details: number; error?: string }> {
+  let items = 0;
+  let details = 0;
+  for (let i = 0; i < lines.length; i += batch) {
+    const slice = lines.slice(i, i + batch);
+    const a = await deps.saveItems(slice.map((l) => l.item));
+    if (!a.ok) return { items, details, error: a.error || 'saveItems failed' };
+    items += a.savedCount;
+    // Details only for rows whose catalog item write succeeded (batch-level), never the other way round.
+    const b = await deps.saveDetails(slice.map((l) => l.details));
+    if (!b.ok) return { items, details, error: b.error || 'saveDetails failed' };
+    details += b.saved;
+  }
+  return { items, details };
+}

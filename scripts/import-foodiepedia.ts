@@ -1,0 +1,45 @@
+/**
+ * Imports .data/foodiepedia/items.jsonl into Supabase (food_catalog_items + food_catalog_details).
+ * Needs SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY in the environment (run it where those secrets already live,
+ * e.g. the Hetzner worker, or export them in your shell — never commit them).
+ *
+ *   npm run import:foodiepedia                 # dry run: counts only, writes nothing
+ *   npm run import:foodiepedia -- --apply
+ *   npm run import:foodiepedia -- --file=path/to/items.jsonl --apply
+ *
+ * Apply migration supabase/migrations/20261203_food_catalog_details.sql first.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { importFoodiepediaLines, parseFoodiepediaJsonl } from '../src/lib/scrapers/foodiepediaImport';
+
+const apply = process.argv.includes('--apply');
+const file = path.resolve(process.argv.find((a) => a.startsWith('--file='))?.slice(7) ?? '.data/foodiepedia/items.jsonl');
+
+async function main() {
+  const { lines, skipped } = parseFoodiepediaJsonl(fs.readFileSync(file, 'utf8'));
+  console.log(`${lines.length} unique products (${skipped} malformed/foreign lines skipped) in ${file}`);
+  if (!apply) {
+    console.log('Dry run — pass --apply to write.');
+    return;
+  }
+  const { supabase, isSupabaseConfigured, upsertFoodCatalogItemsToSupabase } = await import('../src/lib/supabase');
+  if (!isSupabaseConfigured || !supabase) {
+    console.error('SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are not set.');
+    process.exit(2);
+  }
+  const res = await importFoodiepediaLines(lines, {
+    saveItems: (items) => upsertFoodCatalogItemsToSupabase(items),
+    saveDetails: async (details) => {
+      const { data, error } = await supabase.rpc('upsert_food_catalog_details', { p_items: details });
+      return error ? { ok: false, saved: 0, error: error.message } : { ok: true, saved: Number(data) || 0 };
+    },
+  });
+  console.log(JSON.stringify(res, null, 2));
+  if (res.error) process.exit(1);
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
