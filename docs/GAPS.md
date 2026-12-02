@@ -238,3 +238,26 @@ Same method and limits as §O/§P (code read; results marked "script" were measu
 
 ### Q.2 Still not scanned
 Admin panels (`AdminScrapersPanel`, `AdminMonitoringPanel` etc.) beyond pattern greps; `CoachDashboardView` effects beyond the append-pattern grep; T6 on legacy DB rows (which optional fields old rows lack); whether the admin-set APK URL scheme is validated.
+
+## R. Fix status of §N–§Q (updated after the first implementation round, Dec 2026)
+All fixes below keep `/api/data` windowing, `?since=`, CAS and idempotency intact and add **no requests and no payload** (validators only shrink or equal what is stored). `npm test`: 22 guards + 491 unit tests green; `tsc --noEmit` clean.
+
+| Item | Status | What was done / what remains |
+|---|---|---|
+| N1 | **fixed** | `appendMealHistoryEntry` reports a time change only when `nextMealTime` is passed (`'nextMealTime' in params`). |
+| N2 | **fixed** | `applyCoachDiffToMeal({ presetHistory })` keeps the rollback event; the coach rollback route passes it and names the coach in the summary. |
+| N3 | **fixed for new saves** | `applyWeighIn` keeps ISO dates sorted (non-ISO entries such as "התחלה" keep their slot). Histories already stored unsorted are not rewritten; they are corrected the next time a weigh-in is saved. |
+| N4 | **fixed** | Cleared time is snapshotted as `''`; rollback restores a cleared time; legacy snapshots (no time recorded) no longer force the rollback button. |
+| N5, N6, N7, N8 | open | Wrong-photo fallback / `cleanDisplayText` coverage, unguarded `item.name.trim()` and component-order mismatch, `/api/food/history` validation, photo hash collisions. |
+| N9 | **fixed (rollback path)** | `AddMealDrawer` adopts the server meal after a successful rollback (`adoptServerMealState`). The restore-deleted-item path is unchanged (its new ids merge correctly). Q2 (`aiSuggestedExtras` merge-only) still open outside this path. |
+| O1 | partly fixed | `touchUserLastSeen` (liveAuth, push/register) now runs through `runInBackground` (`waitUntil`). The embedding-cache upsert and the barcode-identity queue are still unawaited. |
+| O4 | **fixed** | Admin meals export uses `getTodayIso()` (Israel date). |
+| O5 | **not a bug** | Both settings are clamped (`min 1` / `min 4`), so an explicit 0 can never be a valid value; the `\|\| 10` / `\|\| 12` only supplies a default. |
+| O2, O3, O6, O7, O8, O9, O10 | open | Unchanged. |
+| P1 | **fixed** | All outbox IndexedDB transactions settle on `abort`; the storage mutex abandons an operation after 20 s (`createStorageMutex`). |
+| P2 | partly fixed | When the local-storage fallback is full, already-failed (dead-letter) items are dropped before pending ones and a `console.warn` is logged. The user is still not told; a UI notice needs a design decision. |
+| P3 | **fixed** | `fmtDate` and check-in ratings are escaped; the export coerces check-in numbers (`num`). |
+| P4 | partly fixed | Done: element validation of `weightHistory` / `weeklyCheckIns` / `measurementsHistory`; server copy wins on history id collisions; trainee-supplied new events cannot be coach kinds and are attributed to the trainee. Not done: sanitising/capping `items` of `upsert-meal-slot` (field set and scaling unclear; risk of dropping legitimate data), `photoStore` caps. |
+| P5, P6 | open | Stale-content overwrite by queued offline meals; redundant retry after a synced item's callback throws. |
+| Q1 | **fixed** | `sumMacros` accumulates and rounds once (also tolerates malformed items). |
+| Q3, Q4 | open | Scraper lease fail-open when RPC missing; `supabase.ts` catch blocks returning empty results. |
