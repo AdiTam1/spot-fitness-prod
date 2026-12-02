@@ -468,6 +468,11 @@ export function AddMealDrawer({
   const [customItemTime, setCustomItemTime] = useState<string>('');
   const [cameraChooserOpen, setCameraChooserOpen] = useState(false);
   const [mealItemsPhotoPickerOpen, setMealItemsPhotoPickerOpen] = useState(false);
+  // Editing of what is already saved on the meal: photos the user removed, and the free-text description.
+  // `null` = description untouched (the saved/typed note is kept); a string (even '') = the user's explicit value.
+  const [removedPhotoUrls, setRemovedPhotoUrls] = useState<string[]>([]);
+  const [mealDescription, setMealDescription] = useState<string | null>(null);
+  const [descriptionEditorOpen, setDescriptionEditorOpen] = useState(false);
   const [heroLightboxOpen, setHeroLightboxOpen] = useState(false);
   // Enlarged view of a photo picked for AI analysis (before analysis runs)
   const [captureLightboxIdx, setCaptureLightboxIdx] = useState<number | null>(null);
@@ -726,6 +731,9 @@ export function AddMealDrawer({
         stopCorrectionVoice(false);
         setPhotoDataUrl(entryPhotos[0] || existingEntry?.photoDataUrl);
         setPhotoItems([]);
+        setRemovedPhotoUrls([]);
+        setMealDescription(null);
+        setDescriptionEditorOpen(false);
         setPhotoSizeKB(null);
         setPhotoFormatLabel('WebP');
         setPhotoNote('');
@@ -2420,6 +2428,7 @@ export function AddMealDrawer({
           labelInputOpen: angle === 'label',
         });
       }
+      setRemovedPhotoUrls((prev) => prev.filter((u) => !newEntries.some((n) => n.dataUrl === u)));
       setPhotoItems((prev) => {
         const merged = [...newEntries, ...prev].slice(0, maxNewPhotoItems);
         setPhotoDataUrl(merged[0]?.dataUrl || existingPhotos[0]);
@@ -3033,9 +3042,19 @@ export function AddMealDrawer({
       ...initialEntryPhotos,
     ];
     return merged
-      .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx)
+      .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx && !removedPhotoUrls.includes(u))
       .slice(0, 8);
-  }, [photoItems, photoDataUrl, initialEntryPhotos]);
+  }, [photoItems, photoDataUrl, initialEntryPhotos, removedPhotoUrls]);
+
+  const removeMealPhoto = (url: string) => {
+    setPhotoItems((prev) => prev.filter((im) => im.dataUrl !== url));
+    setRemovedPhotoUrls((prev) => (prev.includes(url) ? prev : [...prev, url]));
+    setActiveHeroPhotoIdx(0);
+  };
+
+  /** The description that will be saved: an explicit edit wins (including clearing it), otherwise the old rule. */
+  const currentDescription =
+    mealDescription !== null ? mealDescription : photoNote.trim() ? photoNote : existingEntry?.photoNote || '';
 
   const hasPendingItemFieldEdits = useMemo(
     () =>
@@ -3113,7 +3132,9 @@ export function AddMealDrawer({
       if (allMealPhotos[idx] !== initialEntryPhotos[idx]) return true;
     }
 
-    if (photoNote.trim() && photoNote !== (existingEntry?.photoNote || '')) return true;
+    if (mealDescription !== null) {
+      if (mealDescription.trim() !== (existingEntry?.photoNote || '').trim()) return true;
+    } else if (photoNote.trim() && photoNote !== (existingEntry?.photoNote || '')) return true;
 
     const baselineTime =
       normalizeHhMmTime(existingEntry?.mealTime || mealSlot?.timeHint || '') || '';
@@ -3128,6 +3149,7 @@ export function AddMealDrawer({
     items,
     allMealPhotos,
     photoNote,
+    mealDescription,
     hasPendingItemFieldEdits,
     saveAsPreset,
     onSavedMealAction,
@@ -3206,10 +3228,9 @@ export function AddMealDrawer({
     setSavingMeal(true);
     setSaveErrorMsg(null);
     try {
-      const primaryPhoto = allMealPhotos[0] || photoDataUrl;
-      const effectivePhotoNote = photoNote.trim()
-        ? photoNote
-        : existingEntry?.photoNote || '';
+      const primaryPhoto =
+        allMealPhotos[0] || (photoDataUrl && !removedPhotoUrls.includes(photoDataUrl) ? photoDataUrl : undefined);
+      const effectivePhotoNote = mealDescription !== null ? mealDescription.trim() : currentDescription;
       const remainingSuggestedExtras = filterUnacceptedSuggestedExtras(
         suggestedExtras,
         finalItems,
@@ -4305,10 +4326,83 @@ export function AddMealDrawer({
                 : ''}
             </span>
           </button>
+          <button
+            type="button"
+            className="glass"
+            aria-expanded={descriptionEditorOpen}
+            onClick={() => setDescriptionEditorOpen((v) => !v)}
+            style={{
+              padding: '7px 11px',
+              borderRadius: 999,
+              fontSize: 12.5,
+              fontWeight: 700,
+              fontFamily: 'inherit',
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
+              borderColor: descriptionEditorOpen ? 'var(--accent)' : undefined,
+              color: descriptionEditorOpen ? 'var(--accent)' : 'var(--text)',
+            }}
+          >
+            <FileText size={14} />
+            <span>תיאור</span>
+          </button>
         </div>
       </div>
       {mealItemsPhotoPickerOpen &&
         renderPhotoSourceOptions(true, () => setMealItemsPhotoPickerOpen(false))}
+      {mealItemsPhotoPickerOpen && allMealPhotos.length > 0 && (
+        <div style={{ display: 'flex', gap: 8, overflowX: 'auto', padding: '2px 0' }}>
+          {allMealPhotos.map((url, idx) => (
+            <div key={`${url.slice(0, 24)}-${idx}`} style={{ position: 'relative', flex: '0 0 auto' }}>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={url}
+                alt={`תמונת הארוחה ${idx + 1}`}
+                style={{ width: 64, height: 64, objectFit: 'cover', borderRadius: 12, display: 'block' }}
+              />
+              <button
+                type="button"
+                aria-label={`הסר תמונה ${idx + 1} מהארוחה`}
+                onClick={() => removeMealPhoto(url)}
+                style={{
+                  position: 'absolute',
+                  insetBlockStart: -6,
+                  insetInlineStart: -6,
+                  width: 24,
+                  height: 24,
+                  borderRadius: 999,
+                  border: 0,
+                  background: 'var(--danger, #e5484d)',
+                  color: '#fff',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                  padding: 0,
+                }}
+              >
+                <X size={14} strokeWidth={2.6} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {descriptionEditorOpen && (
+        <Textarea
+          label="תיאור הארוחה"
+          description="אפשר לערוך, להוסיף או למחוק את התיאור (בדרך כלל מגיע מה-AI ומהשמות)"
+          autosize
+          minRows={2}
+          maxRows={6}
+          maxLength={500}
+          value={currentDescription}
+          onChange={(e) => setMealDescription(e.currentTarget.value)}
+        />
+      )}
     </div>
   );
 
