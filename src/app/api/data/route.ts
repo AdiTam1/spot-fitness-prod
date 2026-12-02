@@ -2320,6 +2320,9 @@ async function handleDataPost(
         }
 
         const restoredItems = stripTransientCoachBadges(targetEv.itemsSnapshot);
+        // undefined = snapshot predates time tracking (keep the current time); '' = time was cleared
+        const restoredMealTime =
+          targetEv.mealTimeSnapshot !== undefined ? targetEv.mealTimeSnapshot : meal.mealTime;
         const histRes = appendMealHistoryEntry(meal, restoredItems, {
           timestamp: nowIso,
           kind: 'rollback_snapshot',
@@ -2327,14 +2330,17 @@ async function handleDataPost(
           actorName: session.role === 'trainee' ? t.name : session.name,
           actorRole: session.role,
           prevMealTime: meal.mealTime,
-          nextMealTime: targetEv.mealTimeSnapshot ?? meal.mealTime,
-          summary: `הוחזר למצב מתוך ההיסטוריה (${targetEv.timeLabel})`,
+          nextMealTime: restoredMealTime,
+          summary:
+            session.role === 'trainee'
+              ? `הוחזר למצב מתוך ההיסטוריה (${targetEv.timeLabel})`
+              : `המאמן ${session.name} החזיר את הארוחה למצב מההיסטוריה (${targetEv.timeLabel})`,
         });
 
         let updatedMeal: LoggedMealEntry = {
           ...meal,
           items: restoredItems,
-          mealTime: targetEv.mealTimeSnapshot ?? meal.mealTime,
+          mealTime: restoredMealTime || undefined,
           history: histRes.history,
           updatedAt: nowTime,
         };
@@ -2345,6 +2351,8 @@ async function handleDataPost(
             coachId: session.id,
             coachName: session.name,
             nowIso,
+            // keep the rollback event instead of replacing it with a second coach_edit event
+            presetHistory: histRes.history,
           });
           updatedMeal = cDiff.meal;
         }

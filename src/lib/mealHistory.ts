@@ -249,7 +249,11 @@ export function appendMealHistoryEntry(
 } {
   const prevItems = prevMeal?.items || [];
   const itemChanges = computeMealItemChanges(prevItems, nextItems);
+  // A caller that does not pass `nextMealTime` at all does not touch the time. Passing the key with
+  // `undefined`/'' means "no explicit time" (cleared), which IS a change when a time was set.
+  const timeProvided = 'nextMealTime' in params;
   const mealTimeChanged =
+    timeProvided &&
     (params.nextMealTime || '') !== (params.prevMealTime ?? prevMeal?.mealTime ?? '');
 
   if (
@@ -312,7 +316,8 @@ export function appendMealHistoryEntry(
       params.includeSnapshot !== false
         ? stripTransientCoachBadges(nextItems)
         : undefined,
-    mealTimeSnapshot: params.nextMealTime ?? prevMeal?.mealTime,
+    // '' = explicitly cleared (JSON drops `undefined`, which would read as "unknown" on rollback)
+    mealTimeSnapshot: timeProvided ? params.nextMealTime ?? '' : prevMeal?.mealTime,
   };
 
   const nextHistory = [entry, ...(prevMeal?.history || [])].slice(
@@ -329,6 +334,11 @@ export function applyCoachDiffToMeal(params: {
   coachName: string;
   nowIso?: string;
   slotName?: string;
+  /**
+   * History that already contains the event describing this change (e.g. a rollback entry built by
+   * the caller). It is kept as is and no second coach_edit event is appended.
+   */
+  presetHistory?: MealHistoryEntry[];
 }): {
   meal: LoggedMealEntry;
   changed: boolean;
@@ -404,21 +414,26 @@ export function applyCoachDiffToMeal(params: {
     return it;
   });
 
-  const histRes = appendMealHistoryEntry(prevMeal, badgedItems, {
-    timestamp: nowIso,
-    kind: feedbackChanged && itemChanges.length === 0 ? 'coach_feedback' : 'coach_edit',
-    actorId: coachId,
-    actorName: coachName,
-    actorRole: 'coach',
-    prevMealTime: prevMeal?.mealTime,
-    nextMealTime: nextMeal.mealTime,
-    summary:
-      itemChanges.length > 0
-        ? `המאמן ${coachName} ערך את הארוחה`
-        : feedbackChanged
-        ? `המאמן ${coachName} הוסיף משוב`
-        : `המאמן ${coachName} עדכן שעה ל-${nextMeal.mealTime || 'ברירת מחדל'}`,
-  });
+  let histRes: { history: MealHistoryEntry[]; entry: MealHistoryEntry | null };
+  if (params.presetHistory && params.presetHistory.length > 0) {
+    histRes = { history: params.presetHistory, entry: params.presetHistory[0] };
+  } else {
+    histRes = appendMealHistoryEntry(prevMeal, badgedItems, {
+      timestamp: nowIso,
+      kind: feedbackChanged && itemChanges.length === 0 ? 'coach_feedback' : 'coach_edit',
+      actorId: coachId,
+      actorName: coachName,
+      actorRole: 'coach',
+      prevMealTime: prevMeal?.mealTime,
+      nextMealTime: nextMeal.mealTime,
+      summary:
+        itemChanges.length > 0
+          ? `המאמן ${coachName} ערך את הארוחה`
+          : feedbackChanged
+          ? `המאמן ${coachName} הוסיף משוב`
+          : `המאמן ${coachName} עדכן שעה ל-${nextMeal.mealTime || 'ברירת מחדל'}`,
+    });
+  }
 
   const existingDeleted = prevMeal?.pendingCoachDeletedItems || [];
   const newDeleted: CoachDeletedItemNotice[] = itemChanges
@@ -617,9 +632,12 @@ export function doesMealMatchHistorySnapshot(
   entry: MealHistoryEntry
 ): boolean {
   if (!Array.isArray(entry.itemsSnapshot)) return false;
-  const liveTime = (meal?.mealTime || '').trim();
-  const snapTime = (entry.mealTimeSnapshot || '').trim();
-  if (liveTime !== snapTime) return false;
+  // Events written before the snapshot recorded a time have `mealTimeSnapshot === undefined`: unknown, so do not compare.
+  if (entry.mealTimeSnapshot !== undefined) {
+    const liveTime = (meal?.mealTime || '').trim();
+    const snapTime = (entry.mealTimeSnapshot || '').trim();
+    if (liveTime !== snapTime) return false;
+  }
 
   const liveItems = meal?.items || [];
   const snapItems = entry.itemsSnapshot;

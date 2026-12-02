@@ -78,3 +78,62 @@ test('export chunk coerces check-in ratings to numbers', () => {
   assert.equal(chunk.weeklyCheckIns?.[0].energy, 0);
   assert.equal(chunk.weeklyCheckIns?.[0].hunger, 3);
 });
+
+import { appendMealHistoryEntry, applyCoachDiffToMeal, doesMealMatchHistorySnapshot } from '@/lib/mealHistory';
+import type { LoggedMealEntry, MealHistoryEntry } from '@/types/nutrition';
+
+const meal = (items: LoggedFoodItem[], mealTime?: string): LoggedMealEntry =>
+  ({ mealSlotId: 'm1', items, mealTime, updatedAt: '' }) as unknown as LoggedMealEntry;
+const actor = { actorId: 'u', actorName: 'U', actorRole: 'trainee' as const };
+
+test('N1: a caller that does not pass nextMealTime never reports a time change', () => {
+  const prev = meal([item('a')], '08:30');
+  const added = appendMealHistoryEntry(prev, [item('a'), item('b')], { kind: 'ai_analyze', ...actor });
+  assert.equal(added.entry?.summary, 'נוספו 1');
+  const noop = appendMealHistoryEntry(prev, prev.items, { kind: 'manual_edit', ...actor });
+  assert.equal(noop.entry, null);
+});
+
+test('N1/N4: an explicit time change is detected, including clearing the time, and is snapshotted', () => {
+  const prev = meal([item('a')], '08:30');
+  const changed = appendMealHistoryEntry(prev, prev.items, {
+    kind: 'manual_edit', ...actor, prevMealTime: '08:30', nextMealTime: '09:00',
+  });
+  assert.ok(changed.entry?.summary.includes('09:00'));
+  assert.equal(changed.entry?.mealTimeSnapshot, '09:00');
+
+  const cleared = appendMealHistoryEntry(prev, prev.items, {
+    kind: 'manual_edit', ...actor, prevMealTime: '08:30', nextMealTime: undefined,
+  });
+  assert.ok(cleared.entry, 'clearing a set time is a change');
+  assert.equal(cleared.entry?.mealTimeSnapshot, '', 'cleared time is stored as "" (undefined is dropped by JSON)');
+});
+
+test('N4: snapshots from before time tracking do not force the rollback button on', () => {
+  const live = meal([item('a')], '08:30');
+  const legacy = { itemsSnapshot: [item('a')] } as unknown as MealHistoryEntry;
+  assert.equal(doesMealMatchHistorySnapshot(live, legacy), true);
+  const recorded = { itemsSnapshot: [item('a')], mealTimeSnapshot: '' } as unknown as MealHistoryEntry;
+  assert.equal(doesMealMatchHistorySnapshot(live, recorded), false);
+});
+
+test('N2: a coach rollback keeps the rollback event instead of replacing it', () => {
+  const current = meal([item('b1'), item('b2')], '08:30');
+  const restoredItems = [item('a1')];
+  const rb = appendMealHistoryEntry(current, restoredItems, {
+    kind: 'rollback_snapshot', actorId: 'c1', actorName: 'Coach', actorRole: 'coach',
+    summary: 'ROLLBACK', prevMealTime: '08:30', nextMealTime: '08:30',
+  });
+  const updated = { ...current, items: restoredItems, history: rb.history };
+
+  const kept = applyCoachDiffToMeal({ prevMeal: current, nextMeal: updated, coachId: 'c1', coachName: 'Coach', presetHistory: rb.history });
+  assert.equal(kept.meal.history?.length, 1);
+  assert.equal(kept.meal.history?.[0].kind, 'rollback_snapshot');
+  assert.equal(kept.meal.coachEditState?.summaryText, 'ROLLBACK');
+  assert.ok((kept.meal.pendingCoachDeletedItems || []).every((n) => n.historyEventId === kept.meal.history![0].id));
+  assert.equal(kept.meal.pendingCoachDeletedItems?.length, 2, 'removed items stay restorable from the rollback event');
+
+  // the default path (no presetHistory) is unchanged: a coach_edit event is appended
+  const normal = applyCoachDiffToMeal({ prevMeal: current, nextMeal: { ...current, items: restoredItems }, coachId: 'c1', coachName: 'Coach' });
+  assert.equal(normal.meal.history?.[0].kind, 'coach_edit');
+});
