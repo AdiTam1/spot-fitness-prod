@@ -137,3 +137,26 @@ test('N2: a coach rollback keeps the rollback event instead of replacing it', ()
   const normal = applyCoachDiffToMeal({ prevMeal: current, nextMeal: { ...current, items: restoredItems }, coachId: 'c1', coachName: 'Coach' });
   assert.equal(normal.meal.history?.[0].kind, 'coach_edit');
 });
+
+import { sumMacros } from '@/data/israeliFoodCatalog';
+
+test('Q1: sumMacros rounds once at the end (no drift with fractional values)', () => {
+  const tenths = Array.from({ length: 10 }, () => ({ calories: 10.4, protein: 1.04, carbs: 0, fat: 0 }));
+  const r = sumMacros(tenths);
+  assert.equal(r.calories, 104);
+  assert.equal(r.protein, 10.4);
+  const thirty = Array.from({ length: 30 }, () => ({ calories: 33.4, protein: 3.04, carbs: 0, fat: 0 }));
+  assert.equal(sumMacros(thirty).calories, 1002);
+});
+
+test('Q1: sumMacros keeps integer/one-decimal inputs exact, handles empty and malformed items', () => {
+  assert.deepEqual(sumMacros([]), { calories: 0, protein: 0, carbs: 0, fat: 0 });
+  const r = sumMacros([
+    { calories: 100, protein: 0.1, carbs: 0.2, fat: 0.3 },
+    { calories: 50, protein: 0.2, carbs: 0.1, fat: 0.4 },
+  ]);
+  assert.deepEqual(r, { calories: 150, protein: 0.3, carbs: 0.3, fat: 0.7 });
+  const bad = sumMacros([{ calories: undefined, protein: 5, carbs: 0, fat: 0 } as never]);
+  assert.equal(bad.calories, 0);
+  assert.equal(bad.protein, 5);
+});

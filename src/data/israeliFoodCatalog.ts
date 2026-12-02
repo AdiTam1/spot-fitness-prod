@@ -581,15 +581,23 @@ export function calculateMacrosForGrams(per100g: MacroTargets, grams: number): M
 }
 
 export function sumMacros(list: MacroTargets[]): MacroTargets {
-  return list.reduce(
-    (acc, cur) => ({
-      calories: Math.round(acc.calories + cur.calories),
-      protein: Math.round((acc.protein + cur.protein) * 10) / 10,
-      carbs: Math.round((acc.carbs + cur.carbs) * 10) / 10,
-      fat: Math.round((acc.fat + cur.fat) * 10) / 10,
-    }),
-    { calories: 0, protein: 0, carbs: 0, fat: 0 }
-  );
+  // Accumulate unrounded and round once at the end (rounding after every addition drifts for fractional values).
+  let calories = 0;
+  let protein = 0;
+  let carbs = 0;
+  let fat = 0;
+  for (const cur of list) {
+    calories += Number(cur?.calories) || 0;
+    protein += Number(cur?.protein) || 0;
+    carbs += Number(cur?.carbs) || 0;
+    fat += Number(cur?.fat) || 0;
+  }
+  return {
+    calories: Math.round(calories),
+    protein: Math.round(protein * 10) / 10,
+    carbs: Math.round(carbs * 10) / 10,
+    fat: Math.round(fat * 10) / 10,
+  };
 }
 
 export const LEGACY_SEEDED_RECOMMENDED_OPTIONS = new Set<string>([

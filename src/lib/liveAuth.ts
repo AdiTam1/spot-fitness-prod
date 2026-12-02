@@ -1,3 +1,4 @@
+import { runInBackground } from '@/lib/backgroundWork';
 import { NextRequest, NextResponse } from 'next/server';
 import {
   clearSessionCookie,
@@ -175,9 +176,7 @@ export async function authenticateActiveSession(
 
   if (options?.touchLastSeen !== false) {
     // עדכון שקט של זמן חיבור אחרון (מסונן בצד השרת אחת ל-45 שניות למניעת עומס כתיבות)
-    void touchUserLastSeenOnServer(session.role, session.id, live.lastSeenAt).catch(
-      () => {}
-    );
+    runInBackground(touchUserLastSeenOnServer(session.role, session.id, live.lastSeenAt));
   }
 
   return {
