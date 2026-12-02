@@ -15,6 +15,7 @@
  *
  * Options:
  *   --max=N  --max-minutes=M  --delay-ms=4000 (min 3000)  --recheck-days=90  --out=DIR
+ *   --timeout-ms=60000   per-page timeout (pages of popular products can take a while to render)
  *   --ua="..."   override the User-Agent (default: a normal desktop Chrome string)
  *   --browser    fetch through a real Chromium (Playwright) instead of plain fetch — use it if plain fetch
  *                gets 403 from your IP. One-time setup, not a project dependency:
@@ -40,6 +41,7 @@ const arg = (name: string, fallback?: string) =>
 
 const outDir = path.resolve(arg('out', '.data/foodiepedia')!);
 const delayMs = Math.max(Number(arg('delay-ms', '4000')) || 4000, FOODIEPEDIA_MIN_DELAY_MS);
+const timeoutMs = Math.max(Number(arg('timeout-ms', '60000')) || 60_000, 5_000);
 const maxRequests = arg('max') ? Number(arg('max')) : undefined;
 const maxMinutes = arg('max-minutes') ? Number(arg('max-minutes')) : undefined;
 const recheckDays = Number(arg('recheck-days', String(FOODIEPEDIA_DEFAULT_RECHECK_DAYS)));
@@ -83,7 +85,7 @@ async function getViaBrowser(url: string) {
 }
 
 async function getPlain(url: string) {
-  const res = await fetch(url, { headers, signal: AbortSignal.timeout(20_000) });
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
   return { status: res.status, text: await res.text() };
 }
 
