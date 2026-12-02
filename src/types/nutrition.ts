@@ -473,11 +473,26 @@ export interface DailyWorkoutLog {
   note?: string;
 }
 
+export type CardioIntensity = 'slow-walk' | 'fast-walk' | 'slow-run' | 'fast-run';
+
+/** A single walk/run entry inside a day (see src/lib/cardio.ts for limits and helpers). */
+export interface CardioSession {
+  id: string;
+  intensity: CardioIntensity;
+  durationMinutes: number;
+  distanceKm?: number; // optional, entered by hand
+}
+
 export interface DailyCardioLog {
+  /** Derived server-side: true when at least one session (or a legacy entry) exists. */
   completed: boolean;
+  /** Derived summary kept for older readers: 'run' if any session is a run. */
   mode?: 'walk' | 'run';
+  /** Legacy single-entry label (pre-sessions logs only). */
   label?: string;
+  /** Derived: total minutes across sessions (or the legacy single entry). */
   durationMinutes?: number;
+  sessions?: CardioSession[];
 }
 
 export type StepsSyncSource =
@@ -491,7 +506,8 @@ export interface TraineeActivityTargets {
   workoutTypes: string[]; // סוגי אימונים שהמאמן הגדיר למתאמן
   weeklyCardioTarget: number; // מינימום הליכות / ריצות בשבוע
   cardioMode: 'walk' | 'run' | 'both';
-  cardioTargetMinutes: number; // יעד דקות להליכה/ריצה
+  cardioTargetMinutes: number; // ברירת מחדל למשך פעילות אחת (דקות) בטופס ההזנה
+  weeklyCardioMinutesTarget?: number; // יעד דקות הליכה/ריצה בשבוע (ברירת מחדל: weeklyCardioTarget × cardioTargetMinutes)
   dailySleepTargetHours: number; // יעד שעות שינה בלילה
   dailyStepsTarget?: number; // יעד צעדים יומי (ברירת מחדל: 8000)
 }

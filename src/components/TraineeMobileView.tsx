@@ -79,6 +79,8 @@ import {
   isTodayObservationRestricted,
 } from '@/lib/dateUtils';
 import { isNativeAndroidApp } from '@/lib/capacitorSteps';
+import { CardioLogCard } from '@/components/CardioLogCard';
+import { cardioTotalsForLogs, formatKm, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
 import { parseOptionalDecimal, sanitizeDecimalInput, normalizeHhMmTime } from '@/lib/numericInput';
 import { AddMealDrawer } from './AddMealDrawer';
 import { ItemTimePill } from './ui/ItemTimePill';
@@ -660,7 +662,11 @@ export function TraineeMobileView({
       dailyStepsTarget: 8000,
     };
     const workoutsDone = weekDays.filter((wd) => trainee.logs[wd.iso]?.workoutLog?.completed).length;
-    const cardioDone = weekDays.filter((wd) => trainee.logs[wd.iso]?.cardioLog?.completed).length;
+    const cardioWeekTotals = cardioTotalsForLogs(trainee.logs, weekDays.map((wd) => wd.iso));
+    const cardioTargetMinutes = getWeeklyCardioMinutesTarget(actTargets);
+    const cardioText = `${cardioWeekTotals.minutes}/${cardioTargetMinutes} דק׳${
+      cardioWeekTotals.km > 0 ? ` · ${formatKm(cardioWeekTotals.km)} ק״מ` : ''
+    }`;
     const sleepDays = weekDays
       .map((wd) => trainee.logs[wd.iso]?.sleepHours)
       .filter((v): v is number => typeof v === 'number' && v > 0);
@@ -680,7 +686,7 @@ export function TraineeMobileView({
     return {
       stats: [
         { label: 'אימונים', value: `${workoutsDone}/${actTargets.weeklyWorkoutsTarget}` },
-        { label: 'הליכות / ריצות', value: `${cardioDone}/${actTargets.weeklyCardioTarget}` },
+        { label: 'הליכה / ריצה', value: cardioText },
         { label: 'שינה ממוצעת', value: avgSleep },
         { label: 'צעדים ממוצע', value: avgSteps },
         { label: 'משקל נוכחי', value: String(trainee.currentWeight) },
@@ -692,7 +698,7 @@ export function TraineeMobileView({
           `• משקל נוכחי: ${trainee.currentWeight} ק"ג (יעד: ${trainee.targetWeight} ק"ג)`,
           `• אימונים השבוע: ${workoutsDone}/${actTargets.weeklyWorkoutsTarget}`,
           hasAutoSyncedWeek ? `• ממוצע צעדים יומי: ${avgSteps} (יעד: ${stepsGoal.toLocaleString()})` : '',
-          `• הליכות/ריצות השבוע: ${cardioDone}/${actTargets.weeklyCardioTarget}`,
+          `• הליכה/ריצה השבוע: ${cardioText}`,
           `• ממוצע שעות שינה: ${avgSleep} שעות (יעד: ${actTargets.dailySleepTargetHours})`,
           latestMeasurement
             ? `• היקפים אחרונים: חזה ${latestMeasurement.chestCm || '—'} | בטן ${latestMeasurement.waistNavelCm || '—'} | זרוע ${latestMeasurement.armCm || '—'} | ירך ${latestMeasurement.thighCm || '—'} ס"מ`
@@ -1876,7 +1882,8 @@ export function TraineeMobileView({
                 dailySleepTargetHours: 7.5,
               };
               const workoutsThisWeek = weekDays.filter((wd) => trainee.logs[wd.iso]?.workoutLog?.completed).length;
-              const cardioThisWeek = weekDays.filter((wd) => trainee.logs[wd.iso]?.cardioLog?.completed).length;
+              const cardioWeek = cardioTotalsForLogs(trainee.logs, weekDays.map((wd) => wd.iso));
+              const weekCardioTargetMinutes = getWeeklyCardioMinutesTarget(actTargets);
               const sleepDaysMet = weekDays.filter(
                 (wd) => (trainee.logs[wd.iso]?.sleepHours ?? 0) >= actTargets.dailySleepTargetHours
               ).length;
@@ -1890,7 +1897,7 @@ export function TraineeMobileView({
 
               const rings: { key: string; label: string; value: string; current: number; target: number }[] = [
                 { key: 'w', label: 'אימונים', value: `${workoutsThisWeek}/${actTargets.weeklyWorkoutsTarget}`, current: workoutsThisWeek, target: actTargets.weeklyWorkoutsTarget },
-                { key: 'c', label: 'הליכה / ריצה', value: `${cardioThisWeek}/${actTargets.weeklyCardioTarget}`, current: cardioThisWeek, target: actTargets.weeklyCardioTarget },
+                { key: 'c', label: 'הליכה / ריצה', value: `${Math.min(100, Math.round((cardioWeek.minutes / Math.max(1, weekCardioTargetMinutes)) * 100))}%`, current: cardioWeek.minutes, target: Math.max(1, weekCardioTargetMinutes) },
                 ...(hasSyncedSteps || currentSteps > 0
                   ? [{ key: 's', label: 'צעדים', value: `${Math.min(100, Math.round((currentSteps / Math.max(1, dailyStepsTarget)) * 100))}%`, current: currentSteps, target: dailyStepsTarget }]
                   : []),
@@ -1898,12 +1905,6 @@ export function TraineeMobileView({
               ];
 
               const workoutTypes = actTargets.workoutTypes.length > 0 ? actTargets.workoutTypes : ['אימון כוח A', 'אימון כוח B', 'Full Body'];
-              const cardioOptions = [
-                { label: `הליכה (${actTargets.cardioTargetMinutes} דק׳)`, mode: 'walk' as const, mins: actTargets.cardioTargetMinutes },
-                { label: 'הליכה מהירה (45 דק׳)', mode: 'walk' as const, mins: 45 },
-                { label: 'ריצה (25 דק׳)', mode: 'run' as const, mins: 25 },
-                { label: 'ריצה (40 דק׳)', mode: 'run' as const, mins: 40 },
-              ];
               const stepSleep = (delta: number) => {
                 if (isBlockedDay) return;
                 const base = todaySleep ?? actTargets.dailySleepTargetHours;
@@ -2026,60 +2027,21 @@ export function TraineeMobileView({
                       </div>
                     </div>
 
-                    {/* הליכה / ריצה */}
-                    <div style={{ padding: '12px 0', borderTop: '1px solid var(--line)', display: 'flex', flexDirection: 'column', gap: 10 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                        <span style={{ fontSize: 15, fontWeight: 600 }}>הליכה / ריצה</span>
-                        <span style={{ fontSize: 12, color: 'var(--text-2)' }}>
-                          יעד <bdi dir="ltr" className="num-mono ltr-num">{actTargets.cardioTargetMinutes}</bdi> דק׳ · השבוע{' '}
-                          <bdi dir="ltr" className="num-mono ltr-num">{cardioThisWeek}/{actTargets.weeklyCardioTarget}</bdi>
-                        </span>
-                      </div>
-                      <div role="radiogroup" aria-label="סוג פעילות אירובית" style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 6 }}>
-                        {cardioOptions.map((cOpt) => {
-                          const isSelected = Boolean(todayCardio?.completed && todayCardio.label === cOpt.label);
-                          return (
-                            <button
-                              key={cOpt.label}
-                              type="button"
-                              role="radio"
-                              aria-checked={isSelected}
-                              disabled={isBlockedDay}
-                              style={{
-                                height: 40,
-                                padding: '0 10px',
-                                borderRadius: 14,
-                                fontFamily: 'inherit',
-                                fontSize: 13,
-                                fontWeight: isSelected ? 700 : 400,
-                                cursor: isBlockedDay ? 'not-allowed' : 'pointer',
-                                opacity: isBlockedDay ? 0.45 : 1,
-                                border: isSelected ? 'none' : '1px solid var(--line-2)',
-                                background: isSelected ? 'var(--btn-primary)' : 'transparent',
-                                color: isSelected ? 'var(--btn-primary-text)' : 'var(--text)',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                gap: 5,
-                              }}
-                              onClick={() => {
-                                if (isBlockedDay) return;
-                                void Promise.resolve(
-                                  onUpdateDailyActivity(trainee.id, selectedDate, {
-                                    cardioLog: isSelected
-                                      ? { completed: false }
-                                      : { completed: true, mode: cOpt.mode, label: cOpt.label, durationMinutes: cOpt.mins },
-                                  })
-                                ).catch(() => {});
-                              }}
-                            >
-                              {isSelected && <Check size={14} strokeWidth={2.6} />}
-                              {cOpt.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
+                    {/* הליכה / ריצה: מספר פעילויות ביום, קצב + משך חופשי + ק״מ אופציונלי */}
+                    <CardioLogCard
+                      key={selectedDate}
+                      log={todayCardio}
+                      defaultMinutes={actTargets.cardioTargetMinutes}
+                      weekMinutes={cardioWeek.minutes}
+                      weekKm={cardioWeek.km}
+                      weekTargetMinutes={weekCardioTargetMinutes}
+                      isBlockedDay={isBlockedDay}
+                      onChange={(nextCardio) =>
+                        Promise.resolve(
+                          onUpdateDailyActivity(trainee.id, selectedDate, { cardioLog: nextCardio })
+                        )
+                      }
+                    />
 
                     {/* שינה */}
                     <div style={{ padding: '10px 0', borderTop: '1px solid var(--line)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>

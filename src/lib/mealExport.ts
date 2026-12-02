@@ -20,6 +20,7 @@ import type {
   NutritionTemplate,
   TraineeProfile,
 } from '@/types/nutrition';
+import { cardioTotalsForLogs, formatCardioSummary, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
 
 // ---------------------------------------------------------------- limits
 /** Max days a single request may cover (trainee-days per response). */
@@ -148,7 +149,7 @@ export interface ExportDay {
   steps?: number;
   sleepHours?: number;
   workout?: { completed: boolean; type?: string; minutes?: number };
-  cardio?: { completed: boolean; mode?: string; minutes?: number };
+  cardio?: { completed: boolean; mode?: string; minutes?: number; km?: number; summary?: string };
   isObservationDay?: boolean;
   meals: ExportMeal[];
 }
@@ -173,6 +174,7 @@ export interface ExportTraineeInfo {
   activityTargets?: {
     weeklyWorkouts?: number;
     weeklyCardio?: number;
+    weeklyCardioMinutes?: number;
     dailySleepHours?: number;
     dailySteps?: number;
   };
@@ -475,10 +477,14 @@ export function buildMealExportChunk(
       };
     }
     if (log.cardioLog) {
+      const cardioKm = cardioTotalsForLogs({ d: { cardioLog: log.cardioLog } }, ['d']).km;
+      const cardioSummary = formatCardioSummary(log.cardioLog);
       day.cardio = {
         completed: Boolean(log.cardioLog.completed),
         mode: log.cardioLog.mode,
         minutes: log.cardioLog.durationMinutes,
+        ...(cardioKm > 0 ? { km: cardioKm } : {}),
+        ...(cardioSummary ? { summary: cardioSummary } : {}),
       };
     }
     if (log.isObservationDay) day.isObservationDay = true;
@@ -505,6 +511,7 @@ export function buildMealExportChunk(
       ? {
           weeklyWorkouts: trainee.activityTargets.weeklyWorkoutsTarget,
           weeklyCardio: trainee.activityTargets.weeklyCardioTarget,
+          weeklyCardioMinutes: getWeeklyCardioMinutesTarget(trainee.activityTargets),
           dailySleepHours: trainee.activityTargets.dailySleepTargetHours,
           dailySteps: trainee.activityTargets.dailyStepsTarget,
         }

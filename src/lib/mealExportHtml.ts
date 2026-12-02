@@ -106,7 +106,7 @@ function dayHtml(day: ExportDay): string {
     day.sleepHours !== undefined ? `שינה: ${nf(day.sleepHours, 1)} ש'` : '',
     day.waterCups !== undefined ? `מים: ${day.waterCups}/${day.waterGoal ?? '—'}` : '',
     day.workout?.completed ? `אימון: ${escapeHtml(day.workout.type || 'בוצע')}` : '',
-    day.cardio?.completed ? `אירובי: ${escapeHtml(day.cardio.mode || 'בוצע')}` : '',
+    day.cardio?.completed ? `אירובי: ${escapeHtml(day.cardio.summary || day.cardio.mode || 'בוצע')}` : '',
     day.isObservationDay ? 'יום תשקיף' : '',
   ]
     .filter(Boolean)

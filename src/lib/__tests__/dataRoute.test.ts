@@ -278,3 +278,91 @@ describe('password minimum length (8) for coach/admin-managed accounts', () => {
     assert.equal(res.status, 200);
   });
 });
+
+describe('walk / run sessions (cardioLog.sessions)', () => {
+  const D = '2026-11-27';
+  const patchCardio = (cookie: string, cardioLog: unknown, id?: string, date = D) =>
+    postData(cookie, { action: 'patch-day-metrics', ...(id ? { traineeId: id } : {}), date, patch: { cardioLog } });
+  const dayOf = async (date = D) => (await ownTrainee(A.cookie)).logs[date]?.cardioLog;
+
+  it('stores sessions and derives completed / mode / total minutes itself (client values are ignored)', async () => {
+    const res = await patchCardio(A.cookie, {
+      completed: false, mode: 'walk', durationMinutes: 9999, // tampered / stale derived fields
+      sessions: [
+        { id: 'am', intensity: 'fast-walk', durationMinutes: 30, distanceKm: 3.2 },
+        { id: 'pm', intensity: 'slow-run', durationMinutes: 20.4 },
+      ],
+    });
+    assert.equal(res.status, 200);
+    const c = await dayOf();
+    assert.equal(c.completed, true);
+    assert.equal(c.mode, 'run');
+    assert.equal(c.durationMinutes, 50);
+    assert.deepEqual(c.sessions, [
+      { id: 'am', intensity: 'fast-walk', durationMinutes: 30, distanceKm: 3.2 },
+      { id: 'pm', intensity: 'slow-run', durationMinutes: 20 },
+    ]);
+  });
+
+  it('drops an impossible distance but keeps the session, and drops invalid sessions entirely', async () => {
+    await patchCardio(A.cookie, {
+      sessions: [
+        { id: 'a', intensity: 'fast-run', durationMinutes: 10, distanceKm: 80 }, // 480 km/h
+        { id: 'b', intensity: 'teleport', durationMinutes: 30 },
+        { id: 'c', intensity: 'slow-walk', durationMinutes: -5 },
+        'garbage',
+      ],
+    }, undefined, '2026-11-28');
+    const c = await dayOf('2026-11-28');
+    assert.deepEqual(c.sessions, [{ id: 'a', intensity: 'fast-run', durationMinutes: 10 }]);
+  });
+
+  it('caps sessions per day and keeps the stored day log small (FOT)', async () => {
+    const many = Array.from({ length: 40 }, (_, i) => ({ id: `s${i}`, intensity: 'fast-walk', durationMinutes: 20, distanceKm: 1.5 }));
+    await patchCardio(A.cookie, { sessions: many }, undefined, '2026-11-29');
+    const c = await dayOf('2026-11-29');
+    assert.equal(c.sessions.length, 6);
+    assert.ok(JSON.stringify(c).length < 700, `cardioLog too large: ${JSON.stringify(c).length}B`);
+  });
+
+  it('still accepts the legacy single-entry shape from a stale client', async () => {
+    await patchCardio(A.cookie, { completed: true, mode: 'walk', label: 'הליכה מהירה (45 דק׳)', durationMinutes: 45 }, undefined, '2026-11-30');
+    const c = await dayOf('2026-11-30');
+    assert.equal(c.completed, true);
+    assert.equal(c.durationMinutes, 45);
+    assert.equal(c.sessions, undefined);
+  });
+
+  it('removing the last session clears completed; null removes the log', async () => {
+    await patchCardio(A.cookie, { sessions: [] }, undefined, '2026-11-29');
+    assert.deepEqual(await dayOf('2026-11-29'), { completed: false });
+    await patchCardio(A.cookie, null, undefined, '2026-11-29');
+    assert.equal(await dayOf('2026-11-29'), undefined);
+  });
+
+  it('a coach/admin can edit a trainee\'s sessions; another trainee cannot', async () => {
+    const ok = await patchCardio(adminCookie, { sessions: [{ id: 'c1', intensity: 'slow-walk', durationMinutes: 40, distanceKm: 2 }] }, A.id, '2026-11-28');
+    assert.equal(ok.status, 200);
+    assert.equal((await dayOf('2026-11-28')).sessions[0].id, 'c1');
+    const denied = await patchCardio(B.cookie, { sessions: [{ id: 'x', intensity: 'slow-walk', durationMinutes: 10 }] }, A.id, '2026-11-28');
+    assert.equal(denied.status, 403);
+    assert.equal((await dayOf('2026-11-28')).sessions[0].id, 'c1');
+  });
+
+  it('a coach can set the weekly minutes goal; junk values are not stored', async () => {
+    const save = (weeklyCardioMinutesTarget: unknown) =>
+      postData(adminCookie, {
+        action: 'coach-update-activity-targets', traineeId: A.id,
+        activityTargets: { weeklyWorkoutsTarget: 4, weeklyCardioTarget: 3, cardioTargetMinutes: 35, dailySleepTargetHours: 7.5, weeklyCardioMinutesTarget },
+      });
+    assert.equal((await save(150.4)).status, 200);
+    let t = (await (await getData(adminCookie, `?traineeId=${A.id}`)).json()).trainee;
+    assert.equal(t.activityTargets.weeklyCardioMinutesTarget, 150);
+    assert.equal((await save(999999)).status, 200);
+    t = (await (await getData(adminCookie, `?traineeId=${A.id}`)).json()).trainee;
+    assert.equal(t.activityTargets.weeklyCardioMinutesTarget, 2000, 'clamped');
+    assert.equal((await save('abc')).status, 200);
+    t = (await (await getData(adminCookie, `?traineeId=${A.id}`)).json()).trainee;
+    assert.equal(t.activityTargets.weeklyCardioMinutesTarget, undefined, 'junk falls back to the derived default');
+  });
+});
