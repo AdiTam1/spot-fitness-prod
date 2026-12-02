@@ -81,6 +81,33 @@ describe('validateAiCandidates', () => {
     assert.deepEqual(validateAiCandidates({ candidates: bad }, GROUND), []);
   });
 
+  it('accepts real labels whose kcal is far below 4/4/9 (fibre/polyols) but not the summed two-table values', () => {
+    // Protein Maxx pancake, label per 100 g: 316 kcal, P 48, C 58, F 4.7 (4/4/9 gives 466)
+    const real = validateAiCandidates(
+      { candidates: [good({ per100: { calories: 316, protein: 48, carbs: 58, fat: 4.7 } })] },
+      GROUND
+    );
+    assert.equal(real.length, 1);
+    // What the model returned: pancake + syrup columns added up (496 kcal, carbs 130 > 100 g)
+    const summed = validateAiCandidates(
+      { candidates: [good({ per100: { calories: 496, protein: 48, carbs: 130, fat: 4.7 } })] },
+      GROUND
+    );
+    assert.deepEqual(summed, []);
+    // A label ABOVE the 4/4/9 sum stays rejected (nothing explains it)
+    const above = validateAiCandidates(
+      { candidates: [good({ per100: { calories: 600, protein: 10, carbs: 30, fat: 10 } })] },
+      GROUND
+    );
+    assert.deepEqual(above, []);
+  });
+
+  it('prompts forbid mixing the tables of several components', async () => {
+    const { buildBarcodePrompt, buildTextPrompt } = await import('../barcodeAi');
+    assert.match(buildBarcodePrompt('7290020398758'), /NEVER add up or mix/);
+    assert.match(buildTextPrompt('פנקייק'), /NEVER add up or mix/);
+  });
+
   it('honours no_data and an empty list', () => {
     assert.deepEqual(validateAiCandidates({ no_data: true, candidates: [good()] }, GROUND), []);
     assert.deepEqual(validateAiCandidates({ candidates: [] }, GROUND), []);
