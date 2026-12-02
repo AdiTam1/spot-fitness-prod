@@ -261,3 +261,13 @@ All fixes below keep `/api/data` windowing, `?since=`, CAS and idempotency intac
 | P5, P6 | open | Stale-content overwrite by queued offline meals; redundant retry after a synced item's callback throws. |
 | Q1 | **fixed** | `sumMacros` accumulates and rounds once (also tolerates malformed items). |
 | Q3, Q4 | open | Scraper lease fail-open when RPC missing; `supabase.ts` catch blocks returning empty results. |
+
+### R.1 Independent review round (second model) and follow-ups
+Fixed after the review: `clientAddedOwnEvent` is now judged on the sanitized history (a dropped forged head event no longer suppresses the server's own diff event); the check-in sanitizer no longer rewrites stored notes (`<`/`>` kept; text is escaped on output) and no longer invents ratings (invalid check-ins are dropped); the export keeps numeric-string ratings and shows a missing check-in weight as "—"; new client history events of kind `rollback_snapshot` / `restore_deleted` or dated more than 24 h ahead are rejected; the drawer adopts a rollback exactly once from the server data (head event id), independent of the timing of the awaited call. `npm test`: 22 guards + 494 unit tests green.
+
+Open, found by the review (not fixed here):
+| # | Sev | Finding | Where |
+|---|---|---|---|
+| N10 | L | **A coach's AI event is replaced by a `coach_edit` event** (the same pattern N2 fixed for rollback): `applyCoachDiffToMeal` rebuilds history from `existingMeal.history`, so the `coach_ai` event just written is lost and the export loses the coach's AI snapshot. Passing `presetHistory` there would also change the trainee-facing summary text (it would become the AI event's summary instead of "המאמן X ערך…"), so a `summaryText` option is needed first. | `app/api/ai/analyze-meal/route.ts` ~L1680 |
+| R1 | L | The outbox mutex abandons a hung operation after 20 s but cannot cancel it; if it finishes later it can write a stale LS-fallback list next to a newer operation (needs an operation hung ≥ 20 s; the server idempotency key prevents a double apply). | `lib/offlineOutbox.ts` `createStorageMutex` |
+| R2 | L | Trainee sessions can still submit new events of AI kinds with arbitrary `itemsSnapshot` / `aiDetail`, which can fake the "saved by AI vs final" flags in the admin export. Not closed by the history sanitizer. | `lib/mealHistoryMerge.ts`, `lib/mealExport.ts` ~L325 |

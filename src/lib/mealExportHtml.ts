@@ -138,7 +138,7 @@ export function buildReportHtml(data: MealExportChunk): string {
   const check = (data.weeklyCheckIns || [])
     .map(
       (c) =>
-        `<tr><td>${fmtDate(c.date)}</td><td class="n">${nf(c.weightKg, 1)}</td><td class="n">${escapeHtml(c.energy)}/5</td><td class="n">${escapeHtml(c.hunger)}/5</td><td class="n">${escapeHtml(c.sleep)}/5</td><td>${escapeHtml(c.note || '')}</td></tr>`
+        `<tr><td>${fmtDate(c.date)}</td><td class="n">${c.weightKg > 0 ? nf(c.weightKg, 1) : '—'}</td><td class="n">${escapeHtml(c.energy)}/5</td><td class="n">${escapeHtml(c.hunger)}/5</td><td class="n">${escapeHtml(c.sleep)}/5</td><td>${escapeHtml(c.note || '')}</td></tr>`
     )
     .join('');
   const info = [

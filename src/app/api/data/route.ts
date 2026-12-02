@@ -209,17 +209,16 @@ function recordTraineeMealDiffsToHistory(
       const nextMeal = nextMeals[slotId];
       if (!prevMeal && !nextMeal) continue;
 
-      const mergedHist = mergeHistoryLists(
-        prevMeal?.history,
-        sanitizeTraineeClientHistory(nextMeal?.history, prevMeal?.history, {
-          id: actorId,
-          name: actorName,
-        })
-      );
+      const cleanClientHist = sanitizeTraineeClientHistory(nextMeal?.history, prevMeal?.history, {
+        id: actorId,
+        name: actorName,
+      });
+      const mergedHist = mergeHistoryLists(prevMeal?.history, cleanClientHist);
+      // judged on the cleaned list: an event the sanitizer dropped must not suppress the server's own diff event
       const clientAddedOwnEvent =
-        Array.isArray(nextMeal?.history) &&
-        nextMeal.history.length > 0 &&
-        !prevMeal?.history?.some((p) => p.id === nextMeal.history![0].id);
+        Array.isArray(cleanClientHist) &&
+        cleanClientHist.length > 0 &&
+        !prevMeal?.history?.some((p) => p.id === cleanClientHist[0].id);
 
       const finalNextItems = nextMeal?.items || [];
       const nextMealPhotos = resolveMealPhotos(nextMeal);

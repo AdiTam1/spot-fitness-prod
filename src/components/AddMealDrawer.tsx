@@ -654,6 +654,8 @@ export function AddMealDrawer({
   itemsRef.current = items;
   const existingEntryRef = useRef(existingEntry);
   existingEntryRef.current = existingEntry;
+  // id of the newest rollback event the local draft has already adopted (idempotent, order-independent)
+  const lastAdoptedRollbackIdRef = useRef<string | null>(null);
 
   // After a server-side rollback the server meal is the source of truth: REPLACE the local draft.
   // (The sync effect below only appends unseen items, so without this a rolled-back meal is shown
@@ -678,6 +680,8 @@ export function AddMealDrawer({
         dismissedExtrasKeysRef.current
       )
     );
+    const head = fresh.history?.[0];
+    if (head?.kind === 'rollback_snapshot') lastAdoptedRollbackIdRef.current = head.id;
   };
   const isSlotBgProcessing = Boolean(slotBgProcessingJob);
   const progressTicker = useAiProgressMessage(
@@ -693,6 +697,9 @@ export function AddMealDrawer({
       if (lastOpenedKeyRef.current !== openKey) {
         lastOpenedKeyRef.current = openKey;
         hadInitialItemsRef.current = Boolean(existingEntry?.items?.length);
+        const openHead = existingEntry?.history?.[0];
+        lastAdoptedRollbackIdRef.current =
+          openHead?.kind === 'rollback_snapshot' ? openHead.id : null;
         setItems(existingEntry?.items ? [...existingEntry.items] : []);
         dismissedExtrasKeysRef.current = new Set();
         setSuggestedExtras(
@@ -781,6 +788,15 @@ export function AddMealDrawer({
         }
         stopVoiceRecording(false);
       } else {
+        // A rollback that arrives through the server data (whatever the timing of the awaited
+        // call in the history tab) replaces the local draft once; never merge it into stale items.
+        const rollbackHead = existingEntry?.history?.[0];
+        if (
+          rollbackHead?.kind === 'rollback_snapshot' &&
+          rollbackHead.id !== lastAdoptedRollbackIdRef.current
+        ) {
+          adoptServerMealAfterRollback();
+        }
         const unackedCompletedAdjust = backgroundAiJobs.find(
           (j) =>
             j.status === 'completed' &&

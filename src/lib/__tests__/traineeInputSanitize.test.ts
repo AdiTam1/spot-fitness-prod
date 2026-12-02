@@ -34,14 +34,27 @@ describe('trainee-submitted array validation', () => {
     assert.deepEqual(sanitizeWeightHistory('nope'), []);
   });
 
-  it('coerces check-in ratings to 1..5 integers and never keeps non-numeric values', () => {
-    const [c] = sanitizeWeeklyCheckIns([
-      { id: 'c1', date: '2026-12-01', weightKg: 80, energyLevel: evil, hungerLevel: 9, sleepQuality: 4.4, note: `hi${evil}` },
+  it('rounds valid check-in ratings, drops check-ins whose ratings are not numbers (no invented values)', () => {
+    const out = sanitizeWeeklyCheckIns([
+      { id: 'c1', date: '2026-12-01', weightKg: 80, energyLevel: '4', hungerLevel: 2.4, sleepQuality: 5 },
+      { id: 'c2', date: '2026-12-02', weightKg: 80, energyLevel: evil, hungerLevel: 3, sleepQuality: 4 },
+      { id: 'c3', date: '2026-12-03', weightKg: 80, energyLevel: 9, hungerLevel: 3, sleepQuality: 4 },
     ]);
-    assert.equal(c.energyLevel, 3);
-    assert.equal(c.hungerLevel, 3);
-    assert.equal(c.sleepQuality, 4);
-    assert.ok(!(c.note || '').includes('<'));
+    assert.deepEqual(out.map((c) => c.id), ['c1']);
+    assert.equal(out[0].energyLevel, 4);
+    assert.equal(out[0].hungerLevel, 2);
+  });
+
+  it('keeps a check-in note verbatim (only trimmed and length-capped), including < and >', () => {
+    const [c] = sanitizeWeeklyCheckIns([
+      { id: 'c1', date: '2026-12-01', weightKg: 80, energyLevel: 4, hungerLevel: 2, sleepQuality: 5, note: '  אכלתי < 1500 קק"ל  ' },
+    ]);
+    assert.equal(c.note, 'אכלתי < 1500 קק"ל');
+    const [long] = sanitizeWeeklyCheckIns([
+      { id: 'c2', date: '2026-12-01', energyLevel: 4, hungerLevel: 2, sleepQuality: 5, note: 'x'.repeat(2000) },
+    ]);
+    assert.equal(long.note?.length, 600);
+    assert.equal(long.weightKg, 0);
   });
 
   it('drops check-ins without id/date and keeps well-formed ones unchanged', () => {
@@ -102,6 +115,20 @@ describe('meal history merge', () => {
     assert.equal(n2.actorId, 'tr-1');
     assert.equal(n2.actorName, 'Trainee');
     assert.equal(clean.find((e) => e.id === 's1')!.actorRole, 'coach', 'existing server events are untouched');
+  });
+
+  it('rejects new client events that are server-only kinds or dated far in the future', () => {
+    const future = new Date(Date.now() + 3 * 24 * 3600 * 1000).toISOString();
+    const nearFuture = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+    const client = [
+      ev('r1', '2026-12-01T10:00:00Z', { kind: 'rollback_snapshot' }),
+      ev('r2', '2026-12-01T10:00:00Z', { kind: 'restore_deleted' }),
+      ev('f1', future),
+      ev('ok-skew', nearFuture),
+      ev('ok-ai', '2026-12-01T10:00:00Z', { kind: 'ai_analyze' }),
+    ];
+    const clean = sanitizeTraineeClientHistory(client, [], { id: 'tr-1', name: 'T' })!;
+    assert.deepEqual(clean.map((e) => e.id), ['ok-skew', 'ok-ai']);
   });
 
   it('passes undefined history through', () => {

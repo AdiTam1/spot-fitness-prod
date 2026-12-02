@@ -279,6 +279,12 @@ export function splitRangeIntoChunks(
 // ---------------------------------------------------------------- numbers
 const r1 = (n: number): number => Math.round((Number.isFinite(n) ? n : 0) * 10) / 10;
 const num = (n: unknown): number => (typeof n === 'number' && Number.isFinite(n) ? n : 0);
+/** Like num() but accepts numeric strings ("4"); anything else (markup, empty, missing) becomes 0. */
+const numLoose = (n: unknown): number => {
+  if (n === null || n === undefined || n === '') return 0;
+  const v = Number(n);
+  return Number.isFinite(v) ? v : 0;
+};
 
 function sumMacros(items: Array<{ kcal: number; protein: number; carbs: number; fat: number }>): ExportMacros {
   const t = { kcal: 0, protein: 0, carbs: 0, fat: 0 };
@@ -559,10 +565,10 @@ export function buildMealExportChunk(
       .filter((c) => c && c.date >= from && c.date <= to)
       .map((c) => ({
         date: c.date,
-        weightKg: num(c.weightKg),
-        energy: num(c.energyLevel),
-        hunger: num(c.hungerLevel),
-        sleep: num(c.sleepQuality),
+        weightKg: numLoose(c.weightKg),
+        energy: numLoose(c.energyLevel),
+        hunger: numLoose(c.hungerLevel),
+        sleep: numLoose(c.sleepQuality),
         note: opts.anonymize ? undefined : c.note,
       }));
     chunk.measurements = (Array.isArray(trainee.measurementsHistory) ? trainee.measurementsHistory : [])

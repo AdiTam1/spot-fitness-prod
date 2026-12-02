@@ -39,19 +39,20 @@ export function sanitizeWeeklyCheckIns(raw: unknown): WeeklyCheckInEntry[] {
     if (!r) continue;
     const id = sanitizeText(r.id, 80);
     const date = sanitizeText(r.date, 40);
-    if (!id || !date) continue;
-    const rating = (v: unknown) => {
-      const n = finiteIn(v, 1, 5);
-      return n === null ? 3 : Math.round(n);
-    };
-    const note = sanitizeText(r.note, 600);
+    const energy = finiteIn(r.energyLevel, 1, 5);
+    const hunger = finiteIn(r.hungerLevel, 1, 5);
+    const sleep = finiteIn(r.sleepQuality, 1, 5);
+    // an element without identity or without valid ratings is junk: drop it rather than invent values
+    if (!id || !date || energy === null || hunger === null || sleep === null) continue;
+    // Free text is kept verbatim (escaped wherever it is rendered; "< 1500" must survive), only length-capped.
+    const note = typeof r.note === 'string' ? r.note.trim().slice(0, 600) : '';
     out.push({
       id,
       date,
       weightKg: finiteIn(r.weightKg, 0, 500) ?? 0,
-      energyLevel: rating(r.energyLevel),
-      hungerLevel: rating(r.hungerLevel),
-      sleepQuality: rating(r.sleepQuality),
+      energyLevel: Math.round(energy),
+      hungerLevel: Math.round(hunger),
+      sleepQuality: Math.round(sleep),
       ...(note ? { note } : {}),
     });
   }

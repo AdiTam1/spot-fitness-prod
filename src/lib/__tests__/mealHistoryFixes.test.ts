@@ -79,6 +79,28 @@ test('export chunk coerces check-in ratings to numbers', () => {
   assert.equal(chunk.weeklyCheckIns?.[0].hunger, 3);
 });
 
+test('export keeps numeric-string ratings and the report shows a missing check-in weight as a dash', () => {
+  const chunk = buildMealExportChunk(
+    {
+      id: 'tr-1',
+      name: 'x',
+      logs: {},
+      weightHistory: [],
+      weeklyCheckIns: [{ id: 'c', date: '2026-12-01', energyLevel: '4', hungerLevel: 3, sleepQuality: 4 }],
+    } as never,
+    '2026-12-01',
+    '2026-12-02',
+    { mode: 'admin', anonymize: false, includeAi: false } as never
+  );
+  assert.equal(chunk.weeklyCheckIns?.[0].energy, 4);
+  assert.equal(chunk.weeklyCheckIns?.[0].weightKg, 0);
+  const html = buildReportHtml({
+    ...(reportBase as object),
+    weeklyCheckIns: [{ date: '2026-12-01', weightKg: 0, energy: 4, hunger: 3, sleep: 4 }],
+  } as never);
+  assert.ok(html.includes('<td class="n">—</td><td class="n">4/5</td>'));
+});
+
 import { appendMealHistoryEntry, applyCoachDiffToMeal, doesMealMatchHistorySnapshot } from '@/lib/mealHistory';
 import type { LoggedMealEntry, MealHistoryEntry } from '@/types/nutrition';
 
