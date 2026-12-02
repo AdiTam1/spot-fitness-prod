@@ -260,3 +260,21 @@ test('P5 helpers: newest non-trainee event, known id for a save, staleness', () 
   assert.equal(isStaleAgainstCoachEdit(history, undefined), false, 'legacy client');
   assert.equal(isStaleAgainstCoachEdit([hev('t', 'trainee')], ''), false, 'no coach event on the server');
 });
+
+test('P5: the 45-event cap never causes a false conflict; an unseen newer coach event still does', () => {
+  const at = (min: number) => new Date(Date.UTC(2026, 11, 1, 10, min)).toISOString();
+  const withTs = (e: MealHistoryEntry, min: number) => ({ ...e, timestamp: at(min) }) as MealHistoryEntry;
+  const server = [withTs(hev('t-new', 'trainee'), 50), withTs(hev('c-old', 'coach'), 5)];
+  // client list was capped: it holds only events newer than the coach event
+  const capped = Array.from({ length: 45 }, (_, i) => withTs(hev(`t${i}`, 'trainee'), 10 + i));
+  assert.equal(isStaleAgainstCoachEdit(server, '', capped), false, 'coach event is older than everything the client holds');
+  // a SHORT client list that lacks an older coach event never saw it (nothing was trimmed)
+  assert.equal(isStaleAgainstCoachEdit(server, '', [withTs(hev('t-new', 'trainee'), 50)]), true);
+  // the coach event is newer than the client's oldest event and absent from its list: really unseen
+  const server2 = [withTs(hev('c-new', 'coach'), 30), withTs(hev('t0', 'trainee'), 10)];
+  assert.equal(isStaleAgainstCoachEdit(server2, '', [withTs(hev('t0', 'trainee'), 10)]), true);
+  // the client has it in its list (even if not first)
+  assert.equal(isStaleAgainstCoachEdit(server2, 'other', [withTs(hev('c-new', 'coach'), 30)]), false);
+  // empty client history + a coach event on the server = unseen
+  assert.equal(isStaleAgainstCoachEdit(server2, '', []), true);
+});

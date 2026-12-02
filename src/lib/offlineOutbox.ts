@@ -1,3 +1,4 @@
+import { coachConflictKey, recentCoachConflictChoice, rememberCoachConflictChoice } from './coachConflictDecision';
 import type { DailyLog, LoggedMealEntry, TraineeProfile } from '../types/nutrition';
 
 export type OutboxActorRole = 'admin' | 'coach' | 'trainee';
@@ -839,9 +840,12 @@ export function flushOfflineOutbox(opts?: {
   onAuthRejected?: (status: number, body: { code?: string; error?: string } | null) => void;
   /**
    * A coach changed the meal after the queued change was made (HTTP 412 MEAL_EDITED_BY_COACH).
-   * 'keep_mine' resends it with an explicit override; 'take_theirs' (default) drops it and reports it.
+   * 'keep_mine' resends it with an explicit override; 'take_theirs' (default) drops it and reports it;
+   * 'defer' (nobody is looking at the app) keeps it queued untouched for a later flush.
    */
-  onCoachEditConflict?: (item: OfflineOutboxItem) => Promise<'keep_mine' | 'take_theirs'> | 'keep_mine' | 'take_theirs';
+  onCoachEditConflict?: (
+    item: OfflineOutboxItem
+  ) => Promise<'keep_mine' | 'take_theirs' | 'defer'> | 'keep_mine' | 'take_theirs' | 'defer';
 }): Promise<FlushOfflineOutboxResult> {
   if (typeof window === 'undefined') {
     return Promise.resolve({
@@ -918,6 +922,7 @@ export function flushOfflineOutbox(opts?: {
         inFlightItemId = item.id;
 
         try {
+          let overrideSent = false;
           let res = await doFetch('/api/data', {
             method: 'POST',
             headers: {
@@ -930,15 +935,37 @@ export function flushOfflineOutbox(opts?: {
           });
 
           if (res.status === 412) {
-            const conflict = (await res.clone().json().catch(() => null)) as { code?: string } | null;
+            const conflict = (await res.clone().json().catch(() => null)) as {
+              code?: string;
+              coachEventId?: string;
+            } | null;
             if (conflict?.code === 'MEAL_EDITED_BY_COACH') {
-              let choice: 'keep_mine' | 'take_theirs' = 'take_theirs';
-              try {
-                choice = (await opts.onCoachEditConflict?.(item)) ?? 'take_theirs';
-              } catch {
-                choice = 'take_theirs';
+              const decisionKey = coachConflictKey(
+                item.traineeId,
+                item.date,
+                item.mealSlotId || String(item.payload?.mealSlotId || ''),
+                String(conflict.coachEventId || '')
+              );
+              let choice: 'keep_mine' | 'take_theirs' | 'defer' =
+                recentCoachConflictChoice(decisionKey) ?? 'take_theirs';
+              if (!recentCoachConflictChoice(decisionKey)) {
+                let answered = false;
+                try {
+                  const answer = await opts.onCoachEditConflict?.(item);
+                  answered = answer !== undefined;
+                  choice = answer ?? 'take_theirs';
+                } catch {
+                  choice = 'take_theirs';
+                }
+                // only a real answer from the user is remembered, never a default or a failed dialog
+                if (answered && choice !== 'defer') rememberCoachConflictChoice(decisionKey, choice);
+              }
+              if (choice === 'defer') {
+                blockedLanes.add(lane);
+                continue;
               }
               if (choice === 'keep_mine') {
+                overrideSent = true;
                 // own timeout: the user may have taken a while to answer
                 const retryCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
                 const retryTimer = retryCtrl
@@ -961,6 +988,8 @@ export function flushOfflineOutbox(opts?: {
               } else {
                 await removeOfflineOutboxItem(item.id);
                 reconcileNeeded = true;
+                // later queued edits of the same meal were built on top of the dropped change
+                blockedLanes.add(lane);
                 opts?.onPermanentReject?.(
                   item,
                   'המאמן ערך את הארוחה לפני שהשינוי סונכרן — נטענה גרסת המאמן והשינוי המקומי לא נשמר'
@@ -971,6 +1000,7 @@ export function flushOfflineOutbox(opts?: {
           }
 
           if (res.ok) {
+            if (overrideSent) reconcileNeeded = true; // learn the coach's events so the next save is not stale
             try {
               await removeOfflineOutboxItem(item.id);
             } catch {

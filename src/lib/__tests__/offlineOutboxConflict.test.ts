@@ -11,6 +11,7 @@ const fakeLs = {
 (globalThis as unknown as { window: unknown }).window = { localStorage: fakeLs, navigator: { onLine: true } };
 
 const mod = import('../offlineOutbox');
+const decisions = import('../coachConflictDecision');
 type Call = { body: Record<string, unknown>; key: string | null };
 
 const enqueue = async () =>
@@ -32,9 +33,12 @@ function fakeFetch(answers: Response[], calls: Call[]): typeof fetch {
     return answers.shift()!;
   }) as unknown as typeof fetch;
 }
-const CONFLICT = () => json(412, { code: 'MEAL_EDITED_BY_COACH', conflict: true });
+const CONFLICT = (coachEventId = 'c1') => json(412, { code: 'MEAL_EDITED_BY_COACH', conflict: true, coachEventId });
 
-beforeEach(() => store.clear());
+beforeEach(async () => {
+  store.clear();
+  (await decisions).clearCoachConflictChoicesForTests();
+});
 
 describe('outbox flush on a coach-edit conflict', () => {
   it('keep_mine: resends the same item with overrideCoachEdit and the same idempotency key', async () => {
@@ -109,6 +113,86 @@ describe('outbox flush on a coach-edit conflict', () => {
     const left = await m.getOfflineOutboxItems('u1');
     assert.equal(left.length, 1, 'kept for a later retry');
     assert.equal(left[0].serverFailures, 1);
+  });
+
+  it('keep_mine asks the page to reconcile (reload) so the next save is not stale', async () => {
+    const m = await mod;
+    await enqueue();
+    const res = await m.flushOfflineOutbox({
+      actorUserId: 'u1',
+      fetchFn: fakeFetch([CONFLICT(), json(200, { ok: true })], []),
+      onCoachEditConflict: async () => 'keep_mine' as const,
+    });
+    assert.equal(res.reconcileNeeded, true);
+  });
+
+  it('defer (nobody is looking) keeps the item untouched, sends nothing more and does not remember a decision', async () => {
+    const m = await mod;
+    await enqueue();
+    const calls: Call[] = [];
+    const res = await m.flushOfflineOutbox({
+      actorUserId: 'u1',
+      fetchFn: fakeFetch([CONFLICT()], calls),
+      onCoachEditConflict: () => 'defer',
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(res.synced, 0);
+    const left = await m.getOfflineOutboxItems('u1');
+    assert.equal(left.length, 1);
+    assert.equal(left[0].status, 'pending');
+    assert.equal(left[0].serverFailures, 0);
+    // a later flush with someone present asks normally
+    let asked = 0;
+    await m.flushOfflineOutbox({
+      actorUserId: 'u1',
+      ignoreBackoff: true,
+      fetchFn: fakeFetch([CONFLICT(), json(200, { ok: true })], []),
+      onCoachEditConflict: () => {
+        asked += 1;
+        return 'keep_mine';
+      },
+    });
+    assert.equal(asked, 1);
+  });
+
+  it('the same answer is reused for the same coach edit (no second dialog) but a newer coach edit asks again', async () => {
+    const m = await mod;
+    let asked = 0;
+    const handler = () => {
+      asked += 1;
+      return 'keep_mine' as const;
+    };
+    await enqueue();
+    await m.flushOfflineOutbox({ actorUserId: 'u1', fetchFn: fakeFetch([CONFLICT('c1'), json(200, {})], []), onCoachEditConflict: handler });
+    await enqueue();
+    await m.flushOfflineOutbox({ actorUserId: 'u1', fetchFn: fakeFetch([CONFLICT('c1'), json(200, {})], []), onCoachEditConflict: handler });
+    assert.equal(asked, 1, 'same coach event: remembered');
+    await enqueue();
+    await m.flushOfflineOutbox({ actorUserId: 'u1', fetchFn: fakeFetch([CONFLICT('c2'), json(200, {})], []), onCoachEditConflict: handler });
+    assert.equal(asked, 2, 'a newer coach edit must ask again');
+  });
+
+  it('take_theirs blocks later queued edits of the same meal for this flush', async () => {
+    const m = await mod;
+    await enqueue();
+    // a second item of the same lane that could not be merged (it was in flight when queued)
+    store.set(
+      'spot_offline_outbox_fallback_v1',
+      JSON.stringify([
+        ...JSON.parse(store.get('spot_offline_outbox_fallback_v1')!),
+        { id: 'ob-2', actorUserId: 'u1', actorRole: 'trainee', traineeId: 'u1', date: '2026-12-01', mealSlotId: 'm1',
+          action: 'upsert-meal-slot', payload: { action: 'upsert-meal-slot', mealSlotId: 'm1', meal: { items: [] } },
+          queuedAt: Date.now() + 1000, status: 'pending', attempts: 0, serverFailures: 0 },
+      ])
+    );
+    const calls: Call[] = [];
+    await m.flushOfflineOutbox({
+      actorUserId: 'u1',
+      fetchFn: fakeFetch([CONFLICT()], calls),
+      onCoachEditConflict: () => 'take_theirs',
+    });
+    assert.equal(calls.length, 1, 'ob-2 was not sent in the same pass');
+    assert.deepEqual((await m.getOfflineOutboxItems('u1')).map((i) => i.id), ['ob-2']);
   });
 
   it('other 412 bodies keep the old behaviour (permanent rejection, no prompt)', async () => {

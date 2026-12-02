@@ -82,6 +82,8 @@ describe('trainee save vs coach edit (412)', () => {
     assert.equal(stale.status, 412);
     const body = await stale.json();
     assert.equal(body.code, 'MEAL_EDITED_BY_COACH');
+    const coachEv = (await readMeal('m1')).history.find((h: any) => h.actorRole !== 'trainee');
+    assert.equal(body.coachEventId, coachEv.id, 'the answer names the coach event so a decision applies to that edit only');
     assert.deepEqual((await readMeal('m1')).items.map((i: any) => i.name), ['עוף'], 'coach version untouched');
 
     const forced = await traineeSave('m1', [it0('a', 'אורז', 200), it0('b', 'תפוח', 80)], { baseCoachEventId: '', overrideCoachEdit: true });

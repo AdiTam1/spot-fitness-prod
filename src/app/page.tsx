@@ -2,6 +2,11 @@
 
 import { applyWeighIn } from '@/lib/weightHistory';
 import { knownCoachEventIdForSave } from '@/lib/mealHistoryMerge';
+import {
+  coachConflictKey,
+  recentCoachConflictChoice,
+  rememberCoachConflictChoice,
+} from '@/lib/coachConflictDecision';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Modal } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
@@ -153,15 +158,17 @@ import {
 } from '@/lib/webPushClient';
 
 /** The trainee decides what happens when a coach edited the meal before the trainee's change was saved. */
-function askKeepMineOverCoachEdit(what: string): boolean {
-  return (
+function askKeepMineOverCoachEdit(what: string): 'keep_mine' | 'take_theirs' | 'defer' {
+  // a dialog nobody can see (background tab) is auto-dismissed as "cancel": never let that discard a change
+  if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return 'defer';
+  const keep =
     typeof window !== 'undefined' &&
     window.confirm(
       `המאמן ערך את ${what} (או הוסיף משוב) לפני שהשינוי שלך נשמר.\n\n` +
         'אישור — לשמור את השינוי שלי (זה ידרוס את עריכת המאמן).\n' +
         'ביטול — לטעון את גרסת המאמן (השינוי שלך לא יישמר).'
-    )
-  );
+    );
+  return keep ? 'keep_mine' : 'take_theirs';
 }
 
 export default function HomePage() {
@@ -517,9 +524,7 @@ export default function HomePage() {
           });
         },
         onCoachEditConflict: (item) =>
-          askKeepMineOverCoachEdit(item.label ? `"${item.label}"` : 'הארוחה')
-            ? 'keep_mine'
-            : 'take_theirs',
+          askKeepMineOverCoachEdit(item.label ? `"${item.label}"` : 'הארוחה'),
         onDeadLetter: (item, errorMsg) => {
           notifications.show({
             title: `שמירת ${item.label || 'הנתונים'} נכשלה לאחר מספר ניסיונות`,
@@ -2011,13 +2016,33 @@ export default function HomePage() {
       idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
     );
     if (posted.res?.status === 412 && granular.kind === 'upsert-meal-slot') {
-      const conflict = (await posted.res.clone().json().catch(() => null)) as { code?: string } | null;
-      if (conflict?.code === 'MEAL_EDITED_BY_COACH' && askKeepMineOverCoachEdit('הארוחה')) {
-        // explicit override of the coach's edit, chosen by the trainee
-        posted = await postDataActionDetailed(
-          { ...requestPayload, overrideCoachEdit: true },
-          idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
+      const conflict = (await posted.res.clone().json().catch(() => null)) as {
+        code?: string;
+        coachEventId?: string;
+      } | null;
+      if (conflict?.code === 'MEAL_EDITED_BY_COACH') {
+        const decisionKey = coachConflictKey(
+          granular.traineeId,
+          granular.date,
+          granular.mealSlotId,
+          String(conflict.coachEventId || '')
         );
+        const choice = recentCoachConflictChoice(decisionKey) ?? askKeepMineOverCoachEdit('הארוחה');
+        if (choice !== 'defer') rememberCoachConflictChoice(decisionKey, choice);
+        if (choice === 'keep_mine') {
+          // explicit override of the coach's edit, chosen by the trainee; kept on the payload so a queued
+          // retry of this same request does not ask again
+          Object.assign(requestPayload, { overrideCoachEdit: true });
+          posted = await postDataActionDetailed(
+            requestPayload,
+            idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
+          );
+          if (posted.res?.ok) {
+            // learn the coach's events (one refetch, only after a resolved conflict) so the next save is not stale
+            lastSyncVersionRef.current = null;
+            void fetchAuthorizedData({ force: true });
+          }
+        }
       }
     }
     const { res, payloadKB, durationMs, timedOut, networkError } = posted;

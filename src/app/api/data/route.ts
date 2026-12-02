@@ -85,6 +85,7 @@ import { clampLoggedItems } from '@/lib/loggedItemClamp';
 import {
   isStaleAgainstCoachEdit,
   mergeHistoryLists,
+  newestNonTraineeEventId,
   sanitizeTraineeClientHistory,
 } from '@/lib/mealHistoryMerge';
 import {
@@ -2684,6 +2685,7 @@ async function handleDataPost(
       let blockedRejected = false;
       let replayedByDbIdem = false;
       let coachEditConflict = false;
+      let conflictCoachEventId = '';
       // Sent by trainee clients: id of the newest coach/admin event they had seen for this meal.
       const knownCoachEventId = (body as { baseCoachEventId?: unknown }).baseCoachEventId;
       const overrideCoachEdit = (body as { overrideCoachEdit?: unknown }).overrideCoachEdit === true;
@@ -2706,9 +2708,14 @@ async function handleDataPost(
           if (
             session.role === 'trainee' &&
             !overrideCoachEdit &&
-            isStaleAgainstCoachEdit(t.logs?.[dateKey]?.meals?.[mealSlotId]?.history, knownCoachEventId)
+            isStaleAgainstCoachEdit(
+              t.logs?.[dateKey]?.meals?.[mealSlotId]?.history,
+              knownCoachEventId,
+              rawMeal.history
+            )
           ) {
             coachEditConflict = true;
+            conflictCoachEventId = newestNonTraineeEventId(t.logs?.[dateKey]?.meals?.[mealSlotId]?.history);
             return t;
           }
           const curDay: DailyLog = t.logs?.[dateKey] || {
@@ -2841,11 +2848,12 @@ async function handleDataPost(
         ctx.setErrorCode('MEAL_EDITED_BY_COACH', 'המאמן ערך את הארוחה לפני השמירה');
         return NextResponse.json(
           {
-            error: 'המאמן ערך את הארוחה (או הוסיף משוב) לפני שהשינוי שלך נשמר',
+            error: 'המאמן ערך את הארוחה (או הוסיף משוב) לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסת המאמן',
             code: 'MEAL_EDITED_BY_COACH',
             conflict: true,
             date: dateKey,
             mealSlotId,
+            coachEventId: conflictCoachEventId,
           },
           { status: 412 }
         );

@@ -97,12 +97,28 @@ export function knownCoachEventIdForSave(meal: { history?: MealHistoryEntry[] } 
   return Array.isArray(meal?.history) ? newestNonTraineeEventId(meal!.history) : undefined;
 }
 
-/** True when the server meal has a coach/admin event the client has not seen (stale save). */
+/**
+ * True when the server meal has a coach/admin event the client has not seen (stale save).
+ * `knownCoachEventId` only has to be a string (it marks a client that can handle the conflict answer; legacy
+ * clients omit it and are never blocked). Whether the event was really unseen is decided from the history the
+ * client submitted: it counts as seen when its id is in that list, and as trimmed (not unseen) when it is older
+ * than everything the client holds, because the 45-event cap drops the oldest events first.
+ */
 export function isStaleAgainstCoachEdit(
   serverHistory: MealHistoryEntry[] | undefined,
-  knownCoachEventId: unknown
+  knownCoachEventId: unknown,
+  clientHistory?: MealHistoryEntry[]
 ): boolean {
   if (typeof knownCoachEventId !== 'string') return false; // legacy client: no check
   const serverId = newestNonTraineeEventId(serverHistory);
-  return serverId !== '' && serverId !== knownCoachEventId;
+  if (serverId === '' || serverId === knownCoachEventId) return false;
+  const client = Array.isArray(clientHistory) ? clientHistory : [];
+  if (client.some((e) => e && e.id === serverId)) return false;
+  const serverEvent = (serverHistory || []).find((e) => e && e.id === serverId);
+  const serverTs = Date.parse(serverEvent?.timestamp || '');
+  const clientTimes = client.map((e) => Date.parse(e?.timestamp || '')).filter((t) => Number.isFinite(t));
+  // only a list that is AT the cap can have lost older events; a short list that lacks the event never saw it
+  const atCap = client.length >= MAX_MEAL_HISTORY_ENTRIES_MERGED;
+  if (atCap && Number.isFinite(serverTs) && clientTimes.length > 0 && serverTs < Math.min(...clientTimes)) return false;
+  return true;
 }
