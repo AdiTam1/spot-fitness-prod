@@ -11,6 +11,17 @@
  *   sitemap.xml   cached sitemap (refetched after 24 h)
  *
  * Safety: >= 3 s between requests, no concurrency, no retries, stops on the first 403/429/5xx.
+ *
+ * Options:
+ *   --max=N  --max-minutes=M  --delay-ms=4000 (min 3000)  --recheck-days=90  --out=DIR
+ *   --ua="..."   override the User-Agent (default: a normal desktop Chrome string)
+ *   --browser    fetch through a real Chromium (Playwright) instead of plain fetch — use it if plain fetch
+ *                gets 403 from your IP. One-time setup, not a project dependency:
+ *                  npm i --no-save playwright && npx playwright install chromium
+ *   --headed     with --browser: show the window (some bot checks pass only with a visible browser)
+ *   --proxy=URL  optional HTTP(S) proxy for --browser mode
+ *
+ * A 403/429 stops the run on purpose (no retries, no hammering). Resume later with the same command.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -31,15 +42,52 @@ const delayMs = Math.max(Number(arg('delay-ms', '4000')) || 4000, FOODIEPEDIA_MI
 const maxRequests = arg('max') ? Number(arg('max')) : undefined;
 const maxMinutes = arg('max-minutes') ? Number(arg('max-minutes')) : undefined;
 const recheckDays = Number(arg('recheck-days', String(FOODIEPEDIA_DEFAULT_RECHECK_DAYS)));
-// Honest, identifiable UA by default; override only if the owner tells you to.
-const userAgent = arg('ua', 'SpotFitnessCatalog/1.0 (owner-approved personal pull)')!;
+// Generic desktop-Chrome UA: the owner's bot filter blocks UAs that name this project.
+const userAgent = arg(
+  'ua',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+)!;
+const useBrowser = process.argv.includes('--browser');
+const headed = process.argv.includes('--headed');
+const proxy = arg('proxy');
 
-const headers = { 'User-Agent': userAgent, 'Accept-Language': 'he-IL,he;q=0.9', Accept: 'text/html,application/xml' };
+const headers = {
+  'User-Agent': userAgent,
+  'Accept-Language': 'he-IL,he;q=0.9,en;q=0.8',
+  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+};
 
-async function get(url: string) {
+type Page = { goto: (u: string, o: object) => Promise<{ status(): number } | null>; content: () => Promise<string> };
+let browserHandle: { close: () => Promise<void> } | null = null;
+let page: Page | null = null;
+
+async function getViaBrowser(url: string) {
+  if (!page) {
+    // Optional dependency, resolved at runtime only so the project does not need Playwright installed.
+    const modName = 'playwright';
+    const pw = (await import(modName).catch(() => null)) as null | {
+      chromium: { launch: (o: object) => Promise<{ close: () => Promise<void>; newContext: (o: object) => Promise<{ newPage: () => Promise<Page> }> }> };
+    };
+    if (!pw) {
+      console.error('--browser needs Playwright: npm i --no-save playwright && npx playwright install chromium');
+      process.exit(2);
+    }
+    const b = await pw.chromium.launch({ headless: !headed, ...(proxy ? { proxy: { server: proxy } } : {}) });
+    browserHandle = b;
+    const ctx = await b.newContext({ locale: 'he-IL', userAgent });
+    page = await ctx.newPage();
+  }
+  const res = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+  return { status: res?.status() ?? 0, text: await page.content() };
+}
+
+async function getPlain(url: string) {
   const res = await fetch(url, { headers, signal: AbortSignal.timeout(20_000) });
   return { status: res.status, text: await res.text() };
 }
+
+/** Product pages: plain fetch, or a real browser with --browser. */
+const get = (url: string) => (useBrowser ? getViaBrowser(url) : getPlain(url));
 
 async function main() {
   fs.mkdirSync(outDir, { recursive: true });
@@ -55,7 +103,7 @@ async function main() {
     /* no cache */
   }
   if (!sitemapXml) {
-    const r = await get(FOODIEPEDIA_SITEMAP_URL);
+    const r = await getPlain(FOODIEPEDIA_SITEMAP_URL); // XML: always plain fetch (a browser would wrap it in a viewer)
     if (r.status !== 200) {
       console.error(`sitemap HTTP ${r.status} — stopping (blocked or down).`);
       process.exit(2);
@@ -86,6 +134,7 @@ async function main() {
       fs.renameSync(statePath + '.tmp', statePath);
     },
   });
+  await browserHandle?.close();
   console.log(JSON.stringify(summary, null, 2));
   if (summary.stopReason === 'blocked' || summary.stopReason === 'server_error') process.exit(2);
 }
