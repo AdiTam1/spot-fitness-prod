@@ -10,8 +10,14 @@ import { foodiepediaBarcodeFromUrl, isFoodiepediaProductUrl, parseFoodiepediaPro
 /** Hard floor: never faster than one request per 3 s, whatever the caller passes. */
 export const FOODIEPEDIA_MIN_DELAY_MS = 3000;
 export const FOODIEPEDIA_DEFAULT_RECHECK_DAYS = 90;
+/** A page that timed out is skipped for a week (the site may be rendering it slowly or have a bug there). */
+export const FOODIEPEDIA_TIMEOUT_RECHECK_DAYS = 7;
+/** The CLI stops only after this many timeouts in a row (the site is then clearly down). */
+export const FOODIEPEDIA_DEFAULT_STOP_AFTER_TIMEOUTS = 500;
+/** Extra wait before the next page after consecutive timeouts doubles each time, up to this cap. */
+export const FOODIEPEDIA_TIMEOUT_BACKOFF_CAP_MS = 60_000;
 
-export type FoodiepediaVisitResult = 'item' | 'no_nutrition' | 'invalid' | 'partial' | 'gone';
+export type FoodiepediaVisitResult = 'item' | 'no_nutrition' | 'invalid' | 'partial' | 'gone' | 'timeout';
 
 export interface FoodiepediaState {
   version: 1;
@@ -30,6 +36,7 @@ export interface FoodiepediaCrawlSummary {
   invalid: number;
   partial: number;
   gone: number;
+  timeouts: number;
   pendingAfter: number;
   lastStatus?: number;
   /** Set with stopReason 'network_error' (timeout, TLS, DNS ...). */
@@ -48,6 +55,8 @@ export interface FoodiepediaCrawlOptions {
   /** Called every `checkpointEvery` requests and at the end — persist `state` here. */
   onCheckpoint?: (state: FoodiepediaState) => void | Promise<void>;
   delayMs?: number;
+  /** Stop after this many timeouts in a row. 0 (library default) = never stop, slow down instead. The CLI uses 500. */
+  maxConsecutiveTimeouts?: number;
   maxRequests?: number;
   deadlineMs?: number;
   recheckDays?: number;
@@ -70,12 +79,23 @@ export function selectPendingFoodiepediaUrls(
       const v = state.visited[url];
       if (!v) return true;
       const age = nowMs - Date.parse(v.at);
-      return !(Number.isFinite(age) && age < maxAge);
+      const window = v.result === 'timeout' ? FOODIEPEDIA_TIMEOUT_RECHECK_DAYS * 86_400_000 : maxAge;
+      return !(Number.isFinite(age) && age < window);
     });
   // The sitemap is sorted by barcode, so foreign imports (short barcodes, usually calories-only) come first.
   // Israeli products (729...) are what users scan here: crawl them first. Order inside each group is kept.
   const israeli = (u: string) => (foodiepediaBarcodeFromUrl(u) ?? '').startsWith('729');
   return [...pending.filter(israeli), ...pending.filter((u) => !israeli(u))];
+}
+
+function isTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const cause = (err as { cause?: { code?: string } }).cause;
+  return (
+    err.name === 'TimeoutError' ||
+    err.name === 'AbortError' ||
+    /TIMEOUT/i.test(String(cause?.code ?? ''))
+  );
 }
 
 export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promise<FoodiepediaCrawlSummary> {
@@ -93,10 +113,12 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
     invalid: 0,
     partial: 0,
     gone: 0,
+    timeouts: 0,
     pendingAfter: pending.length,
   };
 
   let idx = 0;
+  let consecutiveTimeouts = 0;
   for (; idx < pending.length; idx++) {
     if (opts.maxRequests !== undefined && s.requests >= opts.maxRequests) {
       s.stopReason = 'max_requests';
@@ -106,7 +128,11 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
       s.stopReason = 'deadline';
       break;
     }
-    if (s.requests > 0 && delay > 0) await sleep(delay);
+    if (s.requests > 0 && delay > 0) {
+      // After timeouts the server is struggling: wait longer (2x, 4x, ... capped), reset by the next good page.
+      const backoff = consecutiveTimeouts > 0 ? Math.min(FOODIEPEDIA_TIMEOUT_BACKOFF_CAP_MS, delay * 2 ** consecutiveTimeouts) : 0;
+      await sleep(delay + backoff);
+    }
 
     const url = pending[idx];
     // Sitemap URLs are raw Hebrew; send them percent-encoded.
@@ -114,12 +140,25 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
     try {
       res = await opts.fetchPage(encodeURI(decodeURI(url)));
     } catch (err) {
-      // Timeout / TLS / DNS: stop cleanly (progress is saved below), no retry. Re-run later to resume.
       s.requests++;
-      s.stopReason = 'network_error';
       s.error = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+      if (isTimeoutError(err)) {
+        // This page hangs (also in a normal browser, per the owner). Skip it, never retry it right away.
+        opts.state.visited[url] = { at: new Date(now()).toISOString(), result: 'timeout' };
+        s.timeouts++;
+        consecutiveTimeouts++;
+        if (opts.maxConsecutiveTimeouts && consecutiveTimeouts >= opts.maxConsecutiveTimeouts) {
+          s.stopReason = 'network_error';
+          idx++; // this page is recorded, it is no longer pending
+          break;
+        }
+        continue;
+      }
+      // TLS / DNS / connection reset: stop cleanly (progress is saved below), no retry.
+      s.stopReason = 'network_error';
       break;
     }
+    consecutiveTimeouts = 0;
     s.requests++;
     s.lastStatus = res.status;
 

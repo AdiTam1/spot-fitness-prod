@@ -9,6 +9,7 @@ import {
   parseFoodiepediaProduct,
 } from '../scrapers/foodiepediaParser';
 import {
+  FOODIEPEDIA_DEFAULT_STOP_AFTER_TIMEOUTS,
   FOODIEPEDIA_MIN_DELAY_MS,
   emptyFoodiepediaState,
   runFoodiepediaCrawl,
@@ -171,7 +172,7 @@ describe('foodiepedia crawl', () => {
     assert.equal(s.pendingAfter, 3);
   });
 
-  it('a network error (timeout) stops cleanly, saves progress and does not retry', async () => {
+  it('a TLS/DNS network error stops cleanly, saves progress and does not retry', async () => {
     const state = emptyFoodiepediaState();
     let calls = 0;
     let checkpoints = 0;
@@ -180,19 +181,110 @@ describe('foodiepedia crawl', () => {
       state, delayMs: 0, sleep: noSleep,
       fetchPage: async () => {
         calls++;
-        if (calls === 2) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+        if (calls === 2) throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY' } });
         return { status: 404, text: '' };
       },
       onItem: () => {},
       onCheckpoint: () => { checkpoints++; },
     });
     assert.equal(s.stopReason, 'network_error');
-    assert.match(s.error ?? '', /TimeoutError/);
     assert.equal(calls, 2);
     assert.equal(s.gone, 1);
     assert.equal(Object.keys(state.visited).length, 1); // the failed page is not marked visited
     assert.ok(checkpoints >= 1);
     assert.equal(s.pendingAfter, 2);
+  });
+
+  it('a page that times out is skipped (never retried now) and the run continues', async () => {
+    const state = emptyFoodiepediaState();
+    const seen: string[] = [];
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap([U(1), U(2), U(3)]),
+      state, delayMs: 0, sleep: noSleep,
+      fetchPage: async (u) => {
+        seen.push(u);
+        if (u.endsWith('0001/')) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+        return { status: 404, text: '' };
+      },
+      onItem: () => {},
+    });
+    assert.equal(s.stopReason, 'done');
+    assert.equal(s.timeouts, 1);
+    assert.equal(s.gone, 2);
+    assert.equal(seen.length, 3); // each page asked exactly once
+    assert.equal(state.visited[U(1)].result, 'timeout');
+    // a timed-out page is not asked again within a week, but is after that
+    assert.equal(selectPendingFoodiepediaUrls(sitemap([U(1)]), state, Date.now()).length, 0);
+    assert.equal(selectPendingFoodiepediaUrls(sitemap([U(1)]), state, Date.now() + 8 * 86_400_000).length, 1);
+  });
+
+  it('never stops because of timeouts by default: every page is asked once and the run finishes', async () => {
+    let calls = 0;
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap([U(1), U(2), U(3), U(4), U(5)]),
+      state: emptyFoodiepediaState(), delayMs: 0, sleep: noSleep,
+      fetchPage: async () => {
+        calls++;
+        throw new DOMException('timeout', 'TimeoutError');
+      },
+      onItem: () => {},
+    });
+    assert.equal(calls, 5);
+    assert.equal(s.stopReason, 'done');
+    assert.equal(s.timeouts, 5);
+    assert.equal(s.pendingAfter, 0);
+  });
+
+  it('slows down after consecutive timeouts (capped) and resets after a good page', async () => {
+    const waits: number[] = [];
+    let calls = 0;
+    await runFoodiepediaCrawl({
+      sitemapXml: sitemap([U(1), U(2), U(3), U(4), U(5), U(6)]),
+      state: emptyFoodiepediaState(), delayMs: 4000,
+      sleep: async (ms) => { waits.push(ms); },
+      fetchPage: async () => {
+        calls++;
+        if (calls === 4) return { status: 404, text: '' };
+        throw new DOMException('timeout', 'TimeoutError');
+      },
+      onItem: () => {},
+    });
+    // before page 2..6: after T -> 4000+8000, after T T -> 4000+16000, after T T T -> 4000+32000,
+    // after the good page the extra wait resets, after the next T it starts again at 4000+8000
+    assert.deepEqual(waits, [12_000, 20_000, 36_000, 4_000, 12_000]);
+  });
+
+  it('the stop-after-timeouts option still works when explicitly asked for', async () => {
+    let calls = 0;
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap([U(1), U(2), U(3), U(4), U(5)]),
+      state: emptyFoodiepediaState(), delayMs: 0, sleep: noSleep,
+      maxConsecutiveTimeouts: 3,
+      fetchPage: async () => {
+        calls++;
+        throw new DOMException('timeout', 'TimeoutError');
+      },
+      onItem: () => {},
+    });
+    assert.equal(calls, 3);
+    assert.equal(s.stopReason, 'network_error');
+    assert.equal(s.pendingAfter, 2);
+  });
+
+  it('a successful page resets the consecutive-timeout counter', async () => {
+    let calls = 0;
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap([U(1), U(2), U(3), U(4), U(5)]),
+      state: emptyFoodiepediaState(), delayMs: 0, sleep: noSleep,
+      fetchPage: async () => {
+        calls++;
+        if (calls === 3) return { status: 404, text: '' };
+        throw new DOMException('timeout', 'TimeoutError');
+      },
+      onItem: () => {},
+    });
+    assert.equal(s.stopReason, 'done'); // T T ok T T: never 3 in a row
+    assert.equal(s.timeouts, 4);
   });
 
   it('stops on 429 and on 5xx', async () => {
@@ -260,6 +352,10 @@ describe('foodiepedia crawl', () => {
     });
     assert.equal(s.stopReason, 'deadline');
     assert.ok(s.requests < 3);
+  });
+
+  it('the CLI stops only after 500 consecutive timeouts', () => {
+    assert.equal(FOODIEPEDIA_DEFAULT_STOP_AFTER_TIMEOUTS, 500);
   });
 
   it('exposes a hard minimum delay of 3 s for the CLI', () => {
