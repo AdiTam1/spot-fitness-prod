@@ -744,3 +744,21 @@ describe('foodiepedia connectivity check', () => {
     assert.equal(probes, 0);
   });
 });
+
+describe('foodiepedia crawl: a page that makes the parser throw', () => {
+  it('is recorded as parse_error and skipped; the run continues and does not crash', async () => {
+    const state = emptyFoodiepediaState();
+    const urls = [1, 2, 3].map(U);
+    const bad = { toString() { throw new Error('boom'); } };
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap(urls), state, delayMs: 0, sleep: async () => {},
+      // a non-string body makes String methods in the parser throw
+      fetchPage: async () => ({ status: 200, text: bad as unknown as string }),
+      onItem: () => {},
+    });
+    assert.equal(s.stopReason, 'done');
+    assert.equal(s.parseErrors, 3);
+    assert.equal(state.visited[U(1)].result, 'parse_error');
+    assert.equal(s.pendingAfter, 0);
+  });
+});

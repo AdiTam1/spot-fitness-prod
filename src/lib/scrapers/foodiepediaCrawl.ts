@@ -18,7 +18,7 @@ export const FOODIEPEDIA_DEFAULT_STOP_AFTER_TIMEOUTS = 500;
 /** Extra wait before the next page after consecutive timeouts doubles each time, up to this cap. */
 export const FOODIEPEDIA_TIMEOUT_BACKOFF_CAP_MS = 60_000;
 
-export type FoodiepediaVisitResult = 'item' | 'no_nutrition' | 'invalid' | 'partial' | 'gone' | 'timeout' | 'http_error';
+export type FoodiepediaVisitResult = 'item' | 'no_nutrition' | 'invalid' | 'partial' | 'gone' | 'timeout' | 'http_error' | 'parse_error';
 
 export interface FoodiepediaState {
   version: 1;
@@ -40,6 +40,8 @@ export interface FoodiepediaCrawlSummary {
   timeouts: number;
   /** Pages that answered HTTP 500 (a bug on that page): skipped like timeouts. */
   httpErrors: number;
+  /** Pages whose HTML made the parser throw: recorded and skipped, so one odd page can never crash or loop the run. */
+  parseErrors: number;
   pendingAfter: number;
   lastStatus?: number;
   /** Set with stopReason 'network_error' (timeout, TLS, DNS ...). */
@@ -137,6 +139,7 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
     gone: 0,
     timeouts: 0,
     httpErrors: 0,
+    parseErrors: 0,
     pendingAfter: allPending.length,
   };
 
@@ -225,8 +228,16 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
       opts.state.visited[url] = { at, result: 'gone' };
       s.gone++;
     } else if (res.status >= 200 && res.status < 300) {
-      const out = opts.mode === 'encyclopedia' ? parseFoodiepediaEncyclopediaPage(res.text, url) : parseFoodiepediaProduct(res.text, url);
-      if (out.kind === 'item') {
+      let out: ReturnType<typeof parseFoodiepediaProduct> | undefined;
+      try {
+        out = opts.mode === 'encyclopedia' ? parseFoodiepediaEncyclopediaPage(res.text, url) : parseFoodiepediaProduct(res.text, url);
+      } catch (err) {
+        opts.state.visited[url] = { at, result: 'parse_error', reason: err instanceof Error ? err.message.slice(0, 120) : 'parser threw' };
+        s.parseErrors++;
+      }
+      if (!out) {
+        // recorded above
+      } else if (out.kind === 'item') {
         await opts.onItem(out.item, out.details);
         opts.state.visited[url] = { at, result: 'item' };
         s.items++;
@@ -251,7 +262,7 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
     if (s.requests % checkpointEvery === 0) await opts.onCheckpoint?.(opts.state);
   }
 
-  const recorded = s.items + s.noNutrition + s.invalid + s.partial + s.gone + s.timeouts + s.httpErrors;
+  const recorded = s.items + s.noNutrition + s.invalid + s.partial + s.gone + s.timeouts + s.httpErrors + s.parseErrors;
   s.pendingAfter = Math.max(0, allPending.length - recorded);
   await opts.onCheckpoint?.(opts.state);
   return s;

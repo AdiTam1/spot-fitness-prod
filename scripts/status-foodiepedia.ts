@@ -40,7 +40,7 @@ const fmt = (n: number) => n.toLocaleString('en-US');
 console.log(`Source: ${prices ? 'prices (/מחירים/)' : 'encyclopedia (/product/)'}`);
 console.log(`Visited ${fmt(done)}${total ? ` / ${fmt(total)} (${((done / total) * 100).toFixed(1)}%)` : ''}`);
 console.log(`  success (item)   ${fmt(ok)}`);
-for (const k of ['invalid', 'partial', 'no_nutrition', 'gone', 'timeout', 'http_error']) if (by[k]) console.log(`  ${k.padEnd(16)} ${fmt(by[k])}`);
+for (const k of ['invalid', 'partial', 'no_nutrition', 'gone', 'timeout', 'http_error', 'parse_error']) if (by[k]) console.log(`  ${k.padEnd(16)} ${fmt(by[k])}`);
 console.log(`Files: items.jsonl ${fmt(lines('items.jsonl'))} lines, rejected.jsonl ${fmt(lines('rejected.jsonl'))}, partial.jsonl ${fmt(lines('partial.jsonl'))}`);
 if (times.length) {
   const last = times[times.length - 1];
