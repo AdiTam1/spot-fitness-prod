@@ -81,7 +81,7 @@ import {
 import { isNativeAndroidApp } from '@/lib/capacitorSteps';
 import { CardioLogCard } from '@/components/CardioLogCard';
 import { StepsHistoryChart } from '@/components/StepsHistoryChart';
-import { cardioTotalsForLogs, formatKm, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
+import { cardioTotalsForLogs, formatKm, getCardioSessions, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
 import { parseOptionalDecimal, sanitizeDecimalInput, normalizeHhMmTime } from '@/lib/numericInput';
 import { AddMealDrawer } from './AddMealDrawer';
 import { ItemTimePill } from './ui/ItemTimePill';
@@ -2108,7 +2108,11 @@ export function TraineeMobileView({
 
                   {/* גרף צעדים + ימי הליכה/ריצה מתועדים (שבוע/חודש). ימים ישנים נטענים רק לפי צורך מנקודת קצה קומפקטית */}
                   {(hasSyncedSteps ||
-                    Object.values(trainee.logs || {}).some((l) => typeof l?.steps === 'number' && l.steps > 0)) && (
+                    Object.values(trainee.logs || {}).some(
+                      (l) =>
+                        (typeof l?.steps === 'number' && l.steps > 0) ||
+                        getCardioSessions(l?.cardioLog).length > 0
+                    )) && (
                     <StepsHistoryChart
                       key={trainee.id}
                       logs={trainee.logs}
@@ -2116,6 +2120,8 @@ export function TraineeMobileView({
                       selectedDate={selectedDate}
                       dailyTarget={dailyStepsTarget}
                       hasOlderData={Boolean(olderLogsInfo?.hasOlderLogs)}
+                      cutoffDateIso={olderLogsInfo?.cutoffDateIso || undefined}
+                      cacheKey={trainee.id}
                       traineeId={isCoachPreview ? trainee.id : undefined}
                       canSelectDate={(iso) =>
                         !olderLogsInfo?.hasOlderLogs ||

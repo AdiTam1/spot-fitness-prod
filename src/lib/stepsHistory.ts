@@ -129,11 +129,13 @@ export function decodeStepsHistory(raw: unknown): Map<string, StepsChartDay> {
 export function mergeStepsDays(
   dates: readonly string[],
   local: Record<string, LogLike> | undefined | null,
-  remote?: Map<string, StepsChartDay> | null
+  remote?: Map<string, StepsChartDay> | null,
+  /** Days on/after this date are fully held locally: never take (possibly stale) remote values for them. */
+  localAuthoritativeFrom?: string
 ): StepsChartDay[] {
   return dates.map((date) => {
     const l = local?.[date];
-    const r = remote?.get(date);
+    const r = localAuthoritativeFrom && date >= localAuthoritativeFrom ? undefined : remote?.get(date);
     if (l) {
       const steps = cleanSteps(l.steps) ?? r?.steps ?? null;
       const localSessions = getCardioSessions(l.cardioLog);
@@ -143,6 +145,22 @@ export function mergeStepsDays(
     }
     return r ? { ...r } : toChartDay(date, null, []);
   });
+}
+
+/**
+ * Whether a window starting at `windowFrom` reaches past the days the client holds locally.
+ * The server's window cutoff is authoritative; the earliest local log is only a fallback, because the
+ * server also keeps a few preserved older dates (pending AI jobs) that must not be mistaken for coverage.
+ */
+export function needsOlderDays(
+  windowFrom: string,
+  hasOlderData: boolean,
+  cutoffDateIso?: string,
+  earliestLocal?: string
+): boolean {
+  if (!hasOlderData) return false;
+  const boundary = cutoffDateIso || earliestLocal || '';
+  return !boundary || windowFrom < boundary;
 }
 
 /** Rolling window of `rangeDays` ending `offset * rangeDays` days before today. */

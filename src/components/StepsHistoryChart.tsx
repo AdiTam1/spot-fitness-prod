@@ -11,6 +11,7 @@ import {
   earliestLogDate,
   maxPeriodOffset,
   mergeStepsDays,
+  needsOlderDays,
   stepsAxis,
   summarizeSteps,
   windowDates,
@@ -25,6 +26,10 @@ interface StepsHistoryChartProps {
   dailyTarget: number;
   /** True when the server holds logs older than the locally loaded window (olderLogsInfo.hasOlderLogs). */
   hasOlderData: boolean;
+  /** The server's window cutoff (olderLogsInfo.cutoffDateIso): days on/after it are held locally. */
+  cutoffDateIso?: string;
+  /** Whose data this is (always set): keys the in-memory cache so users never share a cached history. */
+  cacheKey: string;
   /** Coach/admin previews only: the trainee to fetch older days for. */
   traineeId?: string;
   /** Whether jumping to this day is cheap (already loaded); hides the button otherwise. */
@@ -64,6 +69,8 @@ export function StepsHistoryChart({
   selectedDate,
   dailyTarget,
   hasOlderData,
+  cutoffDateIso,
+  cacheKey,
   traineeId,
   canSelectDate,
   onSelectDate,
@@ -88,14 +95,14 @@ export function StepsHistoryChart({
   const maxOffset = maxPeriodOffset(rangeDays);
   const win = useMemo(() => windowDates(todayIso, rangeDays, offset), [todayIso, rangeDays, offset]);
   const localMin = useMemo(() => earliestLogDate(logs), [logs]);
-  const needsRemote = hasOlderData && (!localMin || win.from < localMin);
+  const needsRemote = needsOlderDays(win.from, hasOlderData, cutoffDateIso, localMin);
 
   // Fetch older days only when the visible window reaches past the local logs; once per mount (+ retry).
   useEffect(() => {
     if (!needsRemote || remote || requestedRef.current) return;
     requestedRef.current = true;
     setStatus('loading');
-    loadStepsHistory(traineeId, { force: retryTick > 0 })
+    loadStepsHistory(traineeId, { cacheKey, force: retryTick > 0 })
       .then((m) => {
         if (!mountedRef.current) return;
         setRemote(m);
@@ -104,9 +111,14 @@ export function StepsHistoryChart({
       .catch(() => {
         if (mountedRef.current) setStatus('error');
       });
-  }, [needsRemote, remote, traineeId, retryTick]);
+  }, [needsRemote, remote, traineeId, cacheKey, retryTick]);
 
-  const days = useMemo(() => mergeStepsDays(win.dates, logs, remote), [win.dates, logs, remote]);
+  const days = useMemo(
+    () => mergeStepsDays(win.dates, logs, remote, hasOlderData ? cutoffDateIso : undefined),
+    [win.dates, logs, remote, hasOlderData, cutoffDateIso]
+  );
+  // Older days are still loading: don't present "no data" / zero totals for them yet.
+  const loadingOlder = needsRemote && !remote && status !== 'error';
   const summary = useMemo(() => summarizeSteps(days, dailyTarget), [days, dailyTarget]);
 
   const dataMax = Math.max(0, ...days.map((d) => d.steps ?? 0));
@@ -152,7 +164,7 @@ export function StepsHistoryChart({
   };
 
   const chip = (on: boolean): React.CSSProperties => ({
-    height: 30,
+    height: 36,
     padding: '0 14px',
     borderRadius: 999,
     border: `1px solid ${on ? 'var(--sel-border)' : 'var(--line-2)'}`,
@@ -164,8 +176,8 @@ export function StepsHistoryChart({
     cursor: 'pointer',
   });
   const navBtn = (disabled: boolean): React.CSSProperties => ({
-    width: 32,
-    height: 32,
+    width: 36,
+    height: 36,
     borderRadius: 999,
     border: '1px solid var(--line-2)',
     background: 'transparent',
@@ -251,10 +263,10 @@ export function StepsHistoryChart({
         viewBox={`0 0 ${W} ${H}`}
         width="100%"
         tabIndex={0}
-        role="img"
-        aria-label={`גרף צעדים: ${letterOf(shown.date)} ${dm(shown.date)} · ${
-          shown.steps === null ? 'אין נתוני צעדים' : `${fmtInt(shown.steps)} צעדים`
-        }${shown.sessions.length ? ` · הליכה/ריצה ${shown.minutes} דקות` : ''}. חיצים ימינה ושמאלה מעבירים בין ימים`}
+        role="group"
+        aria-roledescription="גרף"
+        aria-label="גרף צעדים לפי יום. חיצים ימינה ושמאלה מעבירים בין ימים, והיום הנבחר מוצג מתחת לגרף"
+        aria-describedby="steps-chart-readout"
         onPointerDown={(e) => pick(e.clientX)}
         onPointerMove={(e) => {
           if (e.pointerType === 'mouse' || e.buttons) pick(e.clientX);
@@ -367,12 +379,12 @@ export function StepsHistoryChart({
         </span>
       </div>
 
-      {status === 'loading' && (
+      {loadingOlder && (
         <span role="status" style={{ fontSize: 12, color: 'var(--text-2)' }}>
           טוען נתונים ישנים…
         </span>
       )}
-      {status === 'error' && (
+      {status === 'error' && needsRemote && (
         <span role="alert" style={{ fontSize: 12.5, color: 'var(--danger-text, #ef4444)', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           לא ניתן לטעון נתונים ישנים כרגע.
           <button
@@ -383,7 +395,7 @@ export function StepsHistoryChart({
               setStatus('idle');
               setRetryTick((t) => t + 1);
             }}
-            style={{ height: 28, padding: '0 12px', fontSize: 12, cursor: 'pointer' }}
+            style={{ height: 36, padding: '0 14px', fontSize: 12, cursor: 'pointer' }}
           >
             נסה שוב
           </button>
@@ -394,6 +406,7 @@ export function StepsHistoryChart({
       <div
         role="status"
         aria-live="polite"
+        id="steps-chart-readout"
         data-testid="steps-readout"
         style={{ background: 'var(--surface-2)', borderRadius: 16, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}
       >
@@ -446,7 +459,7 @@ export function StepsHistoryChart({
               onSelectDate?.(shown.date);
               setActiveIdx(null);
             }}
-            style={{ alignSelf: 'flex-start', height: 30, padding: '0 12px', fontSize: 12.5, cursor: 'pointer' }}
+            style={{ alignSelf: 'flex-start', height: 36, padding: '0 14px', fontSize: 12.5, cursor: 'pointer' }}
           >
             עבור ליום זה
           </button>
@@ -454,7 +467,7 @@ export function StepsHistoryChart({
       </div>
 
       {/* Period summary */}
-      {empty ? (
+      {loadingOlder ? null : empty ? (
         <span style={{ fontSize: 12.5, color: 'var(--text-3)' }}>אין עדיין נתוני צעדים או הליכות בתקופה זו.</span>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>

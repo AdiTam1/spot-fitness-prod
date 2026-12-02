@@ -7,7 +7,7 @@ import { STEPS_HISTORY_MAX_DAYS, decodeStepsHistory, type StepsChartDay } from '
 
 export const STEPS_HISTORY_TTL_MS = 5 * 60 * 1000;
 
-type FetchLike = (input: string, init?: { credentials?: 'same-origin' }) => Promise<{
+type FetchLike = (input: string, init?: { credentials?: 'same-origin'; cache?: 'no-store' }) => Promise<{
   ok: boolean;
   status: number;
   json: () => Promise<unknown>;
@@ -21,12 +21,17 @@ export function clearStepsHistoryCache() {
   inflight.clear();
 }
 
+/**
+ * `traineeId` is sent to the server only for coach/admin previews. `cacheKey` is the identity of whose
+ * data this is (always the trainee id, also for a trainee's own view), so a second user on the same
+ * browser can never be served the first user's cached history.
+ */
 export function loadStepsHistory(
   traineeId?: string,
-  opts: { force?: boolean; now?: () => number; fetchImpl?: FetchLike } = {}
+  opts: { cacheKey?: string; force?: boolean; now?: () => number; fetchImpl?: FetchLike } = {}
 ): Promise<Map<string, StepsChartDay>> {
   const now = opts.now ?? Date.now;
-  const key = traineeId || 'self';
+  const key = opts.cacheKey || traineeId || 'self';
   const hit = cache.get(key);
   if (!opts.force && hit && now() - hit.at < STEPS_HISTORY_TTL_MS) return Promise.resolve(hit.days);
   const pending = inflight.get(key);
@@ -34,7 +39,7 @@ export function loadStepsHistory(
 
   const doFetch: FetchLike = opts.fetchImpl ?? ((input, init) => fetch(input, init));
   const qs = `days=${STEPS_HISTORY_MAX_DAYS}${traineeId ? `&traineeId=${encodeURIComponent(traineeId)}` : ''}`;
-  const p = doFetch(`/api/steps/history?${qs}`, { credentials: 'same-origin' })
+  const p = doFetch(`/api/steps/history?${qs}`, { credentials: 'same-origin', cache: 'no-store' })
     .then(async (res) => {
       if (!res.ok) throw new Error(`steps history ${res.status}`);
       const days = decodeStepsHistory(await res.json());

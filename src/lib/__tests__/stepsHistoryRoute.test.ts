@@ -92,7 +92,7 @@ describe('GET /api/steps/history', () => {
   it('a trainee gets their OWN compact history, including days older than the 14-day window', async () => {
     const res = await get(traineeX, 'days=60');
     assert.equal(res.status, 200);
-    assert.match(res.headers.get('cache-control') || '', /private/);
+    assert.match(res.headers.get('cache-control') || '', /no-store/, 'per-user data on a shared URL must never be HTTP-cached');
     const json = await res.json();
     assert.deepEqual(Object.keys(json).sort(), ['days', 'from', 'to'], 'no other fields leak');
     assert.equal(json.to, today);
@@ -142,7 +142,9 @@ describe('GET /api/steps/history', () => {
     assert.equal((await get(adminCookie, `traineeId=${idX}&days=5`)).status, 200);
     assert.equal((await get(coachY, `traineeId=${idX}&days=5`)).status, 403, 'coach Y does not own trainee X');
     assert.equal((await get(coachY, `traineeId=${idY}&days=5`)).status, 200);
-    assert.equal((await get(coachX, 'traineeId=does-not-exist')).status, 404);
+    // a coach cannot tell "does not exist" from "not yours"; the admin still gets a real 404
+    assert.equal((await get(coachX, 'traineeId=does-not-exist')).status, 403);
+    assert.equal((await get(adminCookie, 'traineeId=does-not-exist')).status, 404);
   });
 
   it('is read-only: repeated reads do not change the stored data', async () => {

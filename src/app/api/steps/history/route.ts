@@ -16,7 +16,7 @@ export const fetchCache = 'force-no-store';
  *
  * FOT: positional tuples for the days that have data only (~2-7 KB for 92 days), instead of the
  * `fullHistory=1` payload (every meal and photo ref). The client calls it only when the chart
- * needs days older than its local 14-day window, and caches the answer.
+ * needs days older than its local 14-day window, and caches the answer in memory (not HTTP).
  *
  * Trainee: always their own data (`traineeId` other than their own -> 403).
  * Coach: `traineeId` required and checked with canCoachAccessTrainee. Admin: any trainee.
@@ -30,7 +30,7 @@ export const GET = withTelemetryHandler('/api/steps/history', async (request: Ne
   const session = auth.session;
   ctx.setActor(session);
   ctx.setActionName('steps_history');
-  const headers = { 'Cache-Control': 'private, max-age=30' };
+  // Per-user data on a URL that is identical for everyone: never let a browser/CDN cache serve it to someone else.
   const noStore = { 'Cache-Control': 'no-store, max-age=0' };
 
   const rl = checkRateLimit(`steps-history:${session.id}`, 30, 60);
@@ -63,7 +63,10 @@ export const GET = withTelemetryHandler('/api/steps/history', async (request: Ne
   }
   const trainee = outcome.trainee;
   if (!trainee) {
-    return NextResponse.json({ error: 'מתאמן לא נמצא' }, { status: 404, headers: noStore });
+    // A coach must not be able to tell "does not exist" from "not yours".
+    return session.role === 'admin'
+      ? NextResponse.json({ error: 'מתאמן לא נמצא' }, { status: 404, headers: noStore })
+      : NextResponse.json({ error: 'אין הרשאה למתאמן זה' }, { status: 403, headers: noStore });
   }
   if (session.role === 'coach' && !canCoachAccessTrainee(session, trainee)) {
     return NextResponse.json({ error: 'אין הרשאה למתאמן זה' }, { status: 403, headers: noStore });
@@ -71,5 +74,5 @@ export const GET = withTelemetryHandler('/api/steps/history', async (request: Ne
 
   const to = getTodayIso();
   const from = addDaysIso(to, -(days - 1));
-  return NextResponse.json({ from, to, days: buildStepsHistory(trainee.logs, from, to) }, { headers });
+  return NextResponse.json({ from, to, days: buildStepsHistory(trainee.logs, from, to) }, { headers: noStore });
 });

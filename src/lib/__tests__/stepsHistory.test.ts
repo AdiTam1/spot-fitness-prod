@@ -13,6 +13,7 @@ import {
   earliestLogDate,
   maxPeriodOffset,
   mergeStepsDays,
+  needsOlderDays,
   stepsAxis,
   summarizeSteps,
   windowDates,
@@ -109,6 +110,21 @@ describe('merge local logs with fetched history', () => {
     assert.equal(removed.sessions.length, 0, 'the user removed the walk locally: remote must not resurrect it');
   });
 
+  it('inside the locally held window the local state is authoritative: no stale remote walk/steps resurrected', () => {
+    // remote still remembers a walk + steps that the user has since removed locally (key deleted by a null patch)
+    const staleRemote = decodeStepsHistory({ days: [['2026-12-01', 7000, [[1, 40, 4]]], ['2026-12-02', 5000, [[0, 20, 0]]]] });
+    const local = { '2026-12-01': { waterCups: 1 } }; // log exists, steps + cardioLog cleared
+    const [a, b] = mergeStepsDays(['2026-12-01', '2026-12-02'], local as never, staleRemote, '2026-11-18');
+    assert.equal(a.steps, null, 'cleared steps stay cleared inside the window');
+    assert.equal(a.sessions.length, 0, 'removed walk stays removed');
+    assert.equal(b.steps, null, 'a day with no local log inside the window is empty, not remote');
+    // days OLDER than the cutoff still come from remote
+    const [old] = mergeStepsDays(['2026-11-10'], {}, decodeStepsHistory({ days: [['2026-11-10', 123, []]] }), '2026-11-18');
+    assert.equal(old.steps, 123);
+    // without a boundary the previous precedence rules apply
+    assert.equal(mergeStepsDays(['2026-12-01'], local as never, staleRemote)[0].steps, 7000);
+  });
+
   it('works with no remote and no local data', () => {
     const [d] = mergeStepsDays(['2026-12-01'], undefined, null);
     assert.equal(d.steps, null);
@@ -141,6 +157,29 @@ describe('windows', () => {
     }
     assert.equal(maxPeriodOffset(7), 12);
     assert.equal(maxPeriodOffset(30), 2);
+  });
+});
+
+describe('needsOlderDays (when the chart may fetch)', () => {
+  it('never fetches when the server says there is nothing older', () => {
+    assert.equal(needsOlderDays('2026-01-01', false, '2026-11-18', '2026-11-18'), false);
+  });
+  it('uses the server cutoff: window starting before it needs older days, starting on/after it does not', () => {
+    assert.equal(needsOlderDays('2026-11-17', true, '2026-11-18', '2026-11-18'), true);
+    assert.equal(needsOlderDays('2026-11-18', true, '2026-11-18', '2026-11-18'), false);
+    assert.equal(needsOlderDays('2026-11-26', true, '2026-11-18', '2026-11-18'), false);
+  });
+  it('a preserved old local date (pending AI job 40 days ago) is not mistaken for coverage', () => {
+    // earliest local log is far in the past, but the server window still starts at the cutoff
+    assert.equal(needsOlderDays('2026-11-05', true, '2026-11-18', '2026-10-20'), true);
+  });
+  it('a sparse window (only today logged) does not trigger a fetch for a week that is inside the cutoff', () => {
+    assert.equal(needsOlderDays('2026-11-26', true, '2026-11-18', '2026-12-02'), false);
+  });
+  it('falls back to the earliest local log when no cutoff is known, and fetches when nothing is known', () => {
+    assert.equal(needsOlderDays('2026-11-01', true, undefined, '2026-11-18'), true);
+    assert.equal(needsOlderDays('2026-11-20', true, '', '2026-11-18'), false);
+    assert.equal(needsOlderDays('2026-11-20', true, undefined, ''), true);
   });
 });
 
@@ -256,6 +295,27 @@ describe('client loader (cache, de-dup, failures)', () => {
     assert.match(urls[1], /traineeId=t%202%2Fx$/);
     await loadStepsHistory(undefined, { fetchImpl });
     assert.ok(!urls[2].includes('traineeId'));
+  });
+
+  it('keys the cache by identity: two users with no traineeId param never share an entry', async () => {
+    let calls = 0;
+    const fetchImpl = async () => (calls++, okRes([['2026-12-01', calls * 1000, []]]));
+    const a = await loadStepsHistory(undefined, { cacheKey: 'trainee-A', fetchImpl });
+    const b = await loadStepsHistory(undefined, { cacheKey: 'trainee-B', fetchImpl });
+    assert.equal(calls, 2, 'B must not be served A\'s cached history');
+    assert.equal(a.get('2026-12-01')!.steps, 1000);
+    assert.equal(b.get('2026-12-01')!.steps, 2000);
+    await loadStepsHistory(undefined, { cacheKey: 'trainee-A', fetchImpl });
+    assert.equal(calls, 2, 'same identity still hits the cache');
+    clearStepsHistoryCache();
+    await loadStepsHistory(undefined, { cacheKey: 'trainee-A', fetchImpl });
+    assert.equal(calls, 3, 'clearing (logout) drops every entry');
+  });
+
+  it('asks the browser not to use its HTTP cache', async () => {
+    let init: unknown;
+    await loadStepsHistory('t', { fetchImpl: async (_u, i) => ((init = i), okRes()) });
+    assert.deepEqual(init, { credentials: 'same-origin', cache: 'no-store' });
   });
 
   it('never caches a failure and rejects on non-OK / network errors', async () => {
