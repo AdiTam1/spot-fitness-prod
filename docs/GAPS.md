@@ -271,3 +271,18 @@ Open, found by the review (not fixed here):
 | N10 | L | **A coach's AI event is replaced by a `coach_edit` event** (the same pattern N2 fixed for rollback): `applyCoachDiffToMeal` rebuilds history from `existingMeal.history`, so the `coach_ai` event just written is lost and the export loses the coach's AI snapshot. Passing `presetHistory` there would also change the trainee-facing summary text (it would become the AI event's summary instead of "המאמן X ערך…"), so a `summaryText` option is needed first. | `app/api/ai/analyze-meal/route.ts` ~L1680 |
 | R1 | L | The outbox mutex abandons a hung operation after 20 s but cannot cancel it; if it finishes later it can write a stale LS-fallback list next to a newer operation (needs an operation hung ≥ 20 s; the server idempotency key prevents a double apply). | `lib/offlineOutbox.ts` `createStorageMutex` |
 | R2 | L | Trainee sessions can still submit new events of AI kinds with arbitrary `itemsSnapshot` / `aiDetail`, which can fake the "saved by AI vs final" flags in the admin export. Not closed by the history sanitizer. | `lib/mealHistoryMerge.ts`, `lib/mealExport.ts` ~L325 |
+
+### R.2 Second implementation round (Dec 2026)
+`npm test`: 22 guards + 504 unit tests green; `tsc --noEmit` clean. No new requests or payload (everything is validation, comparison logic or UI text).
+
+| Item | Status | What was done |
+|---|---|---|
+| N10 | **fixed** | `analyze-meal` passes `presetHistory` + `summaryText` to `applyCoachDiffToMeal`, so the `coach_ai` event (with its AI snapshot) is kept and the trainee banner text is unchanged. |
+| N5 | **fixed** | History photos fall back to the meal's current photo list only for the newest event with photos (`pickHistoryPhotoUrl`); prompts, correction prompts, chips and clarification answers now go through `cleanDisplayText`. |
+| N6 | **fixed** | The diff no longer throws on legacy items without name/macros. (Component order is still significant in the diff signature but not in the rollback match; left as is on purpose.) |
+| N7 | **fixed** | One malformed entry no longer fails the batch (per-entry guard, `source` allow-list, `sourceSiteId` pattern). The "HTTP 200 with `ok:false` on a DB error" part is unchanged: the client treats the history write as fire-and-forget and changing the status could surface new error toasts. Route test added (fails on the old route). |
+| N8 | **fixed** | On a short-hash collision the second photo is stored under a suffixed key instead of being dropped; existing keys are never recomputed. |
+| P4 | **fixed (items)** | `clampLoggedItems` bounds grams/quantity/macros and caps a meal at 100 items for trainee saves (same objects are returned when everything is sane; strings and unknown fields are untouched). |
+| R2 | **fixed** | A trainee client may only add new `manual_add` / `manual_edit` / `manual_remove` events (the only kinds the client creates); AI, coach, restore and rollback events from a trainee client are rejected. |
+
+Still open: N7 (status code on DB errors), O2, O3, O6–O10, P2 (user notice), P5, P6, Q2–Q4, R1.

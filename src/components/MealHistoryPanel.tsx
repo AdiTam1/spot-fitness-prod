@@ -20,7 +20,7 @@ import type {
   MealHistoryEntry,
   PhotoAngleKind,
 } from '@/types/nutrition';
-import { doesMealMatchHistorySnapshot } from '@/lib/mealHistory';
+import { doesMealMatchHistorySnapshot, pickHistoryPhotoUrl } from '@/lib/mealHistory';
 
 interface MealHistoryPanelProps {
   meal?: LoggedMealEntry;
@@ -73,6 +73,8 @@ export function MealHistoryPanel({
 }: MealHistoryPanelProps) {
   const history = meal?.history || [];
   const photoStore = meal?.photoStore || {};
+  // history is newest first
+  const latestPhotoEventId = history.find((h) => (h.aiDetail?.photos?.length || 0) > 0)?.id;
   const [busyId, setBusyId] = useState<string | null>(null);
   const [lightboxState, setLightboxState] = useState<{
     images: { url: string; caption: string }[];
@@ -126,10 +128,14 @@ export function MealHistoryPanel({
         const isHighlighted = highlightedEventId === ev.id;
         const photos = (ev.aiDetail?.photos || [])
           .map((meta, idx) => {
-            const url =
-              photoStore[meta.hash] ||
-              ev.aiDetail?.retryDraftPayload?.photos?.[idx]?.dataUrl ||
-              meal?.photoDataUrls?.[idx];
+            const url = pickHistoryPhotoUrl({
+              hash: meta.hash,
+              idx,
+              photoStore,
+              retryDataUrl: ev.aiDetail?.retryDraftPayload?.photos?.[idx]?.dataUrl,
+              mealPhotoUrls: meal?.photoDataUrls,
+              isLatestPhotoEvent: ev.id === latestPhotoEventId,
+            });
             if (!url) return null;
             return {
               url,
@@ -287,7 +293,7 @@ export function MealHistoryPanel({
                   borderRadius: 12,
                 }}
               >
-                <strong style={{ color: 'var(--text)' }}>נשלח:</strong> &quot;{ev.aiDetail.prompt}&quot;
+                <strong style={{ color: 'var(--text)' }}>נשלח:</strong> &quot;{cleanDisplayText(ev.aiDetail.prompt)}&quot;
               </div>
             )}
             {ev.aiDetail?.adjustmentPrompt && (
@@ -301,7 +307,7 @@ export function MealHistoryPanel({
                   borderRadius: 12,
                 }}
               >
-                <strong style={{ color: 'var(--text)' }}>בקשת תיקון:</strong> &quot;{ev.aiDetail.adjustmentPrompt}&quot;
+                <strong style={{ color: 'var(--text)' }}>בקשת תיקון:</strong> &quot;{cleanDisplayText(ev.aiDetail.adjustmentPrompt)}&quot;
               </div>
             )}
             {ev.aiDetail?.chips && ev.aiDetail.chips.length > 0 && (
@@ -319,7 +325,7 @@ export function MealHistoryPanel({
                       color: 'var(--text-2)',
                     }}
                   >
-                    {c}
+                    {cleanDisplayText(c)}
                   </span>
                 ))}
               </div>
@@ -334,9 +340,11 @@ export function MealHistoryPanel({
                   {ev.aiDetail.clarificationAnswers
                     .map(
                       (a) =>
-                        `${a.customProductName || a.selectedOption}${
-                          a.gramsOrPortionText ? ` (${a.gramsOrPortionText})` : ''
-                        }`
+                        cleanDisplayText(
+                          `${a.customProductName || a.selectedOption}${
+                            a.gramsOrPortionText ? ` (${a.gramsOrPortionText})` : ''
+                          }`
+                        )
                     )
                     .join(', ')}
                 </div>

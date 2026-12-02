@@ -199,3 +199,44 @@ test('N10: a coach AI event is kept and the trainee-facing summary stays the coa
   assert.equal(out.meal.coachEditState?.summaryText, 'המאמן Coach ערך את הארוחה');
   assert.equal(out.changed, true);
 });
+
+import { computeMealItemChanges, mergeMealPhotoStore, computeShortPhotoHash } from '@/lib/mealHistory';
+
+test('N6: legacy items without name/macros do not throw in the diff', () => {
+  const bad = { id: 'x', grams: 10 } as unknown as LoggedFoodItem;
+  const bad2 = { id: 'x', grams: 10, name: 'a', unitLabel: 'u' } as unknown as LoggedFoodItem;
+  assert.doesNotThrow(() => computeMealItemChanges([bad], [bad2]));
+  assert.doesNotThrow(() => computeMealItemChanges([bad], [{ ...bad2, macros: undefined } as never]));
+  const changes = computeMealItemChanges([bad], [{ ...bad2, macros: { calories: 1, protein: 2, carbs: 3, fat: 4 } } as never]);
+  assert.equal(changes[0].changeKind, 'updated');
+});
+
+test('N8: two different photos with the same short hash are both stored', () => {
+  const a = 'data:image/jpeg;base64,' + 'A'.repeat(600);
+  // same length and same sampled characters (every `step`-th) but different content
+  const step = Math.max(1, Math.floor(a.length / 256));
+  const chars = a.split('');
+  for (let i = 1; i < chars.length; i++) if (i % step !== 0) chars[i] = 'B';
+  const b = chars.join('');
+  assert.notEqual(a, b);
+  assert.equal(computeShortPhotoHash(a), computeShortPhotoHash(b), 'precondition: they collide');
+  const first = mergeMealPhotoStore(undefined, [{ dataUrl: a }]);
+  const second = mergeMealPhotoStore(first.photoStore, [{ dataUrl: b }]);
+  assert.equal(Object.keys(second.photoStore).length, 2);
+  assert.equal(second.photoStore[second.metas[0].hash], b);
+  assert.notEqual(second.metas[0].hash, first.metas[0].hash);
+  // the same photo again keeps its key (no duplicate)
+  const again = mergeMealPhotoStore(second.photoStore, [{ dataUrl: a }]);
+  assert.equal(again.metas[0].hash, first.metas[0].hash);
+  assert.equal(Object.keys(again.photoStore).length, 2);
+});
+
+import { pickHistoryPhotoUrl } from '@/lib/mealHistory';
+
+test('N5: an old event never falls back to the meal\'s current photo at the same index', () => {
+  const base = { hash: 'h1', idx: 0, photoStore: {} as Record<string, string>, mealPhotoUrls: ['current.jpg'] };
+  assert.equal(pickHistoryPhotoUrl({ ...base, isLatestPhotoEvent: false }), undefined);
+  assert.equal(pickHistoryPhotoUrl({ ...base, isLatestPhotoEvent: true }), 'current.jpg');
+  assert.equal(pickHistoryPhotoUrl({ ...base, photoStore: { h1: 'stored.jpg' }, isLatestPhotoEvent: false }), 'stored.jpg');
+  assert.equal(pickHistoryPhotoUrl({ ...base, retryDataUrl: 'retry.jpg', isLatestPhotoEvent: false }), 'retry.jpg');
+});

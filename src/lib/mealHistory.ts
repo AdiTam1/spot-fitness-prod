@@ -86,7 +86,12 @@ export function mergeMealPhotoStore(
 
   for (const p of photos) {
     if (!p?.dataUrl) continue;
-    const hash = computeShortPhotoHash(p.dataUrl);
+    let hash = computeShortPhotoHash(p.dataUrl);
+    // The short hash samples the data URL: if a DIFFERENT image already owns it, store this one under a suffixed key
+    // instead of silently keeping the old photo (existing keys stay valid, they are never recomputed).
+    for (let n = 2; nextStore[hash] && nextStore[hash] !== p.dataUrl && n < 50; n++) {
+      hash = `${computeShortPhotoHash(p.dataUrl)}_${n}`;
+    }
     if (!nextStore[hash]) {
       nextStore[hash] = p.dataUrl;
     }
@@ -142,10 +147,10 @@ export function formatItemBrief(item: LoggedFoodItem): string {
 
 function itemContentSignature(item: LoggedFoodItem): string {
   const comps = (item.components || [])
-    .map((c) => `${c.id}:${c.name}:${Math.round(c.grams * 10)}:${Math.round(c.macros?.calories || 0)}:${c.itemTime || ''}`)
+    .map((c) => `${c.id}:${c.name}:${Math.round((Number(c.grams) || 0) * 10)}:${Math.round(Number(c.macros?.calories) || 0)}:${c.itemTime || ''}`)
     .join('|');
   return [
-    item.name.trim(),
+    (item.name || '').trim(),
     Math.round((Number(item.grams) || 0) * 10),
     Math.round((Number(item.quantity) || 0) * 10),
     item.unitLabel || '',
@@ -190,12 +195,12 @@ export function computeMealItemChanges(
           Math.round((Number(prevIt.macros?.fat) || 0) * 10) !==
             Math.round((Number(nextIt.macros?.fat) || 0) * 10)
         ) {
-          summary = `${summary} (ח׳ ${nextIt.macros.protein}g · פ׳ ${nextIt.macros.carbs}g · ש׳ ${nextIt.macros.fat}g)`;
-          prevSummary = `${prevSummary} (ח׳ ${prevIt.macros.protein}g · פ׳ ${prevIt.macros.carbs}g · ש׳ ${prevIt.macros.fat}g)`;
+          summary = `${summary} (ח׳ ${nextIt.macros?.protein ?? 0}g · פ׳ ${nextIt.macros?.carbs ?? 0}g · ש׳ ${nextIt.macros?.fat ?? 0}g)`;
+          prevSummary = `${prevSummary} (ח׳ ${prevIt.macros?.protein ?? 0}g · פ׳ ${prevIt.macros?.carbs ?? 0}g · ש׳ ${prevIt.macros?.fat ?? 0}g)`;
         } else if ((prevIt.unitLabel || '') !== (nextIt.unitLabel || '')) {
           summary = `${summary} · ${nextIt.unitLabel || '—'}`;
           prevSummary = `${prevSummary} · ${prevIt.unitLabel || '—'}`;
-        } else if (prevIt.name.trim() !== nextIt.name.trim()) {
+        } else if ((prevIt.name || '').trim() !== (nextIt.name || '').trim()) {
           summary = `${summary} · ${nextIt.name}`;
           prevSummary = `${prevSummary} · ${prevIt.name}`;
         }
@@ -720,4 +725,25 @@ export function adoptServerMealState(
     items: Array.isArray(meal?.items) ? [...meal!.items] : [],
     mealTime: meal?.mealTime || fallbackMealTime,
   };
+}
+
+/**
+ * Photo to show for a history event's attached photo. The meal's current photo list is used only for the
+ * NEWEST event that has photos: for older events its positional index belongs to a different submission,
+ * so a photo evicted from the store must show nothing rather than an unrelated picture.
+ */
+export function pickHistoryPhotoUrl(params: {
+  hash: string;
+  idx: number;
+  photoStore: Record<string, string>;
+  retryDataUrl?: string;
+  mealPhotoUrls?: string[];
+  isLatestPhotoEvent: boolean;
+}): string | undefined {
+  return (
+    params.photoStore[params.hash] ||
+    params.retryDataUrl ||
+    (params.isLatestPhotoEvent ? params.mealPhotoUrls?.[params.idx] : undefined) ||
+    undefined
+  );
 }
