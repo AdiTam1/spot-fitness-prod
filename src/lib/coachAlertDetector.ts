@@ -3,6 +3,7 @@ import {
   LoggedFoodItem,
   TraineeProfile,
 } from '@/types/nutrition';
+import { formatCardioSession, getCardioSessions } from '@/lib/cardio';
 
 export interface DetectedCoachAlertEvent {
   type: CoachAlertEventKey;
@@ -132,20 +133,36 @@ export function detectTraineeActivityEvents(
       });
     }
 
-    // אימון אירובי
-    const cPrev = prevDay?.cardioLog;
-    const cNext = newDay.cardioLog;
-    if (
-      cNext?.completed &&
-      (!cPrev?.completed ||
-        cNext.label !== cPrev.label ||
-        cNext.durationMinutes !== cPrev.durationMinutes)
-    ) {
+    // אימון אירובי (הליכה / ריצה): מתריע רק על פעילות חדשה, לא על עריכה או מחיקה
+    const nextCardioIsLegacy =
+      Boolean(newDay.cardioLog?.completed) && !Array.isArray(newDay.cardioLog?.sessions);
+    const cPrevSessions = getCardioSessions(prevDay?.cardioLog);
+    const cNextSessions = nextCardioIsLegacy ? [] : getCardioSessions(newDay.cardioLog);
+    const cPrevById = new Map(cPrevSessions.map((s) => [s.id, s]));
+    const cAdded = cNextSessions.filter((s) => {
+      const p = cPrevById.get(s.id);
+      return !p; // edits of an existing session do not re-alert the coach
+    });
+    if (cAdded.length > 0) {
       events.push({
         type: 'workouts',
         emoji: '🏃',
-        text: `אירובי הושלם: ${cNext.label || 'פעילות אירובית'}${
-          cNext.durationMinutes ? ` (${cNext.durationMinutes} דק׳)` : ''
+        text: `אירובי הושלם: ${cAdded.map(formatCardioSession).join(', ')}`,
+        date: dateKey,
+      });
+    } else if (
+      nextCardioIsLegacy &&
+      newDay.cardioLog &&
+      (!prevDay?.cardioLog?.completed ||
+        newDay.cardioLog.label !== prevDay.cardioLog.label ||
+        newDay.cardioLog.durationMinutes !== prevDay.cardioLog.durationMinutes)
+    ) {
+      // Legacy single-entry format from a stale client.
+      events.push({
+        type: 'workouts',
+        emoji: '🏃',
+        text: `אירובי הושלם: ${newDay.cardioLog.label || 'פעילות אירובית'}${
+          newDay.cardioLog.durationMinutes ? ` (${newDay.cardioLog.durationMinutes} דק׳)` : ''
         }`,
         date: dateKey,
       });

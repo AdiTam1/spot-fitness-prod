@@ -88,8 +88,10 @@ import {
   formatMetricScheduleSummary,
   getResolvedMetricSchedule,
   isMetricScheduledForDate,
+  addDaysIso,
   sanitizeMetricsScheduleConfig,
 } from '@/lib/dateUtils';
+import { cardioTotalsForLogs, formatKm, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
 import { parseOptionalDecimal, resolveNumericValue } from '@/lib/numericInput';
 import { QuickChipsAdminPanel } from './QuickChipsAdminPanel';
 import { CoachSavedMealsPanel } from './CoachSavedMealsPanel';
@@ -3010,9 +3012,9 @@ export function CoachDashboardView({
               const loggedWorkoutsCount = Object.values(
                 selectedTrainee.logs || {}
               ).filter((l) => l.workoutLog?.completed).length;
-              const loggedCardioCount = Object.values(
-                selectedTrainee.logs || {}
-              ).filter((l) => l.cardioLog?.completed).length;
+              const last7Dates = Array.from({ length: 7 }, (_, i) => addDaysIso(today, -i));
+              const cardio7 = cardioTotalsForLogs(selectedTrainee.logs, last7Dates);
+              const weekCardioTargetMinutes = getWeeklyCardioMinutesTarget(act);
               const todaySleep = selectedTrainee.logs[today]?.sleepHours;
               const todaySteps = selectedTrainee.logs[today]?.steps;
               const todayStepsSource = selectedTrainee.logs[today]?.stepsSource;
@@ -3081,8 +3083,9 @@ export function CoachDashboardView({
                           fontWeight: 800,
                         }}
                       >
-                        הליכות/ריצות: {loggedCardioCount} /{' '}
-                        {act.weeklyCardioTarget}
+                        הליכה/ריצה (7 ימים): {cardio7.minutes} /{' '}
+                        {weekCardioTargetMinutes > 0 ? weekCardioTargetMinutes : '—'} דק׳
+                        {cardio7.km > 0 ? ` · ${formatKm(cardio7.km)} ק״מ` : ''}
                       </span>
                       <span
                         className="num-mono"
@@ -3123,6 +3126,7 @@ export function CoachDashboardView({
                       display: 'grid',
                       gridTemplateColumns:
                         'repeat(auto-fit, minmax(150px, 1fr))',
+                      alignItems: 'end',
                       gap: 10,
                       marginBottom: 12,
                     }}
@@ -3154,32 +3158,34 @@ export function CoachDashboardView({
                     />
                     <NumberInput
                       size="xs"
-                      label="יעד הליכות / ריצות בשבוע"
-                      placeholder="0"
+                      label="יעד דקות הליכה / ריצה בשבוע"
+                      description="0 = ללא יעד"
+                      placeholder="120"
                       clampBehavior="none"
                       value={getNumDraft(
-                        `act:${selectedTrainee.id}:cardio`,
-                        act.weeklyCardioTarget
+                        `act:${selectedTrainee.id}:cardioWeekMin`,
+                        weekCardioTargetMinutes
                       )}
                       min={0}
-                      max={14}
+                      max={2000}
+                      step={15}
                       allowDecimal={false}
                       onChange={(val) =>
                         handleNumDraftChange(
-                          `act:${selectedTrainee.id}:cardio`,
+                          `act:${selectedTrainee.id}:cardioWeekMin`,
                           val,
                           (num) =>
                             onUpdateActivityTargets(selectedTrainee.id, {
                               ...act,
-                              weeklyCardioTarget: num,
+                              weeklyCardioMinutesTarget: num,
                             }),
-                          { min: 0, max: 14, integer: true }
+                          { min: 0, max: 2000, integer: true }
                         )
                       }
                     />
                     <NumberInput
                       size="xs"
-                      label="משך הליכה/ריצה (דקות)"
+                      label="משך ברירת מחדל לפעילות (דקות)"
                       placeholder="35"
                       clampBehavior="none"
                       value={getNumDraft(
@@ -4902,9 +4908,11 @@ export function CoachDashboardView({
                         const workoutsDone = allLogs.filter(
                           (l) => l?.workoutLog?.completed
                         ).length;
-                        const cardioDone = allLogs.filter(
-                          (l) => l?.cardioLog?.completed
-                        ).length;
+                        const cardioReport = cardioTotalsForLogs(
+                          selectedTrainee.logs,
+                          Array.from({ length: 7 }, (_, i) => addDaysIso(today, -i))
+                        );
+                        const cardioReportTarget = getWeeklyCardioMinutesTarget(act);
                         const todayStepsReport =
                           selectedTrainee.logs?.[today]?.steps;
                         const stepsGoalReport = act.dailyStepsTarget ?? 8000;
@@ -4913,7 +4921,7 @@ export function CoachDashboardView({
                           `• משקל נוכחי: ${selectedTrainee.currentWeight} ק"ג (יעד: ${selectedTrainee.targetWeight} ק"ג)`,
                           `• אימונים שתועדו: ${workoutsDone} (יעד שבועי: ${act.weeklyWorkoutsTarget})`,
                           `• צעדים היום: ${(todayStepsReport ?? 0).toLocaleString()} (יעד: ${stepsGoalReport.toLocaleString()})`,
-                          `• הליכות/ריצות שתועדו: ${cardioDone} (יעד שבועי: ${act.weeklyCardioTarget})`,
+                          `• הליכה/ריצה ב-7 הימים האחרונים: ${cardioReport.minutes} דק׳${cardioReport.km > 0 ? ` · ${formatKm(cardioReport.km)} ק"מ` : ''} (יעד שבועי: ${cardioReportTarget} דק׳)`,
                           lastM
                             ? `• היקפים: חזה ${lastM.chestCm || '—'} | בטן ${lastM.waistNavelCm || '—'} | זרוע ${lastM.armCm || '—'} | ירך ${lastM.thighCm || '—'} ס"מ`
                             : '',

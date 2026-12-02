@@ -20,6 +20,7 @@ import {
 } from '@/lib/serverAuth';
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import { normalizeHhMmTime } from '@/lib/numericInput';
+import { buildCardioLog, getCardioSessions, legacyEntryToSession } from '@/lib/cardio';
 import { MIN_PASSWORD_LENGTH, PASSWORD_TOO_SHORT_MESSAGE_HE } from '@/lib/passwordPolicy';
 import {
   buildCoachDirectory,
@@ -347,6 +348,14 @@ function mergeLogsPreservingPendingAi(
 ): Record<string, DailyLog> {
   if (!incomingLogs) return existing.logs;
   const merged = { ...incomingLogs };
+
+  // Full-save paths must not be a way around the granular patch sanitizer: rebuild any
+  // cardio sessions from scratch (legacy single-entry cardio logs are left untouched).
+  for (const [dateKey, day] of Object.entries(merged)) {
+    if (day?.cardioLog && Array.isArray(day.cardioLog.sessions)) {
+      merged[dateKey] = { ...day, cardioLog: buildCardioLog(day.cardioLog.sessions) };
+    }
+  }
 
   // 0. הגנה מפני עדכון ימים חסומים ע"י מתאמן
   if (protectBlockedDates && Array.isArray(existing.blockedDates) && existing.blockedDates.length > 0) {
@@ -2545,7 +2554,23 @@ async function handleDataPost(
           const rawCl = rawPatch.cardioLog as Record<string, unknown> | null;
           if (!rawCl || typeof rawCl !== 'object') {
             delete nextDay.cardioLog;
+          } else if ('sessions' in rawCl) {
+            // Current format: sessions[] is the source of truth; completed / mode /
+            // durationMinutes are derived here and never trusted from the client.
+            nextDay.cardioLog = buildCardioLog(rawCl.sessions);
           } else {
+            // Legacy single-entry format (stale PWA clients still sending the old shape).
+            const existingSessions = Array.isArray(curDay.cardioLog?.sessions)
+              ? getCardioSessions(curDay.cardioLog)
+              : [];
+            if (existingSessions.length > 0) {
+              // The day already has sessions that a stale client cannot see: never wipe them.
+              // A "completed" tap adds one session; an "un-complete" tap is ignored.
+              const added = rawCl.completed
+                ? legacyEntryToSession(rawCl, `lg${Date.now().toString(36)}`)
+                : null;
+              nextDay.cardioLog = buildCardioLog(added ? [...existingSessions, added] : existingSessions);
+            } else
             nextDay.cardioLog = {
               completed: Boolean(rawCl.completed),
               ...(rawCl.mode === 'walk' || rawCl.mode === 'run'
@@ -3303,6 +3328,18 @@ async function handleDataPost(
           300,
           35
         ),
+        // Optional: when absent the client derives it from weeklyCardioTarget × cardioTargetMinutes.
+        // 0 is a valid explicit value meaning "no weekly cardio goal".
+        ...(incoming.weeklyCardioMinutesTarget !== null &&
+        incoming.weeklyCardioMinutesTarget !== undefined &&
+        incoming.weeklyCardioMinutesTarget !== '' &&
+        Number.isFinite(Number(incoming.weeklyCardioMinutesTarget))
+          ? {
+              weeklyCardioMinutesTarget: Math.round(
+                sanitizeNumber(incoming.weeklyCardioMinutesTarget, 0, 2000, 0)
+              ),
+            }
+          : {}),
         dailySleepTargetHours: sanitizeNumber(
           incoming.dailySleepTargetHours,
           4,
