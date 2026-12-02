@@ -182,3 +182,20 @@ test('Q1: sumMacros keeps integer/one-decimal inputs exact, handles empty and ma
   assert.equal(bad.calories, 0);
   assert.equal(bad.protein, 5);
 });
+
+test('N10: a coach AI event is kept and the trainee-facing summary stays the coach edit text', () => {
+  const current = meal([item('a1')], '08:30');
+  const nextItems = [item('a1'), item('a2')];
+  const ai = appendMealHistoryEntry(current, nextItems, {
+    kind: 'coach_ai', actorId: 'c1', actorName: 'Coach', actorRole: 'coach',
+  });
+  const updated = { ...current, items: nextItems, history: ai.history };
+  const out = applyCoachDiffToMeal({
+    prevMeal: current, nextMeal: updated, coachId: 'c1', coachName: 'Coach',
+    presetHistory: ai.history, summaryText: 'המאמן Coach ערך את הארוחה',
+  });
+  assert.equal(out.meal.history?.length, 1);
+  assert.equal(out.meal.history?.[0].kind, 'coach_ai');
+  assert.equal(out.meal.coachEditState?.summaryText, 'המאמן Coach ערך את הארוחה');
+  assert.equal(out.changed, true);
+});

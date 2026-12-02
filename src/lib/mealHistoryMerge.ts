@@ -2,14 +2,11 @@ import type { MealHistoryEntry } from '@/types/nutrition';
 
 export const MAX_MEAL_HISTORY_ENTRIES_MERGED = 45;
 
-/** Kinds only the server (or a coach session) writes: never accepted as NEW events from a trainee client. */
-const SERVER_ONLY_KINDS = new Set<string>([
-  'coach_edit',
-  'coach_ai',
-  'coach_feedback',
-  'rollback_snapshot',
-  'restore_deleted',
-]);
+/**
+ * The only kinds a trainee client ever creates (page.tsx `appendMealHistoryEntry`). AI, coach, restore and
+ * rollback events are written by the server, so a NEW event of any other kind from a trainee is rejected.
+ */
+const TRAINEE_CLIENT_KINDS = new Set<string>(['manual_add', 'manual_edit', 'manual_remove']);
 /** A new client event dated further ahead than this is rejected (it would push real events out of the 45-event cap). */
 const MAX_FUTURE_EVENT_MS = 24 * 60 * 60 * 1000;
 
@@ -68,7 +65,7 @@ export function sanitizeTraineeClientHistory(
       out.push(ev);
       continue;
     }
-    if (SERVER_ONLY_KINDS.has(ev.kind)) continue;
+    if (!TRAINEE_CLIENT_KINDS.has(ev.kind)) continue;
     const ts = Date.parse(ev.timestamp);
     if (!Number.isFinite(ts) || ts > Date.now() + MAX_FUTURE_EVENT_MS) continue;
     out.push({ ...ev, actorRole: 'trainee', actorId: actor.id, actorName: actor.name });

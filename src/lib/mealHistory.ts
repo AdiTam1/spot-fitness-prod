@@ -339,6 +339,8 @@ export function applyCoachDiffToMeal(params: {
    * the caller). It is kept as is and no second coach_edit event is appended.
    */
   presetHistory?: MealHistoryEntry[];
+  /** Overrides the text shown to the trainee in the coach-edit banner/alert. */
+  summaryText?: string;
 }): {
   meal: LoggedMealEntry;
   changed: boolean;
@@ -446,7 +448,8 @@ export function applyCoachDiffToMeal(params: {
       historyEventId: histRes.entry?.id || '',
     }));
 
-  const summaryText = histRes.entry?.summary || `המאמן ${coachName} ערך את הארוחה`;
+  const summaryText =
+    params.summaryText || histRes.entry?.summary || `המאמן ${coachName} ערך את הארוחה`;
 
   const explicitEmptyPhotosAfterEdit =
     Array.isArray(nextMeal.photoDataUrls) &&

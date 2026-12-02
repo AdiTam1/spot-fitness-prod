@@ -81,6 +81,7 @@ import {
   resolveMealPhotos,
   stripTransientCoachBadges,
 } from '@/lib/mealHistory';
+import { clampLoggedItems } from '@/lib/loggedItemClamp';
 import { mergeHistoryLists, sanitizeTraineeClientHistory } from '@/lib/mealHistoryMerge';
 import {
   sanitizeMeasurementsHistory,
@@ -220,7 +221,7 @@ function recordTraineeMealDiffsToHistory(
         cleanClientHist.length > 0 &&
         !prevMeal?.history?.some((p) => p.id === cleanClientHist[0].id);
 
-      const finalNextItems = nextMeal?.items || [];
+      const finalNextItems = clampLoggedItems(nextMeal?.items);
       const nextMealPhotos = resolveMealPhotos(nextMeal);
       const prevMealPhotos = resolveMealPhotos(prevMeal);
       const explicitPhotoArrayProvided = Array.isArray(nextMeal?.photoDataUrls);
@@ -238,6 +239,7 @@ function recordTraineeMealDiffsToHistory(
       const baseMeal: LoggedMealEntry = nextMeal
         ? {
             ...nextMeal,
+            items: finalNextItems,
             photoDataUrl: mergedPrimaryPhoto,
             photoDataUrls: explicitPhotoArrayProvided
               ? mergedMealPhotos

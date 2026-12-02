@@ -117,7 +117,7 @@ describe('meal history merge', () => {
     assert.equal(clean.find((e) => e.id === 's1')!.actorRole, 'coach', 'existing server events are untouched');
   });
 
-  it('rejects new client events that are server-only kinds or dated far in the future', () => {
+  it('rejects new client events of any kind a trainee client never creates (AI, coach, restore, rollback) or dated far ahead', () => {
     const future = new Date(Date.now() + 3 * 24 * 3600 * 1000).toISOString();
     const nearFuture = new Date(Date.now() + 5 * 60 * 1000).toISOString();
     const client = [
@@ -125,10 +125,13 @@ describe('meal history merge', () => {
       ev('r2', '2026-12-01T10:00:00Z', { kind: 'restore_deleted' }),
       ev('f1', future),
       ev('ok-skew', nearFuture),
-      ev('ok-ai', '2026-12-01T10:00:00Z', { kind: 'ai_analyze' }),
+      ev('forged-ai', '2026-12-01T10:00:00Z', { kind: 'ai_analyze' }),
+      ev('forged-ai2', '2026-12-01T10:00:00Z', { kind: 'ai_failed' }),
+      ev('ok-add', '2026-12-01T10:00:00Z', { kind: 'manual_add' }),
+      ev('ok-rm', '2026-12-01T10:00:00Z', { kind: 'manual_remove' }),
     ];
     const clean = sanitizeTraineeClientHistory(client, [], { id: 'tr-1', name: 'T' })!;
-    assert.deepEqual(clean.map((e) => e.id), ['ok-skew', 'ok-ai']);
+    assert.deepEqual(clean.map((e) => e.id), ['ok-skew', 'ok-add', 'ok-rm']);
   });
 
   it('passes undefined history through', () => {

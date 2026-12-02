@@ -1684,6 +1684,13 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
             coachName: sessionUser.name,
             nowIso,
             slotName: targetSlotName,
+            // keep the coach_ai event (with its AI snapshot) instead of replacing it with a coach_edit event
+            ...(histRes.entry && histRes.history[0] === histRes.entry
+              ? {
+                  presetHistory: histRes.history,
+                  summaryText: `המאמן ${sessionUser.name} ערך את הארוחה`,
+                }
+              : {}),
           });
           updatedMeal = coachDiff.meal;
           if (coachDiff.changed) {
