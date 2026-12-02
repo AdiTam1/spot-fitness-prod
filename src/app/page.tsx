@@ -1,7 +1,7 @@
 ﻿'use client';
 
 import { applyWeighIn } from '@/lib/weightHistory';
-import { knownCoachEventIdForSave } from '@/lib/mealHistoryMerge';
+import { knownCoachEventIdForSave, knownTraineeEventIdForSave } from '@/lib/mealHistoryMerge';
 import {
   coachConflictKey,
   recentCoachConflictChoice,
@@ -157,16 +157,21 @@ import {
   unregisterWebPushOnLogout,
 } from '@/lib/webPushClient';
 
-/** The trainee decides what happens when a coach edited the meal before the trainee's change was saved. */
-function askKeepMineOverCoachEdit(what: string): 'keep_mine' | 'take_theirs' | 'defer' {
+/** Who changed the meal behind the user's back: 'coach' (seen by a trainee) or 'trainee' (seen by a coach/admin). */
+type ConflictEditor = 'coach' | 'trainee';
+
+/** The user decides what happens when someone else changed the meal before the user's change was saved. */
+function askKeepMineOverConcurrentEdit(what: string, editor: ConflictEditor): 'keep_mine' | 'take_theirs' | 'defer' {
   // a dialog nobody can see (background tab) is auto-dismissed as "cancel": never let that discard a change
   if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return 'defer';
+  const who = editor === 'coach' ? 'המאמן' : 'המתאמן';
+  const theirs = editor === 'coach' ? 'המאמן' : 'המתאמן';
   const keep =
     typeof window !== 'undefined' &&
     window.confirm(
-      `המאמן ערך את ${what} (או הוסיף משוב) לפני שהשינוי שלך נשמר.\n\n` +
-        'אישור — לשמור את השינוי שלי (זה ידרוס את עריכת המאמן).\n' +
-        'ביטול — לטעון את גרסת המאמן (השינוי שלך לא יישמר).'
+      `${who} ערך את ${what} (או הוסיף משוב) לפני שהשינוי שלך נשמר.\n\n` +
+        `אישור — לשמור את השינוי שלי (זה ידרוס את השינוי של ${theirs}).\n` +
+        `ביטול — לטעון את גרסת ${theirs} (השינוי שלך לא יישמר).`
     );
   return keep ? 'keep_mine' : 'take_theirs';
 }
@@ -523,8 +528,11 @@ export default function HomePage() {
             autoClose: 8000,
           });
         },
-        onCoachEditConflict: (item) =>
-          askKeepMineOverCoachEdit(item.label ? `"${item.label}"` : 'הארוחה'),
+        onEditConflict: (item, info) =>
+          askKeepMineOverConcurrentEdit(
+            item.label ? `"${item.label}"` : 'הארוחה',
+            info.code === 'MEAL_EDITED_BY_COACH' ? 'coach' : 'trainee'
+          ),
         onDeadLetter: (item, errorMsg) => {
           notifications.show({
             title: `שמירת ${item.label || 'הנתונים'} נכשלה לאחר מספר ניסיונות`,
@@ -1903,6 +1911,15 @@ export default function HomePage() {
         ? 'trainee-self-update'
         : 'coach-update-trainee-log';
 
+    // taken from the full local meal (not the slimmed granular one) so saves that did not touch the history are checked too
+    const knownEventForBase: { field: '' | 'baseCoachEventId' | 'baseTraineeEventId'; id?: string } = (() => {
+      if (granular.kind !== 'upsert-meal-slot') return { field: '' };
+      const fullMeal = updatedProfile.logs?.[granular.date]?.meals?.[granular.mealSlotId];
+      const id = actorRole === 'trainee' ? knownCoachEventIdForSave(fullMeal) : knownTraineeEventIdForSave(fullMeal);
+      if (id === undefined) return { field: '' };
+      return { field: actorRole === 'trainee' ? 'baseCoachEventId' : 'baseTraineeEventId', id };
+    })();
+
     const requestPayload: Record<string, unknown> =
       granular.kind === 'patch-day-metrics'
         ? {
@@ -1918,11 +1935,8 @@ export default function HomePage() {
             date: granular.date,
             mealSlotId: granular.mealSlotId,
             meal: granular.meal,
-            // lets the server detect that a coach edited this meal after we last saw it (trainee sessions only)
-            ...(actorRole === 'trainee' &&
-            knownCoachEventIdForSave(granular.meal) !== undefined
-              ? { baseCoachEventId: knownCoachEventIdForSave(granular.meal) }
-              : {}),
+            // lets the server detect that the OTHER side (coach <-> trainee) changed this meal after we last saw it
+            ...(knownEventForBase.field ? { [knownEventForBase.field]: knownEventForBase.id } : {}),
           }
         : {
             action,
@@ -2018,27 +2032,29 @@ export default function HomePage() {
     if (posted.res?.status === 412 && granular.kind === 'upsert-meal-slot') {
       const conflict = (await posted.res.clone().json().catch(() => null)) as {
         code?: string;
-        coachEventId?: string;
+        conflictEventId?: string;
       } | null;
-      if (conflict?.code === 'MEAL_EDITED_BY_COACH') {
+      if (conflict?.code === 'MEAL_EDITED_BY_COACH' || conflict?.code === 'MEAL_EDITED_BY_TRAINEE') {
         const decisionKey = coachConflictKey(
           granular.traineeId,
           granular.date,
           granular.mealSlotId,
-          String(conflict.coachEventId || '')
+          String(conflict.conflictEventId || '')
         );
-        const choice = recentCoachConflictChoice(decisionKey) ?? askKeepMineOverCoachEdit('הארוחה');
+        const choice =
+          recentCoachConflictChoice(decisionKey) ??
+          askKeepMineOverConcurrentEdit('הארוחה', conflict.code === 'MEAL_EDITED_BY_COACH' ? 'coach' : 'trainee');
         if (choice !== 'defer') rememberCoachConflictChoice(decisionKey, choice);
         if (choice === 'keep_mine') {
-          // explicit override of the coach's edit, chosen by the trainee; kept on the payload so a queued
-          // retry of this same request does not ask again
-          Object.assign(requestPayload, { overrideCoachEdit: true });
+          // explicit override chosen by the user; kept on the payload so a queued retry of this same request
+          // does not ask again
+          Object.assign(requestPayload, { overrideConcurrentEdit: true });
           posted = await postDataActionDetailed(
             requestPayload,
             idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
           );
           if (posted.res?.ok) {
-            // learn the coach's events (one refetch, only after a resolved conflict) so the next save is not stale
+            // learn the other side's events (one refetch, only after a resolved conflict) so the next save is not stale
             lastSyncVersionRef.current = null;
             void fetchAuthorizedData({ force: true });
           }

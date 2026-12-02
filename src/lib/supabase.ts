@@ -3037,6 +3037,16 @@ function isMissingRpcOrTableError(err: SbErrorLike): boolean {
  * FTS ('simple' + מוספיות עבריות) + pg_trgm לשגיאות כתיב + מונה פופולריות (pick_count),
  * עם נסיגה בטוחה לשאילתות מאובטחות אם המיגרציה טרם הורצה.
  */
+const lastDbWarnAt = new Map<string, number>();
+/** One log line per minute and scope, so a DB outage that degrades search to the local catalog is visible in the logs. */
+function warnDbErrorThrottled(scope: string, err: unknown): void {
+  const now = Date.now();
+  if (now - (lastDbWarnAt.get(scope) || 0) < 60_000) return;
+  lastDbWarnAt.set(scope, now);
+  const msg = err instanceof Error ? err.message : (err as { message?: string } | null)?.message || String(err);
+  console.warn(`[supabase] ${scope} failed (results fall back to the local catalog): ${msg}`);
+}
+
 export async function searchFoodCatalogSql(opts: {
   query?: string;
   sourceMode?: 'all' | 'retail' | 'moh_gov' | 'openfoodfacts';
@@ -3250,7 +3260,10 @@ export async function searchFoodCatalogSql(opts: {
         }
       }
       const { data, error } = await req.order('updated_at', { ascending: false }).limit(limit);
-      if (error) return { items: [], tableReady: !isMissingFoodTableError(error) };
+      if (error) {
+        if (!isMissingFoodTableError(error)) warnDbErrorThrottled('searchFoodCatalogSql', error);
+        return { items: [], tableReady: !isMissingFoodTableError(error) };
+      }
       const items = (data || [])
         .map((r) => mapSqlRowToFoodCatalogItem(r as Record<string, unknown>))
         .filter((x): x is FoodCatalogItem => Boolean(x));
@@ -3259,7 +3272,10 @@ export async function searchFoodCatalogSql(opts: {
 
     if (sourceMode === 'retail') {
       const { data, error } = await runFilteredQuery('retail_only', limit);
-      if (error) return { items: [], tableReady: !isMissingFoodTableError(error) };
+      if (error) {
+        if (!isMissingFoodTableError(error)) warnDbErrorThrottled('searchFoodCatalogSql', error);
+        return { items: [], tableReady: !isMissingFoodTableError(error) };
+      }
       const items = (data || [])
         .map((r) => mapSqlRowToFoodCatalogItem(r as Record<string, unknown>))
         .filter((x): x is FoodCatalogItem => Boolean(x));
@@ -3281,7 +3297,8 @@ export async function searchFoodCatalogSql(opts: {
       .filter((x): x is FoodCatalogItem => Boolean(x));
 
     return { items, tableReady: true, usedHybridRpc: false };
-  } catch {
+  } catch (err) {
+    warnDbErrorThrottled('searchFoodCatalogSql', err);
     return { items: [], tableReady: false };
   }
 }

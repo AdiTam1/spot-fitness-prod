@@ -33,7 +33,7 @@ function fakeFetch(answers: Response[], calls: Call[]): typeof fetch {
     return answers.shift()!;
   }) as unknown as typeof fetch;
 }
-const CONFLICT = (coachEventId = 'c1') => json(412, { code: 'MEAL_EDITED_BY_COACH', conflict: true, coachEventId });
+const CONFLICT = (conflictEventId = 'c1', code = 'MEAL_EDITED_BY_COACH') => json(412, { code, conflict: true, conflictEventId });
 
 beforeEach(async () => {
   store.clear();
@@ -41,7 +41,7 @@ beforeEach(async () => {
 });
 
 describe('outbox flush on a coach-edit conflict', () => {
-  it('keep_mine: resends the same item with overrideCoachEdit and the same idempotency key', async () => {
+  it('keep_mine: resends the same item with overrideConcurrentEdit and the same idempotency key', async () => {
     const m = await mod;
     await enqueue();
     const calls: Call[] = [];
@@ -49,12 +49,12 @@ describe('outbox flush on a coach-edit conflict', () => {
     const res = await m.flushOfflineOutbox({
       actorUserId: 'u1',
       fetchFn: fakeFetch([CONFLICT(), json(200, { ok: true })], calls),
-      onCoachEditConflict: async () => 'keep_mine' as const,
+      onEditConflict: async () => 'keep_mine' as const,
       onSyncedOne: (i) => synced.push(i.id),
     });
     assert.equal(calls.length, 2);
-    assert.equal(calls[0].body.overrideCoachEdit, undefined);
-    assert.equal(calls[1].body.overrideCoachEdit, true);
+    assert.equal(calls[0].body.overrideConcurrentEdit, undefined);
+    assert.equal(calls[1].body.overrideConcurrentEdit, true);
     assert.equal(calls[1].key, 'ob-1');
     assert.deepEqual(synced, ['ob-1']);
     assert.equal(res.synced, 1);
@@ -75,7 +75,7 @@ describe('outbox flush on a coach-edit conflict', () => {
       const res = await m.flushOfflineOutbox({
         actorUserId: 'u1',
         fetchFn: fakeFetch([CONFLICT()], calls),
-        onCoachEditConflict: handler,
+        onEditConflict: handler,
         onPermanentReject: (_i, msg) => rejected.push(msg),
       });
       assert.equal(calls.length, 1);
@@ -93,7 +93,7 @@ describe('outbox flush on a coach-edit conflict', () => {
     await m.flushOfflineOutbox({
       actorUserId: 'u1',
       fetchFn: fakeFetch([CONFLICT()], calls),
-      onCoachEditConflict: () => {
+      onEditConflict: () => {
         throw new Error('dialog broke');
       },
     });
@@ -106,7 +106,7 @@ describe('outbox flush on a coach-edit conflict', () => {
     const res = await m.flushOfflineOutbox({
       actorUserId: 'u1',
       fetchFn: fakeFetch([CONFLICT(), json(503, { error: 'busy' })], calls2),
-      onCoachEditConflict: () => 'keep_mine',
+      onEditConflict: () => 'keep_mine',
     });
     assert.equal(calls2.length, 2);
     assert.equal(res.synced, 0);
@@ -121,7 +121,7 @@ describe('outbox flush on a coach-edit conflict', () => {
     const res = await m.flushOfflineOutbox({
       actorUserId: 'u1',
       fetchFn: fakeFetch([CONFLICT(), json(200, { ok: true })], []),
-      onCoachEditConflict: async () => 'keep_mine' as const,
+      onEditConflict: async () => 'keep_mine' as const,
     });
     assert.equal(res.reconcileNeeded, true);
   });
@@ -133,7 +133,7 @@ describe('outbox flush on a coach-edit conflict', () => {
     const res = await m.flushOfflineOutbox({
       actorUserId: 'u1',
       fetchFn: fakeFetch([CONFLICT()], calls),
-      onCoachEditConflict: () => 'defer',
+      onEditConflict: () => 'defer',
     });
     assert.equal(calls.length, 1);
     assert.equal(res.synced, 0);
@@ -147,7 +147,7 @@ describe('outbox flush on a coach-edit conflict', () => {
       actorUserId: 'u1',
       ignoreBackoff: true,
       fetchFn: fakeFetch([CONFLICT(), json(200, { ok: true })], []),
-      onCoachEditConflict: () => {
+      onEditConflict: () => {
         asked += 1;
         return 'keep_mine';
       },
@@ -163,12 +163,12 @@ describe('outbox flush on a coach-edit conflict', () => {
       return 'keep_mine' as const;
     };
     await enqueue();
-    await m.flushOfflineOutbox({ actorUserId: 'u1', fetchFn: fakeFetch([CONFLICT('c1'), json(200, {})], []), onCoachEditConflict: handler });
+    await m.flushOfflineOutbox({ actorUserId: 'u1', fetchFn: fakeFetch([CONFLICT('c1'), json(200, {})], []), onEditConflict: handler });
     await enqueue();
-    await m.flushOfflineOutbox({ actorUserId: 'u1', fetchFn: fakeFetch([CONFLICT('c1'), json(200, {})], []), onCoachEditConflict: handler });
+    await m.flushOfflineOutbox({ actorUserId: 'u1', fetchFn: fakeFetch([CONFLICT('c1'), json(200, {})], []), onEditConflict: handler });
     assert.equal(asked, 1, 'same coach event: remembered');
     await enqueue();
-    await m.flushOfflineOutbox({ actorUserId: 'u1', fetchFn: fakeFetch([CONFLICT('c2'), json(200, {})], []), onCoachEditConflict: handler });
+    await m.flushOfflineOutbox({ actorUserId: 'u1', fetchFn: fakeFetch([CONFLICT('c2'), json(200, {})], []), onEditConflict: handler });
     assert.equal(asked, 2, 'a newer coach edit must ask again');
   });
 
@@ -189,10 +189,28 @@ describe('outbox flush on a coach-edit conflict', () => {
     await m.flushOfflineOutbox({
       actorUserId: 'u1',
       fetchFn: fakeFetch([CONFLICT()], calls),
-      onCoachEditConflict: () => 'take_theirs',
+      onEditConflict: () => 'take_theirs',
     });
     assert.equal(calls.length, 1, 'ob-2 was not sent in the same pass');
     assert.deepEqual((await m.getOfflineOutboxItems('u1')).map((i) => i.id), ['ob-2']);
+  });
+
+  it('the coach direction (MEAL_EDITED_BY_TRAINEE) is handled the same way and the handler is told which side edited', async () => {
+    const m = await mod;
+    await enqueue();
+    const seen: string[] = [];
+    const rejected: string[] = [];
+    await m.flushOfflineOutbox({
+      actorUserId: 'u1',
+      fetchFn: fakeFetch([CONFLICT('t9', 'MEAL_EDITED_BY_TRAINEE')], []),
+      onEditConflict: (_i, info) => {
+        seen.push(`${info.code}:${info.eventId}`);
+        return 'take_theirs';
+      },
+      onPermanentReject: (_i, msg) => rejected.push(msg),
+    });
+    assert.deepEqual(seen, ['MEAL_EDITED_BY_TRAINEE:t9']);
+    assert.ok(rejected[0].includes('המתאמן'));
   });
 
   it('other 412 bodies keep the old behaviour (permanent rejection, no prompt)', async () => {
@@ -203,7 +221,7 @@ describe('outbox flush on a coach-edit conflict', () => {
     await m.flushOfflineOutbox({
       actorUserId: 'u1',
       fetchFn: fakeFetch([json(412, { error: 'other precondition' })], []),
-      onCoachEditConflict: () => {
+      onEditConflict: () => {
         asked = true;
         return 'keep_mine';
       },

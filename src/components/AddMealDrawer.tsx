@@ -656,6 +656,8 @@ export function AddMealDrawer({
   existingEntryRef.current = existingEntry;
   // id of the newest rollback event the local draft has already adopted (idempotent, order-independent)
   const lastAdoptedRollbackIdRef = useRef<string | null>(null);
+  // ids of the AI suggestions the SERVER last provided, so one the server later removes can leave the list too
+  const serverExtraIdsRef = useRef<Set<string>>(new Set());
 
   // After a server-side rollback the server meal is the source of truth: REPLACE the local draft.
   // (The sync effect below only appends unseen items, so without this a rolled-back meal is shown
@@ -700,6 +702,7 @@ export function AddMealDrawer({
         const openHead = existingEntry?.history?.[0];
         lastAdoptedRollbackIdRef.current =
           openHead?.kind === 'rollback_snapshot' ? openHead.id : null;
+        serverExtraIdsRef.current = new Set((existingEntry?.aiSuggestedExtras || []).map((x) => x.id));
         setItems(existingEntry?.items ? [...existingEntry.items] : []);
         dismissedExtrasKeysRef.current = new Set();
         setSuggestedExtras(
@@ -848,6 +851,14 @@ export function AddMealDrawer({
               return incomingNew.length > 0 ? [...prev, ...incomingNew] : prev;
             });
           }
+        }
+        // A suggestion the server provided earlier and no longer provides (replaced / cleared by an AI run) leaves
+        // the list; suggestions that only exist locally are never touched.
+        const serverExtraIds = new Set((existingEntry?.aiSuggestedExtras || []).map((x) => x.id));
+        const droppedByServer = Array.from(serverExtraIdsRef.current).filter((id) => !serverExtraIds.has(id));
+        serverExtraIdsRef.current = serverExtraIds;
+        if (droppedByServer.length > 0) {
+          setSuggestedExtras((prev) => prev.filter((x) => !droppedByServer.includes(x.id)));
         }
         if (existingEntry?.aiSuggestedExtras && existingEntry.aiSuggestedExtras.length > 0) {
           const mergedCurrentItems = [

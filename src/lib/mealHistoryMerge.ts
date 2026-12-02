@@ -100,29 +100,44 @@ export function newestNonTraineeEventId(history: MealHistoryEntry[] | undefined)
   return best ? best.id : '';
 }
 
+/** Id of the newest history event written BY the trainee (by timestamp). `''` when there is none. */
+export function newestTraineeEventId(history: MealHistoryEntry[] | undefined): string {
+  if (!Array.isArray(history)) return '';
+  let best: MealHistoryEntry | undefined;
+  let bestTs = -Infinity;
+  for (const e of history) {
+    if (!e || typeof e.id !== 'string' || e.actorRole !== 'trainee') continue;
+    const ts = Date.parse(e.timestamp || '');
+    const rank = Number.isFinite(ts) ? ts : -1;
+    if (!best || rank > bestTs) {
+      best = e;
+      bestTs = rank;
+    }
+  }
+  return best ? best.id : '';
+}
+
 /**
- * What a trainee client sends with `upsert-meal-slot` so the server can detect that a coach changed the
- * meal after the client last saw it. `undefined` = the client has no history for this meal, so no check.
+ * What a client sends with `upsert-meal-slot` so the server can detect that someone else changed the meal
+ * after the client last saw it: a trainee client sends the newest coach/admin event id it knows, a coach/admin
+ * client the newest trainee event id. `undefined` = the client has no history for this meal, so no check.
  */
 export function knownCoachEventIdForSave(meal: { history?: MealHistoryEntry[] } | undefined): string | undefined {
   return Array.isArray(meal?.history) ? newestNonTraineeEventId(meal!.history) : undefined;
 }
 
-/**
- * True when the server meal has a coach/admin event the client has not seen (stale save).
- * `knownCoachEventId` only has to be a string (it marks a client that can handle the conflict answer; legacy
- * clients omit it and are never blocked). Whether the event was really unseen is decided from the history the
- * client submitted: it counts as seen when its id is in that list, and as trimmed (not unseen) when it is older
- * than everything the client holds, because the 45-event cap drops the oldest events first.
- */
-export function isStaleAgainstCoachEdit(
+export function knownTraineeEventIdForSave(meal: { history?: MealHistoryEntry[] } | undefined): string | undefined {
+  return Array.isArray(meal?.history) ? newestTraineeEventId(meal!.history) : undefined;
+}
+
+function isStaleAgainstEvents(
+  serverId: string,
   serverHistory: MealHistoryEntry[] | undefined,
-  knownCoachEventId: unknown,
+  knownEventId: unknown,
   clientHistory?: MealHistoryEntry[]
 ): boolean {
-  if (typeof knownCoachEventId !== 'string') return false; // legacy client: no check
-  const serverId = newestNonTraineeEventId(serverHistory);
-  if (serverId === '' || serverId === knownCoachEventId) return false;
+  if (typeof knownEventId !== 'string') return false; // legacy client: no check
+  if (serverId === '' || serverId === knownEventId) return false;
   const client = Array.isArray(clientHistory) ? clientHistory : [];
   if (client.some((e) => e && e.id === serverId)) return false;
   const serverEvent = (serverHistory || []).find((e) => e && e.id === serverId);
@@ -132,4 +147,29 @@ export function isStaleAgainstCoachEdit(
   const atCap = client.length >= MAX_MEAL_HISTORY_ENTRIES_MERGED;
   if (atCap && Number.isFinite(serverTs) && clientTimes.length > 0 && serverTs < Math.min(...clientTimes)) return false;
   return true;
+}
+
+/**
+ * True when the server meal has a coach/admin event the (trainee) client has not seen (stale save).
+ * `knownCoachEventId` only has to be a string (it marks a client that can handle the conflict answer; legacy
+ * clients omit it and are never blocked). Whether the event was really unseen is decided from the history the
+ * client submitted: it counts as seen when its id is in that list, and as trimmed (not unseen) when it is older
+ * than everything the client holds while its list is at the 45-event cap (the cap drops the oldest events first).
+ * Without a submitted history (a save that did not touch it) the known id alone decides.
+ */
+export function isStaleAgainstCoachEdit(
+  serverHistory: MealHistoryEntry[] | undefined,
+  knownCoachEventId: unknown,
+  clientHistory?: MealHistoryEntry[]
+): boolean {
+  return isStaleAgainstEvents(newestNonTraineeEventId(serverHistory), serverHistory, knownCoachEventId, clientHistory);
+}
+
+/** The same check in the other direction: a coach/admin client saving over a trainee change it has not seen. */
+export function isStaleAgainstTraineeEdit(
+  serverHistory: MealHistoryEntry[] | undefined,
+  knownTraineeEventId: unknown,
+  clientHistory?: MealHistoryEntry[]
+): boolean {
+  return isStaleAgainstEvents(newestTraineeEventId(serverHistory), serverHistory, knownTraineeEventId, clientHistory);
 }

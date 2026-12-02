@@ -72,6 +72,68 @@ after(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+describe('both directions (412)', () => {
+  it('a save that does not touch the history (no history field) is still checked by the known coach event id', async () => {
+    await traineeSave('m6', [it0('a', 'אורז', 200)], { baseCoachEventId: '' });
+    await coachSave('m6', [it0('c', 'עוף', 300)]);
+    const coachEv = (await readMeal('m6')).history.find((h: any) => h.actorRole !== 'trainee');
+    const noHistory = (known: string, extra: Record<string, unknown> = {}) =>
+      data.POST(
+        mk('/api/data', 'POST', tc, {
+          action: 'upsert-meal-slot', date: DATE, mealSlotId: 'm6',
+          meal: { mealSlotId: 'm6', items: [it0('a', 'אורז', 200), it0('p', 'תמונה', 0)], updatedAt: '09:30' },
+          baseCoachEventId: known, ...extra,
+        })
+      );
+    assert.equal((await noHistory('')).status, 412, 'photo-only style save from a stale client');
+    assert.equal((await noHistory(coachEv.id)).status, 200, 'client that knows the coach event');
+  });
+
+  it('a coach/admin save from a stale view is refused when the trainee changed the meal meanwhile', async () => {
+    await traineeSave('m5', [it0('a', 'אורז', 200)], { baseCoachEventId: '' });
+    await sleep(5);
+    const coachView = await readMeal('m5');
+    const known = [...coachView.history].find((h: any) => h.actorRole === 'trainee').id;
+    await sleep(5);
+    await traineeSave('m5', [it0('a', 'אורז', 200), it0('b', 'תפוח', 80)], { baseCoachEventId: '' });
+
+    const coachStale = (extra: Record<string, unknown> = {}) =>
+      data.POST(
+        mk('/api/data', 'POST', ac, {
+          action: 'upsert-meal-slot', traineeId: tid, date: DATE, mealSlotId: 'm5',
+          meal: { ...coachView, items: [it0('c', 'עוף', 300)] }, baseTraineeEventId: known, ...extra,
+        })
+      );
+    const refused = await coachStale();
+    assert.equal(refused.status, 412);
+    const body = await refused.json();
+    assert.equal(body.code, 'MEAL_EDITED_BY_TRAINEE');
+    assert.deepEqual((await readMeal('m5')).items.map((i: any) => i.name), ['אורז', 'תפוח'], 'trainee version untouched');
+
+    assert.equal((await coachStale({ overrideConcurrentEdit: true })).status, 200);
+    assert.deepEqual((await readMeal('m5')).items.map((i: any) => i.name), ['עוף']);
+  });
+
+  it('coach saves without the marker (legacy / no history loaded) are never blocked', async () => {
+    await traineeSave('m7', [it0('a', 'אורז', 200)], { baseCoachEventId: '' });
+    const view = await readMeal('m7');
+    await sleep(5);
+    await traineeSave('m7', [it0('b', 'לחם', 90)], { baseCoachEventId: '' });
+    const res = await data.POST(
+      mk('/api/data', 'POST', ac, { action: 'upsert-meal-slot', traineeId: tid, date: DATE, mealSlotId: 'm7', meal: { ...view, items: [it0('c', 'עוף', 300)] } })
+    );
+    assert.equal(res.status, 200);
+  });
+
+  it('the old override flag name is still accepted', async () => {
+    await traineeSave('m8', [it0('a', 'אורז', 200)], { baseCoachEventId: '' });
+    await coachSave('m8', [it0('c', 'עוף', 300)]);
+    assert.equal((await traineeSave('m8', [it0('a', 'אורז', 200)], { baseCoachEventId: '', overrideCoachEdit: true })).status, 200);
+  });
+});
+
 describe('trainee save vs coach edit (412)', () => {
   it('refuses a stale save, keeps the coach version, and accepts an explicit override', async () => {
     assert.equal((await traineeSave('m1', [it0('a', 'אורז', 200)], { baseCoachEventId: '' })).status, 200);
@@ -83,10 +145,10 @@ describe('trainee save vs coach edit (412)', () => {
     const body = await stale.json();
     assert.equal(body.code, 'MEAL_EDITED_BY_COACH');
     const coachEv = (await readMeal('m1')).history.find((h: any) => h.actorRole !== 'trainee');
-    assert.equal(body.coachEventId, coachEv.id, 'the answer names the coach event so a decision applies to that edit only');
+    assert.equal(body.conflictEventId, coachEv.id, 'the answer names the coach event so a decision applies to that edit only');
     assert.deepEqual((await readMeal('m1')).items.map((i: any) => i.name), ['עוף'], 'coach version untouched');
 
-    const forced = await traineeSave('m1', [it0('a', 'אורז', 200), it0('b', 'תפוח', 80)], { baseCoachEventId: '', overrideCoachEdit: true });
+    const forced = await traineeSave('m1', [it0('a', 'אורז', 200), it0('b', 'תפוח', 80)], { baseCoachEventId: '', overrideConcurrentEdit: true });
     assert.equal(forced.status, 200);
     assert.deepEqual((await readMeal('m1')).items.map((i: any) => i.name), ['אורז', 'תפוח']);
   });

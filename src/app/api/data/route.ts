@@ -85,8 +85,10 @@ import { clampLoggedItems } from '@/lib/loggedItemClamp';
 import { sortIsoWeighIns } from '@/lib/weightHistory';
 import {
   isStaleAgainstCoachEdit,
+  isStaleAgainstTraineeEdit,
   mergeHistoryLists,
   newestNonTraineeEventId,
+  newestTraineeEventId,
   sanitizeTraineeClientHistory,
 } from '@/lib/mealHistoryMerge';
 import {
@@ -2685,18 +2687,20 @@ async function handleDataPost(
 
       let blockedRejected = false;
       let replayedByDbIdem = false;
-      let coachEditConflict = false;
-      let conflictCoachEventId = '';
-      // Sent by trainee clients: id of the newest coach/admin event they had seen for this meal.
+      let editConflict: { code: 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE'; eventId: string } | null = null;
+      // Sent by the client: the newest event of the OTHER side it had seen for this meal (opt-in marker too).
       const knownCoachEventId = (body as { baseCoachEventId?: unknown }).baseCoachEventId;
-      const overrideCoachEdit = (body as { overrideCoachEdit?: unknown }).overrideCoachEdit === true;
+      const knownTraineeEventId = (body as { baseTraineeEventId?: unknown }).baseTraineeEventId;
+      const overrideConcurrentEdit =
+        (body as { overrideConcurrentEdit?: unknown }).overrideConcurrentEdit === true ||
+        (body as { overrideCoachEdit?: unknown }).overrideCoachEdit === true;
 
       const { prev: prevSnap, next: nextSnap } = await updateTraineeAtomic(
         targetId,
         (t) => {
           blockedRejected = false;
           replayedByDbIdem = false;
-          coachEditConflict = false;
+          editConflict = null;
           if (idemScopeKey && hasTraineeDbIdempotencyKey(t, idemScopeKey)) {
             replayedByDbIdem = true;
             return t;
@@ -2705,19 +2709,18 @@ async function handleDataPost(
             blockedRejected = true;
             return t;
           }
-          // A coach changed this meal after the client last saw it: refuse instead of silently overwriting it.
-          if (
-            session.role === 'trainee' &&
-            !overrideCoachEdit &&
-            isStaleAgainstCoachEdit(
-              t.logs?.[dateKey]?.meals?.[mealSlotId]?.history,
-              knownCoachEventId,
-              rawMeal.history
-            )
-          ) {
-            coachEditConflict = true;
-            conflictCoachEventId = newestNonTraineeEventId(t.logs?.[dateKey]?.meals?.[mealSlotId]?.history);
-            return t;
+          // Someone else changed this meal after the client last saw it: refuse instead of silently overwriting it.
+          if (!overrideConcurrentEdit) {
+            const storedHistory = t.logs?.[dateKey]?.meals?.[mealSlotId]?.history;
+            if (session.role === 'trainee') {
+              if (isStaleAgainstCoachEdit(storedHistory, knownCoachEventId, rawMeal.history)) {
+                editConflict = { code: 'MEAL_EDITED_BY_COACH', eventId: newestNonTraineeEventId(storedHistory) };
+                return t;
+              }
+            } else if (isStaleAgainstTraineeEdit(storedHistory, knownTraineeEventId, rawMeal.history)) {
+              editConflict = { code: 'MEAL_EDITED_BY_TRAINEE', eventId: newestTraineeEventId(storedHistory) };
+              return t;
+            }
           }
           const curDay: DailyLog = t.logs?.[dateKey] || {
           date: dateKey,
@@ -2845,16 +2848,20 @@ async function handleDataPost(
         );
       }
 
-      if (coachEditConflict) {
-        ctx.setErrorCode('MEAL_EDITED_BY_COACH', 'המאמן ערך את הארוחה לפני השמירה');
+      const conflict = editConflict as { code: 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE'; eventId: string } | null;
+      if (conflict) {
+        const byCoach = conflict.code === 'MEAL_EDITED_BY_COACH';
+        ctx.setErrorCode(conflict.code, byCoach ? 'המאמן ערך את הארוחה לפני השמירה' : 'המתאמן עדכן את הארוחה לפני השמירה');
         return NextResponse.json(
           {
-            error: 'המאמן ערך את הארוחה (או הוסיף משוב) לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסת המאמן',
-            code: 'MEAL_EDITED_BY_COACH',
+            error: byCoach
+              ? 'המאמן ערך את הארוחה (או הוסיף משוב) לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסת המאמן'
+              : 'המתאמן עדכן את הארוחה לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסת המתאמן',
+            code: conflict.code,
             conflict: true,
             date: dateKey,
             mealSlotId,
-            coachEventId: conflictCoachEventId,
+            conflictEventId: conflict.eventId,
           },
           { status: 412 }
         );

@@ -852,12 +852,14 @@ export function flushOfflineOutbox(opts?: {
   onDeadLetter?: (item: OfflineOutboxItem, errorMsg: string) => void;
   onAuthRejected?: (status: number, body: { code?: string; error?: string } | null) => void;
   /**
-   * A coach changed the meal after the queued change was made (HTTP 412 MEAL_EDITED_BY_COACH).
-   * 'keep_mine' resends it with an explicit override; 'take_theirs' (default) drops it and reports it;
-   * 'defer' (nobody is looking at the app) keeps it queued untouched for a later flush.
+   * The other side (coach <-> trainee) changed the meal after the queued change was made (HTTP 412
+   * MEAL_EDITED_BY_COACH / MEAL_EDITED_BY_TRAINEE). 'keep_mine' resends it with an explicit override;
+   * 'take_theirs' (default) drops it and reports it; 'defer' (nobody is looking at the app) keeps it queued
+   * untouched for a later flush.
    */
-  onCoachEditConflict?: (
-    item: OfflineOutboxItem
+  onEditConflict?: (
+    item: OfflineOutboxItem,
+    info: { code: 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE'; eventId: string }
   ) => Promise<'keep_mine' | 'take_theirs' | 'defer'> | 'keep_mine' | 'take_theirs' | 'defer';
 }): Promise<FlushOfflineOutboxResult> {
   if (typeof window === 'undefined') {
@@ -950,21 +952,24 @@ export function flushOfflineOutbox(opts?: {
           if (res.status === 412) {
             const conflict = (await res.clone().json().catch(() => null)) as {
               code?: string;
-              coachEventId?: string;
+              conflictEventId?: string;
             } | null;
-            if (conflict?.code === 'MEAL_EDITED_BY_COACH') {
+            if (conflict?.code === 'MEAL_EDITED_BY_COACH' || conflict?.code === 'MEAL_EDITED_BY_TRAINEE') {
               const decisionKey = coachConflictKey(
                 item.traineeId,
                 item.date,
                 item.mealSlotId || String(item.payload?.mealSlotId || ''),
-                String(conflict.coachEventId || '')
+                String(conflict.conflictEventId || '')
               );
               let choice: 'keep_mine' | 'take_theirs' | 'defer' =
                 recentCoachConflictChoice(decisionKey) ?? 'take_theirs';
               if (!recentCoachConflictChoice(decisionKey)) {
                 let answered = false;
                 try {
-                  const answer = await opts.onCoachEditConflict?.(item);
+                  const answer = await opts.onEditConflict?.(item, {
+                    code: conflict.code as 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE',
+                    eventId: String(conflict.conflictEventId || ''),
+                  });
                   answered = answer !== undefined;
                   choice = answer ?? 'take_theirs';
                 } catch {
@@ -993,7 +998,7 @@ export function flushOfflineOutbox(opts?: {
                     },
                     credentials: 'same-origin',
                     signal: retryCtrl?.signal,
-                    body: JSON.stringify({ ...item.payload, overrideCoachEdit: true }),
+                    body: JSON.stringify({ ...item.payload, overrideConcurrentEdit: true }),
                   });
                 } finally {
                   if (retryTimer) clearTimeout(retryTimer);
@@ -1005,7 +1010,9 @@ export function flushOfflineOutbox(opts?: {
                 blockedLanes.add(lane);
                 opts?.onPermanentReject?.(
                   item,
-                  'המאמן ערך את הארוחה לפני שהשינוי סונכרן — נטענה גרסת המאמן והשינוי המקומי לא נשמר'
+                  conflict.code === 'MEAL_EDITED_BY_COACH'
+                    ? 'המאמן ערך את הארוחה לפני שהשינוי סונכרן — נטענה גרסת המאמן והשינוי המקומי לא נשמר'
+                    : 'המתאמן עדכן את הארוחה לפני שהשינוי סונכרן — נטענה גרסת המתאמן והשינוי המקומי לא נשמר'
                 );
                 continue;
               }
