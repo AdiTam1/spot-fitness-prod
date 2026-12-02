@@ -225,6 +225,30 @@ function readLsFallback(): OfflineOutboxItem[] {
   }
 }
 
+const evictionListeners = new Set<(droppedPending: number) => void>();
+
+/**
+ * Called when queued changes that were NOT yet synced had to be dropped (local storage full or the
+ * queue cap reached). The UI shows a notice with the same notification component as the other outbox notices.
+ */
+export function subscribeOutboxEvictions(cb: (droppedPending: number) => void): () => void {
+  evictionListeners.add(cb);
+  return () => {
+    evictionListeners.delete(cb);
+  };
+}
+
+function emitOutboxEvicted(droppedPending: number): void {
+  if (droppedPending <= 0) return;
+  for (const cb of Array.from(evictionListeners)) {
+    try {
+      cb(droppedPending);
+    } catch {
+      // a listener must never break storage handling
+    }
+  }
+}
+
 /** Which item to drop first when the fallback store is full: already-failed (dead-letter) items, then the oldest. */
 export function pickOutboxEvictionVictim(items: OfflineOutboxItem[]): OfflineOutboxItem | undefined {
   const ordered = [...items].sort((a, b) => a.queuedAt - b.queuedAt);
@@ -240,10 +264,12 @@ function writeLsFallback(items: OfflineOutboxItem[]): boolean {
     }
     let candidate = [...items].sort((a, b) => a.queuedAt - b.queuedAt);
     let dropped = 0;
+    let droppedPending = 0;
     const dropOne = () => {
       const victim = pickOutboxEvictionVictim(candidate);
       candidate = candidate.filter((it) => it !== victim);
       dropped += 1;
+      if (victim && victim.status !== 'dead_letter') droppedPending += 1;
     };
     while (candidate.length > MAX_OUTBOX_ITEMS) dropOne();
     while (candidate.length > 0) {
@@ -252,6 +278,7 @@ function writeLsFallback(items: OfflineOutboxItem[]): boolean {
         if (dropped > 0) {
           console.warn(`[offlineOutbox] storage full: dropped ${dropped} queued item(s)`);
         }
+        emitOutboxEvicted(droppedPending);
         return true;
       } catch {
         // Quota pressure: evict failed items first, then the oldest
@@ -490,6 +517,7 @@ export async function enqueueOfflineOutboxItem(input: {
       for (const old of toRemove) {
         idsToDelete.push(old.id);
       }
+      emitOutboxEvicted(toRemove.filter((old) => old.status !== 'dead_letter').length);
     }
 
     if (db) {
@@ -897,9 +925,17 @@ export function flushOfflineOutbox(opts?: {
           });
 
           if (res.ok) {
-            await removeOfflineOutboxItem(item.id);
+            try {
+              await removeOfflineOutboxItem(item.id);
+            } catch {
+              // the server already applied it (idempotency key); a later flush replays harmlessly
+            }
             synced += 1;
-            opts?.onSyncedOne?.(item);
+            try {
+              opts?.onSyncedOne?.(item);
+            } catch {
+              // a callback error must not turn a successful sync into a "network failure"
+            }
             continue;
           }
 

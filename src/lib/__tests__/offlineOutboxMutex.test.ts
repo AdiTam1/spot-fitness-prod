@@ -67,3 +67,13 @@ describe('outbox eviction order', () => {
     assert.equal(pickOutboxEvictionVictim([]), undefined);
   });
 });
+
+import { stableNameId } from '../scrapers/israeliScrapers';
+
+describe('scraper fallback id', () => {
+  it('is deterministic, filter-safe and differs per product', () => {
+    assert.equal(stableNameId('אורז  בסמטי'), stableNameId('  אורז  בסמטי '));
+    assert.notEqual(stableNameId('אורז'), stableNameId('עדשים'));
+    assert.match(stableNameId('אורז, (בסמטי)'), /^nm[0-9a-f]{16}$/);
+  });
+});

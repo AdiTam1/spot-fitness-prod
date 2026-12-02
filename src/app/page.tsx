@@ -19,6 +19,7 @@ import {
   pruneOutboxItemsNotOwnedBy,
   retryDeadLetterOutboxItems,
   subscribeOfflineOutboxChanges,
+  subscribeOutboxEvictions,
 } from '@/lib/offlineOutbox';
 import {
   Crown,
@@ -566,6 +567,15 @@ export default function HomePage() {
     const unsubscribeBroadcast = subscribeOfflineOutboxChanges(() => {
       void refreshOutboxCount();
     });
+    const unsubscribeEvictions = subscribeOutboxEvictions((count) => {
+      notifications.show({
+        id: 'outbox-evicted',
+        title: 'חלק מהשינויים המקומיים לא נשמרו',
+        message: `האחסון במכשיר מלא או שתור האופליין הגיע למגבלה — ${count} שינויים ישנים שטרם סונכרנו הוסרו מהתור. חבר את המכשיר לרשת ובדוק את הארוחות האחרונות.`,
+        color: 'red',
+        autoClose: 10000,
+      });
+    });
     const goOnline = () => {
       setIsOffline(false);
       if (currentUserRef.current?.id) {
@@ -577,6 +587,7 @@ export default function HomePage() {
     window.addEventListener('offline', goOffline);
     return () => {
       unsubscribeBroadcast();
+      unsubscribeEvictions();
       if (outboxRetryTimerRef.current) {
         clearTimeout(outboxRetryTimerRef.current);
         outboxRetryTimerRef.current = null;

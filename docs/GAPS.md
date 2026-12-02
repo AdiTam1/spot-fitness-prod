@@ -291,3 +291,14 @@ Still open: N7 (status code on DB errors), O2, O3, O6–O10, P2 (user notice), P
 The review showed that the P4 clamp and the R2 history allow-list were **not applied on the usual save path**: `recordTraineeMealDiffsToHistory` only stores its cleaned meal when it adds its own diff event (`dayMutated`), and a normal save already carries the client's own `manual_*` event, so the raw meal was stored. R.2 therefore wrongly marked P4 (items) and R2 as fixed. Now fixed for real: when the clamp or the history sanitizer changed anything, the cleaned meal (bounded items, sanitized + merged history) is stored; unchanged (legitimate) saves are not touched (the sanitizers return the same objects), so there is no change in what is stored or sent for normal traffic. Null/non-object items and components are dropped (they crashed the diff). Covered by an in-process route test (`traineeMealSanitizeRoute.test.ts`) that fails without the change. `npm test`: 22 guards + 509 unit tests green.
 
 Known and left as is: the full-profile `trainee-self-update` save uses the same function, so it gets the same protection, but it was verified by reading, not by a dedicated route test. Photo-key suffix collisions (`_2`…) are theoretical (49 distinct colliding images). A coach-AI event now keeps `actorRole` of the session (`admin` can appear where `coach` was stored before).
+
+### R.4 Third implementation round (Dec 2026)
+`npm test`: 22 guards + 513 unit tests green; `tsc` clean; `next build` succeeds (main page First Load JS 513 kB, shared 103 kB, unchanged within rounding). No extra requests or payload.
+
+| Item | Status | What was done |
+|---|---|---|
+| P2 | **fixed** | `subscribeOutboxEvictions` (offlineOutbox) reports unsynced items that were dropped (storage full or queue cap); `page.tsx` shows a red Mantine notification, the same component and style as the existing outbox "rejected / failed" notices. Dead-letter drops stay silent (the user was told earlier). Tests with a fake localStorage. |
+| P6 | **fixed** | Errors in the post-success bookkeeping (`removeOfflineOutboxItem`, `onSyncedOne`) no longer count as a network failure. |
+| O6 | **fixed** | Scraper records without a code get a deterministic `stableNameId(name)` instead of `Math.random()` (no duplicate catalog rows per run). |
+| O9 | **not a bug** | `TraineeProfileView` already re-syncs `nameInput` from `trainee.name` in an effect. |
+| P5 | **reproduced, open (decision needed)** | In-process reproduction: the coach edits a meal while the trainee has an older version queued; the flush replaces the coach's items with the trainee's, `coachEditState` stays set, and the history lists both events. See the discussion for options (version check vs. 3-way merge by item id). |
