@@ -1,6 +1,7 @@
 ﻿'use client';
 
 import { applyWeighIn } from '@/lib/weightHistory';
+import { knownCoachEventIdForSave } from '@/lib/mealHistoryMerge';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Modal } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
@@ -150,6 +151,18 @@ import {
   syncExistingWebPushIfGranted,
   unregisterWebPushOnLogout,
 } from '@/lib/webPushClient';
+
+/** The trainee decides what happens when a coach edited the meal before the trainee's change was saved. */
+function askKeepMineOverCoachEdit(what: string): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    window.confirm(
+      `המאמן ערך את ${what} (או הוסיף משוב) לפני שהשינוי שלך נשמר.\n\n` +
+        'אישור — לשמור את השינוי שלי (זה ידרוס את עריכת המאמן).\n' +
+        'ביטול — לטעון את גרסת המאמן (השינוי שלך לא יישמר).'
+    )
+  );
+}
 
 export default function HomePage() {
   const [currentUser, setCurrentUser] = useState<AuthSessionUser | null>(null);
@@ -503,6 +516,10 @@ export default function HomePage() {
             autoClose: 8000,
           });
         },
+        onCoachEditConflict: (item) =>
+          askKeepMineOverCoachEdit(item.label ? `"${item.label}"` : 'הארוחה')
+            ? 'keep_mine'
+            : 'take_theirs',
         onDeadLetter: (item, errorMsg) => {
           notifications.show({
             title: `שמירת ${item.label || 'הנתונים'} נכשלה לאחר מספר ניסיונות`,
@@ -1896,6 +1913,11 @@ export default function HomePage() {
             date: granular.date,
             mealSlotId: granular.mealSlotId,
             meal: granular.meal,
+            // lets the server detect that a coach edited this meal after we last saw it (trainee sessions only)
+            ...(actorRole === 'trainee' &&
+            knownCoachEventIdForSave(granular.meal) !== undefined
+              ? { baseCoachEventId: knownCoachEventIdForSave(granular.meal) }
+              : {}),
           }
         : {
             action,
@@ -1984,11 +2006,21 @@ export default function HomePage() {
       }
     }
 
-    const { res, payloadKB, durationMs, timedOut, networkError } =
-      await postDataActionDetailed(
-        requestPayload,
-        idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
-      );
+    let posted = await postDataActionDetailed(
+      requestPayload,
+      idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
+    );
+    if (posted.res?.status === 412 && granular.kind === 'upsert-meal-slot') {
+      const conflict = (await posted.res.clone().json().catch(() => null)) as { code?: string } | null;
+      if (conflict?.code === 'MEAL_EDITED_BY_COACH' && askKeepMineOverCoachEdit('הארוחה')) {
+        // explicit override of the coach's edit, chosen by the trainee
+        posted = await postDataActionDetailed(
+          { ...requestPayload, overrideCoachEdit: true },
+          idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
+        );
+      }
+    }
+    const { res, payloadKB, durationMs, timedOut, networkError } = posted;
     if (!res || !res.ok) {
       const isTransientOutage =
         networkError ||

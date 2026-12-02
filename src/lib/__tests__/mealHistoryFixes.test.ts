@@ -240,3 +240,23 @@ test('N5: an old event never falls back to the meal\'s current photo at the same
   assert.equal(pickHistoryPhotoUrl({ ...base, photoStore: { h1: 'stored.jpg' }, isLatestPhotoEvent: false }), 'stored.jpg');
   assert.equal(pickHistoryPhotoUrl({ ...base, retryDataUrl: 'retry.jpg', isLatestPhotoEvent: false }), 'retry.jpg');
 });
+
+import { isStaleAgainstCoachEdit, knownCoachEventIdForSave, newestNonTraineeEventId } from '@/lib/mealHistoryMerge';
+
+const hev = (id: string, actorRole: 'trainee' | 'coach' | 'admin'): MealHistoryEntry =>
+  ({ id, timestamp: '2026-12-01T10:00:00Z', kind: 'manual_edit', actorRole, actorId: 'x', actorName: 'x', summary: '', timeLabel: '' }) as unknown as MealHistoryEntry;
+
+test('P5 helpers: newest non-trainee event, known id for a save, staleness', () => {
+  const history = [hev('t3', 'trainee'), hev('c2', 'coach'), hev('t1', 'trainee'), hev('a1', 'admin')];
+  assert.equal(newestNonTraineeEventId(history), 'c2');
+  assert.equal(newestNonTraineeEventId([hev('t', 'trainee')]), '');
+  assert.equal(newestNonTraineeEventId(undefined), '');
+  assert.equal(knownCoachEventIdForSave({ history }), 'c2');
+  assert.equal(knownCoachEventIdForSave({ history: [] }), '');
+  assert.equal(knownCoachEventIdForSave({}), undefined, 'no history loaded: no check');
+  assert.equal(isStaleAgainstCoachEdit(history, 'c2'), false);
+  assert.equal(isStaleAgainstCoachEdit(history, ''), true);
+  assert.equal(isStaleAgainstCoachEdit(history, 'older'), true);
+  assert.equal(isStaleAgainstCoachEdit(history, undefined), false, 'legacy client');
+  assert.equal(isStaleAgainstCoachEdit([hev('t', 'trainee')], ''), false, 'no coach event on the server');
+});

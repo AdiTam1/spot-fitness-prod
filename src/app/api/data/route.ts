@@ -82,7 +82,11 @@ import {
   stripTransientCoachBadges,
 } from '@/lib/mealHistory';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
-import { mergeHistoryLists, sanitizeTraineeClientHistory } from '@/lib/mealHistoryMerge';
+import {
+  isStaleAgainstCoachEdit,
+  mergeHistoryLists,
+  sanitizeTraineeClientHistory,
+} from '@/lib/mealHistoryMerge';
 import {
   sanitizeMeasurementsHistory,
   sanitizeWeeklyCheckIns,
@@ -2679,18 +2683,32 @@ async function handleDataPost(
 
       let blockedRejected = false;
       let replayedByDbIdem = false;
+      let coachEditConflict = false;
+      // Sent by trainee clients: id of the newest coach/admin event they had seen for this meal.
+      const knownCoachEventId = (body as { baseCoachEventId?: unknown }).baseCoachEventId;
+      const overrideCoachEdit = (body as { overrideCoachEdit?: unknown }).overrideCoachEdit === true;
 
       const { prev: prevSnap, next: nextSnap } = await updateTraineeAtomic(
         targetId,
         (t) => {
           blockedRejected = false;
           replayedByDbIdem = false;
+          coachEditConflict = false;
           if (idemScopeKey && hasTraineeDbIdempotencyKey(t, idemScopeKey)) {
             replayedByDbIdem = true;
             return t;
           }
           if (session.role === 'trainee' && (t.blockedDates || []).includes(dateKey)) {
             blockedRejected = true;
+            return t;
+          }
+          // A coach changed this meal after the client last saw it: refuse instead of silently overwriting it.
+          if (
+            session.role === 'trainee' &&
+            !overrideCoachEdit &&
+            isStaleAgainstCoachEdit(t.logs?.[dateKey]?.meals?.[mealSlotId]?.history, knownCoachEventId)
+          ) {
+            coachEditConflict = true;
             return t;
           }
           const curDay: DailyLog = t.logs?.[dateKey] || {
@@ -2816,6 +2834,20 @@ async function handleDataPost(
         return NextResponse.json(
           { error: 'תאריך זה נחסם לעריכה ע"י המאמן' },
           { status: 403 }
+        );
+      }
+
+      if (coachEditConflict) {
+        ctx.setErrorCode('MEAL_EDITED_BY_COACH', 'המאמן ערך את הארוחה לפני השמירה');
+        return NextResponse.json(
+          {
+            error: 'המאמן ערך את הארוחה (או הוסיף משוב) לפני שהשינוי שלך נשמר',
+            code: 'MEAL_EDITED_BY_COACH',
+            conflict: true,
+            date: dateKey,
+            mealSlotId,
+          },
+          { status: 412 }
         );
       }
 

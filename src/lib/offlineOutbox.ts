@@ -837,6 +837,11 @@ export function flushOfflineOutbox(opts?: {
   onPermanentReject?: (item: OfflineOutboxItem, errorMsg: string) => void;
   onDeadLetter?: (item: OfflineOutboxItem, errorMsg: string) => void;
   onAuthRejected?: (status: number, body: { code?: string; error?: string } | null) => void;
+  /**
+   * A coach changed the meal after the queued change was made (HTTP 412 MEAL_EDITED_BY_COACH).
+   * 'keep_mine' resends it with an explicit override; 'take_theirs' (default) drops it and reports it.
+   */
+  onCoachEditConflict?: (item: OfflineOutboxItem) => Promise<'keep_mine' | 'take_theirs'> | 'keep_mine' | 'take_theirs';
 }): Promise<FlushOfflineOutboxResult> {
   if (typeof window === 'undefined') {
     return Promise.resolve({
@@ -913,7 +918,7 @@ export function flushOfflineOutbox(opts?: {
         inFlightItemId = item.id;
 
         try {
-          const res = await doFetch('/api/data', {
+          let res = await doFetch('/api/data', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -923,6 +928,47 @@ export function flushOfflineOutbox(opts?: {
             signal: ctrl?.signal,
             body: JSON.stringify(item.payload),
           });
+
+          if (res.status === 412) {
+            const conflict = (await res.clone().json().catch(() => null)) as { code?: string } | null;
+            if (conflict?.code === 'MEAL_EDITED_BY_COACH') {
+              let choice: 'keep_mine' | 'take_theirs' = 'take_theirs';
+              try {
+                choice = (await opts.onCoachEditConflict?.(item)) ?? 'take_theirs';
+              } catch {
+                choice = 'take_theirs';
+              }
+              if (choice === 'keep_mine') {
+                // own timeout: the user may have taken a while to answer
+                const retryCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                const retryTimer = retryCtrl
+                  ? setTimeout(() => retryCtrl.abort(), OUTBOX_ITEM_REQUEST_TIMEOUT_MS)
+                  : null;
+                try {
+                  res = await doFetch('/api/data', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'X-Idempotency-Key': item.id,
+                    },
+                    credentials: 'same-origin',
+                    signal: retryCtrl?.signal,
+                    body: JSON.stringify({ ...item.payload, overrideCoachEdit: true }),
+                  });
+                } finally {
+                  if (retryTimer) clearTimeout(retryTimer);
+                }
+              } else {
+                await removeOfflineOutboxItem(item.id);
+                reconcileNeeded = true;
+                opts?.onPermanentReject?.(
+                  item,
+                  'המאמן ערך את הארוחה לפני שהשינוי סונכרן — נטענה גרסת המאמן והשינוי המקומי לא נשמר'
+                );
+                continue;
+              }
+            }
+          }
 
           if (res.ok) {
             try {

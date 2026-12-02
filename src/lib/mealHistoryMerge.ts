@@ -78,3 +78,31 @@ export function sanitizeTraineeClientHistory(
   }
   return out;
 }
+
+/**
+ * Id of the newest history event written by someone other than the trainee (coach/admin edit, feedback,
+ * AI run or rollback by a coach). History is stored newest first. `''` when there is none.
+ */
+export function newestNonTraineeEventId(history: MealHistoryEntry[] | undefined): string {
+  if (!Array.isArray(history)) return '';
+  const ev = history.find((e) => e && typeof e.id === 'string' && e.actorRole !== 'trainee');
+  return ev ? ev.id : '';
+}
+
+/**
+ * What a trainee client sends with `upsert-meal-slot` so the server can detect that a coach changed the
+ * meal after the client last saw it. `undefined` = the client has no history for this meal, so no check.
+ */
+export function knownCoachEventIdForSave(meal: { history?: MealHistoryEntry[] } | undefined): string | undefined {
+  return Array.isArray(meal?.history) ? newestNonTraineeEventId(meal!.history) : undefined;
+}
+
+/** True when the server meal has a coach/admin event the client has not seen (stale save). */
+export function isStaleAgainstCoachEdit(
+  serverHistory: MealHistoryEntry[] | undefined,
+  knownCoachEventId: unknown
+): boolean {
+  if (typeof knownCoachEventId !== 'string') return false; // legacy client: no check
+  const serverId = newestNonTraineeEventId(serverHistory);
+  return serverId !== '' && serverId !== knownCoachEventId;
+}
