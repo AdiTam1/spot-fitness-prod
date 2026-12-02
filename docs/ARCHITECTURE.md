@@ -46,6 +46,8 @@ Worker (Dockerfile.worker, Hetzner) ──► same DB + R2 (scrapers, catalog im
 - Single-flight fetch, conditional `?since=` (stamp), 14-day log window, 60s coach polling (all enforced by tests).
 - **Offline outbox** (`offlineOutbox.ts`): IndexedDB with localStorage fallback, cross-tab lock, actions `patch-day-metrics` / `upsert-meal-slot`, retry with backoff, dead-letter. The server enforces persistent idempotency (`hasTraineeDbIdempotencyKey`).
 - Trainee updates are sent as deltas (`traineeSanitize.extractGranularTraineeMutation`) with rollback and a visible error on failure.
+- **Walk/run sessions** (`cardioLog.sessions[]`, ≤6/day; `src/lib/cardio.ts`): the server derives `completed`/`mode`/`durationMinutes` from the sessions; a bare legacy `{completed,…}` payload from a stale client never wipes existing sessions (an explicit `sessions: []` is what clears a day). UI: `CardioLogCard`.
+- **Steps chart** (`StepsHistoryChart`, week/month, marks days with documented walks): week view and any window inside the local 14-day logs cost zero requests. Older days come from `GET /api/steps/history?days≤92[&traineeId]` (trainee: own data only; coach: `canCoachAccessTrainee`; admin: any; 30 req/min; `private, max-age=30`), a positional-tuple projection of steps + cardio (~2–7 KB for 92 days, ~1.8 KB measured) fetched at most once per trainee per 5 min (`stepsHistoryClient.ts`) and only when `olderLogsInfo.hasOlderLogs`. This avoids `fullHistory=1` (every meal/photo) for a chart. Shared pure logic and wire format: `src/lib/stepsHistory.ts`.
 
 ## 6. AI pipeline
 1. Client uploads images via `/api/media/sign-upload` (presigned PUT to R2/Storage; safe path per `SAFE_MEDIA_PATH_RE`, max 3.5 MB), or sends text/voice.

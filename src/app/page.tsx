@@ -1,5 +1,6 @@
 ﻿'use client';
 
+import { clearStepsHistoryCache } from '@/lib/stepsHistoryClient';
 import { applyWeighIn } from '@/lib/weightHistory';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Modal } from '@mantine/core';
@@ -2135,6 +2136,7 @@ export default function HomePage() {
     setPendingOutboxCount(0);
     setDeadLetterOutboxCount(0);
     void clearOfflineOutbox();
+    clearStepsHistoryCache();
     try {
       await Promise.all([
         configureBackgroundStepsSync({
