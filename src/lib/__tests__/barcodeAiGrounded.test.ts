@@ -137,4 +137,17 @@ describe('callGeminiGrounded', () => {
     await callGeminiGrounded('key', 'prompt');
     assert.deepEqual(seen, [['google_search']]);
   });
+
+  it('gemini-3 models: medium first, low after a failed attempt', async () => {
+    env.BARCODE_AI_MODELS = 'gemini-3.6-flash,gemini-3.8-flash';
+    const levels: unknown[] = [];
+    globalThis.fetch = (async (url: string, init: { body: string }) => {
+      levels.push(JSON.parse(init.body).generationConfig.thinkingConfig);
+      if (String(url).includes('3.6')) return new Response('{}', { status: 503 });
+      return gemini('{"no_data": false, "candidates": [{"name":"x"}]}', ['q'], ['a.com']);
+    }) as unknown as typeof fetch;
+    const { callGeminiGrounded } = await import('../barcodeAi');
+    await callGeminiGrounded('key', 'prompt');
+    assert.deepEqual(levels, [{ thinkingLevel: 'medium' }, { thinkingLevel: 'low' }]);
+  });
 });

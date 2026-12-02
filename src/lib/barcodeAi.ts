@@ -425,14 +425,18 @@ export function isUrlContextEnabled(): boolean {
  * Moderate "thinking": default (high) thinking timed out, but `low` made gemini-3.6-flash answer in 23 tokens
  * WITHOUT running any web search ({"no_data": true}). `medium` keeps it deciding to search without the long wait.
  */
-function thinkingConfigFor(model: string): Record<string, unknown> | undefined {
-  if (/^gemini-2\.5/.test(model)) return { thinkingBudget: 2048 };
-  if (/^gemini-3/.test(model)) return { thinkingLevel: 'medium' };
+function thinkingConfigFor(model: string, degraded = false): Record<string, unknown> | undefined {
+  if (/^gemini-2\.5/.test(model)) return { thinkingBudget: degraded ? 512 : 2048 };
+  // After a failed first attempt the retry trades depth for speed: it must fit in the remaining budget.
+  if (/^gemini-3/.test(model)) return { thinkingLevel: degraded ? 'low' : 'medium' };
   return undefined;
 }
 
-// Two attempts must fit inside the route's 60 s limit (maxDuration) and the client's 55 s timeout.
-const PER_MODEL_TIMEOUT_MS = 24_000;
+// Everything must fit inside the route's 60 s limit (maxDuration) and the client's 55 s timeout.
+// Measured: a search-grounded call with medium thinking takes 19 s and sometimes more than 24 s (two 24 s timeouts
+// in a row on 2026-12-02), so the first attempt gets most of the budget; the fallback is a quicker, lower-thinking try.
+const FIRST_ATTEMPT_TIMEOUT_MS = 34_000;
+const FALLBACK_TIMEOUT_MS = 24_000;
 const TOTAL_BUDGET_MS = 50_000;
 
 /**
@@ -457,7 +461,12 @@ export async function callGeminiGrounded(
     const remaining = TOTAL_BUDGET_MS - (Date.now() - startedAt);
     if (remaining < 6_000) break;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.min(PER_MODEL_TIMEOUT_MS, remaining));
+    // An HTTP 400 retry (url_context rejected) is not a degraded attempt; any other earlier failure is.
+    const degraded = attempts.some((a) => a.errorKind !== 'http_400');
+    const timer = setTimeout(
+      () => controller.abort(),
+      Math.min(degraded ? FALLBACK_TIMEOUT_MS : FIRST_ATTEMPT_TIMEOUT_MS, remaining)
+    );
     const attemptStartedAt = Date.now();
     const record = (
       ok: boolean,
@@ -518,7 +527,7 @@ export async function callGeminiGrounded(
           tools: sentWithUrlContext ? [{ google_search: {} }, { url_context: {} }] : [{ google_search: {} }],
           generationConfig: {
             temperature: 0.1,
-            ...(thinkingConfigFor(model) ? { thinkingConfig: thinkingConfigFor(model) } : {}),
+            ...(thinkingConfigFor(model, degraded) ? { thinkingConfig: thinkingConfigFor(model, degraded) } : {}),
           },
         }),
         signal: controller.signal,
