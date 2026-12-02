@@ -104,8 +104,8 @@ describe('validateAiCandidates', () => {
 
   it('prompts forbid mixing the tables of several components', async () => {
     const { buildBarcodePrompt, buildTextPrompt } = await import('../barcodeAi');
-    assert.match(buildBarcodePrompt('7290020398758'), /NEVER add up or mix/);
-    assert.match(buildTextPrompt('פנקייק'), /NEVER add up or mix/);
+    assert.match(buildBarcodePrompt('7290020398758'), /Never add up columns of different tables/);
+    assert.match(buildTextPrompt('פנקייק'), /Never add up columns of different tables/);
   });
 
   it('honours no_data and an empty list', () => {
