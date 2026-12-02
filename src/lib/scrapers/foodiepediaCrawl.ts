@@ -64,6 +64,11 @@ export interface FoodiepediaCrawlOptions {
   sample?: number;
   /** Stop after this many timeouts in a row. 0 (library default) = never stop, slow down instead. The CLI uses 500. */
   maxConsecutiveTimeouts?: number;
+  /**
+   * Internet check, called after every 3rd timeout in a row. If it returns false the timeouts were our own
+   * connection (not slow pages): they are un-recorded (retried next run) and the crawl stops with 'network_error'.
+   */
+  checkConnection?: () => Promise<boolean>;
   maxRequests?: number;
   deadlineMs?: number;
   recheckDays?: number;
@@ -137,6 +142,7 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
 
   let idx = 0;
   let consecutiveTimeouts = 0;
+  let recentTimeoutUrls: string[] = [];
   for (; idx < pending.length; idx++) {
     if (opts.maxRequests !== undefined && s.requests >= opts.maxRequests) {
       s.stopReason = 'max_requests';
@@ -165,6 +171,15 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
         opts.state.visited[url] = { at: new Date(now()).toISOString(), result: 'timeout' };
         s.timeouts++;
         consecutiveTimeouts++;
+        recentTimeoutUrls.push(url);
+        if (opts.checkConnection && consecutiveTimeouts % 3 === 0 && !(await opts.checkConnection())) {
+          // No internet: these pages did nothing wrong. Forget them so the next run retries them.
+          for (const u of recentTimeoutUrls) delete opts.state.visited[u];
+          s.timeouts -= recentTimeoutUrls.length;
+          s.error = 'No internet connection (connectivity check failed)';
+          s.stopReason = 'network_error';
+          break;
+        }
         if (opts.maxConsecutiveTimeouts && consecutiveTimeouts >= opts.maxConsecutiveTimeouts) {
           s.stopReason = 'network_error';
           idx++; // this page is recorded, it is no longer pending
@@ -189,6 +204,7 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
       opts.state.visited[url] = { at: new Date(now()).toISOString(), result: 'http_error', reason: 'HTTP 500' };
       s.httpErrors++;
       consecutiveTimeouts++;
+      recentTimeoutUrls = []; // the server answered, so our internet works
       if (opts.maxConsecutiveTimeouts && consecutiveTimeouts >= opts.maxConsecutiveTimeouts) {
         s.stopReason = 'server_error';
         idx++;
@@ -202,6 +218,7 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
       break;
     }
     consecutiveTimeouts = 0;
+    recentTimeoutUrls = [];
 
     const at = new Date(now()).toISOString();
     if (res.status === 404 || res.status === 410) {

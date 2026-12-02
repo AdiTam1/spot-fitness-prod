@@ -697,3 +697,50 @@ describe('foodiepedia nutrition encyclopedia (/product/<slug>/)', () => {
     assert.deepEqual(enc, [PASTA_URL]);
   });
 });
+
+describe('foodiepedia connectivity check', () => {
+  const timeoutErr = () => new DOMException('timeout', 'TimeoutError');
+  const urls = [1, 2, 3, 4, 5, 6].map(U);
+
+  it('offline: after 3 timeouts in a row it stops and forgets them (retried next run)', async () => {
+    const state = emptyFoodiepediaState();
+    let probes = 0;
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap(urls), state, delayMs: 0, sleep: async () => {},
+      fetchPage: async () => { throw timeoutErr(); },
+      checkConnection: async () => { probes++; return false; },
+      onItem: () => {},
+    });
+    assert.equal(s.stopReason, 'network_error');
+    assert.equal(s.requests, 3);
+    assert.equal(s.timeouts, 0);
+    assert.equal(probes, 1);
+    assert.deepEqual(state.visited, {});
+    assert.equal(s.pendingAfter, 6);
+  });
+
+  it('online but pages hang: timeouts stay recorded and the crawl continues', async () => {
+    const state = emptyFoodiepediaState();
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap(urls), state, delayMs: 0, sleep: async () => {},
+      fetchPage: async () => { throw timeoutErr(); },
+      checkConnection: async () => true,
+      onItem: () => {},
+    });
+    assert.equal(s.stopReason, 'done');
+    assert.equal(s.timeouts, 6);
+    assert.equal(Object.keys(state.visited).length, 6);
+  });
+
+  it('a good page between timeouts resets the count: no probe', async () => {
+    let probes = 0;
+    let n = 0;
+    await runFoodiepediaCrawl({
+      sitemapXml: sitemap(urls), state: emptyFoodiepediaState(), delayMs: 0, sleep: async () => {},
+      fetchPage: async () => { n++; if (n % 3 === 0) return { status: 404, text: '' }; throw timeoutErr(); },
+      checkConnection: async () => { probes++; return false; },
+      onItem: () => {},
+    });
+    assert.equal(probes, 0);
+  });
+});

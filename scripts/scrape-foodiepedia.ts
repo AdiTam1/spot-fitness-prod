@@ -96,6 +96,16 @@ async function getPlain(url: string) {
   return { status: res.status, text: await res.text() };
 }
 
+/** Generic connectivity probe (no data about this project is sent). Reaching it at all, with any status, means we are online. */
+async function hasInternet(): Promise<boolean> {
+  try {
+    await fetch('https://www.gstatic.com/generate_204', { signal: AbortSignal.timeout(8000) });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Product pages: plain fetch, or a real browser with --browser. */
 const get = (url: string) => (useBrowser ? getViaBrowser(url) : getPlain(url));
 
@@ -150,6 +160,7 @@ async function main() {
     delayMs,
     sample,
     maxConsecutiveTimeouts: stopAfterTimeouts,
+    checkConnection: hasInternet,
     maxRequests,
     deadlineMs: maxMinutes ? Date.now() + maxMinutes * 60_000 : undefined,
     recheckDays,
