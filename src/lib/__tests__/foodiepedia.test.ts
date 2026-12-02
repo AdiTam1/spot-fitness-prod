@@ -288,6 +288,29 @@ describe('foodiepedia crawl', () => {
     assert.equal(s.timeouts, 4);
   });
 
+  it('HTTP 500 on one page is skipped like a timeout (not a stop); 503 still stops', async () => {
+    const state = emptyFoodiepediaState();
+    const s = await runFoodiepediaCrawl({
+      sitemapXml: sitemap([U(1), U(2), U(3)]),
+      state, delayMs: 0, sleep: noSleep,
+      fetchPage: async (u) => (u.endsWith('0001/') ? { status: 500, text: 'err' } : { status: 404, text: '' }),
+      onItem: () => {},
+    });
+    assert.equal(s.stopReason, 'done');
+    assert.equal(s.httpErrors, 1);
+    assert.equal(s.gone, 2);
+    assert.equal(state.visited[U(1)].result, 'http_error');
+    assert.equal(selectPendingFoodiepediaUrls(sitemap([U(1)]), state, Date.now()).length, 0);
+
+    const overloaded = await runFoodiepediaCrawl({
+      sitemapXml: sitemap([U(1), U(2)]), state: emptyFoodiepediaState(), delayMs: 0, sleep: noSleep,
+      fetchPage: async () => ({ status: 503, text: '' }),
+      onItem: () => {},
+    });
+    assert.equal(overloaded.stopReason, 'server_error');
+    assert.equal(overloaded.requests, 1);
+  });
+
   it('stops on 429 and on 5xx', async () => {
     for (const [status, reason] of [[429, 'blocked'], [503, 'server_error']] as const) {
       const s = await runFoodiepediaCrawl({

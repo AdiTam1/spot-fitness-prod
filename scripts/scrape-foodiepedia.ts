@@ -11,7 +11,7 @@
  *   state.json    visited URLs (resumable; pages are re-checked only after --recheck-days)
  *   sitemap.xml   cached sitemap (refetched after 24 h)
  *
- * Safety: >= 3 s between requests, no concurrency, no retries, stops on the first 403/429/5xx (a page that times out is skipped and the run slows down; it stops only after 500 timeouts in a row; change with --stop-after-timeouts=N, 0 = never).
+ * Safety: >= 3 s between requests, no concurrency, no retries, stops on the first 403/429/5xx (a page that times out or answers HTTP 500 is skipped and the run slows down; it stops only after 500 such failures in a row; change with --stop-after-timeouts=N, 0 = never).
  *
  * Options:
  *   --sample=N   visit N pages spread evenly over the whole list (estimate the hit rate before a full run)

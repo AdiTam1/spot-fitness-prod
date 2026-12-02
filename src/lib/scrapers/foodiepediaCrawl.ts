@@ -12,12 +12,12 @@ export const FOODIEPEDIA_MIN_DELAY_MS = 3000;
 export const FOODIEPEDIA_DEFAULT_RECHECK_DAYS = 90;
 /** A page that timed out is skipped for a week (the site may be rendering it slowly or have a bug there). */
 export const FOODIEPEDIA_TIMEOUT_RECHECK_DAYS = 7;
-/** The CLI stops only after this many timeouts in a row (the site is then clearly down). */
+/** The CLI stops only after this many timeouts / HTTP 500s in a row (the site is then clearly down). */
 export const FOODIEPEDIA_DEFAULT_STOP_AFTER_TIMEOUTS = 500;
 /** Extra wait before the next page after consecutive timeouts doubles each time, up to this cap. */
 export const FOODIEPEDIA_TIMEOUT_BACKOFF_CAP_MS = 60_000;
 
-export type FoodiepediaVisitResult = 'item' | 'no_nutrition' | 'invalid' | 'partial' | 'gone' | 'timeout';
+export type FoodiepediaVisitResult = 'item' | 'no_nutrition' | 'invalid' | 'partial' | 'gone' | 'timeout' | 'http_error';
 
 export interface FoodiepediaState {
   version: 1;
@@ -37,6 +37,8 @@ export interface FoodiepediaCrawlSummary {
   partial: number;
   gone: number;
   timeouts: number;
+  /** Pages that answered HTTP 500 (a bug on that page): skipped like timeouts. */
+  httpErrors: number;
   pendingAfter: number;
   lastStatus?: number;
   /** Set with stopReason 'network_error' (timeout, TLS, DNS ...). */
@@ -81,7 +83,7 @@ export function selectPendingFoodiepediaUrls(
       const v = state.visited[url];
       if (!v) return true;
       const age = nowMs - Date.parse(v.at);
-      const window = v.result === 'timeout' ? FOODIEPEDIA_TIMEOUT_RECHECK_DAYS * 86_400_000 : maxAge;
+      const window = v.result === 'timeout' || v.result === 'http_error' ? FOODIEPEDIA_TIMEOUT_RECHECK_DAYS * 86_400_000 : maxAge;
       return !(Number.isFinite(age) && age < window);
     });
   // The sitemap is sorted by barcode, so foreign imports (short barcodes, usually calories-only) come first.
@@ -123,6 +125,7 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
     partial: 0,
     gone: 0,
     timeouts: 0,
+    httpErrors: 0,
     pendingAfter: allPending.length,
   };
 
@@ -167,7 +170,6 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
       s.stopReason = 'network_error';
       break;
     }
-    consecutiveTimeouts = 0;
     s.requests++;
     s.lastStatus = res.status;
 
@@ -176,10 +178,24 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
       s.stopReason = 'blocked';
       break;
     }
+    if (res.status === 500) {
+      // Application error on this page (like the pages that hang): skip it, slow down, keep going.
+      opts.state.visited[url] = { at: new Date(now()).toISOString(), result: 'http_error', reason: 'HTTP 500' };
+      s.httpErrors++;
+      consecutiveTimeouts++;
+      if (opts.maxConsecutiveTimeouts && consecutiveTimeouts >= opts.maxConsecutiveTimeouts) {
+        s.stopReason = 'server_error';
+        idx++;
+        break;
+      }
+      continue;
+    }
     if (res.status >= 500) {
+      // 502/503/504 etc.: the server is overloaded or down — stop, do not keep asking.
       s.stopReason = 'server_error';
       break;
     }
+    consecutiveTimeouts = 0;
 
     const at = new Date(now()).toISOString();
     if (res.status === 404 || res.status === 410) {
@@ -212,7 +228,7 @@ export async function runFoodiepediaCrawl(opts: FoodiepediaCrawlOptions): Promis
     if (s.requests % checkpointEvery === 0) await opts.onCheckpoint?.(opts.state);
   }
 
-  const recorded = s.items + s.noNutrition + s.invalid + s.partial + s.gone + s.timeouts;
+  const recorded = s.items + s.noNutrition + s.invalid + s.partial + s.gone + s.timeouts + s.httpErrors;
   s.pendingAfter = Math.max(0, allPending.length - recorded);
   await opts.onCheckpoint?.(opts.state);
   return s;
