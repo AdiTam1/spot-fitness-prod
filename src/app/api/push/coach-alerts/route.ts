@@ -10,6 +10,7 @@ import {
   verifyCsrfOrigin,
 } from '@/lib/serverAuth';
 import { authenticateActiveSession } from '@/lib/liveAuth';
+import { BadJsonBodyError, withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 import {
   canCoachAccessTrainee,
   canCoachManageGroup,
@@ -26,7 +27,7 @@ import {
 } from '@/types/nutrition';
 import { getTodayIso } from '@/data/israeliFoodCatalog';
 
-export async function POST(request: NextRequest) {
+export const POST = withTelemetryHandler('/api/push/coach-alerts', async (request: NextRequest) => {
   try {
     if (!verifyCsrfOrigin(request)) {
       return NextResponse.json(
@@ -344,10 +345,13 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ error: 'פעולה לא חוקית' }, { status: 400 });
   } catch (error) {
+    if (error instanceof BadJsonBodyError) {
+      return NextResponse.json({ error: 'גוף הבקשה אינו תקין' }, { status: 400 });
+    }
     console.error('Coach alerts API error:', error);
     return NextResponse.json(
       { error: 'שגיאה בעדכון התראות המאמן' },
       { status: 500 }
     );
   }
-}
+});

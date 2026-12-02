@@ -1,3 +1,4 @@
+import { runInBackground } from '@/lib/backgroundWork';
 import { NextRequest, NextResponse } from 'next/server';
 
 export const runtime = 'nodejs';
@@ -71,10 +72,12 @@ export async function POST(request: NextRequest) {
     const nowIso = new Date().toISOString();
 
     if (op === 'heartbeat') {
-      void touchUserLastSeenOnServer(
-        session.role === 'trainee' ? 'trainee' : 'coach',
-        session.id
-      ).catch(() => {});
+      runInBackground(
+        touchUserLastSeenOnServer(
+          session.role === 'trainee' ? 'trainee' : 'coach',
+          session.id
+        )
+      );
       if (session.role === 'trainee') {
         const jobs = await getTraineePendingAiJobsOnServer(session.id).catch(() => null);
         const hasRunningJob = Array.isArray(jobs)

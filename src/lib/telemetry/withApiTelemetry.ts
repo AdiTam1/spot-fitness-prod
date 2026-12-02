@@ -168,6 +168,14 @@ export function beginApiTelemetry(
  * HOF עוטף נקי לכל Route Handler: מבטיח Request ID, מדידת Latency וטיפול בחריגות
  * מכל נקודת יציאה בלי לחסום את שליחת התשובה למשתמש.
  */
+/** Thrown by `request.json()` inside a wrapped handler when the CLIENT sent an unparseable body. */
+export class BadJsonBodyError extends SyntaxError {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : 'Invalid JSON body');
+    this.name = 'BadJsonBodyError';
+  }
+}
+
 export function withTelemetryHandler(
   routePattern: string,
   fn: (request: NextRequest, ctx: ApiTelemetryContext) => Promise<NextResponse>
@@ -176,11 +184,29 @@ export function withTelemetryHandler(
     request: NextRequest
   ): Promise<NextResponse> {
     const ctx = beginApiTelemetry(request, routePattern);
+    // Only failures of the request body itself become a 400; JSON errors from anywhere else stay a 500.
+    const originalJson = request.json.bind(request);
+    request.json = async () => {
+      try {
+        return await originalJson();
+      } catch (err) {
+        throw new BadJsonBodyError(err);
+      }
+    };
     try {
       // Everything the handler does (including work scheduled with waitUntil) can attribute AI calls to this request.
       const response = await aiRequestContext.run({ snapshot: () => ctx.snapshot() }, () => fn(request, ctx));
       return ctx.finalize(response);
     } catch (err) {
+      if (err instanceof BadJsonBodyError) {
+        ctx.setErrorCode('BAD_JSON_BODY', 'גוף הבקשה אינו JSON תקין');
+        return ctx.finalize(
+          NextResponse.json(
+            { error: 'גוף הבקשה אינו תקין', requestId: ctx.requestId },
+            { status: 400, headers: { 'Cache-Control': 'no-store, max-age=0' } }
+          )
+        );
+      }
       return ctx.finalizeError(err);
     }
   };

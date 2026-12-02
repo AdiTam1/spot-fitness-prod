@@ -11,6 +11,7 @@ import {
   validateExportRange,
   type MealExportChunk,
 } from '@/lib/mealExport';
+import { getTodayIso } from '@/data/israeliFoodCatalog';
 import { copyText, downloadTextFile, fetchTraineeExport } from '@/lib/mealExportClient';
 import { buildPrompt, estimateTokens, templatesFor, toCompactText } from '@/lib/exportPrompts';
 
@@ -30,7 +31,7 @@ const field: React.CSSProperties = {
 
 /** Admin-only: meals JSON (+ AI saved-vs-final, suspicion flags) for chosen trainees/range, one request per trainee chunk. */
 export function AdminMealsExportSection({ trainees, onNotify }: Props) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getTodayIso(); // Israel date (UTC `toISOString` is yesterday between 00:00 and ~03:00 local)
   const [from, setFrom] = useState(addDaysIso(today, -6));
   const [to, setTo] = useState(today);
   const [selected, setSelected] = useState<Set<string>>(new Set());

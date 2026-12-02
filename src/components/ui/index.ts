@@ -1,5 +1,6 @@
 export { Card, SectionHeader } from './Card';
 export { Chip } from './Chip';
+export { ConflictDecisionHost } from './ConflictDecisionHost';
 export { GlassButton } from './GlassButton';
 export { InteractionLayer } from './InteractionLayer';
 export { GlassDock, type DockTab } from './GlassDock';

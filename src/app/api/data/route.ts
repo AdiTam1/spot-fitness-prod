@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { waitUntil } from '@vercel/functions';
 import {
   ApiTelemetryContext,
+  BadJsonBodyError,
   withTelemetryHandler,
 } from '@/lib/telemetry/withApiTelemetry';
 import { mapDataActionToAudit } from '@/lib/telemetry/dataActionAudit';
@@ -77,11 +78,32 @@ import {
 } from '@/lib/mediaOffload';
 import {
   appendMealHistoryEntry,
+  buildConflictHistoryEvent,
+  prependHistoryEvent,
   applyCoachDiffToMeal,
   clearCoachEditBadgesOnMeal,
   resolveMealPhotos,
   stripTransientCoachBadges,
 } from '@/lib/mealHistory';
+import { clampLoggedItems } from '@/lib/loggedItemClamp';
+import { appendOverrideEvents, reconcileIncomingLogs } from '@/lib/staleLogsGuard';
+import { sortIsoWeighIns } from '@/lib/weightHistory';
+import { buildServerConflictDetail, toLiteItems, type ConflictServerDetail } from '@/lib/conflictDetail';
+import {
+  isStaleAgainstCoachEdit,
+  isStaleAgainstOtherStaffEdit,
+  isStaleAgainstTraineeEdit,
+  mergeHistoryLists,
+  newestNonTraineeEventId,
+  newestOtherStaffEventId,
+  newestTraineeEventId,
+  sanitizeTraineeClientHistory,
+} from '@/lib/mealHistoryMerge';
+import {
+  sanitizeMeasurementsHistory,
+  sanitizeWeeklyCheckIns,
+  sanitizeWeightHistory,
+} from '@/lib/traineeHistorySanitize';
 import { diagnoseSupabaseError } from '@/lib/supabase';
 import {
   AccountStatus,
@@ -162,6 +184,8 @@ async function requireAccessibleTraineeForCoach(
   return { ok: true, trainee: outcome.trainee };
 }
 
+type MealConflictCode = 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE' | 'MEAL_EDITED_BY_OTHER_COACH';
+
 async function runBatched<T>(
   items: T[],
   batchSize: number,
@@ -172,22 +196,14 @@ async function runBatched<T>(
   }
 }
 
-function mergeHistoryLists(
-  serverHist?: MealHistoryEntry[],
-  clientHist?: MealHistoryEntry[]
-): MealHistoryEntry[] | undefined {
-  const sList = Array.isArray(serverHist) ? serverHist : [];
-  const cList = Array.isArray(clientHist) ? clientHist : [];
-  if (sList.length === 0 && cList.length === 0) return undefined;
-  const byId = new Map<string, MealHistoryEntry>();
-  for (const ev of [...cList, ...sList]) {
-    if (ev && ev.id && !byId.has(ev.id)) {
-      byId.set(ev.id, ev);
-    }
-  }
-  return Array.from(byId.values())
-    .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-    .slice(0, 45);
+/** The stored coach feedback of a meal (coaches are the only authors), to carry over a trainee save. */
+function keepStoredCoachFeedback(prevMeal: LoggedMealEntry | undefined): Partial<LoggedMealEntry> {
+  if (!prevMeal) return {};
+  return {
+    coachFeedback: prevMeal.coachFeedback,
+    coachFeedbackAuthor: prevMeal.coachFeedbackAuthor,
+    coachFeedbackAt: prevMeal.coachFeedbackAt,
+  };
 }
 
 function recordTraineeMealDiffsToHistory(
@@ -222,13 +238,18 @@ function recordTraineeMealDiffsToHistory(
       const nextMeal = nextMeals[slotId];
       if (!prevMeal && !nextMeal) continue;
 
-      const mergedHist = mergeHistoryLists(prevMeal?.history, nextMeal?.history);
+      const cleanClientHist = sanitizeTraineeClientHistory(nextMeal?.history, prevMeal?.history, {
+        id: actorId,
+        name: actorName,
+      });
+      const mergedHist = mergeHistoryLists(prevMeal?.history, cleanClientHist);
+      // judged on the cleaned list: an event the sanitizer dropped must not suppress the server's own diff event
       const clientAddedOwnEvent =
-        Array.isArray(nextMeal?.history) &&
-        nextMeal.history.length > 0 &&
-        !prevMeal?.history?.some((p) => p.id === nextMeal.history![0].id);
+        Array.isArray(cleanClientHist) &&
+        cleanClientHist.length > 0 &&
+        !prevMeal?.history?.some((p) => p.id === cleanClientHist[0].id);
 
-      const finalNextItems = nextMeal?.items || [];
+      const finalNextItems = clampLoggedItems(nextMeal?.items);
       const nextMealPhotos = resolveMealPhotos(nextMeal);
       const prevMealPhotos = resolveMealPhotos(prevMeal);
       const explicitPhotoArrayProvided = Array.isArray(nextMeal?.photoDataUrls);
@@ -246,6 +267,8 @@ function recordTraineeMealDiffsToHistory(
       const baseMeal: LoggedMealEntry = nextMeal
         ? {
             ...nextMeal,
+            items: finalNextItems,
+            ...keepStoredCoachFeedback(prevMeal),
             photoDataUrl: mergedPrimaryPhoto,
             photoDataUrls: explicitPhotoArrayProvided
               ? mergedMealPhotos
@@ -327,7 +350,31 @@ function recordTraineeMealDiffsToHistory(
       }
 
       if (nextMeal) {
-        nextMeals[slotId] = baseMeal;
+        // Legit saves are untouched (sanitizers return the same objects). Only when the client's meal
+        // contained something the server rejects/bounds is the cleaned meal stored instead of the raw one.
+        const rawHist = Array.isArray(nextMeal.history) ? nextMeal.history : undefined;
+        const historyChanged =
+          Array.isArray(rawHist) &&
+          Array.isArray(cleanClientHist) &&
+          (cleanClientHist.length !== rawHist.length || cleanClientHist.some((e, i) => e !== rawHist[i]));
+        const itemsChanged = !Array.isArray(nextMeal.items) || finalNextItems !== nextMeal.items;
+        // feedback is written by coaches only: a stale trainee copy must not erase or replace it
+        const feedbackChanged =
+          Boolean(prevMeal) &&
+          ((nextMeal.coachFeedback ?? '') !== (prevMeal?.coachFeedback ?? '') ||
+            (nextMeal.coachFeedbackAuthor ?? '') !== (prevMeal?.coachFeedbackAuthor ?? '') ||
+            (nextMeal.coachFeedbackAt ?? '') !== (prevMeal?.coachFeedbackAt ?? ''));
+        if (historyChanged || itemsChanged || feedbackChanged) {
+          nextMeals[slotId] = {
+            ...nextMeal,
+            items: finalNextItems,
+            ...keepStoredCoachFeedback(prevMeal),
+            history: mergedHist,
+          };
+          dayMutated = true;
+        } else {
+          nextMeals[slotId] = baseMeal;
+        }
       }
     }
 
@@ -2278,9 +2325,14 @@ async function handleDataPost(
         );
       }
 
+      // Only the changed meal goes back (the client patches it in): the whole trainee used to be returned and then
+      // downloaded again by the client, which is real Fast Origin Transfer for a one-meal change.
       return NextResponse.json({
         ok: true,
-        trainee: sanitizeTraineeForClient(updated),
+        traineeId: updated.id,
+        date: dateKey,
+        mealSlotId,
+        meal: updated.logs?.[dateKey]?.meals?.[mealSlotId] ?? null,
       });
     }
 
@@ -2335,6 +2387,9 @@ async function handleDataPost(
         }
 
         const restoredItems = stripTransientCoachBadges(targetEv.itemsSnapshot);
+        // undefined = snapshot predates time tracking (keep the current time); '' = time was cleared
+        const restoredMealTime =
+          targetEv.mealTimeSnapshot !== undefined ? targetEv.mealTimeSnapshot : meal.mealTime;
         const histRes = appendMealHistoryEntry(meal, restoredItems, {
           timestamp: nowIso,
           kind: 'rollback_snapshot',
@@ -2342,14 +2397,17 @@ async function handleDataPost(
           actorName: session.role === 'trainee' ? t.name : session.name,
           actorRole: session.role,
           prevMealTime: meal.mealTime,
-          nextMealTime: targetEv.mealTimeSnapshot ?? meal.mealTime,
-          summary: `הוחזר למצב מתוך ההיסטוריה (${targetEv.timeLabel})`,
+          nextMealTime: restoredMealTime,
+          summary:
+            session.role === 'trainee'
+              ? `הוחזר למצב מתוך ההיסטוריה (${targetEv.timeLabel})`
+              : `המאמן ${session.name} החזיר את הארוחה למצב מההיסטוריה (${targetEv.timeLabel})`,
         });
 
         let updatedMeal: LoggedMealEntry = {
           ...meal,
           items: restoredItems,
-          mealTime: targetEv.mealTimeSnapshot ?? meal.mealTime,
+          mealTime: restoredMealTime || undefined,
           history: histRes.history,
           updatedAt: nowTime,
         };
@@ -2360,6 +2418,8 @@ async function handleDataPost(
             coachId: session.id,
             coachName: session.name,
             nowIso,
+            // keep the rollback event instead of replacing it with a second coach_edit event
+            presetHistory: histRes.history,
           });
           updatedMeal = cDiff.meal;
         }
@@ -2387,7 +2447,10 @@ async function handleDataPost(
 
       return NextResponse.json({
         ok: true,
-        trainee: sanitizeTraineeForClient(updated),
+        traineeId: updated.id,
+        date: dateKey,
+        mealSlotId,
+        meal: updated.logs?.[dateKey]?.meals?.[mealSlotId] ?? null,
       });
     }
 
@@ -2688,12 +2751,26 @@ async function handleDataPost(
 
       let blockedRejected = false;
       let replayedByDbIdem = false;
+      let editConflict: { code: MealConflictCode; eventId: string } | null = null;
+      let conflictDetail: ConflictServerDetail | null = null;
+      let discardRecorded = false;
+      // "take their version": nothing is saved except a history event that keeps the caller's version
+      const discardConflictingEdit =
+        (body as { discardConflictingEdit?: unknown }).discardConflictingEdit === true;
+      // Sent by the client: the newest event of the OTHER side it had seen for this meal (opt-in marker too).
+      const knownCoachEventId = (body as { baseCoachEventId?: unknown }).baseCoachEventId;
+      const knownTraineeEventId = (body as { baseTraineeEventId?: unknown }).baseTraineeEventId;
+      const knownOtherStaffEventId = (body as { baseOtherStaffEventId?: unknown }).baseOtherStaffEventId;
+      const overrideConcurrentEdit =
+        (body as { overrideConcurrentEdit?: unknown }).overrideConcurrentEdit === true ||
+        (body as { overrideCoachEdit?: unknown }).overrideCoachEdit === true;
 
       const { prev: prevSnap, next: nextSnap } = await updateTraineeAtomic(
         targetId,
         (t) => {
           blockedRejected = false;
           replayedByDbIdem = false;
+          editConflict = null;
           if (idemScopeKey && hasTraineeDbIdempotencyKey(t, idemScopeKey)) {
             replayedByDbIdem = true;
             return t;
@@ -2702,6 +2779,108 @@ async function handleDataPost(
             blockedRejected = true;
             return t;
           }
+          const storedMeal = t.logs?.[dateKey]?.meals?.[mealSlotId];
+          const conflictNowIso = new Date().toISOString();
+          const conflictActor = {
+            id: session.id,
+            name: session.role === 'trainee' ? t.name : session.name,
+            role: session.role,
+          };
+          discardRecorded = false;
+
+          // The caller chose the OTHER side's version: keep the stored meal exactly as it is and only record the
+          // caller's own version in the history, so it can still be restored.
+          if (discardConflictingEdit) {
+            const ev = buildConflictHistoryEvent({
+              kind: 'conflict_discard',
+              nowIso: conflictNowIso,
+              actor: conflictActor,
+              discardedItems: clampLoggedItems(rawMeal.items),
+              discardedMealTime: rawMeal.mealTime,
+            });
+            const day: DailyLog = t.logs?.[dateKey] || {
+              date: dateKey,
+              dayType: 'workout',
+              waterCups: 0,
+              waterGoal: 12,
+              weightKg: t.currentWeight,
+              meals: {},
+            };
+            // The other side may have removed the meal meanwhile: it then stays empty (their version) and only
+            // carries the user's version in its history, so nothing is lost and nothing is "saved" against the choice.
+            const meal: LoggedMealEntry = storedMeal ?? ({ mealSlotId, items: [], updatedAt: '' } as LoggedMealEntry);
+            // the very same version set aside again right after itself (a retry without the idempotency key) adds nothing
+            const lastEv = meal.history?.[0];
+            const sameAsLast =
+              lastEv?.kind === 'conflict_discard' &&
+              lastEv.actorId === conflictActor.id &&
+              JSON.stringify(toLiteItems(lastEv.itemsSnapshot)) === JSON.stringify(toLiteItems(ev.itemsSnapshot)) &&
+              (lastEv.mealTimeSnapshot ?? '') === (ev.mealTimeSnapshot ?? '');
+            discardRecorded = true;
+            return {
+              ...t,
+              logs: {
+                ...t.logs,
+                [dateKey]: {
+                  ...day,
+                  meals: { ...(day.meals || {}), [mealSlotId]: { ...meal, history: sameAsLast ? meal.history : prependHistoryEvent(meal.history, ev) } },
+                },
+              },
+              ...(idemScopeKey
+                ? { recentIdempotencyKeys: appendTraineeDbIdempotencyKey(t, idemScopeKey, 'upsert-meal-slot') }
+                : {}),
+            };
+          }
+
+          // Someone else changed this meal after the client last saw it: refuse (with the details the user needs to
+          // choose) instead of silently overwriting it, unless the user explicitly chose to keep their own version.
+          const storedHistory = storedMeal?.history;
+          const staleCode: MealConflictCode | null =
+            session.role === 'trainee'
+              ? isStaleAgainstCoachEdit(storedHistory, knownCoachEventId, rawMeal.history)
+                ? 'MEAL_EDITED_BY_COACH'
+                : null
+              : isStaleAgainstTraineeEdit(storedHistory, knownTraineeEventId, rawMeal.history)
+              ? 'MEAL_EDITED_BY_TRAINEE'
+              : isStaleAgainstOtherStaffEdit(storedHistory, knownOtherStaffEventId, rawMeal.history, session.id)
+              ? 'MEAL_EDITED_BY_OTHER_COACH'
+              : null;
+          if (staleCode && !overrideConcurrentEdit) {
+            editConflict = {
+              code: staleCode,
+              eventId:
+                staleCode === 'MEAL_EDITED_BY_COACH'
+                  ? newestNonTraineeEventId(storedHistory)
+                  : staleCode === 'MEAL_EDITED_BY_TRAINEE'
+                  ? newestTraineeEventId(storedHistory)
+                  : newestOtherStaffEventId(storedHistory, session.id),
+            };
+            conflictDetail = buildServerConflictDetail(
+              storedMeal,
+              rawMeal.history,
+              staleCode === 'MEAL_EDITED_BY_COACH' ? 'trainee' : staleCode === 'MEAL_EDITED_BY_TRAINEE' ? 'coach' : 'staff',
+              session.id
+            );
+            return t;
+          }
+          // keep-mine: the version that gets replaced stays in the history as a restorable snapshot
+          const overriddenMeal = staleCode && overrideConcurrentEdit ? storedMeal : undefined;
+          const withOverrideEvent = (u: TraineeProfile): TraineeProfile => {
+            const day = u.logs?.[dateKey];
+            const m = day?.meals?.[mealSlotId];
+            if (!overriddenMeal || !day || !m) return u;
+            const ev = buildConflictHistoryEvent({
+              kind: 'conflict_override',
+              nowIso: conflictNowIso,
+              actor: conflictActor,
+              discardedItems: overriddenMeal.items || [],
+              discardedMealTime: overriddenMeal.mealTime,
+            });
+            return {
+              ...u,
+              logs: { ...u.logs, [dateKey]: { ...day, meals: { ...day.meals, [mealSlotId]: { ...m, history: prependHistoryEvent(m.history, ev) } } } },
+            };
+          };
           const curDay: DailyLog = t.logs?.[dateKey] || {
           date: dateKey,
           dayType: 'workout',
@@ -2745,7 +2924,7 @@ async function handleDataPost(
                 }
               : {}),
           };
-          return updated;
+          return withOverrideEvent(updated);
         }
 
         const nowIso = new Date().toISOString();
@@ -2793,7 +2972,7 @@ async function handleDataPost(
               ...curDay,
               meals: {
                 ...(curDay.meals || {}),
-                [mealSlotId]: diffRes.changed ? diffRes.meal : incomingMeal,
+                [mealSlotId]: diffRes.changed ? diffRes.meal : { ...incomingMeal, history: diffRes.meal.history },
               },
             },
           },
@@ -2807,7 +2986,7 @@ async function handleDataPost(
               }
             : {}),
         };
-        return updated;
+        return withOverrideEvent(updated);
       });
 
       if (replayedByDbIdem) {
@@ -2826,6 +3005,35 @@ async function handleDataPost(
           { error: 'תאריך זה נחסם לעריכה ע"י המאמן' },
           { status: 403 }
         );
+      }
+
+      const conflict = editConflict as { code: MealConflictCode; eventId: string } | null;
+      if (conflict) {
+        const byCoach = conflict.code === 'MEAL_EDITED_BY_COACH';
+        const errorByCode: Record<MealConflictCode, string> = {
+          MEAL_EDITED_BY_COACH:
+            'המאמן ערך את הארוחה (או הוסיף משוב) לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסת המאמן',
+          MEAL_EDITED_BY_TRAINEE: 'המתאמן עדכן את הארוחה לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסת המתאמן',
+          MEAL_EDITED_BY_OTHER_COACH: 'מאמן אחר ערך את הארוחה לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסתו',
+        };
+        ctx.setErrorCode(conflict.code, errorByCode[conflict.code]);
+        return NextResponse.json(
+          {
+            error: errorByCode[conflict.code],
+            code: conflict.code,
+            conflict: true,
+            date: dateKey,
+            mealSlotId,
+            conflictEventId: conflict.eventId,
+            detail: conflictDetail,
+            ...(byCoach ? { coachEventId: conflict.eventId } : {}), // field name of earlier client builds
+          },
+          { status: 412 }
+        );
+      }
+
+      if (discardRecorded) {
+        return NextResponse.json({ ok: true, discarded: true, date: dateKey, mealSlotId });
       }
 
       if (prevSnap && nextSnap) {
@@ -2927,11 +3135,13 @@ async function handleDataPost(
         prevTraineeSnapshot = existing;
         const todayBlocked = (existing.blockedDates || []).includes(getTodayIso());
         const mergedLogs = mergeLogsPreservingPendingAi(existing, traineeInput.logs, true);
-        const historyAwareLogs = recordTraineeMealDiffsToHistory(
-          existing.logs || {},
-          mergedLogs || {},
-          session.id,
-          existing.name
+        // meals this client never touched but holds in an older version must not overwrite the other side's edit
+        const staleGuard = reconcileIncomingLogs(existing.logs, mergedLogs || {});
+        const historyAwareLogs = appendOverrideEvents(
+          recordTraineeMealDiffsToHistory(existing.logs || {}, staleGuard.logs, session.id, existing.name),
+          staleGuard.overridden,
+          { id: session.id, name: existing.name, role: 'trainee' },
+          new Date().toISOString()
         );
         const updated: TraineeProfile = {
           ...existing,
@@ -2951,14 +3161,14 @@ async function handleDataPost(
           ),
           weightHistory:
             !todayBlocked && Array.isArray(traineeInput.weightHistory)
-              ? traineeInput.weightHistory.slice(-60)
+              ? sortIsoWeighIns(sanitizeWeightHistory(traineeInput.weightHistory.slice(-400))).slice(-60)
               : existing.weightHistory,
           measurementsHistory:
             !todayBlocked && Array.isArray(traineeInput.measurementsHistory)
-              ? traineeInput.measurementsHistory.slice(-60)
+              ? sanitizeMeasurementsHistory(traineeInput.measurementsHistory.slice(-60))
               : existing.measurementsHistory,
           weeklyCheckIns: Array.isArray(traineeInput.weeklyCheckIns)
-            ? traineeInput.weeklyCheckIns.slice(-52)
+            ? sanitizeWeeklyCheckIns(traineeInput.weeklyCheckIns.slice(-52))
             : existing.weeklyCheckIns,
           onboarding: traineeInput.onboarding || existing.onboarding,
           favoriteFoodIds: Array.isArray(traineeInput.favoriteFoodIds)
@@ -3611,7 +3821,9 @@ async function handleDataPost(
         prevSnapshot = t;
         const mergedLogsRaw = mergeLogsPreservingPendingAi(t, traineeInput.logs);
         const nowIso = new Date().toISOString();
-        const coachEditedLogs: Record<string, DailyLog> = { ...(mergedLogsRaw || {}) };
+        // meals this coach client never touched but holds in an older version must not overwrite the trainee's edit
+        const staleGuard = reconcileIncomingLogs(t.logs, mergedLogsRaw || {});
+        const coachEditedLogs: Record<string, DailyLog> = { ...staleGuard.logs };
         const newAlerts: TraineeCoachMealAlert[] = [];
 
         const allDates = new Set([
@@ -3700,7 +3912,12 @@ async function handleDataPost(
               : traineeInput.onboarding?.goal && sanitizeText(traineeInput.onboarding.goal, 120)
               ? sanitizeText(traineeInput.onboarding.goal, 120)
               : t.goal,
-          logs: coachEditedLogs,
+          logs: appendOverrideEvents(
+            coachEditedLogs,
+            staleGuard.overridden,
+            { id: session.id, name: session.name, role: session.role },
+            nowIso
+          ),
           coachMealAlerts: [...newAlerts, ...dedupedPrevAlerts].slice(0, 15),
           currentWeight: traineeInput.currentWeight ?? t.currentWeight,
           targetWeight: traineeInput.targetWeight ?? t.targetWeight,
@@ -4915,6 +5132,10 @@ async function handleDataPost(
 
     return NextResponse.json({ error: 'פעולה לא חוקית' }, { status: 400 });
   } catch (err) {
+    if (err instanceof BadJsonBodyError) {
+      ctx.setErrorCode('BAD_JSON_BODY', 'גוף הבקשה אינו JSON תקין');
+      return NextResponse.json({ error: 'גוף הבקשה אינו תקין' }, { status: 400 });
+    }
     console.error('[POST /api/data Error]:', err);
     const rawMsg = err instanceof Error ? err.message : '';
     const isConflict = rawMsg.includes('CONCURRENT_CONFLICT');

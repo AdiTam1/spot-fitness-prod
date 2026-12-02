@@ -31,3 +31,40 @@ describe('weightHistory', () => {
     assert.equal(applyWeighIn(base, 78, '2026-11-25', 77).currentWeight, 77);
   });
 });
+
+describe('weightHistory ordering (N3)', () => {
+  it('a back-filled day is inserted in date order, not appended', () => {
+    const history = [
+      { date: '2026-11-01', weight: 80 },
+      { date: '2026-11-10', weight: 79 },
+    ];
+    const r = applyWeighIn(history, 79, '2026-11-05', 80.5);
+    assert.deepEqual(r.weightHistory.map((w) => w.date), ['2026-11-01', '2026-11-05', '2026-11-10']);
+    assert.equal(r.currentWeight, 79, 'correcting a past day does not move the current weight');
+  });
+
+  it('re-saving the first date keeps it first', () => {
+    const history = [
+      { date: '2026-11-01', weight: 80 },
+      { date: '2026-11-10', weight: 79 },
+    ];
+    const r = applyWeighIn(history, 79, '2026-11-01', 80.2);
+    assert.deepEqual(r.weightHistory[0], { date: '2026-11-01', weight: 80.2 });
+  });
+
+  it('keeps the start label and non-ISO entries where they are', () => {
+    const history = [
+      { date: 'התחלה', weight: 82 },
+      { date: '2026-11-10', weight: 79 },
+      { date: '2026-11-01T10:20:00.000Z', weight: 81 },
+      { date: '2026-11-20', weight: 78 },
+    ];
+    const r = applyWeighIn(history, 78, '2026-11-05', 80);
+    assert.equal(r.weightHistory[0].date, 'התחלה');
+    assert.equal(r.weightHistory[2].date, '2026-11-01T10:20:00.000Z');
+    assert.deepEqual(
+      r.weightHistory.filter((w) => /^\d{4}-\d{2}-\d{2}$/.test(w.date)).map((w) => w.date),
+      ['2026-11-05', '2026-11-10', '2026-11-20']
+    );
+  });
+});
