@@ -287,6 +287,10 @@ export type FoodInputConfidence =
 export interface LoggedFoodItem {
   /** Set while mapping the model answer (`grams_defaulted`, `per100g_clamped`); moved to the grounding decision, never persisted. */
   aiQualityFlags?: string[];
+  /** What the model says its per100g is based on when it was shown catalog references. Transient (grounding only). */
+  aiValueBasis?: 'own' | 'catalog' | 'blend';
+  /** The reference code (R1..) the model relied on. Transient. */
+  aiRefId?: string;
   id: string;
   name: string;
   unitLabel: string;
@@ -975,6 +979,10 @@ export interface AiGroundingDecisionRecord {
   modelConsistencyIssues?: string[];
   /** The matched row is a personal product whose own macros are impossible / energy-inconsistent. */
   matchedCustomSuspect?: boolean;
+  /** The model chose its own estimate / a blend while references were shown, so catalog replacement was skipped. */
+  modelValueBasis?: 'own' | 'catalog' | 'blend';
+  modelRefId?: string;
+  catalogOverrideSkipped?: boolean;
 }
 
 export interface AiTraceForensics {

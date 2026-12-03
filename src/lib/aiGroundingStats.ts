@@ -21,6 +21,10 @@ export interface GroundingStats {
   /** Matches to a personal product whose own macros are impossible / inconsistent. */
   suspectCustomMatches: number;
   modelInconsistent: number;
+  /** Items where the model was shown references and said what its values are based on. */
+  modelBasis: { own: number; catalog: number; blend: number };
+  /** Catalog replacement skipped because the model chose its own estimate / a blend. */
+  catalogOverrideSkipped: number;
   modelInconsistencyReasons: Record<string, number>;
   acceptReasons: Record<string, number>;
   /** Of the replacements, the signed calorie change per 100 g relative to the model (percent buckets). */
@@ -57,6 +61,8 @@ export function summarizeGroundingDecisions(
     suspectCatalogRowsSkipped: 0,
     suspectCustomMatches: 0,
     modelInconsistent: 0,
+    modelBasis: { own: 0, catalog: 0, blend: 0 },
+    catalogOverrideSkipped: 0,
     modelInconsistencyReasons: {},
     acceptReasons: {},
     replacementDeltaBuckets: {},
@@ -76,6 +82,8 @@ export function summarizeGroundingDecisions(
       if (d.isAnomalousDrift) stats.anomalousDrift += 1;
       stats.suspectCatalogRowsSkipped += d.suspectCatalogSkipped || 0;
       if (d.matchedCustomSuspect) stats.suspectCustomMatches += 1;
+      if (d.modelValueBasis) stats.modelBasis[d.modelValueBasis] += 1;
+      if (d.catalogOverrideSkipped) stats.catalogOverrideSkipped += 1;
       if (d.modelConsistencyIssues && d.modelConsistencyIssues.length > 0) {
         stats.modelInconsistent += 1;
         for (const r of d.modelConsistencyIssues) {

@@ -8,6 +8,7 @@ import { smartHebrewMealParser } from '@/lib/mealTextFallback';
 import {
   buildCatalogReferenceBlock,
   isPromptReferencesEnabled,
+  selectHistoryReferences,
   rankCustomFoodsForPrompt,
 } from '@/lib/aiPromptReferences';
 import {
@@ -422,6 +423,12 @@ function mapSingleRawGeminiItem(
           fat: Math.round(sanitizeNumber(rawPer100.fat, 0, 100, 0) * 10) / 10,
         }
       : undefined;
+  const rawBasis = typeof it.valueBasis === 'string' ? it.valueBasis.trim().toLowerCase() : '';
+  const aiValueBasis: 'own' | 'catalog' | 'blend' | undefined =
+    rawBasis === 'own' || rawBasis === 'catalog' || rawBasis === 'blend' ? rawBasis : undefined;
+  const aiRefId = /^[RH]\d{1,2}$/i.test(String(it.refId ?? '').trim())
+    ? String(it.refId).trim().toUpperCase()
+    : undefined;
   const visualReason = sanitizeText(it.visualReason, 160) || undefined;
   const fromUserText = typeof it.fromUserText === 'boolean' ? it.fromUserText : undefined;
 
@@ -481,6 +488,8 @@ function mapSingleRawGeminiItem(
     inputConfidence,
     ...(rawComponents ? { components: rawComponents } : {}),
     ...(aiQualityFlags.length > 0 ? { aiQualityFlags } : {}),
+    ...(aiValueBasis ? { aiValueBasis } : {}),
+    ...(aiRefId ? { aiRefId } : {}),
   };
 
   return rawComponents && rawComponents.length > 0
@@ -2633,21 +2642,39 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
           text: `רשימת המאכלים והפירוט שכתב המתאמן (עובדת בסיס קשיחה — אל תשנה שמות, שיטות הכנה או גרמים שצוינו כאן!):\n"${textPrompt.trim()}"`,
         });
       }
-      if (textPrompt && textPrompt.trim() && isPromptReferencesEnabled()) {
-        const refs = await buildCatalogReferenceBlock(textPrompt, {
-          personal: priorityCustomCatalog,
-          blockedIds: await getBlockedCatalogIds().catch(() => new Set<string>()),
-          search: async (phrase) =>
-            (await searchSqlAndCachedCatalog({ query: phrase.slice(0, 40), limit: 12 })).items,
-        }).catch(() => null);
-        if (refs && refs.block) {
-          parts.push({ text: refs.block });
-          pushTraceStep(
-            'prompt_references',
-            `נשלחו ${refs.items.length} ערכי ייחוס מהמאגר`,
-            'ok',
-            { references: refs.items.map((it) => `${it.id}: ${it.name} ${it.per100g.calories}`) }
-          );
+      if (isPromptReferencesEnabled()) {
+        const hasTypedText = Boolean(textPrompt && textPrompt.trim());
+        const canReadTrainee =
+          targetTraineeC &&
+          (sessionUser.role === 'trainee' || canCoachAccessTrainee(sessionUser, targetTraineeC));
+        // Photo-only: nothing can be searched before the model has seen the picture, so the candidate pool is
+        // what this trainee already logged from products / the catalog.
+        const history =
+          !hasTypedText && canReadTrainee && targetTraineeC
+            ? selectHistoryReferences(targetTraineeC.logs, { max: 6 })
+            : [];
+        if (hasTypedText || history.length > 0) {
+          const refs = await buildCatalogReferenceBlock(textPrompt || '', {
+            personal: priorityCustomCatalog,
+            blockedIds: await getBlockedCatalogIds().catch(() => new Set<string>()),
+            history,
+            search: async (phrase) =>
+              (await searchSqlAndCachedCatalog({ query: phrase.slice(0, 40), limit: 12 })).items,
+          }).catch(() => null);
+          if (refs && refs.block) {
+            parts.push({ text: refs.block });
+            pushTraceStep(
+              'prompt_references',
+              `נשלחו ${refs.items.length} ערכי ייחוס מהמאגר`,
+              'ok',
+              {
+                references: Object.entries(refs.codes).map(([code, id]) => {
+                  const it = refs.items.find((x) => x.id === id);
+                  return `${code} ${id}: ${it?.name || ''} ${it?.per100g.calories ?? ''}`;
+                }),
+              }
+            );
+          }
         }
       }
       if (contextBlock) {

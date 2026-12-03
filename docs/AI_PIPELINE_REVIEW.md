@@ -55,5 +55,5 @@ The route's Gemini logic (mapping, clarification, adjust, fallback) is untested 
 - Vercel deploys are manual here (`vercel.json` -> `git.deploymentEnabled: false`).
 - Run migration `20261204_grounding_row_blocks.sql` (without it, block actions say "setup required"; analysis is unaffected).
 - Behaviour change on deploy: a catalog match no longer replaces the model's values unless it agrees (0.8-1.25x / 15 kcal), is a personal product, names the brand, or is corroborated. To approximate the old behaviour quickly without a code change, set `AI_GROUNDING_THRESHOLDS={"agreeMin":0.3,"agreeMax":3}` (the older plausibility pre-filter and the integrity check still apply).
-- Prompt references stay OFF until `AI_PROMPT_REFERENCES=1`.
+- Prompt references are ON by default (`AI_PROMPT_REFERENCES=0` turns them off); see ARCHITECTURE §6 (4).
 - After a day: `GET /api/admin/ai-grounding-stats` and look at `needsReview`, `replacedByCatalog` and the ratio histogram.

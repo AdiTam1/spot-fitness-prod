@@ -801,7 +801,10 @@ async function groundSingleFlatItemWithAudit(
 ): Promise<{ item: LoggedFoodItem; decision: AiGroundingDecisionRecord }> {
   const blockedIds = shared?.blockedIds;
   // Quality flags set while mapping the model answer are for the decision record only: they are not persisted.
-  const { aiQualityFlags: qualityFlags, ...item } = rawItem;
+  const { aiQualityFlags: qualityFlags, aiValueBasis, aiRefId, ...item } = rawItem;
+  // The model saw catalog references and decided its own estimate (or a blend) is better for this item:
+  // only the user's personal products may still override it.
+  const modelOwnsValues = aiValueBasis === 'own' || aiValueBasis === 'blend';
   const grams = clampGrams(item.grams, 100);
   const validAiPer100g =
     sanitizePer100g(item.per100g) || derivePer100gFromMacros(item.macros, grams);
@@ -904,7 +907,7 @@ async function groundSingleFlatItemWithAudit(
     evaluate();
   }
 
-  if (!matched) {
+  if (!matched && !modelOwnsValues) {
     const r = rankCandidates(
       item.name,
       ISRAELI_FOOD_CATALOG,
@@ -923,7 +926,7 @@ async function groundSingleFlatItemWithAudit(
 
   // The SQL catalog is asked when nothing earlier was accepted. This now includes the case where an earlier
   // match disagreed with the model: the SQL rows may corroborate it or offer a candidate that agrees.
-  if (!matched && bevGuard.kind === 'none') {
+  if (!matched && !modelOwnsValues && bevGuard.kind === 'none') {
     const dbLookup = await lookupCatalogShared(item.name, semanticEnabled, shared);
     if (dbLookup.items.length > 0) {
       const r = rankCandidates(
@@ -995,6 +998,9 @@ async function groundSingleFlatItemWithAudit(
       ...(suspectSkipped > 0 ? { suspectCatalogSkipped: suspectSkipped } : {}),
       ...(blockedSkipped > 0 ? { blockedCatalogSkipped: blockedSkipped } : {}),
       ...(modelConsistencyIssues.length > 0 ? { modelConsistencyIssues } : {}),
+      ...(aiValueBasis ? { modelValueBasis: aiValueBasis } : {}),
+      ...(aiRefId ? { modelRefId: aiRefId } : {}),
+      ...(modelOwnsValues && !matched ? { catalogOverrideSkipped: true } : {}),
       ...(matched && matched.item.source === 'custom' && !assessCatalogItemIntegrity(matched.item).ok
         ? { matchedCustomSuspect: true }
         : {}),
@@ -1137,8 +1143,10 @@ export async function groundAndNormalizeAiItemsWithAudit(
         for (const r of compResults) {
           decisions.push(r.decision);
         }
-        const { aiQualityFlags: _parentFlags, ...parentRest } = item;
+        const { aiQualityFlags: _parentFlags, aiValueBasis: _pb, aiRefId: _pr, ...parentRest } = item;
         void _parentFlags;
+        void _pb;
+        void _pr;
         return recalculateParentDish({
           ...parentRest,
           components: compResults.map((r) => r.item),

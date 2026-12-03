@@ -101,6 +101,44 @@ describe('grounding keeps model values on uncorroborated disagreement', () => {
     assert.equal(d.rejectedCatalog?.per100g.calories, 130);
   });
 
+  it('when the model was shown references and chose its own estimate or a blend, the catalog does not override it', async () => {
+    for (const basis of ['own', 'blend'] as const) {
+      const res = await groundAndNormalizeAiItemsWithAudit([
+        {
+          ...item('אורז בסמטי לבן מבושל', 150, { calories: 135, protein: 2.7, carbs: 28, fat: 0.3 }),
+          aiValueBasis: basis,
+          aiRefId: 'R1',
+        } as LoggedFoodItem,
+      ]);
+      const d = res.decisions[0];
+      assert.equal(d.source, 'gemini', basis);
+      assert.equal(d.finalPer100g.calories, 135);
+      assert.equal(d.catalogOverrideSkipped, true);
+      assert.equal(d.modelValueBasis, basis);
+      assert.equal('aiValueBasis' in res.items[0], false, 'transient field is not persisted');
+    }
+  });
+
+  it('basis "catalog" behaves like before (agreeing local row still applies)', async () => {
+    const res = await groundAndNormalizeAiItemsWithAudit([
+      {
+        ...item('אורז בסמטי לבן מבושל', 150, { calories: 135, protein: 2.7, carbs: 28, fat: 0.3 }),
+        aiValueBasis: 'catalog',
+      } as LoggedFoodItem,
+    ]);
+    assert.equal(res.decisions[0].source, 'local_catalog');
+    assert.equal(res.decisions[0].modelValueBasis, 'catalog');
+  });
+
+  it('a personal product still overrides even when the model chose its own estimate', async () => {
+    const custom = row('mine', 'אורז בסמטי לבן מבושל', 90, { source: 'custom' });
+    const res = await groundAndNormalizeAiItemsWithAudit(
+      [{ ...item('אורז בסמטי לבן מבושל', 150, { calories: 200, protein: 4, carbs: 44, fat: 0.5 }), aiValueBasis: 'own' } as LoggedFoodItem],
+      [custom]
+    );
+    assert.equal(res.decisions[0].source, 'custom_catalog');
+  });
+
   it('a personal product still overrides regardless of distance', async () => {
     const custom = row('mine', 'אורז בסמטי לבן מבושל', 90, { source: 'custom' });
     const res = await groundAndNormalizeAiItemsWithAudit(

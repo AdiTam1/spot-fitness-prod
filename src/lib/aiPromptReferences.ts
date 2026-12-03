@@ -1,7 +1,7 @@
 import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
 import { scoreCatalogMatch, tokenOverlap } from '@/lib/aiFoodGrounding';
 import { assessCatalogItemIntegrity } from '@/lib/catalogIntegrity';
-import type { FoodCatalogItem } from '@/types/nutrition';
+import type { FoodCatalogItem, LoggedFoodItem } from '@/types/nutrition';
 
 /**
  * Catalog references for the meal-analysis prompt (text part of the request only).
@@ -17,8 +17,16 @@ const MAX_PHRASES = 4;
 const PER_PHRASE = 3;
 const CORROBORATION_TOL = 0.15;
 
+/** ON by default; `AI_PROMPT_REFERENCES=0` is the kill switch. */
 export function isPromptReferencesEnabled(): boolean {
-  return process.env.AI_PROMPT_REFERENCES === '1';
+  const v = (process.env.AI_PROMPT_REFERENCES || '').trim();
+  return v !== '0' && v.toLowerCase() !== 'false' && v.toLowerCase() !== 'off';
+}
+
+export type ReferenceTrust = 'personal' | 'curated' | 'corroborated' | 'single';
+export interface ReferenceCandidate {
+  item: FoodCatalogItem;
+  trust: ReferenceTrust;
 }
 
 /** "2 ביצים ופיתה עם חומוס, 150 גרם אורז" -> ["ביצים", "פיתה", "חומוס", "אורז"]-ish phrases (no quantities). */
@@ -41,39 +49,119 @@ function isCurated(item: FoodCatalogItem): boolean {
   return item.source === 'custom' || item.source === 'local' || item.source === 'moh' || item.sourceSiteId === 'moh_gov';
 }
 
-export function selectTrustedReferences(
+/**
+ * Candidate rows for one phrase, each tagged with how far it can be trusted. Rows failing the macro integrity
+ * checks are never offered. `includeSingle=false` keeps only personal / curated / corroborated rows.
+ */
+export function selectReferenceCandidates(
   phrase: string,
   pool: FoodCatalogItem[],
-  perPhrase = PER_PHRASE
-): FoodCatalogItem[] {
+  perPhrase = PER_PHRASE,
+  includeSingle = true
+): ReferenceCandidate[] {
   const scored = pool
     .map((item) => ({ item, score: scoreCatalogMatch(phrase, item) }))
     .filter((s) => s.score >= 76 && assessCatalogItemIntegrity(s.item).ok)
     .sort((a, b) => b.score - a.score);
-  const out: FoodCatalogItem[] = [];
+  const out: ReferenceCandidate[] = [];
   for (const { item } of scored) {
-    const ok =
-      isCurated(item) ||
+    let trust: ReferenceTrust;
+    if (item.source === 'custom') trust = 'personal';
+    else if (isCurated(item)) trust = 'curated';
+    else if (
       scored.some(
         ({ item: o }) =>
           o.id !== item.id &&
           provenance(o) !== provenance(item) &&
           Math.abs(o.per100g.calories - item.per100g.calories) <=
             Math.max(10, CORROBORATION_TOL * Math.max(o.per100g.calories, item.per100g.calories))
-      );
-    if (!ok) continue;
+      )
+    )
+      trust = 'corroborated';
+    else trust = 'single';
+    if (trust === 'single' && !includeSingle) continue;
     // Skip near-duplicates (same name) so three slots are not spent on one product.
-    if (out.some((x) => x.name === item.name)) continue;
-    out.push(item);
+    if (out.some((x) => x.item.name === item.name)) continue;
+    out.push({ item, trust });
     if (out.length >= perPhrase) break;
   }
   return out;
+}
+
+/** Strict variant (personal / curated / corroborated only). */
+export function selectTrustedReferences(
+  phrase: string,
+  pool: FoodCatalogItem[],
+  perPhrase = PER_PHRASE
+): FoodCatalogItem[] {
+  return selectReferenceCandidates(phrase, pool, perPhrase, false).map((c) => c.item);
+}
+
+const TRUST_LABEL_HE: Record<ReferenceTrust, string> = {
+  personal: 'מוצר אישי של המשתמש',
+  curated: 'מאגר מקורי/משרד הבריאות',
+  corroborated: 'שני מקורות מסכימים',
+  single: 'מקור יחיד לא מאומת',
+};
+
+export interface HistoryRef {
+  item: FoodCatalogItem;
+  count: number;
+}
+
+/**
+ * Foods this trainee logged recently that did NOT come from an AI estimate (catalog / barcode / manual), most
+ * frequent first. Used as the candidate pool when the request has no typed text (photo only), because nothing
+ * can be searched for before the model has seen the picture. AI-estimated rows are excluded on purpose: the
+ * model would just be handed back its own earlier guesses.
+ */
+export function selectHistoryReferences(
+  logs: Record<string, { meals?: Record<string, { items?: LoggedFoodItem[] }> }> | undefined,
+  opts: { days?: number; max?: number; now?: Date } = {}
+): HistoryRef[] {
+  if (!logs) return [];
+  const days = opts.days ?? 21;
+  const max = opts.max ?? 6;
+  const cutoff = new Date((opts.now ?? new Date()).getTime() - days * 86_400_000).toISOString().slice(0, 10);
+  const tally = new Map<string, HistoryRef>();
+  for (const [date, log] of Object.entries(logs)) {
+    if (date < cutoff) continue;
+    for (const meal of Object.values(log?.meals || {})) {
+      for (const it of meal?.items || []) {
+        if (!it || it.source === 'ai-photo' || it.source === 'ai-text' || !it.per100g) continue;
+        const name = (it.name || '').trim();
+        if (!name) continue;
+        const asCatalog: FoodCatalogItem = {
+          id: it.matchedCatalogId || `hist:${name}`,
+          name,
+          category: 'history',
+          per100g: it.per100g,
+          units: [],
+          source: 'custom',
+        };
+        if (!assessCatalogItemIntegrity(asCatalog).ok) continue;
+        const cur = tally.get(name);
+        if (cur) cur.count += 1;
+        else tally.set(name, { item: asCatalog, count: 1 });
+      }
+    }
+  }
+  return Array.from(tally.values())
+    .sort((a, b) => b.count - a.count)
+    .slice(0, max);
 }
 
 export function formatReferenceLine(item: FoodCatalogItem): string {
   const p = item.per100g;
   return `${item.name}${item.brand ? ` (${item.brand})` : ''}: ${Math.round(p.calories)} קק״ל, ח׳ ${p.protein}, פ׳ ${p.carbs}, ש׳ ${p.fat} ל-100 גרם`;
 }
+
+export const REFERENCE_BLOCK_HEADER_HE =
+  `ערכי ייחוס ממאגר (לעזר בלבד, לא חובה!). חשוב: לפעמים ערך במאגר מדויק ואמין מאוד (במיוחד מוצר ממותג שהמותג והמצב ברורים, או מוצר אישי), ולפעמים הוא שגוי, ישן, או של מצב הכנה אחר (גולמי/יבש מול מבושל/אפוי/מטוגן) או של מוצר דומה אך לא זהה — ולכן נדרש שיקול דעת בכל פריט. ` +
+  `אופן העבודה לכל פריט: (1) קודם העריך בעצמך את per100g לפי הידע שלך, מה שרואים בתמונה, תווית/טבלת ערכים שבתמונה והטקסט של המתאמן; (2) השווה לערכי הייחוס; ` +
+  `(3) החלט מה הכי נכון למשתמש: "own" = ההערכה שלך, "catalog" = ערך ייחוס כפי שהוא (רק אם זה בבירור אותו מאכל, אותו מצב הכנה ואותו מותג כשצוין), "blend" = ערך ביניים/נטייה לאחד מהם כשכל אחד מדויק חלקית. ` +
+  `אם ערך ייחוס חורג משמעותית מהידע שלך או מהמראה — אל תאמץ אותו. תווית על אריזה בתמונה גוברת תמיד על כל ייחוס. אסור לשנות בגללם גרמים, שמות או שיטת הכנה שהמתאמן דיווח. ` +
+  `בכל פריט ב-"items" (ובמרכיבים) הוסף שני שדות: "valueBasis" ("own" | "catalog" | "blend") ו-"refId" (הקוד של הייחוס שבו השתמשת, למשל "R2", או "" כשזו הערכה עצמית).`;
 
 export async function buildCatalogReferenceBlock(
   userText: string,
@@ -82,10 +170,15 @@ export async function buildCatalogReferenceBlock(
     personal?: FoodCatalogItem[];
     blockedIds?: ReadonlySet<string>;
     timeoutMs?: number;
+    /** false = personal / curated / corroborated only (old behaviour). Default true: uncorroborated rows are offered, labelled. */
+    includeSingleSource?: boolean;
+    /** Recent non-AI foods of the trainee, used when there is no typed text. */
+    history?: HistoryRef[];
   }
-): Promise<{ block: string; items: FoodCatalogItem[]; phrases: string[] }> {
+): Promise<{ block: string; items: FoodCatalogItem[]; phrases: string[]; codes: Record<string, string> }> {
   const phrases = splitMealPhrases(userText);
-  if (phrases.length === 0) return { block: '', items: [], phrases };
+  const history = deps.history || [];
+  if (phrases.length === 0 && history.length === 0) return { block: '', items: [], phrases, codes: {} };
 
   const timeoutMs = deps.timeoutMs ?? 1500;
   const withTimeout = <T,>(p: Promise<T>, fallback: T): Promise<T> =>
@@ -95,29 +188,52 @@ export async function buildCatalogReferenceBlock(
     phrases.map(async (phrase) => {
       const sql = await withTimeout(deps.search(phrase), [] as FoodCatalogItem[]);
       const all = [...(deps.personal || []), ...ISRAELI_FOOD_CATALOG, ...sql];
-      return selectTrustedReferences(
+      return selectReferenceCandidates(
         phrase,
-        deps.blockedIds ? all.filter((c) => !deps.blockedIds!.has(c.id)) : all
+        deps.blockedIds ? all.filter((c) => !deps.blockedIds!.has(c.id)) : all,
+        PER_PHRASE,
+        deps.includeSingleSource !== false
       );
     })
   );
   const seen = new Set<string>();
-  const items: FoodCatalogItem[] = [];
+  const cands: ReferenceCandidate[] = [];
   for (const group of perPhrase) {
-    for (const it of group) {
-      if (seen.has(it.id)) continue;
-      seen.add(it.id);
-      items.push(it);
+    for (const c of group) {
+      if (seen.has(c.item.id)) continue;
+      seen.add(c.item.id);
+      cands.push(c);
     }
   }
-  const capped = items.slice(0, PROMPT_REFERENCES_MAX);
-  if (capped.length === 0) return { block: '', items: [], phrases };
+  const capped = cands.slice(0, PROMPT_REFERENCES_MAX);
+  const historyCapped =
+    phrases.length === 0
+      ? history.filter((h) => !deps.blockedIds?.has(h.item.id)).slice(0, 6)
+      : [];
+  if (capped.length === 0 && historyCapped.length === 0) {
+    return { block: '', items: [], phrases, codes: {} };
+  }
 
-  const block =
-    `ערכי ייחוס ממאגר מאומת (לעזר בלבד, לא חובה!) — חומר רקע לפריטים שהמתאמן כתב. השתמש בערכים רק אם זה בבירור אותו מאכל ואותו מצב הכנה (מבושל/יבש/מטוגן/אפוי) ואותו מותג כשצוין. ` +
-    `אם הפריט שונה ממה שרואים או שהערכים נראים לך שגויים — התעלם מהם והערך לפי הידע שלך. אסור לשנות בגללם גרמים, שמות או שיטת הכנה שהמתאמן דיווח:\n` +
-    capped.map((it, i) => `${i + 1}. ${formatReferenceLine(it)}`).join('\n');
-  return { block, items: capped, phrases };
+  const codes: Record<string, string> = {};
+  const lines: string[] = [];
+  capped.forEach((c, i) => {
+    codes[`R${i + 1}`] = c.item.id;
+    lines.push(`R${i + 1}. [${TRUST_LABEL_HE[c.trust]}] ${formatReferenceLine(c.item)}`);
+  });
+  if (historyCapped.length > 0) {
+    lines.push('מאכלים שהמתאמן רשם לאחרונה ממוצר/מאגר (לא מהערכת AI; רלוונטי רק אם רואים אותם בתמונה):');
+    historyCapped.forEach((h, i) => {
+      codes[`H${i + 1}`] = h.item.id;
+      lines.push(`H${i + 1}. [נרשם ${h.count} פעמים] ${formatReferenceLine(h.item)}`);
+    });
+  }
+  const block = `${REFERENCE_BLOCK_HEADER_HE}\n${lines.join('\n')}`;
+  return {
+    block,
+    items: [...capped.map((c) => c.item), ...historyCapped.map((h) => h.item)],
+    phrases,
+    codes,
+  };
 }
 
 export const PERSONAL_PRODUCTS_IN_PROMPT_MAX = 35;
