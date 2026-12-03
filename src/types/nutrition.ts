@@ -958,6 +958,13 @@ export interface AiGroundingDecisionRecord {
   calorieDeltaPer100g: number;
   isAnomalousDrift?: boolean;
   reason?: string;
+  /** Why a catalog match replaced the model's values (custom / agrees_with_model / brand_match / corroborated). */
+  acceptReason?: string;
+  /** A catalog match existed but disagreed with the model and no independent row corroborated it: model values kept. */
+  needsReview?: boolean;
+  rejectedCatalog?: { id: string; name: string; per100g: MacroTargets; sourceKey: string };
+  /** Catalog rows excluded because their own macros are impossible / energy-inconsistent. */
+  suspectCatalogSkipped?: number;
 }
 
 export interface AiTraceForensics {

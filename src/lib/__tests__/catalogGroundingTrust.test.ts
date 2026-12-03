@@ -1,0 +1,140 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { assessMacroIntegrity } from '../catalogIntegrity';
+import {
+  decideCatalogAcceptance,
+  groundAndNormalizeAiItemsWithAudit,
+} from '../aiFoodGrounding';
+import type { FoodCatalogItem, LoggedFoodItem } from '@/types/nutrition';
+
+const row = (
+  id: string,
+  name: string,
+  calories: number,
+  extra: Partial<FoodCatalogItem> = {}
+): FoodCatalogItem => ({
+  id,
+  name,
+  category: 'x',
+  per100g: { calories, protein: 5, carbs: 10, fat: 2 },
+  units: [{ label: '100 גרם', grams: 100 }],
+  source: 'scraper',
+  sourceSiteId: 'victory' as FoodCatalogItem['sourceSiteId'],
+  ...extra,
+});
+
+describe('assessMacroIntegrity', () => {
+  it('accepts a normal row and a true zero row', () => {
+    assert.equal(assessMacroIntegrity({ calories: 130, protein: 2.7, carbs: 28, fat: 0.3 }).ok, true);
+    assert.equal(assessMacroIntegrity({ calories: 0, protein: 0, carbs: 0, fat: 0 }, 'מים').ok, true);
+  });
+  it('rejects impossible ranges, macro sums over 115 and energy that 4/4/9 cannot explain', () => {
+    assert.deepEqual(assessMacroIntegrity({ calories: 120, protein: 130, carbs: 0, fat: 0 }).issues, ['invalid_range']);
+    assert.ok(assessMacroIntegrity({ calories: 500, protein: 60, carbs: 60, fat: 10 }).issues.includes('macro_sum_over_115'));
+    assert.ok(assessMacroIntegrity({ calories: 700, protein: 5, carbs: 10, fat: 2 }).issues.includes('energy_mismatch'));
+  });
+  it('allows alcohol energy above the 4/4/9 sum only for alcohol names', () => {
+    const wine = { calories: 85, protein: 0.1, carbs: 2.6, fat: 0 };
+    assert.equal(assessMacroIntegrity(wine, 'יין אדום').ok, true);
+    assert.equal(assessMacroIntegrity(wine, 'לחם').ok, false);
+  });
+});
+
+describe('decideCatalogAcceptance', () => {
+  const model = { calories: 100, protein: 5, carbs: 10, fat: 2 };
+  it('custom products always win', () => {
+    const d = decideCatalogAcceptance({
+      queryName: 'x', geminiPer100g: model, candidate: row('c', 'x', 400, { source: 'custom' }), others: [],
+    });
+    assert.deepEqual(d, { accept: true, reason: 'custom' });
+  });
+  it('accepts a row close to the model', () => {
+    const d = decideCatalogAcceptance({ queryName: 'x', geminiPer100g: model, candidate: row('a', 'x', 115), others: [] });
+    assert.equal(d.reason, 'agrees_with_model');
+  });
+  it('rejects a far row without a second opinion, accepts it when an independent source agrees', () => {
+    const far = row('a', 'x', 170);
+    assert.equal(decideCatalogAcceptance({ queryName: 'x', geminiPer100g: model, candidate: far, others: [] }).accept, false);
+    const sameSite = row('b', 'x', 172);
+    assert.equal(decideCatalogAcceptance({ queryName: 'x', geminiPer100g: model, candidate: far, others: [sameSite] }).accept, false);
+    const other = row('c', 'x', 175, { source: 'openfoodfacts', sourceSiteId: undefined });
+    const d = decideCatalogAcceptance({ queryName: 'x', geminiPer100g: model, candidate: far, others: [other] });
+    assert.deepEqual(d, { accept: true, reason: 'corroborated' });
+  });
+  it('accepts a far row when its brand is named in the query', () => {
+    const d = decideCatalogAcceptance({
+      queryName: 'שוקולד עלית', geminiPer100g: model, candidate: row('a', 'שוקולד חלב', 540, { brand: 'עלית' }), others: [],
+    });
+    assert.equal(d.reason, 'brand_match');
+  });
+});
+
+describe('grounding keeps model values on uncorroborated disagreement', () => {
+  const item = (name: string, grams: number, per100g: LoggedFoodItem['per100g']): LoggedFoodItem => ({
+    id: 'i1', name, unitLabel: `${grams} גרם`, quantity: 1, grams,
+    per100g,
+    macros: {
+      calories: Math.round(((per100g?.calories ?? 0) * grams) / 100),
+      protein: 0, carbs: 0, fat: 0,
+    },
+    source: 'ai-text',
+  } as LoggedFoodItem);
+
+  it('replaces with the local catalog when the model agrees', async () => {
+    const res = await groundAndNormalizeAiItemsWithAudit([
+      item('אורז בסמטי לבן מבושל', 150, { calories: 135, protein: 2.7, carbs: 28, fat: 0.3 }),
+    ]);
+    const d = res.decisions[0];
+    assert.equal(d.source, 'local_catalog');
+    assert.equal(d.acceptReason, 'agrees_with_model');
+    assert.equal(d.finalPer100g.calories, 130);
+  });
+
+  it('keeps the model values and flags needsReview when the local row is far and nothing corroborates', async () => {
+    const res = await groundAndNormalizeAiItemsWithAudit([
+      item('אורז בסמטי לבן מבושל', 150, { calories: 200, protein: 4, carbs: 44, fat: 0.5 }),
+    ]);
+    const d = res.decisions[0];
+    assert.equal(d.source, 'gemini');
+    assert.equal(d.needsReview, true);
+    assert.equal(d.finalPer100g.calories, 200);
+    assert.equal(d.rejectedCatalog?.per100g.calories, 130);
+  });
+
+  it('a personal product still overrides regardless of distance', async () => {
+    const custom = row('mine', 'אורז בסמטי לבן מבושל', 90, { source: 'custom' });
+    const res = await groundAndNormalizeAiItemsWithAudit(
+      [item('אורז בסמטי לבן מבושל', 150, { calories: 200, protein: 4, carbs: 44, fat: 0.5 })],
+      [custom]
+    );
+    assert.equal(res.decisions[0].source, 'custom_catalog');
+    assert.equal(res.decisions[0].finalPer100g.calories, 90);
+  });
+});
+
+import { summarizeGroundingDecisions } from '../aiGroundingStats';
+import type { AiGroundingDecisionRecord } from '@/types/nutrition';
+
+describe('summarizeGroundingDecisions', () => {
+  const dec = (p: Partial<AiGroundingDecisionRecord>): AiGroundingDecisionRecord => ({
+    path: '0', itemName: 'x', grams: 100, source: 'gemini',
+    finalPer100g: { calories: 100, protein: 0, carbs: 0, fat: 0 }, calorieDeltaPer100g: 0, ...p,
+  });
+  it('counts replacements, refusals and delta buckets', () => {
+    const s = summarizeGroundingDecisions([
+      [
+        dec({ source: 'local_catalog', geminiPer100g: { calories: 100, protein: 0, carbs: 0, fat: 0 }, finalPer100g: { calories: 105, protein: 0, carbs: 0, fat: 0 }, acceptReason: 'agrees_with_model' }),
+        dec({ source: 'gemini', needsReview: true, rejectedCatalog: { id: 'r1', name: 'row', per100g: { calories: 300, protein: 0, carbs: 0, fat: 0 }, sourceKey: 's' }, suspectCatalogSkipped: 2 }),
+      ],
+      null,
+    ]);
+    assert.equal(s.traces, 1);
+    assert.equal(s.items, 2);
+    assert.equal(s.replacedByCatalog, 1);
+    assert.equal(s.keptModelValues, 1);
+    assert.equal(s.needsReview, 1);
+    assert.equal(s.suspectCatalogRowsSkipped, 2);
+    assert.equal(s.replacementDeltaBuckets['<10%'], 1);
+    assert.equal(s.worstRows[0].catalogId, 'r1');
+  });
+});

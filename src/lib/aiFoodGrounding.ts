@@ -7,6 +7,7 @@ import {
   scoreSynonymTextMatch,
 } from '@/lib/foodSynonyms';
 import { getSemanticSearchEnabledFast } from '@/lib/serverStore';
+import { assessCatalogItemIntegrity } from '@/lib/catalogIntegrity';
 import {
   getOrCreateQueryEmbeddingText,
   searchFoodCatalogSql,
@@ -456,16 +457,28 @@ function derivePer100gFromMacros(macros: MacroTargets, grams: number): MacroTarg
   };
 }
 
-function findBestCandidate(
+export interface RankedCandidate {
+  item: FoodCatalogItem;
+  score: number;
+  tier: AiGroundingSource;
+}
+
+/**
+ * All pool members that pass the match score threshold, best first. Non-custom rows whose own macros are
+ * impossible or arithmetically inconsistent (see catalogIntegrity.ts) are excluded and only counted: a scraped
+ * typo must not be able to override the model.
+ */
+function rankCandidates(
   queryName: string,
   pool: FoodCatalogItem[],
+  tier: AiGroundingSource,
   aiPer100g?: MacroTargets,
   skipCaloriePlausibility = false,
   semanticEnabled = false,
   isSemanticDbPool = false
-): { item: FoodCatalogItem; score: number } | undefined {
-  let best: FoodCatalogItem | undefined;
-  let bestScore = 0;
+): { ranked: RankedCandidate[]; suspectSkipped: number } {
+  const ranked: RankedCandidate[] = [];
+  let suspectSkipped = 0;
   for (const cand of pool) {
     const score = scoreCatalogMatch(
       queryName,
@@ -475,12 +488,108 @@ function findBestCandidate(
       semanticEnabled,
       isSemanticDbPool
     );
-    if (score > bestScore) {
-      bestScore = score;
-      best = cand;
+    if (score < 76) continue;
+    if (cand.source !== 'custom' && !assessCatalogItemIntegrity(cand).ok) {
+      suspectSkipped += 1;
+      continue;
     }
+    ranked.push({ item: cand, score, tier });
   }
-  return best && bestScore >= 76 ? { item: best, score: bestScore } : undefined;
+  ranked.sort((a, b) => b.score - a.score);
+  return { ranked, suspectSkipped };
+}
+
+// Catalog value is accepted without a second opinion when it is this close to the model's own estimate.
+const AGREE_RATIO_MIN = 0.8;
+const AGREE_RATIO_MAX = 1.25;
+const AGREE_ABS_KCAL = 15;
+// Two independent catalog rows count as corroborating each other inside this band.
+const CORROBORATE_RATIO = 0.15;
+const CORROBORATE_ABS_KCAL = 10;
+
+export type CatalogAcceptReason =
+  | 'custom'
+  | 'agrees_with_model'
+  | 'brand_match'
+  | 'corroborated'
+  | 'disagrees_uncorroborated';
+
+function caloriesClose(a: number, b: number, ratioTol: number, absTol: number): boolean {
+  return Math.abs(a - b) <= Math.max(absTol, ratioTol * Math.max(a, b));
+}
+
+function provenanceKey(item: FoodCatalogItem): string {
+  return `${item.source || 'unknown'}:${item.sourceSiteId || ''}`;
+}
+
+function queryMentionsBrand(queryName: string, item: FoodCatalogItem): boolean {
+  const brand = (item.brand || '').trim();
+  if (brand.length < 2) return false;
+  const q = queryName.toLowerCase();
+  return brand
+    .toLowerCase()
+    .split(/[\s/,\-]+/)
+    .filter((t) => t.length >= 2)
+    .some((t) => q.includes(t));
+}
+
+/**
+ * Should a catalog match replace the model's per-100 g values? The catalog is not ground truth (scrapers, OFF
+ * and AI-confirmed rows can be wrong), so a replacement needs one of: a personal product (authored by a coach
+ * or the user), agreement with the model's own estimate, a brand named in the query, or a second catalog row
+ * from an independent source that lands on the same calories. Otherwise the model's values are kept and the
+ * disagreement is recorded for review.
+ */
+export function decideCatalogAcceptance(params: {
+  queryName: string;
+  geminiPer100g: MacroTargets;
+  candidate: FoodCatalogItem;
+  others: FoodCatalogItem[];
+}): { accept: boolean; reason: CatalogAcceptReason } {
+  const { queryName, geminiPer100g, candidate, others } = params;
+  if (candidate.source === 'custom') return { accept: true, reason: 'custom' };
+  const cal = candidate.per100g.calories;
+  const g = geminiPer100g.calories;
+  const ratio = cal / Math.max(1, g);
+  if (
+    (ratio >= AGREE_RATIO_MIN && ratio <= AGREE_RATIO_MAX) ||
+    Math.abs(cal - g) <= AGREE_ABS_KCAL
+  ) {
+    return { accept: true, reason: 'agrees_with_model' };
+  }
+  if (queryMentionsBrand(queryName, candidate)) return { accept: true, reason: 'brand_match' };
+  const myProv = provenanceKey(candidate);
+  const corroborated = others.some(
+    (o) =>
+      o.id !== candidate.id &&
+      provenanceKey(o) !== myProv &&
+      caloriesClose(o.per100g.calories, cal, CORROBORATE_RATIO, CORROBORATE_ABS_KCAL)
+  );
+  if (corroborated) return { accept: true, reason: 'corroborated' };
+  return { accept: false, reason: 'disagrees_uncorroborated' };
+}
+
+function pickAcceptedCandidate(
+  queryName: string,
+  geminiPer100g: MacroTargets,
+  ranked: RankedCandidate[]
+): {
+  accepted?: { cand: RankedCandidate; reason: CatalogAcceptReason };
+  rejected?: RankedCandidate;
+} {
+  const ordered = [...ranked].sort((a, b) => b.score - a.score);
+  let rejected: RankedCandidate | undefined;
+  for (const cand of ordered) {
+    const d = decideCatalogAcceptance({
+      queryName,
+      geminiPer100g,
+      candidate: cand.item,
+      others: ordered.filter((o) => o !== cand).map((o) => o.item),
+    });
+    if (d.accept) return { accepted: { cand, reason: d.reason }, rejected };
+    rejected = rejected || cand;
+  }
+  return { rejected };
 }
 
 async function querySupabaseCatalogWithTimeout(
@@ -609,48 +718,69 @@ async function groundSingleFlatItemWithAudit(
 
   let matched: { item: FoodCatalogItem; score: number } | undefined;
   let source: AiGroundingSource = 'gemini';
+  let acceptReason: CatalogAcceptReason | undefined;
+  let rejectedCandidate: RankedCandidate | undefined;
+  let suspectSkipped = 0;
+  const ranked: RankedCandidate[] = [];
+
+  const evaluate = (): boolean => {
+    const res = pickAcceptedCandidate(item.name, validAiPer100g, ranked);
+    if (res.rejected && !rejectedCandidate) rejectedCandidate = res.rejected;
+    if (!res.accepted) return false;
+    matched = { item: res.accepted.cand.item, score: res.accepted.cand.score };
+    source = res.accepted.cand.tier;
+    acceptReason = res.accepted.reason;
+    rejectedCandidate = undefined;
+    return true;
+  };
 
   if (Array.isArray(priorityCatalog) && priorityCatalog.length > 0) {
-    matched = findBestCandidate(
+    const r = rankCandidates(
       item.name,
       priorityCatalog,
+      'custom_catalog',
       validAiPer100g,
       true,
       semanticEnabled,
       false
     );
-    if (matched) source = 'custom_catalog';
+    suspectSkipped += r.suspectSkipped;
+    ranked.push(...r.ranked);
+    evaluate();
   }
 
   if (!matched) {
-    matched = findBestCandidate(
+    const r = rankCandidates(
       item.name,
       ISRAELI_FOOD_CATALOG,
+      'local_catalog',
       validAiPer100g,
       false,
       semanticEnabled,
       false
     );
-    if (matched) source = 'local_catalog';
+    suspectSkipped += r.suspectSkipped;
+    ranked.push(...r.ranked);
+    evaluate();
   }
 
+  // The SQL catalog is asked when nothing earlier was accepted. This now includes the case where an earlier
+  // match disagreed with the model: the SQL rows may corroborate it or offer a candidate that agrees.
   if (!matched && bevGuard.kind === 'none') {
-    const dbLookup = await querySupabaseCatalogWithTimeout(
-      item.name,
-      semanticEnabled
-    );
+    const dbLookup = await querySupabaseCatalogWithTimeout(item.name, semanticEnabled);
     if (dbLookup.items.length > 0) {
-      matched = findBestCandidate(
+      const r = rankCandidates(
         item.name,
         dbLookup.items,
+        dbLookup.usedSemanticRrf ? 'sql_semantic_rrf' : 'sql_lexical',
         validAiPer100g,
         false,
         semanticEnabled,
         dbLookup.usedSemanticRrf
       );
-      if (matched) {
-        source = dbLookup.usedSemanticRrf ? 'sql_semantic_rrf' : 'sql_lexical';
-      }
+      suspectSkipped += r.suspectSkipped;
+      ranked.push(...r.ranked);
+      evaluate();
     }
   }
 
@@ -702,6 +832,24 @@ async function groundSingleFlatItemWithAudit(
       calorieDeltaPer100g,
       isAnomalousDrift: anomalous,
       ...(clampReason ? { reason: clampReason } : {}),
+      ...(acceptReason && matched ? { acceptReason } : {}),
+      ...(suspectSkipped > 0 ? { suspectCatalogSkipped: suspectSkipped } : {}),
+      ...(rejectedCandidate && !matched
+        ? {
+            needsReview: true,
+            rejectedCatalog: {
+              id: rejectedCandidate.item.id,
+              name: rejectedCandidate.item.name,
+              per100g: rejectedCandidate.item.per100g,
+              sourceKey: provenanceKey(rejectedCandidate.item),
+            },
+            ...(clampReason
+              ? {}
+              : {
+                  reason: `הקטלוג חולק על המודל ללא אישוש (${rejectedCandidate.item.per100g.calories} מול ${validAiPer100g.calories} קק"ל/100g) — נשמרו ערכי המודל`,
+                }),
+          }
+        : {}),
     },
   };
 }

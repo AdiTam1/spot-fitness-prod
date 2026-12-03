@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { waitUntil } from '@vercel/functions';
 import { ISRAELI_FOOD_CATALOG, calculateMacrosForGrams } from '@/data/israeliFoodCatalog';
+import { buildCatalogReferenceBlock, isPromptReferencesEnabled } from '@/lib/aiPromptReferences';
 import {
   getMergedCatalogItems,
   searchSqlAndCachedCatalog,
@@ -2734,6 +2735,22 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
         parts.push({
           text: `רשימת המאכלים והפירוט שכתב המתאמן (עובדת בסיס קשיחה — אל תשנה שמות, שיטות הכנה או גרמים שצוינו כאן!):\n"${textPrompt.trim()}"`,
         });
+      }
+      if (textPrompt && textPrompt.trim() && isPromptReferencesEnabled()) {
+        const refs = await buildCatalogReferenceBlock(textPrompt, {
+          personal: priorityCustomCatalog,
+          search: async (phrase) =>
+            (await searchSqlAndCachedCatalog({ query: phrase.slice(0, 40), limit: 12 })).items,
+        }).catch(() => null);
+        if (refs && refs.block) {
+          parts.push({ text: refs.block });
+          pushTraceStep(
+            'prompt_references',
+            `נשלחו ${refs.items.length} ערכי ייחוס מהמאגר`,
+            'ok',
+            { references: refs.items.map((it) => `${it.id}: ${it.name} ${it.per100g.calories}`) }
+          );
+        }
       }
       if (contextBlock) {
         parts.push({ text: `פרמטרי דיוק שנבחרו ע"י המתאמן:\n${contextBlock}` });

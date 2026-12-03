@@ -1,6 +1,7 @@
 import { recordAiUsage } from '@/lib/aiUsageLog';
 import { cleanGeminiKey } from '@/lib/geminiClient';
 import { isValidMacroSet, mergeUniqueUnits } from '@/lib/scrapers/helpers';
+import { isEnergyConsistent } from '@/lib/catalogIntegrity';
 import type { FoodUnit, MacroTargets } from '@/types/nutrition';
 
 /**
@@ -280,16 +281,6 @@ function num(v: unknown): number {
   return Number.isFinite(n) ? n : NaN;
 }
 
-/**
- * kcal must roughly match 4P + 4C + 9F. The label is allowed to be much LOWER than that sum: fibre and polyols
- * (sorbitol, maltitol...) are counted inside "carbohydrates" but give 0-2.4 kcal/g (a real protein pancake label:
- * 316 kcal vs 466 by 4/4/9, 32 % lower). A label ABOVE the sum is not explained by anything, so that side stays tight.
- */
-function isEnergyConsistent(m: MacroTargets): boolean {
-  const expected = 4 * m.protein + 4 * m.carbs + 9 * m.fat;
-  if (m.calories >= expected) return m.calories - expected <= Math.max(40, 0.3 * m.calories);
-  return expected - m.calories <= Math.max(40, 0.45 * expected);
-}
 
 export function validateAiCandidatesDetailed(
   parsed: Record<string, unknown> | null,
