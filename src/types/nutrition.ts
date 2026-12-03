@@ -284,6 +284,13 @@ export type FoodInputConfidence =
   | 'visual-estimate'
   | 'catalog';
 
+/** Other serving state of the same portion. `gramsRatio` = weight in that state / weight in the current state (1 = same grams). */
+export interface PrepAlternative {
+  stateLabel: string;
+  per100g: MacroTargets;
+  gramsRatio: number;
+}
+
 export interface LoggedFoodItem {
   /** Set while mapping the model answer (`grams_defaulted`, `per100g_clamped`); moved to the grounding decision, never persisted. */
   aiQualityFlags?: string[];
@@ -311,6 +318,10 @@ export interface LoggedFoodItem {
   componentRole?: FoodComponentRole;
   spiceDetails?: string[];
   inputConfidence?: FoodInputConfidence;
+  /** Serving state this item's grams/per100g refer to, e.g. 'מבושל' / 'גולמי' / 'אפוי' / 'מטוגן'. */
+  prepState?: string;
+  /** The same portion in the other state, offered when the state could not be told (UI button swaps). */
+  prepAlternative?: PrepAlternative;
   sourcePresetId?: string;
   recipeYieldGrams?: number;
   /** חיווי זמני לעריכת מאמן שטרם נצפתה ע"י המתאמן עצמו */
