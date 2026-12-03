@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { readJsonBounded } from '@/lib/boundedBody';
+import { createChargedCaller } from '@/lib/chargedCall';
 import { waitUntil } from '@vercel/functions';
 import { ISRAELI_FOOD_CATALOG, calculateMacrosForGrams } from '@/data/israeliFoodCatalog';
 import { getBlockedCatalogIds } from '@/lib/catalogGroundingBlocks';
@@ -888,23 +889,18 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
 
     // מכסת שעה/יום נגבית פעם אחת לבקשה, מיד לפני קריאת Gemini הראשונה. כשל מערכת (אין תשובה
     // מהמודל, לא ביטול משתמש) מחזיר את הפגיעה (מוגבל ביום ב-DB).
-    let quotaCharged = false;
-    let quotaRefunded = false;
-    const callGeminiCharged = async (
-      ...args: Parameters<typeof callGeminiStructured>
-    ): ReturnType<typeof callGeminiStructured> => {
-      if (!quotaCharged) {
+    const callGeminiCharged = createChargedCaller({
+      charge: async () => {
         const charge = await consumeRoleRateLimit(sessionUser, 'ai_analyze', 'persistent');
         if (!charge.allowed) throw new AiQuotaBlocked(charge);
-        quotaCharged = true;
-      }
-      const res = await callGeminiStructured(...args);
-      if (!res.parsed && !res.cancelled && quotaCharged && !quotaRefunded) {
-        quotaRefunded = true;
-        void refundRoleRateLimit(sessionUser, 'ai_analyze').catch(() => undefined);
-      }
-      return res;
-    };
+        return true;
+      },
+      onBlocked: () => {
+        throw new Error('AI_QUOTA_BLOCKED');
+      },
+      refund: () => refundRoleRateLimit(sessionUser, 'ai_analyze'),
+      call: callGeminiStructured,
+    });
 
     // 3א. תמלול הקלטה קולית מהמיקרופון (פתרון מלא ל-iOS / PWA שבהם SpeechRecognition אינו זמין)
     if (mode === 'transcribe-audio') {

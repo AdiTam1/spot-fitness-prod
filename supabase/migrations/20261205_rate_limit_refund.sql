@@ -1,6 +1,7 @@
 -- Refund of one persistent rate-limit hit (hour + day) after a SYSTEM failure (the AI provider failed and the
 -- user got no answer). Capped per actor and day so a user cannot farm free calls by provoking failures.
--- Also locks consume_api_rate_limits down to the server (it was executable by anon/authenticated). Idempotent.
+-- Also (defensively, idempotent) revokes execute on consume_api_rate_limits from anon/authenticated; it was
+-- verified that anon already could not run it, so this is a no-op there.
 
 create or replace function public.refund_api_rate_limit(
   p_actor_key text,
