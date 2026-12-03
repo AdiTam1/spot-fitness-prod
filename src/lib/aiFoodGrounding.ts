@@ -589,15 +589,21 @@ function provenanceKey(item: FoodCatalogItem): string {
   return `${item.source || 'unknown'}:${item.sourceSiteId || ''}`;
 }
 
-function queryMentionsBrand(queryName: string, item: FoodCatalogItem): boolean {
+export function queryMentionsBrand(queryName: string, item: FoodCatalogItem): boolean {
   const brand = (item.brand || '').trim();
-  if (brand.length < 2) return false;
-  const q = queryName.toLowerCase();
-  return brand
+  if (brand.length < 3) return false;
+  const words = queryName
+    .toLowerCase()
+    .split(/[\s,.;:()/\-"'׳״]+/)
+    .filter(Boolean);
+  const tokens = brand
     .toLowerCase()
     .split(/[\s/,\-]+/)
-    .filter((t) => t.length >= 2)
-    .some((t) => q.includes(t));
+    .filter((t) => t.length >= 3);
+  // Whole-word match (one Hebrew prefix letter allowed): a 2-letter brand token must not match inside any word.
+  return tokens.some((t) =>
+    words.some((w) => w === t || (w.length === t.length + 1 && HEBREW_PREFIXES.has(w[0]) && w.slice(1) === t))
+  );
 }
 
 /**

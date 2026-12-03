@@ -207,3 +207,15 @@ describe('catalog grounding blocks', () => {
     assert.equal((await unblockCatalogRow('x')).ok, false);
   });
 });
+
+import { queryMentionsBrand } from '../aiFoodGrounding';
+
+describe('queryMentionsBrand', () => {
+  it('matches whole brand words (with one Hebrew prefix) and not substrings of other words', () => {
+    assert.equal(queryMentionsBrand('שוקולד עלית', row('a', 'x', 500, { brand: 'עלית' })), true);
+    assert.equal(queryMentionsBrand('קוטג׳ של תנובה', row('a', 'x', 90, { brand: 'תנובה' })), true);
+    assert.equal(queryMentionsBrand('קוטג׳ בתנובה', row('a', 'x', 90, { brand: 'תנובה' })), true);
+    assert.equal(queryMentionsBrand('אומלט עם ירקות', row('a', 'x', 90, { brand: 'אם' })), false);
+    assert.equal(queryMentionsBrand('חטיף גולדה', row('a', 'x', 90, { brand: 'גו' })), false);
+  });
+});
