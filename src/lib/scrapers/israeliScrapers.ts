@@ -239,11 +239,13 @@ export function makeCatalogItem(params: {
   sourceImageUrl?: string;
   sourceLastmod?: string;
   legacySource?: FoodCatalogItem['source'];
+  /** Accept 0/0/0/0 (zero-calorie products). Only for parsers that read an explicit per-100g table. */
+  allowAllZero?: boolean;
 }): FoodCatalogItem | null {
   const cleanName = decodeHtmlEntities(params.name).replace(/\s+/g, ' ').trim();
   if (!cleanName || cleanName.length < 2) return null;
   const rounded = roundMacros(params.per100g);
-  if (!isValidMacroSet(rounded)) return null;
+  if (!isValidMacroSet(rounded, { allowAllZero: params.allowAllZero })) return null;
 
   const baseUnits =
     params.units && params.units.length > 0

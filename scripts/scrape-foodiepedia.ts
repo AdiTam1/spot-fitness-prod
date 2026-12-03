@@ -15,6 +15,7 @@
  *
  * Options:
  *   --source=encyclopedia|prices   encyclopedia (default) = /product/<slug>/ nutrition pages; prices = /מחירים/ pages (little nutrition data)
+ *   --retry-invalid   forget pages that were rejected earlier and visit them again (after a parser fix)
  *   --sample=N   visit N pages spread evenly over the whole list (estimate the hit rate before a full run)
  *   --max=N  --max-minutes=M  --delay-ms=4000 (min 3000)  --recheck-days=90  --out=DIR
  *   --stop-after-timeouts=N   stop after N timeouts in a row (default 500; 0 = never; waits longer after each timeout)
@@ -38,6 +39,7 @@ import {
   runFoodiepediaCrawl,
   type FoodiepediaState,
 } from '../src/lib/scrapers/foodiepediaCrawl';
+import { isFoodiepediaEncyclopediaUrl } from '../src/lib/scrapers/foodiepediaEncyclopedia';
 import { FOODIEPEDIA_SITEMAP_URL } from '../src/lib/scrapers/foodiepediaParser';
 
 const arg = (name: string, fallback?: string) =>
@@ -151,6 +153,18 @@ async function main() {
       process.exit(130);
     }
   });
+
+  if (process.argv.includes('--retry-invalid')) {
+    // Visit again the pages that were rejected (use after a parser fix). Only pages of the chosen source.
+    let n = 0;
+    for (const [u, v] of Object.entries(state.visited)) {
+      if (v.result === 'invalid' && (mode === 'encyclopedia' ? isFoodiepediaEncyclopediaUrl(u) : !isFoodiepediaEncyclopediaUrl(u))) {
+        delete state.visited[u];
+        n++;
+      }
+    }
+    console.log(`--retry-invalid: ${n} previously rejected pages will be visited again.`);
+  }
 
   const summary = await runFoodiepediaCrawl({
     sitemapXml,

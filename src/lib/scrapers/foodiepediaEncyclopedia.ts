@@ -185,6 +185,7 @@ export function parseFoodiepediaEncyclopediaPage(html: string, url: string): Foo
     sourceSiteId: FOODIEPEDIA_SOURCE_ID,
     sourceSiteName: FOODIEPEDIA_SOURCE_NAME,
     sourceUrl: url,
+    allowAllZero: true, // real zero-calorie products (tea infusions, baking powder, spices): the table was read explicitly
   });
   if (!item) return reject('invalid_macro_values');
   // Keep the id derived from the slug even if makeCatalogItem changes its format.

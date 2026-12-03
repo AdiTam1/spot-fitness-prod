@@ -103,6 +103,12 @@ export function parseFoodiepediaRejectedJsonl(raw: string): { rows: FoodiepediaR
   return { rows: [...byId.values()], skipped };
 }
 
+/** Rejected rows whose id was later accepted as a real item (after a parser fix + re-crawl) must not be queued. */
+export function withoutImportedIds<T extends { id: string }>(rejected: T[], lines: FoodiepediaLine[]): T[] {
+  const ok = new Set(lines.map((l) => l.item.id));
+  return rejected.filter((r) => !ok.has(r.id));
+}
+
 /** Shape expected by the `upsert_catalog_review_queue` RPC. */
 export function rejectedToQueueRow(r: FoodiepediaRejected) {
   return {

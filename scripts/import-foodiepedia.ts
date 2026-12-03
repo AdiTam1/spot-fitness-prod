@@ -19,6 +19,7 @@ import {
   parseFoodiepediaRejectedJsonl,
   partialToIdentity,
   importPartialDetails,
+  withoutImportedIds,
   rejectedToQueueRow,
 } from '../src/lib/scrapers/foodiepediaImport';
 
@@ -30,9 +31,10 @@ const partialFile = path.join(path.dirname(file), 'partial.jsonl');
 
 async function main() {
   const { lines, skipped } = parseFoodiepediaJsonl(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
-  const { rows: rejected, skipped: rejectedSkipped } = parseFoodiepediaRejectedJsonl(
+  const { rows: rejectedAll, skipped: rejectedSkipped } = parseFoodiepediaRejectedJsonl(
     fs.existsSync(rejectedFile) ? fs.readFileSync(rejectedFile, 'utf8') : ''
   );
+  const rejected = withoutImportedIds(rejectedAll, lines);
   const { rows: partial } = parseFoodiepediaPartialJsonl(fs.existsSync(partialFile) ? fs.readFileSync(partialFile, 'utf8') : '');
   console.log(`${partial.length} calories-only products (kept as barcode identities + details; not searchable foods, macros are unknown)`);
   console.log(`${lines.length} unique products (${skipped} malformed/foreign lines skipped) in ${file}`);

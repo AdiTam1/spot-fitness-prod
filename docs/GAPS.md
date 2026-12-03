@@ -158,6 +158,6 @@ Implemented: see `docs/BARCODE_AS_SEARCH_SPEC.md`. These were proposed there and
 
 ## Foodiepedia source (added 2026-12-02)
 - Not verified against the live site from a home IP yet (datacenter IPs get 403 from Vercel Firewall; first real run must be done on the owner's computer).
-- No UI reads `food_catalog_details` yet (ingredients / allergens / kosher are stored but not displayed), and no "foodiepedia" option in `RETAIL_SITE_OPTIONS` / brand mapping (`foodBrands.ts`) / attribution badge.
+- No UI reads `food_catalog_details` yet (ingredients / allergens / kosher are stored but not displayed), and no "foodiepedia" option in `RETAIL_SITE_OPTIONS` / brand mapping (`foodBrands.ts`).
 - Rejected Foodiepedia pages (e.g. merged two-table labels) are kept in `catalog_review_queue` and approved/dismissed in the admin dashboard (סקרייפרים → "אישור מוצרים שנדחו"). Dismissed products are not yet fed into `barcode_identities`; the existing skipped-samples diagnostics (ignore title / dismiss) are separate and unchanged.
 - Price-only pages (no nutrition block) cost one request each; sitemap has no `lastmod`, so re-checks are by age (`--recheck-days`, default 90).

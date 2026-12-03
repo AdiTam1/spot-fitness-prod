@@ -19,6 +19,7 @@ import {
 } from '../scrapers/foodiepediaCrawl';
 import {
   importPartialDetails,
+  withoutImportedIds,
   importFoodiepediaLines,
   parseFoodiepediaJsonl,
   parseFoodiepediaPartialJsonl,
@@ -815,5 +816,28 @@ describe('foodiepedia calories-only pages: details are kept, never a catalog foo
     }, 2);
     assert.equal(bad.error, 'db down');
     assert.equal(bad.details, 0);
+  });
+});
+
+describe('foodiepedia zero-calorie products (teas, baking powder)', () => {
+  const pasta = fx('foodiepedia-encyclopedia-pasta.html');
+  const URL_ = 'https://foodiepedia.co.il/product/פסטה-פוסילי/';
+  const zero = ['354', '11', '74', '1.1'].reduce((h, n) => h.replaceAll(`<span class="num">${n}</span>`, '<span class="num">0</span>'), pasta);
+
+  it('an explicit 0/0/0/0 table is a real item, not a rejection', () => {
+    const out = parseFoodiepediaEncyclopediaPage(zero, URL_);
+    assert.equal(out.kind, 'item');
+    if (out.kind === 'item') assert.deepEqual(out.item.per100g, { calories: 0, protein: 0, carbs: 0, fat: 0 });
+  });
+
+  it('impossible values are still rejected', () => {
+    const bad = pasta.replaceAll('<span class="num">74</span>', '<span class="num">740</span>');
+    assert.equal(parseFoodiepediaEncyclopediaPage(bad, URL_).kind, 'invalid');
+  });
+
+  it('rejected rows that were accepted later are not queued again', () => {
+    const rej = [{ id: 'foodiepedia-p-a' }, { id: 'foodiepedia-p-b' }];
+    const lines = [{ item: { id: 'foodiepedia-p-a' } }] as never;
+    assert.deepEqual(withoutImportedIds(rej, lines), [{ id: 'foodiepedia-p-b' }]);
   });
 });
