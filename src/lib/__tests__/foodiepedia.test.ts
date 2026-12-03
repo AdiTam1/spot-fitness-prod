@@ -27,6 +27,7 @@ import {
   partialToIdentity,
   rejectedToQueueRow,
 } from '../scrapers/foodiepediaImport';
+import { classifyReviewFields } from '../catalogReviewShared';
 import { buildApprovedCatalogItem, macroCalorieMismatch, parseApproveMacros, type CatalogReviewEntry } from '../catalogReviewQueue';
 import { ALLOWED_SCRAPER_HOSTS } from '../scrapers/helpers';
 import { ISRAELI_SCRAPERS } from '../scrapers/israeliScrapers';
@@ -839,5 +840,24 @@ describe('foodiepedia zero-calorie products (teas, baking powder)', () => {
     const rej = [{ id: 'foodiepedia-p-a' }, { id: 'foodiepedia-p-b' }];
     const lines = [{ item: { id: 'foodiepedia-p-a' } }] as never;
     assert.deepEqual(withoutImportedIds(rej, lines), [{ id: 'foodiepedia-p-b' }]);
+  });
+});
+
+describe('review queue: missing vs unreliable values', () => {
+  it('tells an absent value from an impossible one, per field', () => {
+    const r = classifyReviewFields({ calories: 228, protein: 764, carbs: 49.3, fat: undefined });
+    assert.deepEqual(r.calories, { state: 'ok' });
+    assert.deepEqual(r.protein, { state: 'implausible', value: 764 });
+    assert.deepEqual(r.carbs, { state: 'ok' });
+    assert.deepEqual(r.fat, { state: 'missing' });
+  });
+
+  it('null / NaN / missing object are "missing"; negatives and kcal > 950 are implausible', () => {
+    const r = classifyReviewFields({ calories: 1200, protein: -1, carbs: null, fat: Number.NaN });
+    assert.deepEqual(r.calories, { state: 'implausible', value: 1200 });
+    assert.deepEqual(r.protein, { state: 'implausible', value: -1 });
+    assert.equal(r.carbs.state, 'missing');
+    assert.equal(r.fat.state, 'missing');
+    assert.equal(classifyReviewFields(undefined).calories.state, 'missing');
   });
 });

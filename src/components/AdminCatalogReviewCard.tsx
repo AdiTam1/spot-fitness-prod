@@ -2,12 +2,12 @@
 
 import { useCallback, useState } from 'react';
 import { Check, ChevronDown, ChevronUp, ExternalLink, Loader2, RefreshCw, X } from 'lucide-react';
-import { macroCalorieMismatch, type CatalogReviewEntry } from '@/lib/catalogReviewShared';
+import { classifyReviewFields, macroCalorieMismatch, type CatalogReviewEntry } from '@/lib/catalogReviewShared';
 
 const REASON_HE: Record<string, string> = {
   not_per_100g: 'הערכים בדף אינם ל-100 גרם',
   missing_macro_labels: 'חסר אחד מארבעת הערכים (קלוריות/חלבון/פחמימות/שומן)',
-  invalid_macro_values: 'ערכים בלתי אפשריים ל-100 גרם (למשל טבלאות שאוחדו)',
+  invalid_macro_values: 'ערך בלתי אפשרי ל-100 גרם — כנראה טעות באתר המקור או טבלאות שאוחדו',
 };
 
 type Draft = { calories: string; protein: string; carbs: string; fat: string };
@@ -129,7 +129,7 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
         }}
       >
         <span>
-          אישור מוצרים שנדחו (ערכים תזונתיים לא אמינים)
+          אישור מוצרים שנדחו (ערכים חסרים או לא אמינים)
           {pendingCount !== null && pendingCount > 0 ? ` — ${pendingCount} ממתינים` : ''}
         </span>
         {open ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
@@ -158,6 +158,10 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
             const n = numeric(d);
             const mismatch = n && Object.values(n).every(Number.isFinite) && macroCalorieMismatch(n);
             const busy = busyId === it.id;
+            const issues = classifyReviewFields(it.extracted);
+            const issueList = Object.values(issues);
+            const hasMissing = issueList.some((x) => x.state === 'missing');
+            const hasImplausible = issueList.some((x) => x.state === 'implausible');
             return (
               <div key={it.id} style={{ border: '1px solid var(--border-subtle)', borderRadius: 12, padding: 12, display: 'grid', gap: 8 }}>
                 <div style={{ fontWeight: 800, fontSize: 13.5 }}>{it.name}</div>
@@ -166,6 +170,8 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
                   {it.barcode && <span dir="ltr">ברקוד: {it.barcode}</span>}
                   <span>מקור: {it.sourceSiteId}</span>
                   <span style={{ color: 'var(--warn-text)' }}>{REASON_HE[it.reason] || it.reason}</span>
+                  {hasMissing && <span style={{ color: 'var(--warn-text)', fontWeight: 800 }}>• יש ערך חסר</span>}
+                  {hasImplausible && <span style={{ color: 'var(--danger-text, #c0392b)', fontWeight: 800 }}>• יש ערך לא אמין</span>}
                 </div>
                 {it.rawRows.length > 0 && (
                   <div style={{ fontSize: 11.5, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
@@ -189,6 +195,14 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
                         onChange={(e) => setDrafts((p) => ({ ...p, [it.id]: { ...p[it.id], [key]: e.target.value } }))}
                         style={{ width: 96, padding: '5px 8px', borderRadius: 8, border: '1px solid var(--border-subtle)', background: 'var(--card)', color: 'var(--text-primary)' }}
                       />
+                      {issues[key].state === 'missing' && (
+                        <span style={{ color: 'var(--warn-text)', fontWeight: 700 }}>חסר בדף</span>
+                      )}
+                      {issues[key].state === 'implausible' && (
+                        <span style={{ color: 'var(--danger-text, #c0392b)', fontWeight: 700 }}>
+                          בדף: {(issues[key] as { value: number }).value} — לא אמין
+                        </span>
+                      )}
                     </label>
                   ))}
                 </div>
