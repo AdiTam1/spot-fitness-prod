@@ -804,7 +804,9 @@ async function groundSingleFlatItemWithAudit(
   const { aiQualityFlags: qualityFlags, aiValueBasis, aiRefId, ...item } = rawItem;
   // The model saw catalog references and decided its own estimate (or a blend) is better for this item:
   // only the user's personal products may still override it.
-  const modelOwnsValues = aiValueBasis === 'own' || aiValueBasis === 'blend';
+  const modelOwnsValues = aiValueBasis === 'own' || aiValueBasis === 'blend' || aiValueBasis === 'label';
+  // Label / calorie-tag values the user attached beat everything, even a personal product.
+  const labelLocked = aiValueBasis === 'label';
   const grams = clampGrams(item.grams, 100);
   const validAiPer100g =
     sanitizePer100g(item.per100g) || derivePer100gFromMacros(item.macros, grams);
@@ -890,7 +892,7 @@ async function groundSingleFlatItemWithAudit(
     return true;
   };
 
-  if (Array.isArray(priorityCatalog) && priorityCatalog.length > 0) {
+  if (!labelLocked && Array.isArray(priorityCatalog) && priorityCatalog.length > 0) {
     const r = rankCandidates(
       item.name,
       priorityCatalog,

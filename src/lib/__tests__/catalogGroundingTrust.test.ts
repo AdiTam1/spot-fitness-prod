@@ -130,6 +130,19 @@ describe('grounding keeps model values on uncorroborated disagreement', () => {
     assert.equal(res.decisions[0].modelValueBasis, 'catalog');
   });
 
+  it('label / calorie-tag values win over everything, even a personal product with the same name', async () => {
+    const custom = row('mine', 'אורז בסמטי לבן מבושל', 90, { source: 'custom' });
+    const res = await groundAndNormalizeAiItemsWithAudit(
+      [{ ...item('אורז בסמטי לבן מבושל', 150, { calories: 200, protein: 4, carbs: 44, fat: 0.5 }), aiValueBasis: 'label' } as LoggedFoodItem],
+      [custom]
+    );
+    const d = res.decisions[0];
+    assert.equal(d.source, 'gemini');
+    assert.equal(d.finalPer100g.calories, 200);
+    assert.equal(d.modelValueBasis, 'label');
+    assert.equal(d.catalogOverrideSkipped, true);
+  });
+
   it('a personal product still overrides even when the model chose its own estimate', async () => {
     const custom = row('mine', 'אורז בסמטי לבן מבושל', 90, { source: 'custom' });
     const res = await groundAndNormalizeAiItemsWithAudit(

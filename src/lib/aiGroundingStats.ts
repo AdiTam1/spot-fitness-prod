@@ -22,7 +22,7 @@ export interface GroundingStats {
   suspectCustomMatches: number;
   modelInconsistent: number;
   /** Items where the model was shown references and said what its values are based on. */
-  modelBasis: { own: number; catalog: number; blend: number };
+  modelBasis: { own: number; catalog: number; blend: number; label: number };
   /** Catalog replacement skipped because the model chose its own estimate / a blend. */
   catalogOverrideSkipped: number;
   modelInconsistencyReasons: Record<string, number>;
@@ -61,7 +61,7 @@ export function summarizeGroundingDecisions(
     suspectCatalogRowsSkipped: 0,
     suspectCustomMatches: 0,
     modelInconsistent: 0,
-    modelBasis: { own: 0, catalog: 0, blend: 0 },
+    modelBasis: { own: 0, catalog: 0, blend: 0, label: 0 },
     catalogOverrideSkipped: 0,
     modelInconsistencyReasons: {},
     acceptReasons: {},
