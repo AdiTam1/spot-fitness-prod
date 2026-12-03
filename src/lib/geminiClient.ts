@@ -53,6 +53,50 @@ export function safeParseGeminiJson(rawText: string): Record<string, unknown> {
   return JSON.parse(slice) as Record<string, unknown>;
 }
 
+/**
+ * A response cut off at the token limit is invalid JSON as a whole, but its `items` array usually holds complete
+ * objects before the cut. Returns `{ items: [...complete ones], truncated: true }`, or null if none is complete.
+ */
+export function salvageTruncatedGeminiJson(rawText: string): Record<string, unknown> | null {
+  const cleaned = rawText.replace(/```json\s*/gi, '').replace(/```\s*/g, '');
+  const key = cleaned.indexOf('"items"');
+  if (key === -1) return null;
+  const arrStart = cleaned.indexOf('[', key);
+  if (arrStart === -1) return null;
+  const items: unknown[] = [];
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let objStart = -1;
+  for (let i = arrStart + 1; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') {
+      if (depth === 0) objStart = i;
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0 && objStart !== -1) {
+        try {
+          items.push(JSON.parse(cleaned.slice(objStart, i + 1)));
+        } catch {
+          return items.length > 0 ? { items, truncated: true } : null;
+        }
+        objStart = -1;
+      }
+    } else if (ch === ']' && depth === 0) {
+      break;
+    }
+  }
+  return items.length > 0 ? { items, truncated: true } : null;
+}
+
 export interface GeminiAttemptMeta {
   isRetry?: boolean;
   reasonLabel?: string;
@@ -279,6 +323,9 @@ function extractUsageMetadata(response: unknown): AiGeminiUsageMetadata | undefi
   if (typeof usage.thoughtsTokenCount === 'number') {
     out.thoughtsTokenCount = usage.thoughtsTokenCount;
   }
+  if (typeof usage.cachedContentTokenCount === 'number') {
+    out.cachedContentTokenCount = usage.cachedContentTokenCount;
+  }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -334,7 +381,8 @@ export async function callGeminiJson(
     const isModelCooled = Boolean(cooldownMap.get(modelName));
 
     // עבור דגמי 3.8 נגדיר thinkingLevel: 'low' כברירת מחדל (מקצר זמני תגובה מדקות לשניות)
-    const configAttempts: (Record<string, unknown> | undefined)[] = modelName.includes('3.8')
+    // Every Gemini 3.x model gets the low thinking level (latency); an unsupported config falls back (config_arg).
+    const configAttempts: (Record<string, unknown> | undefined)[] = /gemini-3\./.test(modelName)
       ? [
           {
             responseMimeType: 'application/json',
@@ -412,7 +460,17 @@ export async function callGeminiJson(
           ? cand0.safetyRatings
           : undefined;
         const usageMetadata = extractUsageMetadata(result.response);
-        const parsed = safeParseGeminiJson(capturedRawText);
+        let parsed: Record<string, unknown>;
+        let salvaged = false;
+        try {
+          parsed = safeParseGeminiJson(capturedRawText);
+        } catch (parseErr) {
+          // Cut off at the token limit: keep the complete items instead of discarding the whole (paid) answer.
+          const partial = finishReason === 'MAX_TOKENS' ? salvageTruncatedGeminiJson(capturedRawText) : null;
+          if (!partial) throw parseErr;
+          parsed = partial;
+          salvaged = true;
+        }
         cooldownMap.delete(modelName);
         attempts.push({
           model: modelName,
@@ -438,6 +496,8 @@ export async function callGeminiJson(
             finishReason,
             responseChars: capturedRawText.length,
             totalTokens: usageMetadata?.totalTokenCount,
+            cachedTokens: usageMetadata?.cachedContentTokenCount,
+            ...(salvaged ? { salvagedTruncated: true } : {}),
           },
         });
         return {

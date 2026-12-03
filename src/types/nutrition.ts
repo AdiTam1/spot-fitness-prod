@@ -285,6 +285,8 @@ export type FoodInputConfidence =
   | 'catalog';
 
 export interface LoggedFoodItem {
+  /** Set while mapping the model answer (`grams_defaulted`, `per100g_clamped`); moved to the grounding decision, never persisted. */
+  aiQualityFlags?: string[];
   id: string;
   name: string;
   unitLabel: string;
@@ -919,6 +921,8 @@ export interface AiGeminiUsageMetadata {
   candidatesTokenCount?: number;
   totalTokenCount?: number;
   thoughtsTokenCount?: number;
+  /** Prompt tokens served from Gemini's implicit/explicit cache (cheaper). */
+  cachedContentTokenCount?: number;
 }
 
 export interface AiGeminiAttemptRecord {
@@ -969,6 +973,8 @@ export interface AiGroundingDecisionRecord {
   blockedCatalogSkipped?: number;
   /** Problems inside the model's own answer: `macros_vs_per100g`, `model_invalid_range`, `model_macro_sum_over_115`, `model_energy_mismatch`. */
   modelConsistencyIssues?: string[];
+  /** The matched row is a personal product whose own macros are impossible / energy-inconsistent. */
+  matchedCustomSuspect?: boolean;
 }
 
 export interface AiTraceForensics {

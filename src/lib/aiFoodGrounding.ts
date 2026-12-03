@@ -508,6 +508,8 @@ export function rankCandidates(
       isSemanticDbPool
     );
     if (score < 76) continue;
+    // Personal products are authored by a coach/user and are never skipped here; a suspect one is flagged on the
+    // decision instead (see `matchedCustomSuspect`).
     if (cand.source !== 'custom' && !assessCatalogItemIntegrity(cand).ok) {
       suspectSkipped += 1;
       continue;
@@ -725,6 +727,51 @@ function isMacroDriftAnomalous(
   return false;
 }
 
+/** State shared by every item of ONE grounding request. */
+export interface GroundingShared {
+  blockedIds?: ReadonlySet<string>;
+  /** Catalog lookups already started in this request, by normalised query (the same ingredient repeats a lot). */
+  sqlCache: Map<string, Promise<{ items: FoodCatalogItem[]; usedSemanticRrf: boolean }>>;
+  /** Caps parallel catalog / embedding lookups: items x components can otherwise be dozens at once. */
+  run: <T>(task: () => Promise<T>) => Promise<T>;
+}
+
+export const GROUNDING_MAX_PARALLEL = 6;
+
+export function createLimiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  const next = () => {
+    active -= 1;
+    const w = waiting.shift();
+    if (w) w();
+  };
+  return async <T,>(task: () => Promise<T>): Promise<T> => {
+    if (active >= max) await new Promise<void>((resolve) => waiting.push(resolve));
+    active += 1;
+    try {
+      return await task();
+    } finally {
+      next();
+    }
+  };
+}
+
+function lookupCatalogShared(
+  query: string,
+  semanticEnabled: boolean,
+  shared?: GroundingShared
+): Promise<{ items: FoodCatalogItem[]; usedSemanticRrf: boolean }> {
+  if (!shared) return querySupabaseCatalogWithTimeout(query, semanticEnabled);
+  const key = `${semanticEnabled ? 's' : 'l'}|${getCoreTokens(query).slice(0, 3).join(' ')}`;
+  let p = shared.sqlCache.get(key);
+  if (!p) {
+    p = shared.run(() => querySupabaseCatalogWithTimeout(query, semanticEnabled));
+    shared.sqlCache.set(key, p);
+  }
+  return p;
+}
+
 /** Consistency problems inside one model answer (empty = consistent). Exported for tests. */
 export function modelConsistencyIssuesOf(
   item: LoggedFoodItem,
@@ -745,13 +792,16 @@ export function modelConsistencyIssuesOf(
 }
 
 async function groundSingleFlatItemWithAudit(
-  item: LoggedFoodItem,
+  rawItem: LoggedFoodItem,
   priorityCatalog: FoodCatalogItem[] | undefined,
   semanticEnabled: boolean,
   path: string,
   parentName?: string,
-  blockedIds?: ReadonlySet<string>
+  shared?: GroundingShared
 ): Promise<{ item: LoggedFoodItem; decision: AiGroundingDecisionRecord }> {
+  const blockedIds = shared?.blockedIds;
+  // Quality flags set while mapping the model answer are for the decision record only: they are not persisted.
+  const { aiQualityFlags: qualityFlags, ...item } = rawItem;
   const grams = clampGrams(item.grams, 100);
   const validAiPer100g =
     sanitizePer100g(item.per100g) || derivePer100gFromMacros(item.macros, grams);
@@ -782,7 +832,10 @@ async function groundSingleFlatItemWithAudit(
 
   // The model reports per100g AND macros for the same item. Grounding recomputes macros from per100g x grams, so a
   // disagreement between the two (or a per100g that breaks 4/4/9) is the only trace of an unreliable answer.
-  const modelConsistencyIssues = modelConsistencyIssuesOf(item, grams, validAiPer100g);
+  const modelConsistencyIssues = [
+    ...(qualityFlags || []),
+    ...modelConsistencyIssuesOf(item, grams, validAiPer100g),
+  ];
 
   const bevGuard = inspectBeverageOrWaterGuard(item.name, grams);
   if (bevGuard.kind === 'water' && bevGuard.lockPer100g) {
@@ -871,7 +924,7 @@ async function groundSingleFlatItemWithAudit(
   // The SQL catalog is asked when nothing earlier was accepted. This now includes the case where an earlier
   // match disagreed with the model: the SQL rows may corroborate it or offer a candidate that agrees.
   if (!matched && bevGuard.kind === 'none') {
-    const dbLookup = await querySupabaseCatalogWithTimeout(item.name, semanticEnabled);
+    const dbLookup = await lookupCatalogShared(item.name, semanticEnabled, shared);
     if (dbLookup.items.length > 0) {
       const r = rankCandidates(
         item.name,
@@ -942,6 +995,9 @@ async function groundSingleFlatItemWithAudit(
       ...(suspectSkipped > 0 ? { suspectCatalogSkipped: suspectSkipped } : {}),
       ...(blockedSkipped > 0 ? { blockedCatalogSkipped: blockedSkipped } : {}),
       ...(modelConsistencyIssues.length > 0 ? { modelConsistencyIssues } : {}),
+      ...(matched && matched.item.source === 'custom' && !assessCatalogItemIntegrity(matched.item).ok
+        ? { matchedCustomSuspect: true }
+        : {}),
       ...(rejectedCandidate && !matched
         ? {
             needsReview: true,
@@ -1056,6 +1112,11 @@ export async function groundAndNormalizeAiItemsWithAudit(
   }
   const semanticEnabled = await getSemanticSearchEnabledFast().catch(() => false);
   const blockedIds = await getBlockedCatalogIds().catch(() => new Set<string>());
+  const shared: GroundingShared = {
+    blockedIds,
+    sqlCache: new Map(),
+    run: createLimiter(GROUNDING_MAX_PARALLEL),
+  };
   const decisions: AiGroundingDecisionRecord[] = [];
 
   const grounded = await Promise.all(
@@ -1069,15 +1130,17 @@ export async function groundAndNormalizeAiItemsWithAudit(
               semanticEnabled,
               `${idx}.${cIdx}`,
               item.name,
-              blockedIds
+              shared
             )
           )
         );
         for (const r of compResults) {
           decisions.push(r.decision);
         }
+        const { aiQualityFlags: _parentFlags, ...parentRest } = item;
+        void _parentFlags;
         return recalculateParentDish({
-          ...item,
+          ...parentRest,
           components: compResults.map((r) => r.item),
         });
       }
@@ -1087,7 +1150,7 @@ export async function groundAndNormalizeAiItemsWithAudit(
         semanticEnabled,
         `${idx}`,
         undefined,
-        blockedIds
+        shared
       );
       decisions.push(res.decision);
       return res.item;

@@ -387,6 +387,18 @@ function mapSingleRawGeminiItem(
   const macros = (it.macros as Record<string, number>) || {};
   const rawPer100 = (it.per100g as Record<string, number>) || null;
   const grams = clampGrams(it.grams, 100);
+  const aiQualityFlags: string[] = [];
+  const rawGramsNum = Number(it.grams);
+  if (!Number.isFinite(rawGramsNum) || rawGramsNum <= 0) aiQualityFlags.push('grams_defaulted');
+  if (
+    rawPer100 &&
+    (Number(rawPer100.calories) > 950 ||
+      Number(rawPer100.protein) > 100 ||
+      Number(rawPer100.carbs) > 100 ||
+      Number(rawPer100.fat) > 100)
+  ) {
+    aiQualityFlags.push('per100g_clamped');
+  }
   const parsedPer100g =
     rawPer100 && Number.isFinite(Number(rawPer100.calories))
       ? {
@@ -454,6 +466,7 @@ function mapSingleRawGeminiItem(
     ...(spiceDetails && spiceDetails.length > 0 ? { spiceDetails } : {}),
     inputConfidence,
     ...(rawComponents ? { components: rawComponents } : {}),
+    ...(aiQualityFlags.length > 0 ? { aiQualityFlags } : {}),
   };
 
   return rawComponents && rawComponents.length > 0
@@ -776,6 +789,13 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       if (res.rawText !== undefined) traceForensics.rawGeminiResponseText = res.rawText;
       if (res.parsed !== undefined) traceForensics.rawGeminiParsedJson = res.parsed;
       if (res.finishReason) traceForensics.finishReason = res.finishReason;
+      if (res.parsed && (res.parsed as { truncated?: unknown }).truncated === true) {
+        pushTraceStep(
+          'gemini_truncated',
+          'התשובה נקטעה במגבלת הטוקנים — נשמרו הפריטים השלמים בלבד (ייתכן שחסרים פריטים)',
+          'warn'
+        );
+      }
       if (res.safetyRatings) traceForensics.safetyRatings = res.safetyRatings;
       if (res.usageMetadata) traceForensics.usageMetadata = res.usageMetadata;
       const attemptStep = buildGeminiAttemptTraceStep(

@@ -245,3 +245,60 @@ describe('model self-consistency', () => {
     assert.deepEqual(modelConsistencyIssuesOf(base(undefined, 260), 200, p), []);
   });
 });
+
+import { createLimiter } from '../aiFoodGrounding';
+import { salvageTruncatedGeminiJson } from '../geminiClient';
+
+describe('grounding request limiter', () => {
+  it('never runs more than max tasks at once and finishes them all', async () => {
+    const run = createLimiter(3);
+    let active = 0;
+    let peak = 0;
+    const results = await Promise.all(
+      Array.from({ length: 12 }, (_, i) =>
+        run(async () => {
+          active += 1;
+          peak = Math.max(peak, active);
+          await new Promise((r) => setTimeout(r, 5));
+          active -= 1;
+          return i;
+        })
+      )
+    );
+    assert.equal(peak, 3);
+    assert.deepEqual(results, Array.from({ length: 12 }, (_, i) => i));
+  });
+});
+
+describe('model answer quality flags and personal-product suspicion', () => {
+  const mk = (extra: Partial<LoggedFoodItem> = {}): LoggedFoodItem =>
+    ({
+      id: 'q', name: 'אורז בסמטי לבן מבושל', unitLabel: '', quantity: 1, grams: 100,
+      per100g: { calories: 130, protein: 2.7, carbs: 28, fat: 0.3 },
+      macros: { calories: 130, protein: 2.7, carbs: 28, fat: 0.3 }, source: 'ai-text', ...extra,
+    }) as LoggedFoodItem;
+  it('moves aiQualityFlags to the decision and never leaves them on the item', async () => {
+    const res = await groundAndNormalizeAiItemsWithAudit([mk({ aiQualityFlags: ['grams_defaulted'] })]);
+    assert.ok(res.decisions[0].modelConsistencyIssues?.includes('grams_defaulted'));
+    assert.equal((res.items[0] as LoggedFoodItem).aiQualityFlags, undefined);
+  });
+  it('flags a matched personal product with impossible macros instead of hiding it', async () => {
+    const custom = { ...row('mine', 'אורז בסמטי לבן מבושל', 700, { source: 'custom' }) };
+    const res = await groundAndNormalizeAiItemsWithAudit([mk()], [custom]);
+    assert.equal(res.decisions[0].source, 'custom_catalog');
+    assert.equal(res.decisions[0].matchedCustomSuspect, true);
+  });
+});
+
+describe('salvageTruncatedGeminiJson', () => {
+  it('keeps the complete items of a response cut off mid-item', () => {
+    const raw = '{"summary":"x","items":[{"name":"אורז","grams":100,"note":"a } b \\"q\\""},{"name":"עוף","grams":150},{"name":"חצי';
+    const out = salvageTruncatedGeminiJson(raw) as { items: Array<{ name: string }>; truncated: boolean };
+    assert.equal(out.truncated, true);
+    assert.deepEqual(out.items.map((i) => i.name), ['אורז', 'עוף']);
+  });
+  it('returns null when nothing is complete', () => {
+    assert.equal(salvageTruncatedGeminiJson('{"items":[{"name":"אור'), null);
+    assert.equal(salvageTruncatedGeminiJson('not json'), null);
+  });
+});
