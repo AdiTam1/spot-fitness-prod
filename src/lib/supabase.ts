@@ -4399,6 +4399,27 @@ export async function getSqlFoodCatalogStats(
 /**
  * בודק ומקדם מונה שעה ויום באופן אטומי מול Supabase (נסיגה בטוחה אם הטבלה טרם הורצה).
  */
+/**
+ * Gives back one persistent hit (hour + day) of `actorKey`, at most `dailyRefundCap` times per actor and day.
+ * Fails open: without the DB function (migration 20261205) or on any error nothing is refunded.
+ */
+export async function refundPersistentRateLimitSql(opts: {
+  actorKey: string;
+  dailyRefundCap: number;
+}): Promise<boolean> {
+  if (!supabase) return false;
+  try {
+    const { data, error } = await supabase.rpc('refund_api_rate_limit', {
+      p_actor_key: opts.actorKey,
+      p_daily_refund_cap: opts.dailyRefundCap,
+    });
+    if (error) return false;
+    return data === true;
+  } catch {
+    return false;
+  }
+}
+
 export async function consumePersistentRateLimitsSql(opts: {
   actorKey: string;
   hourLimit: number;

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { readJsonBounded } from '@/lib/boundedBody';
 import { waitUntil } from '@vercel/functions';
 import { ISRAELI_FOOD_CATALOG, calculateMacrosForGrams } from '@/data/israeliFoodCatalog';
 import { getBlockedCatalogIds } from '@/lib/catalogGroundingBlocks';
@@ -50,6 +51,8 @@ import {
 import {
   buildRateLimitBlockedPayload,
   consumeRoleRateLimit,
+  refundRoleRateLimit,
+  type RoleRateLimitResult,
   recordRateLimitTelemetry,
 } from '@/lib/roleRateLimit';
 import { authenticateActiveSession } from '@/lib/liveAuth';
@@ -246,6 +249,16 @@ async function resolveValidatedImages(
     })
   );
   return resolved.filter((x): x is ValidatedAiImage => Boolean(x));
+}
+
+/** Request body cap (images arrive mostly as media URLs; inline base64 is bounded by this). */
+const MAX_ANALYZE_BODY_BYTES = 12 * 1024 * 1024;
+
+/** Thrown by the per-request charge wrapper when the hour/day budget is exhausted right before a Gemini call. */
+class AiQuotaBlocked extends Error {
+  constructor(public readonly rl: RoleRateLimitResult) {
+    super('AI_QUOTA_BLOCKED');
+  }
 }
 
 async function callGeminiStructured(
@@ -590,8 +603,9 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
     telemetryTargetTraineeId = sessionUser.id;
     ctx.setActor(sessionUser);
 
-    // 2. הגנת Rate-Limit לפי תפקיד (דקה / שעה / יום)
-    const rl = await consumeRoleRateLimit(sessionUser, 'ai_analyze');
+    // 2. הגנת Rate-Limit: רק חלון הדקה (בזיכרון, זול) לפני קריאת הגוף. מכסת השעה/יום נגבית
+    //    רק מיד לפני קריאת Gemini (callGeminiCharged), כך שבקשות פסולות/ענק לא שורפות מכסה.
+    const rl = await consumeRoleRateLimit(sessionUser, 'ai_analyze', 'minute');
     if (!rl.allowed) {
       const fallback = 'הגעת למכסת פענוחי ה-AI. ניתן להזין מוצרים מהמאגר.';
       recordRateLimitTelemetry(ctx, rl, { fallbackMessageHe: fallback });
@@ -602,15 +616,23 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       });
     }
 
-    let body: Record<string, unknown>;
-    try {
-      body = (await request.json()) as Record<string, unknown>;
-    } catch {
+    const bounded = await readJsonBounded(request, MAX_ANALYZE_BODY_BYTES);
+    if (!bounded.ok) {
+      if (bounded.reason === 'too_large') {
+        ctx.setErrorCode('PAYLOAD_TOO_LARGE', 'גוף הבקשה גדול מדי');
+        return NextResponse.json(
+          { error: 'הבקשה גדולה מדי. נסה לצלם/לצרף תמונות קטנות יותר.' },
+          { status: 413 }
+        );
+      }
       return NextResponse.json(
         { error: 'מבנה הבקשה אינו תקין (JSON)' },
         { status: 400 }
       );
     }
+    const body = (bounded.value && typeof bounded.value === 'object'
+      ? bounded.value
+      : {}) as Record<string, unknown>;
     const {
       mode = 'analyze',
       imageDataUrl,
@@ -864,6 +886,26 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
         : '';
     const apiKey = safeCustomKey || cleanGeminiKey(process.env.GEMINI_API_KEY);
 
+    // מכסת שעה/יום נגבית פעם אחת לבקשה, מיד לפני קריאת Gemini הראשונה. כשל מערכת (אין תשובה
+    // מהמודל, לא ביטול משתמש) מחזיר את הפגיעה (מוגבל ביום ב-DB).
+    let quotaCharged = false;
+    let quotaRefunded = false;
+    const callGeminiCharged = async (
+      ...args: Parameters<typeof callGeminiStructured>
+    ): ReturnType<typeof callGeminiStructured> => {
+      if (!quotaCharged) {
+        const charge = await consumeRoleRateLimit(sessionUser, 'ai_analyze', 'persistent');
+        if (!charge.allowed) throw new AiQuotaBlocked(charge);
+        quotaCharged = true;
+      }
+      const res = await callGeminiStructured(...args);
+      if (!res.parsed && !res.cancelled && quotaCharged && !quotaRefunded) {
+        quotaRefunded = true;
+        void refundRoleRateLimit(sessionUser, 'ai_analyze').catch(() => undefined);
+      }
+      return res;
+    };
+
     // 3א. תמלול הקלטה קולית מהמיקרופון (פתרון מלא ל-iOS / PWA שבהם SpeechRecognition אינו זמין)
     if (mode === 'transcribe-audio') {
       const rawAudio = typeof audioDataUrl === 'string' ? audioDataUrl.trim() : '';
@@ -899,7 +941,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       ];
       recordSentPrompt(transcribeParts);
 
-      const transcribeRes = await callGeminiStructured(
+      const transcribeRes = await callGeminiCharged(
         apiKey,
         transcribeParts,
         {
@@ -1766,7 +1808,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       });
       recordSentPrompt(parts, imageTraceCtx);
 
-      const res = await callGeminiStructured(apiKey, parts, {
+      const res = await callGeminiCharged(apiKey, parts, {
         perAttemptTimeoutMs: 18_000,
         totalBudgetMs: 45_000,
       });
@@ -1915,7 +1957,7 @@ ${nonSkippedPairs
 
         const clarParts: GeminiPart[] = [{ text: clarPrompt }];
         recordSentPrompt(clarParts);
-        const clarRes = await callGeminiStructured(apiKey, clarParts, {
+        const clarRes = await callGeminiCharged(apiKey, clarParts, {
           perAttemptTimeoutMs: 20_000,
           totalBudgetMs: 45_000,
         });
@@ -2171,7 +2213,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
         });
         recordSentPrompt(parts, imageTraceCtx);
 
-        const res = await callGeminiStructured(apiKey, parts, {
+        const res = await callGeminiCharged(apiKey, parts, {
           perAttemptTimeoutMs: 28_000,
           fallbackAttemptTimeoutMs: 23_500,
           totalBudgetMs: 120_000,
@@ -2666,7 +2708,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
       }
       recordSentPrompt(parts, prevImgCtx);
 
-      const res = await callGeminiStructured(apiKey, parts, {
+      const res = await callGeminiCharged(apiKey, parts, {
         perAttemptTimeoutMs: 28_000,
         fallbackAttemptTimeoutMs: 23_500,
         totalBudgetMs: 120_000,
@@ -2989,6 +3031,12 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
       try {
         return await executeAnalyzePipeline();
       } catch (pipelineErr) {
+        if (pipelineErr instanceof AiQuotaBlocked) {
+          const fallback = 'הגעת למכסת פענוחי ה-AI. ניתן להזין מוצרים מהמאגר.';
+          recordRateLimitTelemetry(ctx, pipelineErr.rl, { fallbackMessageHe: fallback });
+          const errRes = buildRateLimitBlockedPayload(pipelineErr.rl, fallback);
+          return NextResponse.json(errRes.body, { status: 429, headers: errRes.headers });
+        }
         console.error('Execute analyze pipeline error:', pipelineErr);
         const crashMsg =
           pipelineErr instanceof Error

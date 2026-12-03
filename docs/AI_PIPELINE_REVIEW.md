@@ -24,7 +24,7 @@ Method: **read the code, no production data, no real Gemini calls**. Every item 
 | B15 | fixed here | `queryMentionsBrand` (new in this branch) matched a 2-letter brand token as a substring of any word, which would have accepted a far catalog value for an unrelated query. Now whole-word, >= 3 letters, one Hebrew prefix allowed. Test added. | `aiFoodGrounding.ts` | done |
 
 ### Not done, and why
-- **B2 (quota burned on failure):** a refund needs a new DB function (migration) or moving the check after validation, which weakens the guard against huge payloads. Product decision: refund on provider failure?
+- **B2 (quota burned on failure) — FIXED:** `analyze-meal` now (1) checks only the in-memory minute window before parsing, (2) rejects bodies over 12 MB (Content-Length gate + bounded stream read, 413) before any quota, (3) charges the persistent hour/day budget once per request right before the first Gemini call (`callGeminiCharged`), (4) refunds one hit when Gemini returns nothing (not user cancel), capped at 5/day per actor via `refund_api_rate_limit` (migration `20261205`, fail-open if missing). Not done on purpose: idempotent jobId refunds/charges (amplification risk). Buckets are still shared by mode.
 - **B8 (tier-first):** scoring every tier together always costs the SQL lookup (latency, embeddings). Needs the traces first (S2) to know how often a built-in row beats a better SQL row.
 - **B9 (independent sources):** needs a data check of which scrapers republish the same upstream.
 - **E1 (text model chain), E5 (image downscale), accuracy section 3:** need an evaluation set first; E5 also adds CPU to a serverless function.

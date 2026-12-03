@@ -140,6 +140,7 @@ docker exec -it supabase-db-jfwl29eyeub8bbnui5xcknrb psql -U postgres -d postgre
 13. [supabase/migrations/20261202_barcode_identities.sql](supabase/migrations/20261202_barcode_identities.sql) *(barcode + product name even without nutrition values, `upsert_barcode_identities` batch RPC; fed by scrapers / OFF dump / live lookups, read by barcode search and the AI lookup; the app keeps working without it)*
 14. [supabase/migrations/20261203_ai_product_review.sql](supabase/migrations/20261203_ai_product_review.sql) *(review state of AI products: values that fail the plausibility checks are kept as `flagged` for an admin to approve / edit / block instead of being dropped; without it flagged products only live in server memory)*
 15. [supabase/migrations/20261204_grounding_row_blocks.sql](supabase/migrations/20261204_grounding_row_blocks.sql) *(catalog rows an admin blocked from AI grounding / prompt references; without it block actions answer "setup required")*
+16. [supabase/migrations/20261205_rate_limit_refund.sql](supabase/migrations/20261205_rate_limit_refund.sql) *(`refund_api_rate_limit`: gives back one AI quota hit after a provider failure, capped per day; also revokes `consume_api_rate_limits` from anon/authenticated; without it nothing is refunded and behaviour is as before)*
 
 בנוסף הורצה ב-SQL Editor הגדלת Timeout ל-PostgREST:
 ```sql
