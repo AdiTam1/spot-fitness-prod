@@ -24,6 +24,7 @@ import { SegmentedPill } from './ui/SegmentedPill';
 import { AdminRateLimitsSection } from './AdminRateLimitsSection';
 import { AdminAiCostSection } from './AdminAiCostSection';
 import { AdminAiReviewSection } from './AdminAiReviewSection';
+import { AdminGroundingReviewSection } from './AdminGroundingReviewSection';
 import { AdminDiagnosticsSection } from './AdminDiagnosticsSection';
 import {
   AdminAiTracesInspector,
@@ -38,7 +39,7 @@ interface AdminMonitoringPanelProps {
   trainees: TraineeProfile[];
   coaches: CoachProfile[];
   onNotify: (msg: string, isError?: boolean) => void;
-  requestedTab?: 'diagnostics' | 'ai' | 'aiCost' | 'aiReview' | 'mealExport' | 'rateLimits' | 'audit' | 'api' | 'client';
+  requestedTab?: 'diagnostics' | 'ai' | 'aiCost' | 'aiReview' | 'groundingReview' | 'mealExport' | 'rateLimits' | 'audit' | 'api' | 'client';
   requestedTabNonce?: number;
 }
 
@@ -239,7 +240,7 @@ export function AdminMonitoringPanel({
   requestedTabNonce,
 }: AdminMonitoringPanelProps) {
   const [hours, setHours] = useState<string>('168');
-  const [viewTab, setViewTab] = useState<'diagnostics' | 'ai' | 'aiCost' | 'aiReview' | 'mealExport' | 'rateLimits' | 'audit' | 'api' | 'client'>(
+  const [viewTab, setViewTab] = useState<'diagnostics' | 'ai' | 'aiCost' | 'aiReview' | 'groundingReview' | 'mealExport' | 'rateLimits' | 'audit' | 'api' | 'client'>(
     requestedTab || 'ai'
   );
   useEffect(() => {
@@ -821,7 +822,7 @@ export function AdminMonitoringPanel({
         value={viewTab}
         onChange={(v) => {
           setPage(0);
-          setViewTab(v as 'diagnostics' | 'ai' | 'aiCost' | 'aiReview' | 'mealExport' | 'rateLimits' | 'audit' | 'api' | 'client');
+          setViewTab(v as 'diagnostics' | 'ai' | 'aiCost' | 'aiReview' | 'groundingReview' | 'mealExport' | 'rateLimits' | 'audit' | 'api' | 'client');
         }}
         options={[
           {
@@ -832,6 +833,7 @@ export function AdminMonitoringPanel({
           { value: 'aiCost', label: 'עלויות AI' },
           { value: 'mealExport', label: 'ייצוא ארוחות' },
           { value: 'aiReview', label: 'מוצרי AI לבדיקה' },
+          { value: 'groundingReview', label: 'שורות קטלוג שנדחו' },
           { value: 'rateLimits', label: `חסימות ומכסות (${rateLimitedTotalBadges})` },
           { value: 'audit', label: `יומן פעילות (${auditEvents.length})` },
           { value: 'api', label: `לוגי API (${apiLogs.length})` },
@@ -858,6 +860,7 @@ export function AdminMonitoringPanel({
       )}
 
       {viewTab === 'aiReview' && <AdminAiReviewSection />}
+      {viewTab === 'groundingReview' && <AdminGroundingReviewSection />}
 
       {viewTab === 'rateLimits' && !setupRequired && (
         <AdminRateLimitsSection
@@ -1624,7 +1627,7 @@ export function AdminMonitoringPanel({
         </div>
       )}
 
-      {!setupRequired && viewTab !== 'rateLimits' && viewTab !== 'diagnostics' && viewTab !== 'aiCost' && viewTab !== 'aiReview' && (
+      {!setupRequired && viewTab !== 'rateLimits' && viewTab !== 'diagnostics' && viewTab !== 'aiCost' && viewTab !== 'aiReview' && viewTab !== 'groundingReview' && (
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <button
             type="button"

@@ -47,3 +47,25 @@ describe('buildCatalogReferenceBlock', () => {
     assert.ok(r.block.includes('לעזר בלבד'));
   });
 });
+
+import { rankCustomFoodsForPrompt } from '../aiPromptReferences';
+
+describe('rankCustomFoodsForPrompt', () => {
+  const mk = (n: number): FoodCatalogItem[] =>
+    Array.from({ length: n }, (_, i) => ({
+      id: `p${i}`, name: i === 60 ? 'חטיף חלבון שוקולד בראוני' : `מוצר אישי מספר${i}`, category: 'x',
+      per100g: { calories: 100, protein: 5, carbs: 10, fat: 2 }, units: [], source: 'custom',
+    }));
+  it('brings a relevant product from far down the list into the first 35', () => {
+    const list = mk(80);
+    const out = rankCustomFoodsForPrompt(list, 'אכלתי חטיף חלבון בראוני');
+    assert.equal(out.length, 35);
+    assert.equal(out[0].id, 'p60');
+    assert.equal(new Set(out.map((o) => o.id)).size, 35);
+  });
+  it('keeps list order without text and never exceeds max', () => {
+    const list = mk(80);
+    assert.deepEqual(rankCustomFoodsForPrompt(list, '').map((o) => o.id), list.slice(0, 35).map((o) => o.id));
+    assert.equal(rankCustomFoodsForPrompt(list, 'משהו').length, 35);
+  });
+});

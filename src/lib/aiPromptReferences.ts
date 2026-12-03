@@ -1,5 +1,5 @@
 import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
-import { scoreCatalogMatch } from '@/lib/aiFoodGrounding';
+import { scoreCatalogMatch, tokenOverlap } from '@/lib/aiFoodGrounding';
 import { assessCatalogItemIntegrity } from '@/lib/catalogIntegrity';
 import type { FoodCatalogItem } from '@/types/nutrition';
 
@@ -80,6 +80,7 @@ export async function buildCatalogReferenceBlock(
   deps: {
     search: (phrase: string) => Promise<FoodCatalogItem[]>;
     personal?: FoodCatalogItem[];
+    blockedIds?: ReadonlySet<string>;
     timeoutMs?: number;
   }
 ): Promise<{ block: string; items: FoodCatalogItem[]; phrases: string[] }> {
@@ -93,7 +94,11 @@ export async function buildCatalogReferenceBlock(
   const perPhrase = await Promise.all(
     phrases.map(async (phrase) => {
       const sql = await withTimeout(deps.search(phrase), [] as FoodCatalogItem[]);
-      return selectTrustedReferences(phrase, [...(deps.personal || []), ...ISRAELI_FOOD_CATALOG, ...sql]);
+      const all = [...(deps.personal || []), ...ISRAELI_FOOD_CATALOG, ...sql];
+      return selectTrustedReferences(
+        phrase,
+        deps.blockedIds ? all.filter((c) => !deps.blockedIds!.has(c.id)) : all
+      );
     })
   );
   const seen = new Set<string>();
@@ -113,4 +118,27 @@ export async function buildCatalogReferenceBlock(
     `אם הפריט שונה ממה שרואים או שהערכים נראים לך שגויים — התעלם מהם והערך לפי הידע שלך. אסור לשנות בגללם גרמים, שמות או שיטת הכנה שהמתאמן דיווח:\n` +
     capped.map((it, i) => `${i + 1}. ${formatReferenceLine(it)}`).join('\n');
   return { block, items: capped, phrases };
+}
+
+export const PERSONAL_PRODUCTS_IN_PROMPT_MAX = 35;
+
+/**
+ * Which personal products go to the model when there are more than `max`: the ones that share words with the
+ * meal text first (more shared words first, list order as tie-break), then the rest in list order. Without
+ * text the list order is unchanged.
+ */
+export function rankCustomFoodsForPrompt(
+  catalog: FoodCatalogItem[],
+  text: string,
+  max = PERSONAL_PRODUCTS_IN_PROMPT_MAX
+): FoodCatalogItem[] {
+  if (catalog.length <= max && !text.trim()) return catalog.slice(0, max);
+  if (!text.trim()) return catalog.slice(0, max);
+  const scored = catalog.map((item, index) => ({
+    item,
+    index,
+    overlap: tokenOverlap(text, `${item.name} ${item.brand || ''}`),
+  }));
+  scored.sort((a, b) => b.overlap - a.overlap || a.index - b.index);
+  return scored.slice(0, max).map((s) => s.item);
 }

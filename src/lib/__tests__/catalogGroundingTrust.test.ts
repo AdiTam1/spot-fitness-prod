@@ -138,3 +138,72 @@ describe('summarizeGroundingDecisions', () => {
     assert.equal(s.worstRows[0].catalogId, 'r1');
   });
 });
+
+import {
+  DEFAULT_GROUNDING_THRESHOLDS,
+  parseGroundingThresholds,
+} from '../aiFoodGrounding';
+import { simulateAgreementBand } from '../aiGroundingStats';
+
+describe('grounding thresholds', () => {
+  it('defaults reproduce the shipped band; env JSON overrides are clamped; junk falls back', () => {
+    assert.deepEqual(parseGroundingThresholds(undefined), DEFAULT_GROUNDING_THRESHOLDS);
+    assert.equal(parseGroundingThresholds('{"agreeMin":0.7}').agreeMin, 0.7);
+    assert.equal(parseGroundingThresholds('{"agreeMin":0.01}').agreeMin, 0.3);
+    assert.equal(parseGroundingThresholds('{"agreeMax":99}').agreeMax, 3);
+    assert.deepEqual(parseGroundingThresholds('not json'), DEFAULT_GROUNDING_THRESHOLDS);
+    assert.deepEqual(parseGroundingThresholds('{"agreeMin":"x"}'), DEFAULT_GROUNDING_THRESHOLDS);
+  });
+  it('a wider band accepts a row the default refuses', () => {
+    const model = { calories: 100, protein: 5, carbs: 10, fat: 2 };
+    const cand = row('a', 'x', 70);
+    assert.equal(decideCatalogAcceptance({ queryName: 'x', geminiPer100g: model, candidate: cand, others: [] }).accept, false);
+    const wide = { ...DEFAULT_GROUNDING_THRESHOLDS, agreeMin: 0.6 };
+    assert.equal(decideCatalogAcceptance({ queryName: 'x', geminiPer100g: model, candidate: cand, others: [], thresholds: wide }).accept, true);
+  });
+});
+
+describe('simulateAgreementBand', () => {
+  const d = (model: number, catalog: number, refused = false): AiGroundingDecisionRecord => ({
+    path: '0', itemName: 'x', grams: 100,
+    source: refused ? 'gemini' : 'local_catalog',
+    geminiPer100g: { calories: model, protein: 0, carbs: 0, fat: 0 },
+    finalPer100g: { calories: refused ? model : catalog, protein: 0, carbs: 0, fat: 0 },
+    calorieDeltaPer100g: 0,
+    ...(refused ? { needsReview: true, rejectedCatalog: { id: 'r', name: 'r', per100g: { calories: catalog, protein: 0, carbs: 0, fat: 0 }, sourceKey: 's' } } : {}),
+  });
+  it('counts how many comparisons flip under a wider band', () => {
+    const sim = simulateAgreementBand([[d(200, 210), d(200, 150, true), d(200, 100, true)]], {
+      agreeMin: 0.7, agreeMax: 1.25, agreeAbsKcal: 15,
+    });
+    assert.equal(sim.comparisons, 3);
+    assert.equal(sim.current.agreed, 1);
+    assert.equal(sim.candidate.agreed, 2);
+    assert.equal(sim.flipped, 1);
+  });
+});
+
+import { rankCandidates } from '../aiFoodGrounding';
+import {
+  blockCatalogRow,
+  getBlockedCatalogIds,
+  listCatalogBlocks,
+  unblockCatalogRow,
+} from '../catalogGroundingBlocks';
+
+describe('catalog grounding blocks', () => {
+  it('a blocked id is never a candidate and is counted', () => {
+    const a = { ...row('good', 'אורז בסמטי לבן מבושל', 80), source: 'local' as const };
+    const b = { ...row('bad', 'אורז בסמטי לבן מבושל', 81), source: 'local' as const };
+    const r = rankCandidates('אורז בסמטי לבן מבושל', [a, b], 'local_catalog', undefined, false, false, false, new Set(['bad']));
+    assert.deepEqual(r.ranked.map((x) => x.item.id), ['good']);
+    assert.equal(r.blockedSkipped, 1);
+  });
+  it('without Supabase the set is empty and block actions ask for setup (hot path never throws)', async () => {
+    assert.equal((await getBlockedCatalogIds()).size, 0);
+    assert.deepEqual((await listCatalogBlocks()).setupRequired, true);
+    const res = await blockCatalogRow({ catalogId: 'x', name: 'x', reason: '', blockedBy: 'u' });
+    assert.equal(res.ok, false);
+    assert.equal((await unblockCatalogRow('x')).ok, false);
+  });
+});

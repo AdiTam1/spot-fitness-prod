@@ -965,6 +965,8 @@ export interface AiGroundingDecisionRecord {
   rejectedCatalog?: { id: string; name: string; per100g: MacroTargets; sourceKey: string };
   /** Catalog rows excluded because their own macros are impossible / energy-inconsistent. */
   suspectCatalogSkipped?: number;
+  /** Catalog rows excluded because an admin blocked them. */
+  blockedCatalogSkipped?: number;
 }
 
 export interface AiTraceForensics {

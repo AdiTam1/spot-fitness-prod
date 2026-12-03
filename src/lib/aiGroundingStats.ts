@@ -1,4 +1,5 @@
 import type { AiGroundingDecisionRecord } from '@/types/nutrition';
+import { DEFAULT_GROUNDING_THRESHOLDS } from '@/lib/aiFoodGrounding';
 
 /**
  * Aggregates the per-item grounding decisions that every AI meal trace already stores
@@ -21,6 +22,8 @@ export interface GroundingStats {
   replacementDeltaBuckets: Record<string, number>;
   medianAbsDeltaPct: number | null;
   /** Most frequently refused / drifting catalog rows, for manual review. */
+  /** Catalog kcal / model kcal for every decision that had a catalog candidate (replaced or refused). */
+  ratioHistogram: Record<string, number>;
   worstRows: Array<{ catalogId: string; catalogName: string; count: number; lastModelKcal: number; catalogKcal: number }>;
 }
 
@@ -50,6 +53,7 @@ export function summarizeGroundingDecisions(
     acceptReasons: {},
     replacementDeltaBuckets: {},
     medianAbsDeltaPct: null,
+    ratioHistogram: {},
     worstRows: [],
   };
   const absDeltas: number[] = [];
@@ -90,6 +94,10 @@ export function summarizeGroundingDecisions(
       }
     }
   }
+  for (const c of collectComparisons(perTrace)) {
+    const b = ratioBucket(c.catalog / Math.max(1, c.model));
+    stats.ratioHistogram[b] = (stats.ratioHistogram[b] || 0) + 1;
+  }
   if (absDeltas.length > 0) {
     absDeltas.sort((a, b) => a - b);
     const mid = Math.floor(absDeltas.length / 2);
@@ -107,4 +115,85 @@ export function summarizeGroundingDecisions(
     .sort((a, b) => b.count - a.count)
     .slice(0, 15);
   return stats;
+}
+
+export const RATIO_BUCKETS = ['<0.5', '0.5-0.7', '0.7-0.8', '0.8-0.9', '0.9-1.1', '1.1-1.25', '1.25-1.4', '1.4-1.75', '1.75-2', '>=2'];
+
+export function ratioBucket(r: number): string {
+  if (r < 0.5) return '<0.5';
+  if (r < 0.7) return '0.5-0.7';
+  if (r < 0.8) return '0.7-0.8';
+  if (r < 0.9) return '0.8-0.9';
+  if (r < 1.1) return '0.9-1.1';
+  if (r < 1.25) return '1.1-1.25';
+  if (r < 1.4) return '1.25-1.4';
+  if (r < 1.75) return '1.4-1.75';
+  if (r < 2) return '1.75-2';
+  return '>=2';
+}
+
+/** [modelKcal, catalogKcal] for every decision that compared the model with a catalog row. */
+export function collectComparisons(
+  perTrace: Array<AiGroundingDecisionRecord[] | null | undefined>
+): Array<{ model: number; catalog: number }> {
+  const out: Array<{ model: number; catalog: number }> = [];
+  for (const decisions of perTrace) {
+    if (!Array.isArray(decisions)) continue;
+    for (const d of decisions) {
+      const model = d.geminiPer100g?.calories;
+      if (typeof model !== 'number' || !Number.isFinite(model)) continue;
+      let catalog: number | undefined;
+      if (d.needsReview && d.rejectedCatalog) catalog = d.rejectedCatalog.per100g.calories;
+      else if (CATALOG_SOURCES.has(d.source)) catalog = d.finalPer100g.calories;
+      if (typeof catalog === 'number' && Number.isFinite(catalog)) out.push({ model, catalog });
+    }
+  }
+  return out;
+}
+
+export interface ThresholdSimulation {
+  comparisons: number;
+  current: { agreeMin: number; agreeMax: number; agreeAbsKcal: number; agreed: number; notAgreed: number };
+  candidate: { agreeMin: number; agreeMax: number; agreeAbsKcal: number; agreed: number; notAgreed: number };
+  /** Decisions whose agreement outcome flips between current and candidate band. */
+  flipped: number;
+  note: string;
+}
+
+/**
+ * What a different agreement band would have done on the stored decisions. Corroboration (a second catalog row
+ * from another source) cannot be re-simulated because those rows are not stored: "notAgreed" rows may still be
+ * accepted by corroboration or brand match in production.
+ */
+export function simulateAgreementBand(
+  perTrace: Array<AiGroundingDecisionRecord[] | null | undefined>,
+  candidate: { agreeMin: number; agreeMax: number; agreeAbsKcal: number }
+): ThresholdSimulation {
+  const cur = {
+    agreeMin: DEFAULT_GROUNDING_THRESHOLDS.agreeMin,
+    agreeMax: DEFAULT_GROUNDING_THRESHOLDS.agreeMax,
+    agreeAbsKcal: DEFAULT_GROUNDING_THRESHOLDS.agreeAbsKcal,
+  };
+  const agrees = (band: typeof cur, model: number, catalog: number) => {
+    const ratio = catalog / Math.max(1, model);
+    return (ratio >= band.agreeMin && ratio <= band.agreeMax) || Math.abs(catalog - model) <= band.agreeAbsKcal;
+  };
+  const comps = collectComparisons(perTrace);
+  let curAgreed = 0;
+  let candAgreed = 0;
+  let flipped = 0;
+  for (const c of comps) {
+    const a = agrees(cur, c.model, c.catalog);
+    const b = agrees(candidate, c.model, c.catalog);
+    if (a) curAgreed += 1;
+    if (b) candAgreed += 1;
+    if (a !== b) flipped += 1;
+  }
+  return {
+    comparisons: comps.length,
+    current: { ...cur, agreed: curAgreed, notAgreed: comps.length - curAgreed },
+    candidate: { ...candidate, agreed: candAgreed, notAgreed: comps.length - candAgreed },
+    flipped,
+    note: 'Agreement band only. Rows counted as notAgreed may still be accepted by corroboration, brand match or as personal products.',
+  };
 }

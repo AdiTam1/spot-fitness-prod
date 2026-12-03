@@ -1,7 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { waitUntil } from '@vercel/functions';
 import { ISRAELI_FOOD_CATALOG, calculateMacrosForGrams } from '@/data/israeliFoodCatalog';
-import { buildCatalogReferenceBlock, isPromptReferencesEnabled } from '@/lib/aiPromptReferences';
+import { getBlockedCatalogIds } from '@/lib/catalogGroundingBlocks';
+import {
+  buildCatalogReferenceBlock,
+  isPromptReferencesEnabled,
+  rankCustomFoodsForPrompt,
+} from '@/lib/aiPromptReferences';
 import {
   getMergedCatalogItems,
   searchSqlAndCachedCatalog,
@@ -2190,8 +2195,10 @@ ${nonSkippedPairs
       const mealTimelineForAdj = buildCompactMealTimelineForAi(existingMealForAdj);
       const customFoodsHint =
         priorityCustomCatalog.length > 0
-          ? `\nמוצרים אישיים מוגדרים של המשתמש (עדיפות עליונה לשם ולערכים ל-100 גרם אם מוזכרים!): ${priorityCustomCatalog
-              .slice(0, 35)
+          ? `\nמוצרים אישיים מוגדרים של המשתמש (עדיפות עליונה לשם ולערכים ל-100 גרם אם מוזכרים!): ${rankCustomFoodsForPrompt(
+              priorityCustomCatalog,
+              `${cleanAdjustment} ${cleanBaseItems.map((b) => b?.name || '').join(' ')}`
+            )
               .map(
                 (cf) =>
                   `${cf.name} (${Math.round(cf.per100g.calories)} קק״ל/100g, ח:${cf.per100g.protein}, פ:${cf.per100g.carbs}, ש:${cf.per100g.fat})`
@@ -2739,6 +2746,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
       if (textPrompt && textPrompt.trim() && isPromptReferencesEnabled()) {
         const refs = await buildCatalogReferenceBlock(textPrompt, {
           personal: priorityCustomCatalog,
+          blockedIds: await getBlockedCatalogIds().catch(() => new Set<string>()),
           search: async (phrase) =>
             (await searchSqlAndCachedCatalog({ query: phrase.slice(0, 40), limit: 12 })).items,
         }).catch(() => null);
@@ -2765,8 +2773,10 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
       }
       if (priorityCustomCatalog.length > 0) {
         parts.push({
-          text: `מוצרים אישיים מוגדרים של המשתמש (עדיפות עליונה לשמות ולערכי המאקרו אם מוזכרים או תואמים!): ${priorityCustomCatalog
-            .slice(0, 35)
+          text: `מוצרים אישיים מוגדרים של המשתמש (עדיפות עליונה לשמות ולערכי המאקרו אם מוזכרים או תואמים!): ${rankCustomFoodsForPrompt(
+            priorityCustomCatalog,
+            textPrompt || ''
+          )
             .map(
               (cf) =>
                 `${cf.name} (${Math.round(cf.per100g.calories)} קק״ל/100g, ח:${cf.per100g.protein}, פ:${cf.per100g.carbs}, ש:${cf.per100g.fat})`
