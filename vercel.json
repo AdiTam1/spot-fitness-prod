@@ -4,5 +4,8 @@
       "path": "/api/cron/scrapers",
       "schedule": "0 4 * * *"
     }
-  ]
+  ],
+  "git": {
+    "deploymentEnabled": false
+  }
 }
