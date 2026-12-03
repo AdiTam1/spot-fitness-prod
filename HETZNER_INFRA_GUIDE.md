@@ -141,6 +141,8 @@ docker exec -it supabase-db-jfwl29eyeub8bbnui5xcknrb psql -U postgres -d postgre
 14. [supabase/migrations/20261203_ai_product_review.sql](supabase/migrations/20261203_ai_product_review.sql) *(review state of AI products: values that fail the plausibility checks are kept as `flagged` for an admin to approve / edit / block instead of being dropped; without it flagged products only live in server memory)*
 15. [supabase/migrations/20261204_grounding_row_blocks.sql](supabase/migrations/20261204_grounding_row_blocks.sql) *(catalog rows an admin blocked from AI grounding / prompt references; without it block actions answer "setup required")*
 16. [supabase/migrations/20261205_rate_limit_refund.sql](supabase/migrations/20261205_rate_limit_refund.sql) *(`refund_api_rate_limit`: gives back one AI quota hit after a provider failure, capped per day; also revokes `consume_api_rate_limits` from anon/authenticated; without it nothing is refunded and behaviour is as before)*
+17. [supabase/migrations/20261203_food_catalog_details.sql](supabase/migrations/20261203_food_catalog_details.sql) *(1:1 side table with extra nutrients / ingredients / allergens / kosher / storage / origin / size / category path, `upsert_food_catalog_details` batch RPC; first feeder: Foodiepedia local pull; never read by search, the app works without it)*
+18. [supabase/migrations/20261204_catalog_review_queue.sql](supabase/migrations/20261204_catalog_review_queue.sql) *(admin review queue for scraped products whose nutrition values were rejected: approve with corrected per-100g macros or dismiss; `upsert_catalog_review_queue` never resets a reviewed row; the app works without it)*
 
 בנוסף הורצה ב-SQL Editor הגדלת Timeout ל-PostgREST:
 ```sql

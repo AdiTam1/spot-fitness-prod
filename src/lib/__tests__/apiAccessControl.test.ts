@@ -88,6 +88,8 @@ const PROTECTED: Array<[string, string, string]> = [
   ['admin/monitoring', 'POST', '/api/admin/monitoring'],
   ['admin/scrapers', 'GET', '/api/admin/scrapers'],
   ['admin/scrapers', 'POST', '/api/admin/scrapers'],
+  ['admin/catalog-review', 'GET', '/api/admin/catalog-review'],
+  ['admin/catalog-review', 'POST', '/api/admin/catalog-review'],
   ['ai/analyze-meal', 'POST', '/api/ai/analyze-meal'],
   ['ai/recommend-meal', 'POST', '/api/ai/recommend-meal'],
   ['data', 'GET', '/api/data'],
@@ -128,6 +130,8 @@ const ADMIN_OR_COACH_ONLY: Array<[string, string, string]> = [
   ['admin/monitoring', 'POST', '/api/admin/monitoring'],
   ['admin/scrapers', 'GET', '/api/admin/scrapers'],
   ['admin/scrapers', 'POST', '/api/admin/scrapers'],
+  ['admin/catalog-review', 'GET', '/api/admin/catalog-review'],
+  ['admin/catalog-review', 'POST', '/api/admin/catalog-review'],
   ['push/coach-alerts', 'POST', '/api/push/coach-alerts'],
   ['push/send', 'POST', '/api/push/send'],
 ];
@@ -183,6 +187,7 @@ describe('admin session', () => {
       ['admin/ai-review', 'GET', '/api/admin/ai-review'],
       ['admin/monitoring', 'GET', '/api/admin/monitoring'],
       ['admin/scrapers', 'GET', '/api/admin/scrapers'],
+      ['admin/catalog-review', 'GET', '/api/admin/catalog-review'],
     ] as const) {
       const status = await call(mod, method, url, adminCookie);
       assert.ok(status !== 401 && status !== 403, `${url} -> ${status}`);

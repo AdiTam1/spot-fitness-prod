@@ -613,7 +613,8 @@ export function roundMacros(m: MacroTargets): MacroTargets {
 /**
  * מאמת שכל 4 הערכים (קלוריות, חלבון, פחמימות, שומן) תקינים ורלוונטיים ל-100 גרם.
  */
-export function isValidMacroSet(m: MacroTargets | null | undefined): m is MacroTargets {
+/** `allowAllZero`: sources whose table is known to be parsed correctly (zero-calorie tea, spices, water are real foods). */
+export function isValidMacroSet(m: MacroTargets | null | undefined, opts?: { allowAllZero?: boolean }): m is MacroTargets {
   if (!m) return false;
   const nums = [m.calories, m.protein, m.carbs, m.fat];
   if (!nums.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0)) {
@@ -622,7 +623,7 @@ export function isValidMacroSet(m: MacroTargets | null | undefined): m is MacroT
   if (m.calories > 950 || m.protein > 100 || m.carbs > 100 || m.fat > 100) {
     return false;
   }
-  if (m.calories === 0 && m.protein === 0 && m.carbs === 0 && m.fat === 0) {
+  if (!opts?.allowAllZero && m.calories === 0 && m.protein === 0 && m.carbs === 0 && m.fat === 0) {
     return false;
   }
   return true;
