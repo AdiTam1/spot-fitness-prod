@@ -17,6 +17,9 @@ export interface GroundingStats {
   needsReview: number;
   anomalousDrift: number;
   suspectCatalogRowsSkipped: number;
+  /** Items whose own model answer was inconsistent (macros vs per100g x grams, or per100g breaking 4/4/9). */
+  modelInconsistent: number;
+  modelInconsistencyReasons: Record<string, number>;
   acceptReasons: Record<string, number>;
   /** Of the replacements, the signed calorie change per 100 g relative to the model (percent buckets). */
   replacementDeltaBuckets: Record<string, number>;
@@ -50,6 +53,8 @@ export function summarizeGroundingDecisions(
     needsReview: 0,
     anomalousDrift: 0,
     suspectCatalogRowsSkipped: 0,
+    modelInconsistent: 0,
+    modelInconsistencyReasons: {},
     acceptReasons: {},
     replacementDeltaBuckets: {},
     medianAbsDeltaPct: null,
@@ -67,6 +72,12 @@ export function summarizeGroundingDecisions(
       stats.bySource[d.source] = (stats.bySource[d.source] || 0) + 1;
       if (d.isAnomalousDrift) stats.anomalousDrift += 1;
       stats.suspectCatalogRowsSkipped += d.suspectCatalogSkipped || 0;
+      if (d.modelConsistencyIssues && d.modelConsistencyIssues.length > 0) {
+        stats.modelInconsistent += 1;
+        for (const r of d.modelConsistencyIssues) {
+          stats.modelInconsistencyReasons[r] = (stats.modelInconsistencyReasons[r] || 0) + 1;
+        }
+      }
       if (d.acceptReason) stats.acceptReasons[d.acceptReason] = (stats.acceptReasons[d.acceptReason] || 0) + 1;
 
       if (CATALOG_SOURCES.has(d.source)) {

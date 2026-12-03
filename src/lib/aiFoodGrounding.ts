@@ -7,7 +7,7 @@ import {
   scoreSynonymTextMatch,
 } from '@/lib/foodSynonyms';
 import { getSemanticSearchEnabledFast } from '@/lib/serverStore';
-import { assessCatalogItemIntegrity } from '@/lib/catalogIntegrity';
+import { assessCatalogItemIntegrity, assessMacroIntegrity } from '@/lib/catalogIntegrity';
 import { getBlockedCatalogIds } from '@/lib/catalogGroundingBlocks';
 import {
   getOrCreateQueryEmbeddingText,
@@ -725,6 +725,25 @@ function isMacroDriftAnomalous(
   return false;
 }
 
+/** Consistency problems inside one model answer (empty = consistent). Exported for tests. */
+export function modelConsistencyIssuesOf(
+  item: LoggedFoodItem,
+  grams: number,
+  per100g: MacroTargets
+): string[] {
+  const issues: string[] = [];
+  if (item.per100g && sanitizePer100g(item.per100g)) {
+    const derived = (per100g.calories * grams) / 100;
+    const reported = Number(item.macros?.calories);
+    if (Number.isFinite(reported) && Math.abs(reported - derived) > Math.max(25, 0.25 * Math.max(reported, derived))) {
+      issues.push('macros_vs_per100g');
+    }
+  }
+  const integrity = assessMacroIntegrity(per100g, item.name);
+  if (!integrity.ok) issues.push(...integrity.issues.map((i) => `model_${i}`));
+  return issues;
+}
+
 async function groundSingleFlatItemWithAudit(
   item: LoggedFoodItem,
   priorityCatalog: FoodCatalogItem[] | undefined,
@@ -760,6 +779,10 @@ async function groundSingleFlatItemWithAudit(
       },
     };
   }
+
+  // The model reports per100g AND macros for the same item. Grounding recomputes macros from per100g x grams, so a
+  // disagreement between the two (or a per100g that breaks 4/4/9) is the only trace of an unreliable answer.
+  const modelConsistencyIssues = modelConsistencyIssuesOf(item, grams, validAiPer100g);
 
   const bevGuard = inspectBeverageOrWaterGuard(item.name, grams);
   if (bevGuard.kind === 'water' && bevGuard.lockPer100g) {
@@ -918,6 +941,7 @@ async function groundSingleFlatItemWithAudit(
       ...(acceptReason && matched ? { acceptReason } : {}),
       ...(suspectSkipped > 0 ? { suspectCatalogSkipped: suspectSkipped } : {}),
       ...(blockedSkipped > 0 ? { blockedCatalogSkipped: blockedSkipped } : {}),
+      ...(modelConsistencyIssues.length > 0 ? { modelConsistencyIssues } : {}),
       ...(rejectedCandidate && !matched
         ? {
             needsReview: true,

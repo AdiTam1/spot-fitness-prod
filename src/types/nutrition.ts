@@ -967,6 +967,8 @@ export interface AiGroundingDecisionRecord {
   suspectCatalogSkipped?: number;
   /** Catalog rows excluded because an admin blocked them. */
   blockedCatalogSkipped?: number;
+  /** Problems inside the model's own answer: `macros_vs_per100g`, `model_invalid_range`, `model_macro_sum_over_115`, `model_energy_mismatch`. */
+  modelConsistencyIssues?: string[];
 }
 
 export interface AiTraceForensics {

@@ -72,7 +72,7 @@ export interface CallGeminiOptions {
   usageModule?: string;
 }
 
-type GeminiErrorKind =
+export type GeminiErrorKind =
   | 'auth'
   | 'not_found'
   | 'config_arg'
@@ -99,18 +99,45 @@ function getModelCooldownMap(): Map<string, ModelCooldownEntry> {
   return globalForGeminiHealth.__spotGeminiCooldowns;
 }
 
-function classifyGeminiError(
+/**
+ * Maps an SDK/network error to a kind. The HTTP status carried by the SDK error is authoritative; the message text
+ * is only a fallback and matches status numbers as whole numbers (`\b403\b`), never as a substring of ids or
+ * token counts. A wrong `auth` result is expensive: it aborts the whole model chain.
+ */
+export function classifyGeminiError(
   rawMsg: string,
   wasAborted: boolean,
-  isSyntaxError: boolean
+  isSyntaxError: boolean,
+  httpStatus?: number
 ): GeminiErrorKind {
   if (wasAborted) return 'timeout';
   if (isSyntaxError) return 'json_parse';
   const low = rawMsg.toLowerCase();
+  const num = (n: number) => new RegExp(`\\b${n}\\b`).test(low);
+  const status = typeof httpStatus === 'number' && httpStatus >= 100 ? httpStatus : undefined;
+
+  const dailyHint =
+    low.includes('perday') ||
+    low.includes('per_day') ||
+    low.includes('daily') ||
+    low.includes('requestsperday');
+  const configHint =
+    low.includes('responsemimetype') ||
+    low.includes('thinkingconfig') ||
+    low.includes('generationconfig') ||
+    low.includes('invalid_argument');
+
+  if (status !== undefined) {
+    if (status === 401 || status === 403) return 'auth';
+    if (status === 404) return 'not_found';
+    if (status === 429) return dailyHint ? 'daily_quota' : 'rate_limit';
+    if (status >= 500) return 'overload_503';
+    if (status === 400) return configHint ? 'config_arg' : 'other';
+  }
 
   if (
-    low.includes('401') ||
-    low.includes('403') ||
+    num(401) ||
+    num(403) ||
     low.includes('api_key_invalid') ||
     low.includes('api key not valid') ||
     low.includes('permission_denied')
@@ -118,32 +145,20 @@ function classifyGeminiError(
     return 'auth';
   }
   if (
-    low.includes('404') ||
+    num(404) ||
     (low.includes('not found') && low.includes('model')) ||
     low.includes('is not supported for generatecontent')
   ) {
     return 'not_found';
   }
-  if (
-    low.includes('400') &&
-    (low.includes('responsemimetype') ||
-      low.includes('thinkingconfig') ||
-      low.includes('generationconfig') ||
-      low.includes('invalid_argument'))
-  ) {
+  if (num(400) && configHint) {
     return 'config_arg';
   }
-  if (
-    (low.includes('429') || low.includes('resource_exhausted') || low.includes('quota')) &&
-    (low.includes('perday') ||
-      low.includes('per_day') ||
-      low.includes('daily') ||
-      low.includes('requestsperday'))
-  ) {
+  if ((num(429) || low.includes('resource_exhausted') || low.includes('quota')) && dailyHint) {
     return 'daily_quota';
   }
   if (
-    low.includes('429') ||
+    num(429) ||
     low.includes('resource_exhausted') ||
     low.includes('rate limit') ||
     low.includes('too many requests') ||
@@ -152,14 +167,14 @@ function classifyGeminiError(
     return 'rate_limit';
   }
   if (
-    low.includes('503') ||
+    num(503) ||
     low.includes('service unavailable') ||
     low.includes('high demand') ||
     low.includes('overloaded') ||
     low.includes('unavailable') ||
-    low.includes('500') ||
-    low.includes('502') ||
-    low.includes('504') ||
+    num(500) ||
+    num(502) ||
+    num(504) ||
     low.includes('fetch failed') ||
     low.includes('econnreset') ||
     low.includes('etimedout') ||
@@ -338,6 +353,7 @@ export async function callGeminiJson(
     let totalTriesForModel = 0;
     let lastTransientNotified = 0;
     let lastModelErrTag = '';
+    let jsonRetryUsed = false;
 
     while (attemptIdx < configAttempts.length) {
       if (Date.now() - startedAt >= totalBudgetMs) {
@@ -373,6 +389,7 @@ export async function callGeminiJson(
         controller.abort(new Error(`Gemini timeout (${attemptTimeout}ms)`));
       }, attemptTimeout);
       let capturedRawText: string | undefined;
+      let capturedFinishReason: string | undefined;
 
       try {
         totalTriesForModel += 1;
@@ -390,6 +407,7 @@ export async function callGeminiJson(
           candidates?: Array<{ finishReason?: string; safetyRatings?: unknown[] }>;
         })?.candidates?.[0];
         const finishReason = cand0?.finishReason ? String(cand0.finishReason) : undefined;
+        capturedFinishReason = finishReason;
         const safetyRatings = Array.isArray(cand0?.safetyRatings)
           ? cand0.safetyRatings
           : undefined;
@@ -439,10 +457,12 @@ export async function callGeminiJson(
         const normalizedMsg = controller.signal.aborted
           ? `Timeout(${Math.round(attemptTimeout / 1000)}s)`
           : rawMsg;
+        const rawStatus = (err as { status?: unknown } | null)?.status;
         const kind = classifyGeminiError(
           normalizedMsg,
           controller.signal.aborted,
-          isSyntaxError
+          isSyntaxError,
+          typeof rawStatus === 'number' ? rawStatus : undefined
         );
         lastModelErrTag = compactModelErrorTag(kind, normalizedMsg);
         attempts.push({
@@ -476,11 +496,15 @@ export async function callGeminiJson(
         }
 
         // אם תצורת thinkingConfig/responseMimeType אינה נתמכת בדגם -> נסה תצורה פשוטה יותר מיד
-        if (
-          (kind === 'config_arg' || kind === 'json_parse') &&
-          attemptIdx < configAttempts.length - 1
-        ) {
+        if (kind === 'config_arg' && attemptIdx < configAttempts.length - 1) {
           attemptIdx += 1;
+          continue;
+        }
+
+        // Malformed JSON: retry the SAME config once (dropping JSON mode would make it worse). A response cut off
+        // at the token limit is not retried: the same call would be cut off again, the next model gets a turn.
+        if (kind === 'json_parse' && !jsonRetryUsed && capturedFinishReason !== 'MAX_TOKENS') {
+          jsonRetryUsed = true;
           continue;
         }
 

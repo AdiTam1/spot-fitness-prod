@@ -219,3 +219,29 @@ describe('queryMentionsBrand', () => {
     assert.equal(queryMentionsBrand('חטיף גולדה', row('a', 'x', 90, { brand: 'גו' })), false);
   });
 });
+
+import { modelConsistencyIssuesOf } from '../aiFoodGrounding';
+
+describe('model self-consistency', () => {
+  const base = (per100g: LoggedFoodItem['per100g'], macrosCal: number, grams = 200): LoggedFoodItem =>
+    ({
+      id: 'm', name: 'אורז', unitLabel: '', quantity: 1, grams, per100g,
+      macros: { calories: macrosCal, protein: 0, carbs: 0, fat: 0 }, source: 'ai-text',
+    }) as LoggedFoodItem;
+  it('is empty when per100g x grams matches macros and 4/4/9 holds', () => {
+    const p = { calories: 130, protein: 2.7, carbs: 28, fat: 0.3 };
+    assert.deepEqual(modelConsistencyIssuesOf(base(p, 260), 200, p), []);
+  });
+  it('flags macros that disagree with per100g x grams', () => {
+    const p = { calories: 130, protein: 2.7, carbs: 28, fat: 0.3 };
+    assert.deepEqual(modelConsistencyIssuesOf(base(p, 520), 200, p), ['macros_vs_per100g']);
+  });
+  it('flags a per100g that breaks the energy rule', () => {
+    const p = { calories: 600, protein: 2, carbs: 10, fat: 1 };
+    assert.ok(modelConsistencyIssuesOf(base(p, 1200), 200, p).includes('model_energy_mismatch'));
+  });
+  it('does not flag when the model gave no per100g (it is derived from macros)', () => {
+    const p = { calories: 130, protein: 2.7, carbs: 28, fat: 0.3 };
+    assert.deepEqual(modelConsistencyIssuesOf(base(undefined, 260), 200, p), []);
+  });
+});
