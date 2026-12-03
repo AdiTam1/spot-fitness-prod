@@ -64,6 +64,25 @@ export async function importFoodiepediaLines(
   return { items, details };
 }
 
+/**
+ * Calories-only pages cannot be a catalog food (protein/carbs/fat unknown: a 0 would corrupt users' macro totals),
+ * but everything else on the page (barcode, brand, size, ingredients, allergens, kosher, calories) is kept in
+ * `food_catalog_details` under its `foodiepedia-<barcode>` id, so a later source with macros can complete it.
+ */
+export async function importPartialDetails(
+  partials: FoodiepediaPartial[],
+  deps: Pick<FoodiepediaImportDeps, 'saveDetails'>,
+  batch = FOODIEPEDIA_IMPORT_BATCH
+): Promise<{ details: number; error?: string }> {
+  let details = 0;
+  for (let i = 0; i < partials.length; i += batch) {
+    const r = await deps.saveDetails(partials.slice(i, i + batch).map((p) => p.details));
+    if (!r.ok) return { details, error: r.error || 'saveDetails failed' };
+    details += r.saved;
+  }
+  return { details };
+}
+
 /** Parses rejected.jsonl; keeps the LAST line per id and ignores malformed lines. */
 export function parseFoodiepediaRejectedJsonl(raw: string): { rows: FoodiepediaRejected[]; skipped: number } {
   const byId = new Map<string, FoodiepediaRejected>();

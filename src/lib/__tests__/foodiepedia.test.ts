@@ -18,6 +18,7 @@ import {
   selectPendingFoodiepediaUrls,
 } from '../scrapers/foodiepediaCrawl';
 import {
+  importPartialDetails,
   importFoodiepediaLines,
   parseFoodiepediaJsonl,
   parseFoodiepediaPartialJsonl,
@@ -797,5 +798,22 @@ describe('foodiepedia incremental updates (sitemap lastmod)', () => {
     const st = { version: 1 as const, visited: { [u]: { at: '2026-12-03T00:00:00Z', result: 'item' as const } } };
     assert.deepEqual(selectPendingFoodiepediaUrls(sitemap([u]), st, Date.parse('2027-04-01T00:00:00Z'), 90), [u]);
     assert.deepEqual(selectPendingFoodiepediaUrls(sitemap([u]), st, Date.parse('2026-12-10T00:00:00Z'), 90), []);
+  });
+});
+
+describe('foodiepedia calories-only pages: details are kept, never a catalog food', () => {
+  it('importPartialDetails saves details in batches and stops on the first failure', async () => {
+    const mk = (i: number) => ({ details: { catalogId: `foodiepedia-72900000000${i}` } }) as never;
+    const seen: number[] = [];
+    const ok = await importPartialDetails([mk(1), mk(2), mk(3)], {
+      saveDetails: async (d) => { seen.push(d.length); return { ok: true, saved: d.length }; },
+    }, 2);
+    assert.deepEqual(seen, [2, 1]);
+    assert.equal(ok.details, 3);
+    const bad = await importPartialDetails([mk(1), mk(2), mk(3)], {
+      saveDetails: async () => ({ ok: false, saved: 0, error: 'db down' }),
+    }, 2);
+    assert.equal(bad.error, 'db down');
+    assert.equal(bad.details, 0);
   });
 });

@@ -18,6 +18,7 @@ import {
   parseFoodiepediaPartialJsonl,
   parseFoodiepediaRejectedJsonl,
   partialToIdentity,
+  importPartialDetails,
   rejectedToQueueRow,
 } from '../src/lib/scrapers/foodiepediaImport';
 
@@ -33,7 +34,7 @@ async function main() {
     fs.existsSync(rejectedFile) ? fs.readFileSync(rejectedFile, 'utf8') : ''
   );
   const { rows: partial } = parseFoodiepediaPartialJsonl(fs.existsSync(partialFile) ? fs.readFileSync(partialFile, 'utf8') : '');
-  console.log(`${partial.length} calories-only products (kept as barcode identities only)`);
+  console.log(`${partial.length} calories-only products (kept as barcode identities + details; not searchable foods, macros are unknown)`);
   console.log(`${lines.length} unique products (${skipped} malformed/foreign lines skipped) in ${file}`);
   console.log(`${rejected.length} rejected products waiting for admin review (${rejectedSkipped} malformed lines skipped)`);
   if (!apply) {
@@ -47,18 +48,20 @@ async function main() {
     console.error('SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are not set.');
     process.exit(2);
   }
-  const res = await importFoodiepediaLines(lines, {
-    saveItems: (items) => upsertFoodCatalogItemsToSupabase(items),
-    saveDetails: async (details) => {
+  const deps = {
+    saveItems: (items: Parameters<typeof upsertFoodCatalogItemsToSupabase>[0]) => upsertFoodCatalogItemsToSupabase(items),
+    saveDetails: async (details: unknown[]) => {
       const { data, error } = await supabase.rpc('upsert_food_catalog_details', { p_items: details });
       return error ? { ok: false, saved: 0, error: error.message } : { ok: true, saved: Number(data) || 0 };
     },
-  });
+  };
+  const res = await importFoodiepediaLines(lines, deps);
+  const partialRes = await importPartialDetails(partial, deps);
   for (const p of partial) queueBarcodeIdentity(partialToIdentity(p));
   const identities = await flushBarcodeIdentities();
   const queued = await queueRejectedItems(rejected.map(rejectedToQueueRow));
-  console.log(JSON.stringify({ ...res, rejectedQueued: queued.saved, partialIdentities: identities, rejectedError: queued.error }, null, 2));
-  if (res.error || !queued.ok) process.exit(1);
+  console.log(JSON.stringify({ ...res, rejectedQueued: queued.saved, partialIdentities: identities, partialDetails: partialRes.details, partialError: partialRes.error, rejectedError: queued.error }, null, 2));
+  if (res.error || partialRes.error || !queued.ok) process.exit(1);
 }
 
 main().catch((e) => {
