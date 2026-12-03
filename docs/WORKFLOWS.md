@@ -8,7 +8,7 @@ Repeatable procedures. No secrets here; values live in Vercel / Coolify / GitHub
 3. `npm run dev`, then `npm test` before committing.
 
 ## 2. Web deploy (Vercel)
-- Pushing to the production branch deploys automatically. After changing any env var in Vercel: **Deployments → Redeploy with "Use existing Build Cache" unchecked**.
+- Pushing to `main` deploys automatically (production). `vercel.json` `ignoreCommand` skips the build for every other branch, so feature branches create no deployments (exit 0 = skip, exit 1 = build). Migrations are still run by hand in the Supabase SQL Editor BEFORE merging code that needs them. After changing any env var in Vercel: **Deployments → Redeploy with "Use existing Build Cache" unchecked**.
 - Crons (`vercel.json`): `/api/cron/telemetry` 03:30 UTC, `/api/cron/scrapers` 04:00 UTC. Both require `Authorization: Bearer $CRON_SECRET`.
 - Existing user devices pick up new web builds via `webVersionGuard` (`NEXT_PUBLIC_WEB_BUILD_ID`).
 
