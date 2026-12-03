@@ -4,7 +4,7 @@
  * `{ tableReady: false }` when the migration has not been applied, so the app never breaks without it.
  */
 import type { FoodCatalogItem, MacroTargets } from '@/types/nutrition';
-import type { CatalogReviewEntry, ReviewStatus } from './catalogReviewShared';
+import { REVIEW_REASONS, isReviewReason, type CatalogReviewEntry, type ReviewStatus } from './catalogReviewShared';
 import { isValidMacroSet, roundMacros } from '@/lib/scrapers/helpers';
 import { makeCatalogItem } from '@/lib/scrapers/israeliScrapers';
 
@@ -61,30 +61,41 @@ const rowToEntry = (r: Record<string, unknown>): CatalogReviewEntry => ({
 
 const isMissingTable = (msg: string) => /does not exist|schema cache|could not find/i.test(msg);
 
-export async function listReviewQueue(opts: { status?: ReviewStatus; limit?: number; offset?: number } = {}): Promise<{
+export async function listReviewQueue(opts: { status?: ReviewStatus; limit?: number; offset?: number; reason?: string } = {}): Promise<{
   tableReady: boolean;
   items: CatalogReviewEntry[];
   pendingCount: number;
+  /** Pending products per known reason (for the filter tags). */
+  reasonCounts: Record<string, number>;
 }> {
   const { supabase } = await import('@/lib/supabase');
-  if (!supabase) return { tableReady: false, items: [], pendingCount: 0 };
+  if (!supabase) return { tableReady: false, items: [], pendingCount: 0, reasonCounts: {} };
   const limit = Math.min(Math.max(opts.limit ?? 10, 1), 50);
   const offset = Math.max(opts.offset ?? 0, 0);
   const status = opts.status ?? 'pending';
-  const [rows, count] = await Promise.all([
-    supabase
-      .from('catalog_review_queue')
-      .select('id,source_site_id,source_url,barcode,name,brand,reason,extracted,raw_rows,details,status,created_at')
-      .eq('status', status)
-      .order('created_at', { ascending: true })
-      .range(offset, offset + limit - 1),
-    supabase.from('catalog_review_queue').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
-  ]);
+  const reason = isReviewReason(opts.reason) ? opts.reason : undefined;
+  let listQuery = supabase
+    .from('catalog_review_queue')
+    .select('id,source_site_id,source_url,barcode,name,brand,reason,extracted,raw_rows,details,status,created_at')
+    .eq('status', status)
+    .order('created_at', { ascending: true })
+    .range(offset, offset + limit - 1);
+  if (reason) listQuery = listQuery.eq('reason', reason);
+  const countFor = (r?: string) => {
+    let q = supabase.from('catalog_review_queue').select('id', { count: 'exact', head: true }).eq('status', 'pending');
+    if (r) q = q.eq('reason', r);
+    return q;
+  };
+  const [rows, count, ...perReason] = await Promise.all([listQuery, countFor(), ...REVIEW_REASONS.map((r) => countFor(r))]);
   if (rows.error) {
-    if (isMissingTable(String(rows.error.message))) return { tableReady: false, items: [], pendingCount: 0 };
+    if (isMissingTable(String(rows.error.message))) return { tableReady: false, items: [], pendingCount: 0, reasonCounts: {} };
     throw new Error(rows.error.message);
   }
-  return { tableReady: true, items: (rows.data || []).map(rowToEntry), pendingCount: count.count ?? 0 };
+  const reasonCounts: Record<string, number> = {};
+  REVIEW_REASONS.forEach((r, i) => {
+    reasonCounts[r] = perReason[i]?.count ?? 0;
+  });
+  return { tableReady: true, items: (rows.data || []).map(rowToEntry), pendingCount: count.count ?? 0, reasonCounts };
 }
 
 export async function getReviewEntry(id: string): Promise<CatalogReviewEntry | null> {

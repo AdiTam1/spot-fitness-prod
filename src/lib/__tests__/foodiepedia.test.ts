@@ -27,7 +27,7 @@ import {
   partialToIdentity,
   rejectedToQueueRow,
 } from '../scrapers/foodiepediaImport';
-import { classifyReviewFields } from '../catalogReviewShared';
+import { REVIEW_REASONS, REVIEW_REASON_LABELS, classifyReviewFields, isReviewReason } from '../catalogReviewShared';
 import { buildApprovedCatalogItem, macroCalorieMismatch, parseApproveMacros, type CatalogReviewEntry } from '../catalogReviewQueue';
 import { ALLOWED_SCRAPER_HOSTS } from '../scrapers/helpers';
 import { ISRAELI_SCRAPERS } from '../scrapers/israeliScrapers';
@@ -859,5 +859,45 @@ describe('review queue: missing vs unreliable values', () => {
     assert.equal(r.carbs.state, 'missing');
     assert.equal(r.fat.state, 'missing');
     assert.equal(classifyReviewFields(undefined).calories.state, 'missing');
+  });
+});
+
+describe('review queue reason tags', () => {
+  const pasta = fx('foodiepedia-encyclopedia-pasta.html');
+
+  it('every reason has a label and is a known filter value', () => {
+    assert.ok(REVIEW_REASONS.length >= 4);
+    for (const r of REVIEW_REASONS) {
+      assert.ok(REVIEW_REASON_LABELS[r].length > 0);
+      assert.equal(isReviewReason(r), true);
+    }
+    assert.equal(isReviewReason('drop table'), false);
+    assert.equal(isReviewReason(undefined), false);
+  });
+
+  it('every reason the encyclopedia parser really emits is a known tag', () => {
+    const URL_ = 'https://foodiepedia.co.il/product/פסטה-פוסילי/';
+    const cases = [
+      pasta.replace('מחושב ל-100 גרם', 'מחושב ל-100 מ"ל'),
+      pasta.replaceAll('font-medium">שומנים<', 'font-medium">אחר<'),
+      pasta.replaceAll('<span class="num">74</span>', '<span class="num">740</span>'),
+    ];
+    const seen = new Set<string>();
+    for (const html of cases) {
+      const out = parseFoodiepediaEncyclopediaPage(html, URL_);
+      assert.equal(out.kind, 'invalid');
+      if (out.kind === 'invalid') {
+        assert.equal(isReviewReason(out.reason), true, out.reason);
+        seen.add(out.reason);
+      }
+    }
+    assert.deepEqual([...seen].sort(), ['invalid_macro_values', 'missing_macro_labels', 'not_per_100g']);
+  });
+
+  it('a product without a readable name is tagged invalid_name', () => {
+    const noName = pasta.replace(/"name":"פסטה פוסילי"/, '"name":"."').replace(/<h1([^>]*)>[^<]*<\/h1>/, '<h1$1>.</h1>');
+    const out = parseFoodiepediaEncyclopediaPage(noName, 'https://foodiepedia.co.il/product/x/');
+    assert.equal(out.kind, 'invalid');
+    if (out.kind === 'invalid') assert.equal(out.reason, 'invalid_name');
   });
 });

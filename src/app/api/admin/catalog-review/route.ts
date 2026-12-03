@@ -15,7 +15,7 @@ export const dynamic = 'force-dynamic';
 export const fetchCache = 'force-no-store';
 
 /**
- * GET /api/admin/catalog-review?offset=0&limit=10
+ * GET /api/admin/catalog-review?offset=0&limit=10[&reason=invalid_macro_values]
  * Admin only. One small page of products whose scraped nutrition values were rejected and wait for a decision.
  */
 export const GET = withTelemetryHandler('/api/admin/catalog-review', async (request: NextRequest, ctx) => {
@@ -29,6 +29,7 @@ export const GET = withTelemetryHandler('/api/admin/catalog-review', async (requ
   const out = await listReviewQueue({
     limit: Number(sp.get('limit')) || 10,
     offset: Number(sp.get('offset')) || 0,
+    reason: sp.get('reason') || undefined,
   });
   return NextResponse.json(out);
 });

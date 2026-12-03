@@ -226,7 +226,7 @@ function readDetails(
 /** A page that has a nutrition block we cannot trust as per-100g macros; kept for manual admin review. */
 export interface FoodiepediaRejected {
   kind: 'invalid';
-  reason: 'not_per_100g' | 'missing_macro_labels' | 'invalid_macro_values';
+  reason: 'not_per_100g' | 'missing_macro_labels' | 'invalid_macro_values' | 'invalid_name';
   /** Catalog id this product would get if approved (`foodiepedia-<barcode>`). */
   id: string;
   name: string;

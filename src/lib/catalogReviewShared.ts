@@ -1,5 +1,6 @@
 /** Client-safe pieces of the catalog review queue (no server / scraper imports). */
 import type { MacroTargets } from '@/types/nutrition';
+import type { FoodiepediaRejected } from '@/lib/scrapers/foodiepediaParser';
 
 export type ReviewStatus = 'pending' | 'approved' | 'dismissed';
 
@@ -44,3 +45,15 @@ export function classifyReviewFields(
   }
   return out;
 }
+
+/** Every reason a scraper can queue a product for review, with its admin label. The Record type forces a label for each one. */
+export const REVIEW_REASON_LABELS: Record<FoodiepediaRejected['reason'], string> = {
+  not_per_100g: 'הערכים בדף אינם ל-100 גרם',
+  missing_macro_labels: 'חסר ערך (קלוריות / חלבון / פחמימות / שומן)',
+  invalid_macro_values: 'ערך בלתי אפשרי ל-100 גרם (כנראה טעות במקור)',
+  invalid_name: 'שם המוצר חסר או לא קריא',
+};
+
+export const REVIEW_REASONS = Object.keys(REVIEW_REASON_LABELS) as Array<FoodiepediaRejected['reason']>;
+export const isReviewReason = (v: unknown): v is FoodiepediaRejected['reason'] =>
+  typeof v === 'string' && (REVIEW_REASONS as string[]).includes(v);

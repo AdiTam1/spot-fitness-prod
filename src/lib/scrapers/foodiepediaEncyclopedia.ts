@@ -174,6 +174,7 @@ export function parseFoodiepediaEncyclopediaPage(html: string, url: string): Foo
     return reject('missing_macro_labels');
   }
 
+  if (name.length < 2) return reject('invalid_name');
   const units = readServings(html);
   const item: FoodCatalogItem | null = makeCatalogItem({
     idSuffix: `p-${slug.slice(0, 80)}`,
