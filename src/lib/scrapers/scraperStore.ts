@@ -1052,6 +1052,8 @@ export async function searchSqlAndCachedCatalog(opts: {
   sqlCount: number;
   usedHybridRpc?: boolean;
   usedSemanticRrf?: boolean;
+  /** The database failed (not "table missing"): the results are only the local part. */
+  dbError?: boolean;
 }> {
   const limit = Math.min(60, Math.max(8, opts.limit || 36));
   const shouldHitSql =
@@ -1073,6 +1075,7 @@ export async function searchSqlAndCachedCatalog(opts: {
     sqlCount: sqlRes.items.length,
     usedHybridRpc: sqlRes.usedHybridRpc,
     usedSemanticRrf: sqlRes.usedSemanticRrf,
+    ...('dbError' in sqlRes && sqlRes.dbError ? { dbError: true } : {}),
   };
 }
 

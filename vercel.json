@@ -10,7 +10,5 @@
       "schedule": "0 4 * * *"
     }
   ],
-  "git": {
-    "deploymentEnabled": false
-  }
+  "ignoreCommand": "[ \"$VERCEL_GIT_COMMIT_REF\" != \"main\" ]"
 }

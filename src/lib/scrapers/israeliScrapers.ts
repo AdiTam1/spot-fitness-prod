@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { barcodesEqual } from '@/lib/barcode';
 import {
   FoodCatalogItem,
@@ -221,6 +222,11 @@ export interface IsraeliFoodScraper {
     cursorState: Record<string, unknown>,
     opts?: ScraperPageSyncOptions
   ): Promise<ScraperPageSyncResult>;
+}
+
+/** Stable, filter-safe id fragment for records that carry no code/slug of their own. */
+export function stableNameId(name: string): string {
+  return `nm${createHash('sha1').update(String(name || '').trim().toLowerCase()).digest('hex').slice(0, 16)}`;
 }
 
 const MOH_RESOURCE_ID = 'c3cb0630-0650-46c1-a068-82d575c094b2';
@@ -1235,7 +1241,8 @@ async function queryMohGov(
     const items: FoodCatalogItem[] = [];
     for (const rec of records) {
       const name = String(rec.shmmitzrach || '').trim();
-      const code = String(rec.smlmitzrach || rec._id || Math.random());
+      // deterministic fallback: a random id would create a new catalog row for the same product on every run
+      const code = String(rec.smlmitzrach || rec._id || stableNameId(name));
       const macros = {
         calories: Number(rec.food_energy) || 0,
         protein: Number(rec.protein) || 0,
@@ -1418,7 +1425,7 @@ async function queryFoodik(
         continue;
       }
       const item = makeCatalogItem({
-        idSuffix: String(entry.id || entry.slug || Math.random()),
+        idSuffix: String(entry.id || entry.slug || stableNameId(entryName)),
         name: entryName,
         category: entry.categorySlug || 'מאגר Foodik',
         per100g: macros,

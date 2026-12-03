@@ -53,6 +53,50 @@ export function safeParseGeminiJson(rawText: string): Record<string, unknown> {
   return JSON.parse(slice) as Record<string, unknown>;
 }
 
+/**
+ * A response cut off at the token limit is invalid JSON as a whole, but its `items` array usually holds complete
+ * objects before the cut. Returns `{ items: [...complete ones], truncated: true }`, or null if none is complete.
+ */
+export function salvageTruncatedGeminiJson(rawText: string): Record<string, unknown> | null {
+  const cleaned = rawText.replace(/```json\s*/gi, '').replace(/```\s*/g, '');
+  const key = cleaned.indexOf('"items"');
+  if (key === -1) return null;
+  const arrStart = cleaned.indexOf('[', key);
+  if (arrStart === -1) return null;
+  const items: unknown[] = [];
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let objStart = -1;
+  for (let i = arrStart + 1; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') {
+      if (depth === 0) objStart = i;
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0 && objStart !== -1) {
+        try {
+          items.push(JSON.parse(cleaned.slice(objStart, i + 1)));
+        } catch {
+          return items.length > 0 ? { items, truncated: true } : null;
+        }
+        objStart = -1;
+      }
+    } else if (ch === ']' && depth === 0) {
+      break;
+    }
+  }
+  return items.length > 0 ? { items, truncated: true } : null;
+}
+
 export interface GeminiAttemptMeta {
   isRetry?: boolean;
   reasonLabel?: string;
@@ -72,7 +116,7 @@ export interface CallGeminiOptions {
   usageModule?: string;
 }
 
-type GeminiErrorKind =
+export type GeminiErrorKind =
   | 'auth'
   | 'not_found'
   | 'config_arg'
@@ -99,18 +143,45 @@ function getModelCooldownMap(): Map<string, ModelCooldownEntry> {
   return globalForGeminiHealth.__spotGeminiCooldowns;
 }
 
-function classifyGeminiError(
+/**
+ * Maps an SDK/network error to a kind. The HTTP status carried by the SDK error is authoritative; the message text
+ * is only a fallback and matches status numbers as whole numbers (`\b403\b`), never as a substring of ids or
+ * token counts. A wrong `auth` result is expensive: it aborts the whole model chain.
+ */
+export function classifyGeminiError(
   rawMsg: string,
   wasAborted: boolean,
-  isSyntaxError: boolean
+  isSyntaxError: boolean,
+  httpStatus?: number
 ): GeminiErrorKind {
   if (wasAborted) return 'timeout';
   if (isSyntaxError) return 'json_parse';
   const low = rawMsg.toLowerCase();
+  const num = (n: number) => new RegExp(`\\b${n}\\b`).test(low);
+  const status = typeof httpStatus === 'number' && httpStatus >= 100 ? httpStatus : undefined;
+
+  const dailyHint =
+    low.includes('perday') ||
+    low.includes('per_day') ||
+    low.includes('daily') ||
+    low.includes('requestsperday');
+  const configHint =
+    low.includes('responsemimetype') ||
+    low.includes('thinkingconfig') ||
+    low.includes('generationconfig') ||
+    low.includes('invalid_argument');
+
+  if (status !== undefined) {
+    if (status === 401 || status === 403) return 'auth';
+    if (status === 404) return 'not_found';
+    if (status === 429) return dailyHint ? 'daily_quota' : 'rate_limit';
+    if (status >= 500) return 'overload_503';
+    if (status === 400) return configHint ? 'config_arg' : 'other';
+  }
 
   if (
-    low.includes('401') ||
-    low.includes('403') ||
+    num(401) ||
+    num(403) ||
     low.includes('api_key_invalid') ||
     low.includes('api key not valid') ||
     low.includes('permission_denied')
@@ -118,32 +189,20 @@ function classifyGeminiError(
     return 'auth';
   }
   if (
-    low.includes('404') ||
+    num(404) ||
     (low.includes('not found') && low.includes('model')) ||
     low.includes('is not supported for generatecontent')
   ) {
     return 'not_found';
   }
-  if (
-    low.includes('400') &&
-    (low.includes('responsemimetype') ||
-      low.includes('thinkingconfig') ||
-      low.includes('generationconfig') ||
-      low.includes('invalid_argument'))
-  ) {
+  if (num(400) && configHint) {
     return 'config_arg';
   }
-  if (
-    (low.includes('429') || low.includes('resource_exhausted') || low.includes('quota')) &&
-    (low.includes('perday') ||
-      low.includes('per_day') ||
-      low.includes('daily') ||
-      low.includes('requestsperday'))
-  ) {
+  if ((num(429) || low.includes('resource_exhausted') || low.includes('quota')) && dailyHint) {
     return 'daily_quota';
   }
   if (
-    low.includes('429') ||
+    num(429) ||
     low.includes('resource_exhausted') ||
     low.includes('rate limit') ||
     low.includes('too many requests') ||
@@ -152,14 +211,14 @@ function classifyGeminiError(
     return 'rate_limit';
   }
   if (
-    low.includes('503') ||
+    num(503) ||
     low.includes('service unavailable') ||
     low.includes('high demand') ||
     low.includes('overloaded') ||
     low.includes('unavailable') ||
-    low.includes('500') ||
-    low.includes('502') ||
-    low.includes('504') ||
+    num(500) ||
+    num(502) ||
+    num(504) ||
     low.includes('fetch failed') ||
     low.includes('econnreset') ||
     low.includes('etimedout') ||
@@ -264,6 +323,9 @@ function extractUsageMetadata(response: unknown): AiGeminiUsageMetadata | undefi
   if (typeof usage.thoughtsTokenCount === 'number') {
     out.thoughtsTokenCount = usage.thoughtsTokenCount;
   }
+  if (typeof usage.cachedContentTokenCount === 'number') {
+    out.cachedContentTokenCount = usage.cachedContentTokenCount;
+  }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -319,7 +381,8 @@ export async function callGeminiJson(
     const isModelCooled = Boolean(cooldownMap.get(modelName));
 
     // עבור דגמי 3.8 נגדיר thinkingLevel: 'low' כברירת מחדל (מקצר זמני תגובה מדקות לשניות)
-    const configAttempts: (Record<string, unknown> | undefined)[] = modelName.includes('3.8')
+    // Every Gemini 3.x model gets the low thinking level (latency); an unsupported config falls back (config_arg).
+    const configAttempts: (Record<string, unknown> | undefined)[] = /gemini-3\./.test(modelName)
       ? [
           {
             responseMimeType: 'application/json',
@@ -338,6 +401,7 @@ export async function callGeminiJson(
     let totalTriesForModel = 0;
     let lastTransientNotified = 0;
     let lastModelErrTag = '';
+    let jsonRetryUsed = false;
 
     while (attemptIdx < configAttempts.length) {
       if (Date.now() - startedAt >= totalBudgetMs) {
@@ -373,6 +437,7 @@ export async function callGeminiJson(
         controller.abort(new Error(`Gemini timeout (${attemptTimeout}ms)`));
       }, attemptTimeout);
       let capturedRawText: string | undefined;
+      let capturedFinishReason: string | undefined;
 
       try {
         totalTriesForModel += 1;
@@ -390,11 +455,22 @@ export async function callGeminiJson(
           candidates?: Array<{ finishReason?: string; safetyRatings?: unknown[] }>;
         })?.candidates?.[0];
         const finishReason = cand0?.finishReason ? String(cand0.finishReason) : undefined;
+        capturedFinishReason = finishReason;
         const safetyRatings = Array.isArray(cand0?.safetyRatings)
           ? cand0.safetyRatings
           : undefined;
         const usageMetadata = extractUsageMetadata(result.response);
-        const parsed = safeParseGeminiJson(capturedRawText);
+        let parsed: Record<string, unknown>;
+        let salvaged = false;
+        try {
+          parsed = safeParseGeminiJson(capturedRawText);
+        } catch (parseErr) {
+          // Cut off at the token limit: keep the complete items instead of discarding the whole (paid) answer.
+          const partial = finishReason === 'MAX_TOKENS' ? salvageTruncatedGeminiJson(capturedRawText) : null;
+          if (!partial) throw parseErr;
+          parsed = partial;
+          salvaged = true;
+        }
         cooldownMap.delete(modelName);
         attempts.push({
           model: modelName,
@@ -420,6 +496,8 @@ export async function callGeminiJson(
             finishReason,
             responseChars: capturedRawText.length,
             totalTokens: usageMetadata?.totalTokenCount,
+            cachedTokens: usageMetadata?.cachedContentTokenCount,
+            ...(salvaged ? { salvagedTruncated: true } : {}),
           },
         });
         return {
@@ -439,10 +517,12 @@ export async function callGeminiJson(
         const normalizedMsg = controller.signal.aborted
           ? `Timeout(${Math.round(attemptTimeout / 1000)}s)`
           : rawMsg;
+        const rawStatus = (err as { status?: unknown } | null)?.status;
         const kind = classifyGeminiError(
           normalizedMsg,
           controller.signal.aborted,
-          isSyntaxError
+          isSyntaxError,
+          typeof rawStatus === 'number' ? rawStatus : undefined
         );
         lastModelErrTag = compactModelErrorTag(kind, normalizedMsg);
         attempts.push({
@@ -476,11 +556,15 @@ export async function callGeminiJson(
         }
 
         // אם תצורת thinkingConfig/responseMimeType אינה נתמכת בדגם -> נסה תצורה פשוטה יותר מיד
-        if (
-          (kind === 'config_arg' || kind === 'json_parse') &&
-          attemptIdx < configAttempts.length - 1
-        ) {
+        if (kind === 'config_arg' && attemptIdx < configAttempts.length - 1) {
           attemptIdx += 1;
+          continue;
+        }
+
+        // Malformed JSON: retry the SAME config once (dropping JSON mode would make it worse). A response cut off
+        // at the token limit is not retried: the same call would be cut off again, the next model gets a turn.
+        if (kind === 'json_parse' && !jsonRetryUsed && capturedFinishReason !== 'MAX_TOKENS') {
+          jsonRetryUsed = true;
           continue;
         }
 

@@ -1,3 +1,5 @@
+import type { ConflictItemLite, ConflictServerDetail } from './conflictDetail';
+import { coachConflictKey, recentCoachConflictChoice, rememberCoachConflictChoice } from './coachConflictDecision';
 import type { DailyLog, LoggedMealEntry, TraineeProfile } from '../types/nutrition';
 
 export type OutboxActorRole = 'admin' | 'coach' | 'trainee';
@@ -13,6 +15,11 @@ export interface OfflineOutboxItem {
   payload: Record<string, unknown>;
   queuedAt: number;
   label?: string;
+  /**
+   * What the user last saw of the meal before this edit (display only, never sent to the server): lets the
+   * conflict dialog show "what was before" even when the question is asked much later, from the queue.
+   */
+  conflictBase?: { items: ConflictItemLite[]; mealTime?: string };
   status: 'pending' | 'dead_letter';
   attempts: number;
   serverFailures: number;
@@ -20,6 +27,10 @@ export interface OfflineOutboxItem {
   nextRetryAt?: number;
   lastError?: string;
 }
+
+export type MealConflictCode = 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE' | 'MEAL_EDITED_BY_OTHER_COACH';
+
+const MEAL_CONFLICT_CODES = new Set<string>(['MEAL_EDITED_BY_COACH', 'MEAL_EDITED_BY_TRAINEE', 'MEAL_EDITED_BY_OTHER_COACH']);
 
 export interface FlushOfflineOutboxResult {
   synced: number;
@@ -43,16 +54,66 @@ const OUTBOX_ITEM_REQUEST_TIMEOUT_MS = 15_000;
 
 let activeFlushPromise: Promise<FlushOfflineOutboxResult> | null = null;
 let inFlightItemId: string | null = null;
-let storageMutexChain: Promise<unknown> = Promise.resolve();
+const claimedItemIds = new Set<string>();
 
-function withStorageMutex<T>(fn: () => Promise<T>): Promise<T> {
-  const next = storageMutexChain.then(fn, fn);
-  storageMutexChain = next.then(
-    () => undefined,
-    () => undefined
-  );
-  return next;
+/**
+ * While the caller that created a queued item is itself waiting for the user (conflict dialog), the flush must
+ * leave that item alone: otherwise both paths would act on the same answer. Returns the release function.
+ */
+export function claimOutboxItem(id: string): () => void {
+  claimedItemIds.add(id);
+  return () => {
+    claimedItemIds.delete(id);
+  };
 }
+
+/** One storage operation must never stall the whole outbox (a hung IndexedDB transaction used to). */
+export const STORAGE_OP_TIMEOUT_MS = 20_000;
+
+/**
+ * Serialises storage operations. An operation that does not settle within `timeoutMs` is abandoned:
+ * the queue moves on and the caller gets `undefined` (callers treat that as "not done / empty").
+ */
+export function createStorageMutex(timeoutMs: number = STORAGE_OP_TIMEOUT_MS, now: () => number = Date.now) {
+  let chain: Promise<unknown> = Promise.resolve();
+  return function run<T>(fn: () => Promise<T>): Promise<T | undefined> {
+    const guarded = () =>
+      new Promise<T | undefined>((resolve, reject) => {
+        const startedAt = now();
+        let rearmed = false;
+        const arm = (): ReturnType<typeof setTimeout> =>
+          setTimeout(() => {
+            // The timer fired much later than asked: the page itself was frozen (blocking confirm dialog,
+            // suspended tab), so give the operation one more full period before calling it hung.
+            if (!rearmed && now() - startedAt > timeoutMs * 1.5) {
+              rearmed = true;
+              timer = arm();
+              return;
+            }
+            resolve(undefined);
+          }, timeoutMs);
+        let timer = arm();
+        fn().then(
+          (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          }
+        );
+      });
+    const next = chain.then(guarded, guarded);
+    chain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  };
+}
+
+const withStorageMutex = createStorageMutex();
 
 export function generateOutboxItemId(): string {
   try {
@@ -119,6 +180,19 @@ function normalizeStoredItem(raw: unknown): OfflineOutboxItem | null {
     payload,
     queuedAt: typeof r.queuedAt === 'number' && Number.isFinite(r.queuedAt) ? r.queuedAt : 0,
     ...(typeof r.label === 'string' ? { label: r.label } : {}),
+    ...(r.conflictBase &&
+    typeof r.conflictBase === 'object' &&
+    Array.isArray((r.conflictBase as { items?: unknown }).items)
+      ? {
+          conflictBase: {
+            ...(r.conflictBase as OfflineOutboxItem['conflictBase']),
+            // display-only data from local storage: drop anything that is not an item object
+            items: ((r.conflictBase as { items: unknown[] }).items).filter(
+              (it): it is ConflictItemLite => Boolean(it) && typeof it === 'object'
+            ),
+          } as NonNullable<OfflineOutboxItem['conflictBase']>,
+        }
+      : {}),
     status: r.status === 'dead_letter' ? 'dead_letter' : 'pending',
     attempts: typeof r.attempts === 'number' && r.attempts >= 0 ? r.attempts : 0,
     serverFailures:
@@ -200,6 +274,36 @@ function readLsFallback(): OfflineOutboxItem[] {
   }
 }
 
+const evictionListeners = new Set<(droppedPending: number) => void>();
+
+/**
+ * Called when queued changes that were NOT yet synced had to be dropped (local storage full or the
+ * queue cap reached). The UI shows a notice with the same notification component as the other outbox notices.
+ */
+export function subscribeOutboxEvictions(cb: (droppedPending: number) => void): () => void {
+  evictionListeners.add(cb);
+  return () => {
+    evictionListeners.delete(cb);
+  };
+}
+
+function emitOutboxEvicted(droppedPending: number): void {
+  if (droppedPending <= 0) return;
+  for (const cb of Array.from(evictionListeners)) {
+    try {
+      cb(droppedPending);
+    } catch {
+      // a listener must never break storage handling
+    }
+  }
+}
+
+/** Which item to drop first when the fallback store is full: already-failed (dead-letter) items, then the oldest. */
+export function pickOutboxEvictionVictim(items: OfflineOutboxItem[]): OfflineOutboxItem | undefined {
+  const ordered = [...items].sort((a, b) => a.queuedAt - b.queuedAt);
+  return ordered.find((it) => it.status === 'dead_letter') ?? ordered[0];
+}
+
 function writeLsFallback(items: OfflineOutboxItem[]): boolean {
   if (typeof window === 'undefined' || !window.localStorage) return false;
   try {
@@ -207,15 +311,27 @@ function writeLsFallback(items: OfflineOutboxItem[]): boolean {
       window.localStorage.removeItem(FALLBACK_LS_KEY);
       return true;
     }
-    const sorted = [...items].sort((a, b) => a.queuedAt - b.queuedAt);
-    let candidate = sorted.slice(-MAX_OUTBOX_ITEMS);
+    let candidate = [...items].sort((a, b) => a.queuedAt - b.queuedAt);
+    let dropped = 0;
+    let droppedPending = 0;
+    const dropOne = () => {
+      const victim = pickOutboxEvictionVictim(candidate);
+      candidate = candidate.filter((it) => it !== victim);
+      dropped += 1;
+      if (victim && victim.status !== 'dead_letter') droppedPending += 1;
+    };
+    while (candidate.length > MAX_OUTBOX_ITEMS) dropOne();
     while (candidate.length > 0) {
       try {
         window.localStorage.setItem(FALLBACK_LS_KEY, JSON.stringify(candidate));
+        if (dropped > 0) {
+          console.warn(`[offlineOutbox] storage full: dropped ${dropped} queued item(s)`);
+        }
+        emitOutboxEvicted(droppedPending);
         return true;
       } catch {
-        // Evict oldest items on quota pressure
-        candidate = candidate.slice(1);
+        // Quota pressure: evict failed items first, then the oldest
+        dropOne();
       }
     }
     return false;
@@ -285,6 +401,7 @@ async function readAllMergedUnsafe(): Promise<{
           resolve(rows);
         };
         getAllReq.onerror = () => resolve([]);
+        tx.onabort = () => resolve([]);
       } catch {
         resolve([]);
       }
@@ -344,7 +461,7 @@ export async function getOfflineOutboxItems(
       }
       return true;
     });
-  });
+  }).then((items) => items ?? []);
 }
 
 function mergeCoalescedPayload(
@@ -379,6 +496,7 @@ export async function enqueueOfflineOutboxItem(input: {
   payload: Record<string, unknown>;
   queuedAt?: number;
   label?: string;
+  conflictBase?: OfflineOutboxItem['conflictBase'];
 }): Promise<boolean> {
   if (typeof window === 'undefined' || !input.actorUserId || !input.traineeId) {
     return false;
@@ -395,6 +513,7 @@ export async function enqueueOfflineOutboxItem(input: {
     payload: input.payload,
     queuedAt: input.queuedAt ?? Date.now(),
     ...(input.label ? { label: input.label } : {}),
+    ...(input.conflictBase ? { conflictBase: input.conflictBase } : {}),
     status: 'pending',
     attempts: 0,
     serverFailures: 0,
@@ -407,6 +526,7 @@ export async function enqueueOfflineOutboxItem(input: {
       (it) =>
         it.status === 'pending' &&
         it.id !== inFlightItemId &&
+        !claimedItemIds.has(it.id) &&
         it.actorUserId === record.actorUserId &&
         it.traineeId === record.traineeId &&
         it.action === record.action &&
@@ -418,6 +538,10 @@ export async function enqueueOfflineOutboxItem(input: {
       ? {
           ...record,
           payload: mergeCoalescedPayload(coalesceTarget, record),
+          // the OLDEST queued edit started from what the user really saw; keep that as the base
+          ...((coalesceTarget.conflictBase || record.conflictBase)
+            ? { conflictBase: coalesceTarget.conflictBase || record.conflictBase }
+            : {}),
         }
       : record;
 
@@ -449,6 +573,7 @@ export async function enqueueOfflineOutboxItem(input: {
       for (const old of toRemove) {
         idsToDelete.push(old.id);
       }
+      emitOutboxEvicted(toRemove.filter((old) => old.status !== 'dead_letter').length);
     }
 
     if (db) {
@@ -468,6 +593,7 @@ export async function enqueueOfflineOutboxItem(input: {
           store.put(finalRecord);
           tx.oncomplete = () => resolve(true);
           tx.onerror = () => resolve(false);
+          tx.onabort = () => resolve(false);
         } catch {
           resolve(false);
         }
@@ -490,7 +616,7 @@ export async function enqueueOfflineOutboxItem(input: {
   });
 
   if (ok) notifyOutboxChanged();
-  return ok;
+  return Boolean(ok);
 }
 
 async function updateOutboxItemMetadata(
@@ -505,6 +631,7 @@ async function updateOutboxItemMetadata(
           tx.objectStore(STORE_NAME).put(updated);
           tx.oncomplete = () => resolve(true);
           tx.onerror = () => resolve(false);
+          tx.onabort = () => resolve(false);
         } catch {
           resolve(false);
         }
@@ -536,6 +663,7 @@ export async function removeOfflineOutboxItem(id: string): Promise<void> {
           tx.objectStore(STORE_NAME).delete(id);
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
         } catch {
           resolve();
         }
@@ -562,6 +690,7 @@ export async function clearOfflineOutbox(actorUserId?: string): Promise<void> {
             tx.objectStore(STORE_NAME).clear();
             tx.oncomplete = () => resolve();
             tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
           } catch {
             resolve();
           }
@@ -582,6 +711,7 @@ export async function clearOfflineOutbox(actorUserId?: string): Promise<void> {
           for (const item of toDelete) store.delete(item.id);
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
         } catch {
           resolve();
         }
@@ -610,6 +740,7 @@ export async function pruneOutboxItemsNotOwnedBy(actorUserId: string): Promise<n
           for (const item of foreign) store.delete(item.id);
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
         } catch {
           resolve();
         }
@@ -655,6 +786,7 @@ export async function retryDeadLetterOutboxItems(actorUserId: string): Promise<n
           for (const item of revived) store.put(item);
           tx.oncomplete = () => resolve(true);
           tx.onerror = () => resolve(false);
+          tx.onabort = () => resolve(false);
         } catch {
           resolve(false);
         }
@@ -695,6 +827,7 @@ export async function discardDeadLetterOutboxItems(actorUserId: string): Promise
           for (const old of deadItems) store.delete(old.id);
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
         } catch {
           resolve();
         }
@@ -760,6 +893,23 @@ export function flushOfflineOutbox(opts?: {
   onPermanentReject?: (item: OfflineOutboxItem, errorMsg: string) => void;
   onDeadLetter?: (item: OfflineOutboxItem, errorMsg: string) => void;
   onAuthRejected?: (status: number, body: { code?: string; error?: string } | null) => void;
+  /**
+   * The other side (coach <-> trainee) changed the meal after the queued change was made (HTTP 412
+   * MEAL_EDITED_BY_COACH / MEAL_EDITED_BY_TRAINEE). 'keep_mine' resends it with an explicit override;
+   * 'take_theirs' (default) drops it and reports it; 'defer' (nobody is looking at the app) keeps it queued
+   * untouched for a later flush.
+   */
+  onEditConflict?: (
+    item: OfflineOutboxItem,
+    info: {
+      code: MealConflictCode;
+      eventId: string;
+      /** The stored version and the other side's edits, from the 412 answer. */
+      detail?: ConflictServerDetail | null;
+    }
+  ) => Promise<'keep_mine' | 'take_theirs' | 'defer'> | 'keep_mine' | 'take_theirs' | 'defer';
+  /** A conflict was resolved: the version that was not chosen is now saved in the meal history. */
+  onConflictResolved?: (item: OfflineOutboxItem, outcome: 'kept_mine' | 'took_theirs', code: MealConflictCode) => void;
 }): Promise<FlushOfflineOutboxResult> {
   if (typeof window === 'undefined') {
     return Promise.resolve({
@@ -823,6 +973,11 @@ export function flushOfflineOutbox(opts?: {
         if (blockedLanes.has(lane)) {
           continue;
         }
+        if (claimedItemIds.has(item.id)) {
+          // the save path that queued it is waiting for the user's answer right now
+          blockedLanes.add(lane);
+          continue;
+        }
         const now = Date.now();
         if (!opts.ignoreBackoff && item.nextRetryAt && item.nextRetryAt > now) {
           blockedLanes.add(lane);
@@ -836,7 +991,9 @@ export function flushOfflineOutbox(opts?: {
         inFlightItemId = item.id;
 
         try {
-          const res = await doFetch('/api/data', {
+          let overrideSent = false;
+          let resolvedConflictCode: MealConflictCode | null = null;
+          let res = await doFetch('/api/data', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -847,10 +1004,133 @@ export function flushOfflineOutbox(opts?: {
             body: JSON.stringify(item.payload),
           });
 
+          if (res.status === 412) {
+            const conflict = (await res.clone().json().catch(() => null)) as {
+              code?: string;
+              conflictEventId?: string;
+              detail?: ConflictServerDetail | null;
+            } | null;
+            if (conflict?.code && MEAL_CONFLICT_CODES.has(conflict.code)) {
+              resolvedConflictCode = conflict.code as MealConflictCode;
+              const decisionKey = coachConflictKey(
+                item.traineeId,
+                item.date,
+                item.mealSlotId || String(item.payload?.mealSlotId || ''),
+                String(conflict.conflictEventId || '')
+              );
+              let choice: 'keep_mine' | 'take_theirs' | 'defer' =
+                recentCoachConflictChoice(decisionKey) ?? 'take_theirs';
+              if (!recentCoachConflictChoice(decisionKey)) {
+                let answered = false;
+                try {
+                  const answer = await opts.onEditConflict?.(item, {
+                    code: conflict.code as MealConflictCode,
+                    eventId: String(conflict.conflictEventId || ''),
+                    detail: conflict.detail ?? null,
+                  });
+                  answered = answer !== undefined;
+                  choice = answer ?? 'take_theirs';
+                } catch {
+                  choice = 'take_theirs';
+                }
+                // only a real answer from the user is remembered, never a default or a failed dialog
+                if (answered && choice !== 'defer') rememberCoachConflictChoice(decisionKey, choice);
+              }
+              if (choice === 'defer') {
+                blockedLanes.add(lane);
+                continue;
+              }
+              if (choice === 'keep_mine') {
+                overrideSent = true;
+                // own timeout: the user may have taken a while to answer
+                const retryCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                const retryTimer = retryCtrl
+                  ? setTimeout(() => retryCtrl.abort(), OUTBOX_ITEM_REQUEST_TIMEOUT_MS)
+                  : null;
+                try {
+                  res = await doFetch('/api/data', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'X-Idempotency-Key': item.id,
+                    },
+                    credentials: 'same-origin',
+                    signal: retryCtrl?.signal,
+                    body: JSON.stringify({ ...item.payload, overrideConcurrentEdit: true }),
+                  });
+                } finally {
+                  if (retryTimer) clearTimeout(retryTimer);
+                }
+              } else {
+                // "take theirs": the user's version is saved in the meal history on the server (nothing else
+                // changes there), and only then is the queued copy dropped. If that cannot be done now the item
+                // stays queued and the remembered answer finishes the job on the next flush.
+                const discardCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                const discardTimer = discardCtrl
+                  ? setTimeout(() => discardCtrl.abort(), OUTBOX_ITEM_REQUEST_TIMEOUT_MS)
+                  : null;
+                let recorded = false;
+                try {
+                  const dres = await doFetch('/api/data', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'X-Idempotency-Key': item.id,
+                    },
+                    credentials: 'same-origin',
+                    signal: discardCtrl?.signal,
+                    body: JSON.stringify({ ...item.payload, discardConflictingEdit: true }),
+                  });
+                  recorded = dres.ok;
+                } catch {
+                  recorded = false;
+                } finally {
+                  if (discardTimer) clearTimeout(discardTimer);
+                }
+                blockedLanes.add(lane); // later queued edits of the same meal were built on top of the set-aside version
+                if (!recorded) {
+                  // try again in a while instead of on every flush (the item never counts as dead: nothing is lost)
+                  await updateOutboxItemMetadata({
+                    ...item,
+                    attempts: item.attempts + 1,
+                    lastAttemptAt: Date.now(),
+                    nextRetryAt: Date.now() + 30_000,
+                    lastError: 'שמירת הגרסה שלך בהיסטוריה ממתינה לחיבור',
+                  });
+                  continue;
+                }
+                await removeOfflineOutboxItem(item.id);
+                reconcileNeeded = true;
+                try {
+                  opts?.onConflictResolved?.(item, 'took_theirs', conflict.code as MealConflictCode);
+                } catch {
+                  // a callback error must not break the flush
+                }
+                continue;
+              }
+            }
+          }
+
           if (res.ok) {
-            await removeOfflineOutboxItem(item.id);
+            if (overrideSent) {
+              reconcileNeeded = true; // learn the other side's events so the next save is not stale
+              try {
+                if (resolvedConflictCode) opts?.onConflictResolved?.(item, 'kept_mine', resolvedConflictCode);
+              } catch {
+                // a callback error must not break the flush
+              }
+            }
+            try {
+              await removeOfflineOutboxItem(item.id);
+            } catch {
+              // the server already applied it (idempotency key); a later flush replays harmlessly
+            }
             synced += 1;
-            opts?.onSyncedOne?.(item);
+            try {
+              opts?.onSyncedOne?.(item);
+            } catch {
+              // a callback error must not turn a successful sync into a "network failure"
+            }
             continue;
           }
 

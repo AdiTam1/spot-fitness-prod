@@ -1,3 +1,4 @@
+import { runInBackground } from './backgroundWork';
 import crypto from 'crypto';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { serializeSyncTimestampRows } from '@/lib/traineeSanitize';
@@ -3036,6 +3037,16 @@ function isMissingRpcOrTableError(err: SbErrorLike): boolean {
  * FTS ('simple' + מוספיות עבריות) + pg_trgm לשגיאות כתיב + מונה פופולריות (pick_count),
  * עם נסיגה בטוחה לשאילתות מאובטחות אם המיגרציה טרם הורצה.
  */
+const lastDbWarnAt = new Map<string, number>();
+/** One log line per minute and scope, so a DB outage that degrades search to the local catalog is visible in the logs. */
+function warnDbErrorThrottled(scope: string, err: unknown): void {
+  const now = Date.now();
+  if (now - (lastDbWarnAt.get(scope) || 0) < 60_000) return;
+  lastDbWarnAt.set(scope, now);
+  const msg = err instanceof Error ? err.message : (err as { message?: string } | null)?.message || String(err);
+  console.warn(`[supabase] ${scope} failed (results fall back to the local catalog): ${msg}`);
+}
+
 export async function searchFoodCatalogSql(opts: {
   query?: string;
   sourceMode?: 'all' | 'retail' | 'moh_gov' | 'openfoodfacts';
@@ -3044,7 +3055,7 @@ export async function searchFoodCatalogSql(opts: {
   queryEmbeddingText?: string | null;
   semanticWeight?: number;
   limit?: number;
-}): Promise<{ items: FoodCatalogItem[]; tableReady: boolean; usedHybridRpc?: boolean; usedSemanticRrf?: boolean }> {
+}): Promise<{ items: FoodCatalogItem[]; tableReady: boolean; usedHybridRpc?: boolean; usedSemanticRrf?: boolean; dbError?: boolean }> {
   if (!supabase) return { items: [], tableReady: false };
   const limit = Math.min(60, Math.max(1, opts.limit || 36));
   const qRaw = (opts.query || '').trim();
@@ -3249,7 +3260,10 @@ export async function searchFoodCatalogSql(opts: {
         }
       }
       const { data, error } = await req.order('updated_at', { ascending: false }).limit(limit);
-      if (error) return { items: [], tableReady: !isMissingFoodTableError(error) };
+      if (error) {
+        if (!isMissingFoodTableError(error)) warnDbErrorThrottled('searchFoodCatalogSql', error);
+        return { items: [], tableReady: !isMissingFoodTableError(error), dbError: !isMissingFoodTableError(error) };
+      }
       const items = (data || [])
         .map((r) => mapSqlRowToFoodCatalogItem(r as Record<string, unknown>))
         .filter((x): x is FoodCatalogItem => Boolean(x));
@@ -3258,7 +3272,10 @@ export async function searchFoodCatalogSql(opts: {
 
     if (sourceMode === 'retail') {
       const { data, error } = await runFilteredQuery('retail_only', limit);
-      if (error) return { items: [], tableReady: !isMissingFoodTableError(error) };
+      if (error) {
+        if (!isMissingFoodTableError(error)) warnDbErrorThrottled('searchFoodCatalogSql', error);
+        return { items: [], tableReady: !isMissingFoodTableError(error), dbError: !isMissingFoodTableError(error) };
+      }
       const items = (data || [])
         .map((r) => mapSqlRowToFoodCatalogItem(r as Record<string, unknown>))
         .filter((x): x is FoodCatalogItem => Boolean(x));
@@ -3280,8 +3297,9 @@ export async function searchFoodCatalogSql(opts: {
       .filter((x): x is FoodCatalogItem => Boolean(x));
 
     return { items, tableReady: true, usedHybridRpc: false };
-  } catch {
-    return { items: [], tableReady: false };
+  } catch (err) {
+    warnDbErrorThrottled('searchFoodCatalogSql', err);
+    return { items: [], tableReady: false, dbError: true };
   }
 }
 
@@ -3374,6 +3392,20 @@ export async function loadCatalogCompareMapFromSupabase(keys: {
   return result;
 }
 
+/** Fallback when the DB lease RPC is missing / Supabase is not configured: at least one process never overlaps itself. */
+const memoryLeases = new Map<string, { owner: string; until: number }>();
+
+export function acquireMemoryLease(sourceId: string, owner: string, ttlSeconds: number, now = Date.now()): boolean {
+  const cur = memoryLeases.get(sourceId);
+  if (cur && cur.until > now && cur.owner !== owner) return false;
+  memoryLeases.set(sourceId, { owner, until: now + Math.max(1, ttlSeconds) * 1000 });
+  return true;
+}
+
+export function releaseMemoryLease(sourceId: string, owner: string): void {
+  if (memoryLeases.get(sourceId)?.owner === owner) memoryLeases.delete(sourceId);
+}
+
 export async function acquireScraperCheckpointLeaseSql(
   sourceId: string,
   lockOwner: string,
@@ -3385,7 +3417,7 @@ export async function acquireScraperCheckpointLeaseSql(
   tableReady: boolean;
 }> {
   if (!supabase) {
-    return { acquired: true, cursorState: {}, cycleCount: 0, tableReady: false };
+    return { acquired: acquireMemoryLease(sourceId, lockOwner, ttlSeconds), cursorState: {}, cycleCount: 0, tableReady: false };
   }
   try {
     const { data, error } = await supabase.rpc('acquire_scraper_checkpoint_lease', {
@@ -3395,7 +3427,8 @@ export async function acquireScraperCheckpointLeaseSql(
     });
     if (error) {
       if (isMissingRpcOrTableError(error)) {
-        return { acquired: true, cursorState: {}, cycleCount: 0, tableReady: false };
+        // migration not applied: no cross-process lock available, but this process still never overlaps itself
+        return { acquired: acquireMemoryLease(sourceId, lockOwner, ttlSeconds), cursorState: {}, cycleCount: 0, tableReady: false };
       }
       return { acquired: false, cursorState: {}, cycleCount: 0, tableReady: true };
     }
@@ -3419,6 +3452,7 @@ export async function releaseScraperCheckpointLeaseSql(
   sourceId: string,
   lockOwner: string
 ): Promise<void> {
+  releaseMemoryLease(sourceId, lockOwner);
   if (!supabase) return;
   try {
     await supabase.rpc('release_scraper_checkpoint_lease', {
@@ -4018,13 +4052,15 @@ export async function getOrCreateQueryEmbeddingText(
   const vecText = formatVectorLiteral(vec);
   const qNorm = normalizeSemanticQueryText(query);
   if (supabase && qNorm) {
-    void Promise.resolve(
-      supabase.rpc('upsert_cached_query_embedding', {
-        p_query_norm: qNorm,
-        p_query_raw: query.trim().slice(0, 160),
-        p_vector_text: vecText,
-      })
-    ).catch(() => undefined);
+    runInBackground(
+      Promise.resolve(
+        supabase.rpc('upsert_cached_query_embedding', {
+          p_query_norm: qNorm,
+          p_query_raw: query.trim().slice(0, 160),
+          p_vector_text: vecText,
+        })
+      )
+    );
   }
   return { vectorText: vecText, cacheHit: false };
 }
@@ -4363,6 +4399,27 @@ export async function getSqlFoodCatalogStats(
 /**
  * בודק ומקדם מונה שעה ויום באופן אטומי מול Supabase (נסיגה בטוחה אם הטבלה טרם הורצה).
  */
+/**
+ * Gives back one persistent hit (hour + day) of `actorKey`, at most `dailyRefundCap` times per actor and day.
+ * Fails open: without the DB function (migration 20261205) or on any error nothing is refunded.
+ */
+export async function refundPersistentRateLimitSql(opts: {
+  actorKey: string;
+  dailyRefundCap: number;
+}): Promise<boolean> {
+  if (!supabase) return false;
+  try {
+    const { data, error } = await supabase.rpc('refund_api_rate_limit', {
+      p_actor_key: opts.actorKey,
+      p_daily_refund_cap: opts.dailyRefundCap,
+    });
+    if (error) return false;
+    return data === true;
+  } catch {
+    return false;
+  }
+}
+
 export async function consumePersistentRateLimitsSql(opts: {
   actorKey: string;
   hourLimit: number;

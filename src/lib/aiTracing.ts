@@ -9,6 +9,7 @@ import {
   LoggedFoodItem,
   PhotoAngleKind,
   UserRole,
+  AiGroundingDecisionRecord,
 } from '@/types/nutrition';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import {
@@ -363,6 +364,32 @@ export async function listAdminAiTraces(params: {
     totalCount: matching.length,
     savedCount,
     cap,
+  };
+}
+
+/**
+ * Grounding decisions of the newest meal traces (history queue), projected server-side so no prompt, image
+ * or raw answer leaves the database. Used by the admin grounding-quality report.
+ */
+export async function loadRecentGroundingDecisions(
+  limit = 250
+): Promise<{ setupRequired?: boolean; perTrace: Array<AiGroundingDecisionRecord[] | null> }> {
+  if (!isSupabaseConfigured || !supabase) return { perTrace: [] };
+  const { data, error } = await supabase
+    .from('ai_trace_conversations')
+    .select('id, decisions:payload->forensics->groundingDecisions')
+    .eq('queue_type', 'history')
+    .order('created_at', { ascending: false })
+    .limit(Math.min(250, Math.max(1, limit)));
+  if (error) {
+    if (isMissingTraceSchema(error.message)) return { setupRequired: true, perTrace: [] };
+    throw new Error(error.message);
+  }
+  return {
+    perTrace: (data || []).map((r) => {
+      const d = (r as unknown as { decisions?: unknown }).decisions;
+      return Array.isArray(d) ? (d as AiGroundingDecisionRecord[]) : null;
+    }),
   };
 }
 

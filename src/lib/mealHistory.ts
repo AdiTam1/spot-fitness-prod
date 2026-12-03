@@ -1,3 +1,4 @@
+import { mergeHistoryLists } from '@/lib/mealHistoryMerge';
 import {
   CoachDeletedItemNotice,
   LoggedFoodItem,
@@ -86,7 +87,12 @@ export function mergeMealPhotoStore(
 
   for (const p of photos) {
     if (!p?.dataUrl) continue;
-    const hash = computeShortPhotoHash(p.dataUrl);
+    let hash = computeShortPhotoHash(p.dataUrl);
+    // The short hash samples the data URL: if a DIFFERENT image already owns it, store this one under a suffixed key
+    // instead of silently keeping the old photo (existing keys stay valid, they are never recomputed).
+    for (let n = 2; nextStore[hash] && nextStore[hash] !== p.dataUrl && n < 50; n++) {
+      hash = `${computeShortPhotoHash(p.dataUrl)}_${n}`;
+    }
     if (!nextStore[hash]) {
       nextStore[hash] = p.dataUrl;
     }
@@ -142,10 +148,11 @@ export function formatItemBrief(item: LoggedFoodItem): string {
 
 function itemContentSignature(item: LoggedFoodItem): string {
   const comps = (item.components || [])
-    .map((c) => `${c.id}:${c.name}:${Math.round(c.grams * 10)}:${Math.round(c.macros?.calories || 0)}:${c.itemTime || ''}`)
+    .map((c) => `${c.id}:${c.name}:${Math.round((Number(c.grams) || 0) * 10)}:${Math.round(Number(c.macros?.calories) || 0)}:${c.itemTime || ''}`)
+    .sort() // order alone is not a change (matches the rollback comparison)
     .join('|');
   return [
-    item.name.trim(),
+    (item.name || '').trim(),
     Math.round((Number(item.grams) || 0) * 10),
     Math.round((Number(item.quantity) || 0) * 10),
     item.unitLabel || '',
@@ -190,12 +197,12 @@ export function computeMealItemChanges(
           Math.round((Number(prevIt.macros?.fat) || 0) * 10) !==
             Math.round((Number(nextIt.macros?.fat) || 0) * 10)
         ) {
-          summary = `${summary} (ח׳ ${nextIt.macros.protein}g · פ׳ ${nextIt.macros.carbs}g · ש׳ ${nextIt.macros.fat}g)`;
-          prevSummary = `${prevSummary} (ח׳ ${prevIt.macros.protein}g · פ׳ ${prevIt.macros.carbs}g · ש׳ ${prevIt.macros.fat}g)`;
+          summary = `${summary} (ח׳ ${nextIt.macros?.protein ?? 0}g · פ׳ ${nextIt.macros?.carbs ?? 0}g · ש׳ ${nextIt.macros?.fat ?? 0}g)`;
+          prevSummary = `${prevSummary} (ח׳ ${prevIt.macros?.protein ?? 0}g · פ׳ ${prevIt.macros?.carbs ?? 0}g · ש׳ ${prevIt.macros?.fat ?? 0}g)`;
         } else if ((prevIt.unitLabel || '') !== (nextIt.unitLabel || '')) {
           summary = `${summary} · ${nextIt.unitLabel || '—'}`;
           prevSummary = `${prevSummary} · ${prevIt.unitLabel || '—'}`;
-        } else if (prevIt.name.trim() !== nextIt.name.trim()) {
+        } else if ((prevIt.name || '').trim() !== (nextIt.name || '').trim()) {
           summary = `${summary} · ${nextIt.name}`;
           prevSummary = `${prevSummary} · ${prevIt.name}`;
         }
@@ -249,7 +256,11 @@ export function appendMealHistoryEntry(
 } {
   const prevItems = prevMeal?.items || [];
   const itemChanges = computeMealItemChanges(prevItems, nextItems);
+  // A caller that does not pass `nextMealTime` at all does not touch the time. Passing the key with
+  // `undefined`/'' means "no explicit time" (cleared), which IS a change when a time was set.
+  const timeProvided = 'nextMealTime' in params;
   const mealTimeChanged =
+    timeProvided &&
     (params.nextMealTime || '') !== (params.prevMealTime ?? prevMeal?.mealTime ?? '');
 
   if (
@@ -312,7 +323,8 @@ export function appendMealHistoryEntry(
       params.includeSnapshot !== false
         ? stripTransientCoachBadges(nextItems)
         : undefined,
-    mealTimeSnapshot: params.nextMealTime ?? prevMeal?.mealTime,
+    // '' = explicitly cleared (JSON drops `undefined`, which would read as "unknown" on rollback)
+    mealTimeSnapshot: timeProvided ? params.nextMealTime ?? '' : prevMeal?.mealTime,
   };
 
   const nextHistory = [entry, ...(prevMeal?.history || [])].slice(
@@ -329,6 +341,13 @@ export function applyCoachDiffToMeal(params: {
   coachName: string;
   nowIso?: string;
   slotName?: string;
+  /**
+   * History that already contains the event describing this change (e.g. a rollback entry built by
+   * the caller). It is kept as is and no second coach_edit event is appended.
+   */
+  presetHistory?: MealHistoryEntry[];
+  /** Overrides the text shown to the trainee in the coach-edit banner/alert. */
+  summaryText?: string;
 }): {
   meal: LoggedMealEntry;
   changed: boolean;
@@ -368,7 +387,8 @@ export function applyCoachDiffToMeal(params: {
                   : fallbackPhotos,
             }
           : { photoDataUrl: undefined, photoDataUrls: [] }),
-        history: nextMeal.history?.length ? nextMeal.history : prevMeal?.history,
+        // union with the stored history (server copy wins): a stale coach copy must not drop the trainee's newest events
+        history: nextMeal.history?.length ? mergeHistoryLists(prevMeal?.history, nextMeal.history) : prevMeal?.history,
         photoStore: nextMeal.photoStore || prevMeal?.photoStore,
         photoMetas: nextMeal.photoMetas || prevMeal?.photoMetas,
         coachEditState: nextMeal.coachEditState ?? prevMeal?.coachEditState,
@@ -404,21 +424,26 @@ export function applyCoachDiffToMeal(params: {
     return it;
   });
 
-  const histRes = appendMealHistoryEntry(prevMeal, badgedItems, {
-    timestamp: nowIso,
-    kind: feedbackChanged && itemChanges.length === 0 ? 'coach_feedback' : 'coach_edit',
-    actorId: coachId,
-    actorName: coachName,
-    actorRole: 'coach',
-    prevMealTime: prevMeal?.mealTime,
-    nextMealTime: nextMeal.mealTime,
-    summary:
-      itemChanges.length > 0
-        ? `המאמן ${coachName} ערך את הארוחה`
-        : feedbackChanged
-        ? `המאמן ${coachName} הוסיף משוב`
-        : `המאמן ${coachName} עדכן שעה ל-${nextMeal.mealTime || 'ברירת מחדל'}`,
-  });
+  let histRes: { history: MealHistoryEntry[]; entry: MealHistoryEntry | null };
+  if (params.presetHistory && params.presetHistory.length > 0) {
+    histRes = { history: params.presetHistory, entry: params.presetHistory[0] };
+  } else {
+    histRes = appendMealHistoryEntry(prevMeal, badgedItems, {
+      timestamp: nowIso,
+      kind: feedbackChanged && itemChanges.length === 0 ? 'coach_feedback' : 'coach_edit',
+      actorId: coachId,
+      actorName: coachName,
+      actorRole: 'coach',
+      prevMealTime: prevMeal?.mealTime,
+      nextMealTime: nextMeal.mealTime,
+      summary:
+        itemChanges.length > 0
+          ? `המאמן ${coachName} ערך את הארוחה`
+          : feedbackChanged
+          ? `המאמן ${coachName} הוסיף משוב`
+          : `המאמן ${coachName} עדכן שעה ל-${nextMeal.mealTime || 'ברירת מחדל'}`,
+    });
+  }
 
   const existingDeleted = prevMeal?.pendingCoachDeletedItems || [];
   const newDeleted: CoachDeletedItemNotice[] = itemChanges
@@ -431,7 +456,8 @@ export function applyCoachDiffToMeal(params: {
       historyEventId: histRes.entry?.id || '',
     }));
 
-  const summaryText = histRes.entry?.summary || `המאמן ${coachName} ערך את הארוחה`;
+  const summaryText =
+    params.summaryText || histRes.entry?.summary || `המאמן ${coachName} ערך את הארוחה`;
 
   const explicitEmptyPhotosAfterEdit =
     Array.isArray(nextMeal.photoDataUrls) &&
@@ -617,9 +643,12 @@ export function doesMealMatchHistorySnapshot(
   entry: MealHistoryEntry
 ): boolean {
   if (!Array.isArray(entry.itemsSnapshot)) return false;
-  const liveTime = (meal?.mealTime || '').trim();
-  const snapTime = (entry.mealTimeSnapshot || '').trim();
-  if (liveTime !== snapTime) return false;
+  // Events written before the snapshot recorded a time have `mealTimeSnapshot === undefined`: unknown, so do not compare.
+  if (entry.mealTimeSnapshot !== undefined) {
+    const liveTime = (meal?.mealTime || '').trim();
+    const snapTime = (entry.mealTimeSnapshot || '').trim();
+    if (liveTime !== snapTime) return false;
+  }
 
   const liveItems = meal?.items || [];
   const snapItems = entry.itemsSnapshot;
@@ -684,4 +713,83 @@ export function filterUnacceptedSuggestedExtras(
     filtered.push(ex);
   }
   return filtered;
+}
+
+/**
+ * State a meal editor should hold after the SERVER replaced the meal (rollback to a history
+ * snapshot): the server copy is the source of truth, so the local draft is replaced, never merged.
+ * Returns fresh arrays so callers can hand them straight to React state.
+ */
+export function adoptServerMealState(
+  meal: Pick<LoggedMealEntry, 'items' | 'mealTime'> | undefined | null,
+  fallbackMealTime = ''
+): { items: LoggedFoodItem[]; mealTime: string } {
+  return {
+    items: Array.isArray(meal?.items) ? [...meal!.items] : [],
+    mealTime: meal?.mealTime || fallbackMealTime,
+  };
+}
+
+/**
+ * Photo to show for a history event's attached photo. The meal's current photo list is used only for the
+ * NEWEST event that has photos: for older events its positional index belongs to a different submission,
+ * so a photo evicted from the store must show nothing rather than an unrelated picture.
+ */
+export function pickHistoryPhotoUrl(params: {
+  hash: string;
+  idx: number;
+  photoStore: Record<string, string>;
+  retryDataUrl?: string;
+  mealPhotoUrls?: string[];
+  isLatestPhotoEvent: boolean;
+}): string | undefined {
+  return (
+    params.photoStore[params.hash] ||
+    params.retryDataUrl ||
+    (params.isLatestPhotoEvent ? params.mealPhotoUrls?.[params.idx] : undefined) ||
+    undefined
+  );
+}
+
+/** New history list with `event` first, capped like every other history write. */
+export function prependHistoryEvent(
+  history: MealHistoryEntry[] | undefined,
+  event: MealHistoryEntry
+): MealHistoryEntry[] {
+  return [event, ...(history || [])].slice(0, MAX_MEAL_HISTORY_ENTRIES);
+}
+
+/**
+ * History event for a resolved edit conflict. It stores the version that was NOT kept (items + meal time) as a
+ * snapshot, so it stays in the meal history and can be brought back with "החזר למצב זה".
+ * - 'conflict_override': the actor kept their own version; the other side's version was replaced.
+ * - 'conflict_discard':  the actor took the other side's version; the actor's own version was set aside.
+ */
+export function buildConflictHistoryEvent(params: {
+  kind: 'conflict_override' | 'conflict_discard';
+  nowIso: string;
+  actor: { id: string; name: string; role: UserRole };
+  discardedItems: LoggedFoodItem[];
+  discardedMealTime?: string;
+}): MealHistoryEntry {
+  const other = params.actor.role === 'trainee' ? 'המאמן' : 'המתאמן';
+  const totals = sumMacros(params.discardedItems);
+  const brief = `${(params.discardedItems || []).length} פריטים, ${totals.calories} קק"ל`;
+  const summary =
+    params.kind === 'conflict_override'
+      ? `${params.actor.name} בחר לשמור את הגרסה שלו. הגרסה של ${other} (${brief}) נשמרה בהיסטוריה וניתן להחזיר אותה.`
+      : `${params.actor.name} בחר בגרסה של ${other}. הגרסה שלו (${brief}) נשמרה בהיסטוריה וניתן להחזיר אותה.`;
+  return {
+    id: `mh-cf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: params.nowIso,
+    timeLabel: formatHebrewTimeLabel(params.nowIso),
+    kind: params.kind,
+    actorId: params.actor.id,
+    actorName: params.actor.name,
+    actorRole: params.actor.role,
+    summary,
+    itemsSnapshot: stripTransientCoachBadges(params.discardedItems || []),
+    // '' = no explicit time (JSON drops undefined, which would read as "unknown" on rollback)
+    mealTimeSnapshot: params.discardedMealTime ?? '',
+  };
 }

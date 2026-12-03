@@ -1,6 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { readJsonBounded } from '@/lib/boundedBody';
+import { createChargedCaller } from '@/lib/chargedCall';
+import { parsePrepFields } from '@/lib/prepState';
 import { waitUntil } from '@vercel/functions';
 import { ISRAELI_FOOD_CATALOG, calculateMacrosForGrams } from '@/data/israeliFoodCatalog';
+import { getBlockedCatalogIds } from '@/lib/catalogGroundingBlocks';
+import { smartHebrewMealParser } from '@/lib/mealTextFallback';
+import {
+  buildCatalogReferenceBlock,
+  isPromptReferencesEnabled,
+  selectHistoryReferences,
+  rankCustomFoodsForPrompt,
+} from '@/lib/aiPromptReferences';
 import {
   getMergedCatalogItems,
   searchSqlAndCachedCatalog,
@@ -43,6 +54,8 @@ import {
 import {
   buildRateLimitBlockedPayload,
   consumeRoleRateLimit,
+  refundRoleRateLimit,
+  type RoleRateLimitResult,
   recordRateLimitTelemetry,
 } from '@/lib/roleRateLimit';
 import { authenticateActiveSession } from '@/lib/liveAuth';
@@ -107,175 +120,6 @@ export const runtime = 'nodejs';
 export const maxDuration = 300;
 export const dynamic = 'force-dynamic';
 export const fetchCache = 'force-no-store';
-
-/**
- * מנתח טקסט עברי חכם (גיבוי לזיהוי טקסטואלי כשאין חיבור ל-Gemini)
- * מזהה כמויות ומאכלים מתוך טקסט חופשי בעברית ("2 ביצים, כף טחינה, פסטה")
- */
-function smartHebrewMealParser(
-  text: string,
-  sourceType: 'ai-photo' | 'ai-text',
-  customUnits?: TraineeCustomUnit[],
-  catalogPool: FoodCatalogItem[] = ISRAELI_FOOD_CATALOG
-): LoggedFoodItem[] {
-  const normalized = text.trim();
-  if (!normalized) return [];
-
-  const matchedItems: LoggedFoodItem[] = [];
-
-  const keywordMap: {
-    keywords: string[];
-    catalogId: string;
-    defaultUnitIdx: number;
-  }[] = [
-    { keywords: ['פסטה', 'מקרוני', 'פנה', 'ריגטוני', 'ספגטי', 'פוזילי', 'פטוציני', 'אטריות', 'פתיתים', 'קוסקוס'], catalogId: 'pasta-cooked', defaultUnitIdx: 0 },
-    { keywords: ['קרמבו'], catalogId: 'krembo-strauss', defaultUnitIdx: 0 },
-    { keywords: ['קוטג׳ 3', "קוטג' 3"], catalogId: 'cottage-tnuva-3', defaultUnitIdx: 1 },
-    { keywords: ['קוטג', 'קוטג׳', "קוטג'"], catalogId: 'cottage-tnuva-5', defaultUnitIdx: 1 },
-    { keywords: ['גבינה לבנה'], catalogId: 'white-cheese-tnuva-5', defaultUnitIdx: 0 },
-    { keywords: ['שניצל'], catalogId: 'schnitzel-homemade', defaultUnitIdx: 0 },
-    { keywords: ['חזה עוף', 'עוף', 'פרגית'], catalogId: 'chicken-breast-grilled', defaultUnitIdx: 0 },
-    { keywords: ['אורז'], catalogId: 'basmati-rice-cooked', defaultUnitIdx: 0 },
-    { keywords: ['ביצים', 'ביצה', 'חביתה', 'מקושקשת'], catalogId: 'egg-whole', defaultUnitIdx: 0 },
-    { keywords: ['טחינה גולמית'], catalogId: 'raw-tahini', defaultUnitIdx: 0 },
-    { keywords: ['טחינה'], catalogId: 'prepared-tahini', defaultUnitIdx: 0 },
-    { keywords: ['לחם קל'], catalogId: 'light-bread', defaultUnitIdx: 1 },
-    { keywords: ['לחם', 'כוסמין', 'פרוסות', 'פרוסה', 'טוסט'], catalogId: 'spelt-bread-sliced', defaultUnitIdx: 0 },
-    { keywords: ['במבה'], catalogId: 'bamba-osem', defaultUnitIdx: 0 },
-    { keywords: ['מילקי'], catalogId: 'milky-strauss', defaultUnitIdx: 0 },
-    { keywords: ['דנונה', 'יוגורט', 'פרו', 'pro'], catalogId: 'danone-pro-20', defaultUnitIdx: 0 },
-    { keywords: ['משקה חלבון', 'go'], catalogId: 'go-protein-milkshake', defaultUnitIdx: 0 },
-    { keywords: ['טונה בשמן'], catalogId: 'tuna-in-oil', defaultUnitIdx: 0 },
-    { keywords: ['טונה'], catalogId: 'tuna-in-water', defaultUnitIdx: 0 },
-    { keywords: ['שיבולת שועל', 'קוואקר', 'דייסה'], catalogId: 'oats-quaker', defaultUnitIdx: 1 },
-    { keywords: ['סלמון', 'דג'], catalogId: 'salmon-fillet-baked', defaultUnitIdx: 0 },
-    { keywords: ['שמן זית', 'שמן'], catalogId: 'olive-oil', defaultUnitIdx: 1 },
-    { keywords: ['אבוקדו'], catalogId: 'avocado-fresh', defaultUnitIdx: 1 },
-    { keywords: ['בטטה'], catalogId: 'sweet-potato-baked', defaultUnitIdx: 0 },
-    { keywords: ['גבינה צהובה 28', 'עמק 28'], catalogId: 'emek-cheese-28', defaultUnitIdx: 0 },
-    { keywords: ['גבינה צהובה', 'עמק'], catalogId: 'emek-cheese-9', defaultUnitIdx: 0 },
-    { keywords: ['שוקולד מריר'], catalogId: 'dark-chocolate-70', defaultUnitIdx: 0 },
-    { keywords: ['שוקולד'], catalogId: 'chocolate-para-milk', defaultUnitIdx: 0 },
-    { keywords: ['עוגייה', 'עוגיות'], catalogId: 'chocolate-chip-cookie', defaultUnitIdx: 0 },
-    { keywords: ['סקופ', 'אבקת חלבון', 'שייק חלבון', 'חלבון'], catalogId: 'whey-protein-scoop', defaultUnitIdx: 0 },
-    { keywords: ['בננה'], catalogId: 'banana-fresh', defaultUnitIdx: 0 },
-    { keywords: ['תפוח'], catalogId: 'apple-fresh', defaultUnitIdx: 0 },
-    { keywords: ['שקדים', 'אגוזים'], catalogId: 'almonds-natural', defaultUnitIdx: 0 },
-    { keywords: ['סלט', 'ירקות'], catalogId: 'israeli-salad', defaultUnitIdx: 0 },
-    { keywords: ['בקר', 'סטייק', 'סינטה'], catalogId: 'Beef-lean-steak', defaultUnitIdx: 0 },
-    { keywords: ['יין אדום יבש'], catalogId: 'red-wine-dry', defaultUnitIdx: 0 },
-    { keywords: ['יין לבן'], catalogId: 'white-wine', defaultUnitIdx: 0 },
-    { keywords: ['יין חצי יבש', 'יין אדום', 'יין'], catalogId: 'red-wine-semi-dry', defaultUnitIdx: 0 },
-    { keywords: ['בירה'], catalogId: 'beer-lager', defaultUnitIdx: 0 },
-    { keywords: ['חלב'], catalogId: 'milk-tnuva-3', defaultUnitIdx: 0 },
-  ];
-
-  // פיצול המשפט לפי פסיקים או ו' החיבור
-  const segments = normalized
-    .split(/[,+\n]|(?:\s+ו(?=[^\s]))/g)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  const usedCatalogIds = new Set<string>();
-
-  for (const seg of segments.length > 0 ? segments : [normalized]) {
-    const segLower = seg.toLowerCase();
-    let matchedCatalogId: string | undefined;
-
-    for (const entry of keywordMap) {
-      if (entry.keywords.some((kw) => segLower.includes(kw))) {
-        matchedCatalogId = entry.catalogId;
-        break;
-      }
-    }
-
-    // גיבוי כללי לפי התאמה לשמות המוצרים בקטלוג הישראלי (מונע התאמה למשקאות מים/תה נקיים)
-    if (!matchedCatalogId) {
-      const segGuard = inspectBeverageOrWaterGuard(segLower);
-      const cleanedWord = segLower
-        .replace(/\d+(?:\.\d+)?/g, '')
-        .replace(/(?:גרם|ק"ג|מ"ל|מ׳ל|מ״ל|מל|יחידות|יחידה|כוסות|כוס|כפות|כף|פרוסות|פרוסה|גביע|חצי|ml)/gi, '')
-        .trim();
-      if (cleanedWord.length >= 2 && segGuard.kind === 'none') {
-        const directMatch = catalogPool.find((c) =>
-          c.name.toLowerCase().includes(cleanedWord)
-        );
-        matchedCatalogId = directMatch?.id;
-      }
-    }
-
-    if (!matchedCatalogId) continue;
-    if (usedCatalogIds.has(`${matchedCatalogId}-${seg}`)) continue;
-    const catalogItem = catalogPool.find((c) => c.id === matchedCatalogId);
-    if (!catalogItem) continue;
-
-    usedCatalogIds.add(`${matchedCatalogId}-${seg}`);
-
-    // בדיקה אם צוין משקל/נפח מפורש בגרמים או במ"ל (למשל "200 גרם יין" / "200 מ״ל חלב")
-    const gramsOrMlMatch = seg.match(/(\d+)\s*(?:(גרם|ג'|ג׳|gr|g)|(מ"ל|מ׳ל|מ״ל|מל|ml))/i);
-    if (gramsOrMlMatch) {
-      const rawAmount = Number(gramsOrMlMatch[1]);
-      const isMl = Boolean(gramsOrMlMatch[3]);
-      // שמן בצפיפות ~0.92g/ml אם הוזן במ"ל; נוזלים מימיים/יין/בירה/חלב קרובים ל-1g/ml
-      const explicitGrams =
-        isMl && catalogItem.id === 'olive-oil'
-          ? Math.max(1, Math.round(rawAmount * 0.92))
-          : rawAmount;
-      matchedItems.push({
-        id: `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        name: catalogItem.name,
-        unitLabel: isMl ? `${rawAmount} מ"ל (${explicitGrams} גרם)` : `${explicitGrams} גרם`,
-        quantity: 1,
-        grams: explicitGrams,
-        macros: calculateMacrosForGrams(catalogItem.per100g, explicitGrams),
-        source: sourceType,
-      });
-      continue;
-    }
-
-    // בדיקה אם צוין מספר יחידות
-    let multiplier = 1;
-    const numMatch = seg.match(/(?:^|\s)(\d+(?:\.\d+)?)\s+/);
-    if (numMatch) {
-      multiplier = Number(numMatch[1]);
-    } else if (seg.includes('שתי ') || seg.includes('שני ') || seg.includes('פעמיים')) {
-      multiplier = 2;
-    } else if (seg.includes('שלוש ') || seg.includes('שלושה ')) {
-      multiplier = 3;
-    } else if (seg.includes('חצי ')) {
-      multiplier = 0.5;
-    }
-
-    const baseUnit = catalogItem.units[0];
-    const matchedCustomUnit = (customUnits || []).find(
-      (u) =>
-        (u.unitName && segLower.includes(u.unitName.toLowerCase())) ||
-        (u.foodNameKeyword &&
-          segLower.includes(u.foodNameKeyword.toLowerCase()) &&
-          (!u.unitName || segLower.includes('צלחת') || segLower.includes('קערה') || segLower.includes('קופס')))
-    );
-    const unitGrams = matchedCustomUnit ? matchedCustomUnit.grams : baseUnit.grams;
-    const unitNameLabel = matchedCustomUnit ? matchedCustomUnit.unitName : baseUnit.label;
-    const totalGrams = Math.round(unitGrams * multiplier);
-
-    matchedItems.push({
-      id: `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      name: catalogItem.name,
-      unitLabel:
-        multiplier === 1
-          ? unitNameLabel.includes('גרם')
-            ? unitNameLabel
-            : `${unitNameLabel} (${totalGrams} גרם)`
-          : `${multiplier} × ${unitNameLabel.replace(/\s*\(\d+\s*גרם\)/, '')} (${totalGrams} גרם)`,
-      quantity: multiplier,
-      grams: totalGrams,
-      macros: calculateMacrosForGrams(catalogItem.per100g, totalGrams),
-      source: sourceType,
-    });
-  }
-
-  return matchedItems;
-}
 
 type GeminiPart = GeminiContentPart;
 
@@ -410,6 +254,16 @@ async function resolveValidatedImages(
   return resolved.filter((x): x is ValidatedAiImage => Boolean(x));
 }
 
+/** Request body cap (images arrive mostly as media URLs; inline base64 is bounded by this). */
+const MAX_ANALYZE_BODY_BYTES = 12 * 1024 * 1024;
+
+/** Thrown by the per-request charge wrapper when the hour/day budget is exhausted right before a Gemini call. */
+class AiQuotaBlocked extends Error {
+  constructor(public readonly rl: RoleRateLimitResult) {
+    super('AI_QUOTA_BLOCKED');
+  }
+}
+
 async function callGeminiStructured(
   apiKey: string,
   parts: GeminiPart[],
@@ -462,10 +316,6 @@ function formatContextParamsPrompt(ctx?: AiContextParams): string {
     lines.push(
       '- שיטת הכנה: המשתמש סימן אפוי/גריל — אל תניח טיגון בשמן עמוק.'
     );
-  } else {
-    lines.push(
-      '- שמן בישול / טיגון (שקוף ומופרד מרטבים): לא צוין אחרת — במנות שנראות מטוגנות/מושחמות/מוקפצות (שניצל מצופה פריך, בצל מושחם במג׳דרה, חביתה), הצג שורת מרכיב גלויה של שמן טיגון (visual-estimate) כדי שהמשתמש יראה וידייק אם אפוי/ספריי; במזונות נקיים ולא שומניים אל תמציא שמן.'
-    );
   }
 
   if (ctx.chipQuantities && Object.keys(ctx.chipQuantities).length > 0) {
@@ -514,7 +364,7 @@ function formatContextParamsPrompt(ctx?: AiContextParams): string {
   }
   if (ctx.strictUserList) {
     lines.push(
-      '- נעילת רשימה קפדנית (strictUserList=true): המתאמן אישר כי פירט במדויק את כל המרכיבים שאכל! אסור בהחלט להוסיף או לנחש מרכיבים שלא צוינו בטקסט (גם אם נראה בצלחת רכיב דומה כמו סלק במקום כבד — הצמד לשם ולגרמים שהמתאמן כתב!). החזר suggestedExtras כמערך ריק [].'
+      '- נעילת רשימה קפדנית (strictUserList=true): ראה כלל 4 — רק מה שנכתב, ללא ניחוש מרכיבים, suggestedExtras ריק.'
     );
   }
   if (Array.isArray(ctx.activeChipLabels) && ctx.activeChipLabels.length > 0) {
@@ -549,6 +399,18 @@ function mapSingleRawGeminiItem(
   const macros = (it.macros as Record<string, number>) || {};
   const rawPer100 = (it.per100g as Record<string, number>) || null;
   const grams = clampGrams(it.grams, 100);
+  const aiQualityFlags: string[] = [];
+  const rawGramsNum = Number(it.grams);
+  if (!Number.isFinite(rawGramsNum) || rawGramsNum <= 0) aiQualityFlags.push('grams_defaulted');
+  if (
+    rawPer100 &&
+    (Number(rawPer100.calories) > 950 ||
+      Number(rawPer100.protein) > 100 ||
+      Number(rawPer100.carbs) > 100 ||
+      Number(rawPer100.fat) > 100)
+  ) {
+    aiQualityFlags.push('per100g_clamped');
+  }
   const parsedPer100g =
     rawPer100 && Number.isFinite(Number(rawPer100.calories))
       ? {
@@ -558,6 +420,14 @@ function mapSingleRawGeminiItem(
           fat: Math.round(sanitizeNumber(rawPer100.fat, 0, 100, 0) * 10) / 10,
         }
       : undefined;
+  const rawBasis = typeof it.valueBasis === 'string' ? it.valueBasis.trim().toLowerCase() : '';
+  const aiValueBasis: 'own' | 'catalog' | 'blend' | 'label' | undefined =
+    rawBasis === 'own' || rawBasis === 'catalog' || rawBasis === 'blend' || rawBasis === 'label'
+      ? rawBasis
+      : undefined;
+  const aiRefId = /^[RH]\d{1,2}$/i.test(String(it.refId ?? '').trim())
+    ? String(it.refId).trim().toUpperCase()
+    : undefined;
   const visualReason = sanitizeText(it.visualReason, 160) || undefined;
   const fromUserText = typeof it.fromUserText === 'boolean' ? it.fromUserText : undefined;
 
@@ -616,6 +486,10 @@ function mapSingleRawGeminiItem(
     ...(spiceDetails && spiceDetails.length > 0 ? { spiceDetails } : {}),
     inputConfidence,
     ...(rawComponents ? { components: rawComponents } : {}),
+    ...(aiQualityFlags.length > 0 ? { aiQualityFlags } : {}),
+    ...(aiValueBasis ? { aiValueBasis } : {}),
+    ...(aiRefId ? { aiRefId } : {}),
+    ...parsePrepFields(it, { sanitizeText, sanitizeNumber }),
   };
 
   return rawComponents && rawComponents.length > 0
@@ -739,8 +613,9 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
     telemetryTargetTraineeId = sessionUser.id;
     ctx.setActor(sessionUser);
 
-    // 2. הגנת Rate-Limit לפי תפקיד (דקה / שעה / יום)
-    const rl = await consumeRoleRateLimit(sessionUser, 'ai_analyze');
+    // 2. הגנת Rate-Limit: רק חלון הדקה (בזיכרון, זול) לפני קריאת הגוף. מכסת השעה/יום נגבית
+    //    רק מיד לפני קריאת Gemini (callGeminiCharged), כך שבקשות פסולות/ענק לא שורפות מכסה.
+    const rl = await consumeRoleRateLimit(sessionUser, 'ai_analyze', 'minute');
     if (!rl.allowed) {
       const fallback = 'הגעת למכסת פענוחי ה-AI. ניתן להזין מוצרים מהמאגר.';
       recordRateLimitTelemetry(ctx, rl, { fallbackMessageHe: fallback });
@@ -751,15 +626,23 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       });
     }
 
-    let body: Record<string, unknown>;
-    try {
-      body = (await request.json()) as Record<string, unknown>;
-    } catch {
+    const bounded = await readJsonBounded(request, MAX_ANALYZE_BODY_BYTES);
+    if (!bounded.ok) {
+      if (bounded.reason === 'too_large') {
+        ctx.setErrorCode('PAYLOAD_TOO_LARGE', 'גוף הבקשה גדול מדי');
+        return NextResponse.json(
+          { error: 'הבקשה גדולה מדי. נסה לצלם/לצרף תמונות קטנות יותר.' },
+          { status: 413 }
+        );
+      }
       return NextResponse.json(
         { error: 'מבנה הבקשה אינו תקין (JSON)' },
         { status: 400 }
       );
     }
+    const body = (bounded.value && typeof bounded.value === 'object'
+      ? bounded.value
+      : {}) as Record<string, unknown>;
     const {
       mode = 'analyze',
       imageDataUrl,
@@ -938,6 +821,13 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       if (res.rawText !== undefined) traceForensics.rawGeminiResponseText = res.rawText;
       if (res.parsed !== undefined) traceForensics.rawGeminiParsedJson = res.parsed;
       if (res.finishReason) traceForensics.finishReason = res.finishReason;
+      if (res.parsed && (res.parsed as { truncated?: unknown }).truncated === true) {
+        pushTraceStep(
+          'gemini_truncated',
+          'התשובה נקטעה במגבלת הטוקנים — נשמרו הפריטים השלמים בלבד (ייתכן שחסרים פריטים)',
+          'warn'
+        );
+      }
       if (res.safetyRatings) traceForensics.safetyRatings = res.safetyRatings;
       if (res.usageMetadata) traceForensics.usageMetadata = res.usageMetadata;
       const attemptStep = buildGeminiAttemptTraceStep(
@@ -1006,6 +896,21 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
         : '';
     const apiKey = safeCustomKey || cleanGeminiKey(process.env.GEMINI_API_KEY);
 
+    // מכסת שעה/יום נגבית פעם אחת לבקשה, מיד לפני קריאת Gemini הראשונה. כשל מערכת (אין תשובה
+    // מהמודל, לא ביטול משתמש) מחזיר את הפגיעה (מוגבל ביום ב-DB).
+    const callGeminiCharged = createChargedCaller({
+      charge: async () => {
+        const charge = await consumeRoleRateLimit(sessionUser, 'ai_analyze', 'persistent');
+        if (!charge.allowed) throw new AiQuotaBlocked(charge);
+        return true;
+      },
+      onBlocked: () => {
+        throw new Error('AI_QUOTA_BLOCKED');
+      },
+      refund: () => refundRoleRateLimit(sessionUser, 'ai_analyze'),
+      call: callGeminiStructured,
+    });
+
     // 3א. תמלול הקלטה קולית מהמיקרופון (פתרון מלא ל-iOS / PWA שבהם SpeechRecognition אינו זמין)
     if (mode === 'transcribe-audio') {
       const rawAudio = typeof audioDataUrl === 'string' ? audioDataUrl.trim() : '';
@@ -1041,7 +946,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       ];
       recordSentPrompt(transcribeParts);
 
-      const transcribeRes = await callGeminiStructured(
+      const transcribeRes = await callGeminiCharged(
         apiKey,
         transcribeParts,
         {
@@ -1684,6 +1589,13 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
             coachName: sessionUser.name,
             nowIso,
             slotName: targetSlotName,
+            // keep the coach_ai event (with its AI snapshot) instead of replacing it with a coach_edit event
+            ...(histRes.entry && histRes.history[0] === histRes.entry
+              ? {
+                  presetHistory: histRes.history,
+                  summaryText: `המאמן ${sessionUser.name} ערך את הארוחה`,
+                }
+              : {}),
           });
           updatedMeal = coachDiff.meal;
           if (coachDiff.changed) {
@@ -1901,7 +1813,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       });
       recordSentPrompt(parts, imageTraceCtx);
 
-      const res = await callGeminiStructured(apiKey, parts, {
+      const res = await callGeminiCharged(apiKey, parts, {
         perAttemptTimeoutMs: 18_000,
         totalBudgetMs: 45_000,
       });
@@ -2050,7 +1962,7 @@ ${nonSkippedPairs
 
         const clarParts: GeminiPart[] = [{ text: clarPrompt }];
         recordSentPrompt(clarParts);
-        const clarRes = await callGeminiStructured(apiKey, clarParts, {
+        const clarRes = await callGeminiCharged(apiKey, clarParts, {
           perAttemptTimeoutMs: 20_000,
           totalBudgetMs: 45_000,
         });
@@ -2182,8 +2094,10 @@ ${nonSkippedPairs
       const mealTimelineForAdj = buildCompactMealTimelineForAi(existingMealForAdj);
       const customFoodsHint =
         priorityCustomCatalog.length > 0
-          ? `\nמוצרים אישיים מוגדרים של המשתמש (עדיפות עליונה לשם ולערכים ל-100 גרם אם מוזכרים!): ${priorityCustomCatalog
-              .slice(0, 35)
+          ? `\nמוצרים אישיים מוגדרים של המשתמש (עדיפות עליונה לשם ולערכים ל-100 גרם אם מוזכרים!): ${rankCustomFoodsForPrompt(
+              priorityCustomCatalog,
+              `${cleanAdjustment} ${cleanBaseItems.map((b) => b?.name || '').join(' ')}`
+            )
               .map(
                 (cf) =>
                   `${cf.name} (${Math.round(cf.per100g.calories)} קק״ל/100g, ח:${cf.per100g.protein}, פ:${cf.per100g.carbs}, ש:${cf.per100g.fat})`
@@ -2304,7 +2218,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
         });
         recordSentPrompt(parts, imageTraceCtx);
 
-        const res = await callGeminiStructured(apiKey, parts, {
+        const res = await callGeminiCharged(apiKey, parts, {
           perAttemptTimeoutMs: 28_000,
           fallbackAttemptTimeoutMs: 23_500,
           totalBudgetMs: 120_000,
@@ -2604,6 +2518,8 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
           "fromUserText": false,
           "inputConfidence": "visual-estimate",
           "componentRole": "ingredient",
+          "prepState": "מבושל",
+          "prepAlternative": { "stateLabel": "יבש", "gramsRatio": 0.4, "per100g": { "calories": 360, "protein": 7.0, "carbs": 79, "fat": 0.6 } },
           "per100g": { "calories": 130, "protein": 2.7, "carbs": 28.2, "fat": 0.3 },
           "macros": { "calories": 156, "protein": 3.2, "carbs": 33.8, "fat": 0.4 }
         },
@@ -2643,52 +2559,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
       "visualReason": "זוהה חזותית בצלחת לצד המנות שצוינו",
       "per100g": { "calories": 76, "protein": 1.6, "carbs": 7.6, "fat": 5.0 },
       "macros": { "calories": 76, "protein": 1.6, "carbs": 7.6, "fat": 5.0 },
-      "components": [
-        {
-          "name": "ירקות טריים חתוכים (חסה / עגבנייה / מלפפון)",
-          "unitLabel": "50 גרם",
-          "quantity": 1,
-          "grams": 50,
-          "fromUserText": false,
-          "inputConfidence": "visual-estimate",
-          "componentRole": "ingredient",
-          "per100g": { "calories": 18, "protein": 1.0, "carbs": 3.5, "fat": 0.2 },
-          "macros": { "calories": 9, "protein": 0.5, "carbs": 1.8, "fat": 0.1 }
-        },
-        {
-          "name": "תירס גרעינים",
-          "unitLabel": "20 גרם",
-          "quantity": 1,
-          "grams": 20,
-          "fromUserText": false,
-          "inputConfidence": "visual-estimate",
-          "componentRole": "ingredient",
-          "per100g": { "calories": 86, "protein": 3.2, "carbs": 19.0, "fat": 1.2 },
-          "macros": { "calories": 17, "protein": 0.6, "carbs": 3.8, "fat": 0.2 }
-        },
-        {
-          "name": "אבוקדו",
-          "unitLabel": "20 גרם",
-          "quantity": 1,
-          "grams": 20,
-          "fromUserText": false,
-          "inputConfidence": "visual-estimate",
-          "componentRole": "ingredient",
-          "per100g": { "calories": 160, "protein": 2.0, "carbs": 8.5, "fat": 14.7 },
-          "macros": { "calories": 32, "protein": 0.4, "carbs": 1.7, "fat": 2.9 }
-        },
-        {
-          "name": "זיתים",
-          "unitLabel": "10 גרם",
-          "quantity": 1,
-          "grams": 10,
-          "fromUserText": false,
-          "inputConfidence": "visual-estimate",
-          "componentRole": "ingredient",
-          "per100g": { "calories": 180, "protein": 1.0, "carbs": 3.0, "fat": 18.0 },
-          "macros": { "calories": 18, "protein": 0.1, "carbs": 0.3, "fat": 1.8 }
-        }
-      ]
+      "components": [ "...מרכיבים באותו מבנה כמו ב-items (כלל 1)..." ]
     }
   ]
 }
@@ -2699,9 +2570,11 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
    - אם בתמונה מופיעה **טבלת ערכים תזונתיים**:
      * אם המשתמש כבר הזין עבור התמונה שם מוצר (תחת "שייך למוצר שהזין המתאמן") או ששם המותג/המוצר ברור מהאריזה או מהקשר הטקסט — חלץ את הערכים המדויקים ל-100 גרם/מנה, הכפל בכמות הסבירה/מדווחת וכלול ישירות ב-"items" (ואל תשאל שאלת הבהרה).
      * אם לא צוין שם מוצר על התווית ואין בתמונה/טקסט אינדיקציה ברורה *של איזה מוצר הטבלה* (או למה בצלחת היא מתייחסת) — **אל תנחש סתם ואל תכניס קלוריות שגויות ל-"items"**! הכנס ל-"items" רק את הפריטים הברורים האחרים (אם קיימים), והחזר שאלה ב-"clarificationQuestions" עם 2–4 אפשרויות סבירות + הערכים שחולצו מהטבלה ב-"per100gEstimate". (החזר clarificationQuestions ריק [] כשהכל ברור).
+   - **ערכי תווית/תגית מחייבים תמיד:** כשהערכים של פריט נלקחו מטבלת ערכים תזונתיים/תווית אריזה בתמונה, או שהמתאמן כתב או בחר לפריט מספר קלוריות/ערכי מאקרו מפורשים (כולל תגית קלורית) — הצמד אליהם בדיוק (המר לפי הגרמים; אם הטבלה היא של מצב יבש והמנה מבושלת — המר מצב לפי כלל 6 ועדיין סמן label), הוסף לפריט \`"valueBasis": "label"\`, ואל תחליף אותם בערכי ייחוס, במאגר או בהערכה שלך. זה גובר על כל כלל אחר שנוגע לערכים תזונתיים.
 1. **פיצול מנות מורכבות למרכיבים (\`components\`) — רמה 3 מקסימום (תקף גם ל-"items" וגם ל-"suggestedExtras"!):**
    - כאשר המנה בצלחת (בין אם ב-"items" ובין אם בהצעה ב-"suggestedExtras") היא **מנה מעורבת/מורכבת/מבושלת** (כגון מג׳דרה, שקשוקה, מוקפץ, פסטה ברוטב, שניצל מטוגן, סלט ירקות עם תוספות כמו תירס/אבוקדו/זיתים/גבינה/רוטב, כריך, קפה עם חלב) — **לעולם אל תאחד אותה לפריט שטוח בודד ללא פירוט**! החזר אותה כפריט אב אחד (למשל \`"מג׳דרה"\` או \`"סלט ירקות עם תוספות"\`) והכנס ל-\`"components"\` את המרכיבים השונים המרכיבים אותה (למשל אורז מבושל, עדשים ירוקות, בצל מטוגן, שמן בישול; או ירקות טריים, תירס, אבוקדו, זיתים, שמן/רוטב), כך שסכום המשקל והמאקרו של המרכיבים יהיה תואם לסך המנה.
    - פריט פשוט, שלם או ארוז (בננה, ביצה קשה, גביע קוטג׳, תפוח, פיתה ריקה) נשאר פריט שטוח **ללא \`components\`**. אסור לקנן \`components\` בתוך \`components\`.
+   - **רוטב/נוזל משותף למנה** (רוטב עגבניות של קציצות, רוטב פסטה, מרק/ציר סביב העיקר, תבשיל ברוטב): הפרד תמיד למרכיבים נפרדים — העיקר (קציצות, עוף, ירק) עם גרמים ו-\`per100g\` משלו, והרוטב כמרכיב עם \`componentRole: "sauce"\`, גרמים ו-\`per100g\` של הרוטב עצמו (כולל השמן והסוכר שבו) — כדי שהמתאמן יוכל לשנות את היחס ביניהם. אם דווח משקל כולל למנה, חלק אותו ביניהם לפי הערכה חזותית (הסכום שווה למשקל שדווח) והסבר את החלוקה ב-\`visualReason\`; אם דווחו כמויות נפרדות — שמור אותן בדיוק.
 2. **איחוד תבלינים ושקיפות שמן בישול vs רטבים:**
    - תבלינים זניחים (מלח, פלפל, מעט עשבי תיבול) שסכומם המצטבר מתחת ל־**10 קק״ל** במנה — **אל תוסיף שורה עבורם**.
    - אם סך התבלינים במנה הוא **10 קק״ל ומעלה** — אחד את כולם לשורת מרכיב **אחת בלבד** עם \`name: "תבלינים"\`, \`componentRole: "spice-group"\`, ורשימת השמות במערך \`"spiceDetails": ["פפריקה", "כמון", ...]\`.
@@ -2712,12 +2585,16 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
    - אם המתאמן ציין פריט בשם בלבד *ללא משקל*, הערך את הגרמים שלו מהתמונה ומכלי ההגשה. אם ניתן משקל נטו כולל של המנה ("netFoodWeightGrams"), שמור גרמים מפורשים כפי שהם והתאם רק את הפריטים חסרי המשקל לסה"כ הנטו.
 4. מדיניות פריטים נוספים שלא הוזכרו בטקסט (strict vs hybrid):
    - אם "strictUserList=true": המתאמן אישר כי פירט הכל. החזר ב-"items" **אך ורק** את הפריטים שצוינו בטקסט, והחזר "suggestedExtras": [] (מערך ריק).
-   - אם המתאמן כתב תיאור ארוחה חלקי (ללא strictUserList=true): הכנס ל-"items" את כל הפריטים שציין בטקסט במדויק ("fromUserText": true). אם אתה מזהה בתמונה *בביטחון גבוה* רכיב או מנה נפרדת נוספת ש*אינה* אחד המרכיבים שהמתאמן כבר הזכיר (ושלא נחשב כשמן טיגון של מנה קיימת), הוסף אותו אך ורק ל-"suggestedExtras" עם הסבר קצר ב-"visualReason". **חובה**: אם ההצעה ב-"suggestedExtras" מורכבת מכמה מרכיבים (למשל סלט עם תירס/אבוקדו/זיתים/גבינה/רוטב, טוסט או שייק), פרט אותם בתוך \`"components"\` של אותו פריט (בדיוק לפי כלל 1, עם שם, גרם, \`per100g\` ו-\`macros\` לכל תת־מרכיב) כדי שהמתאמן יוכל לפתוח ולערוך כל מרכיב בנפרד!
+   - אם המתאמן כתב תיאור ארוחה חלקי (ללא strictUserList=true): הכנס ל-"items" את כל הפריטים שציין בטקסט במדויק ("fromUserText": true). אם אתה מזהה בתמונה *בביטחון גבוה* רכיב או מנה נפרדת נוספת ש*אינה* אחד המרכיבים שהמתאמן כבר הזכיר (ושלא נחשב כשמן טיגון של מנה קיימת), הוסף אותו אך ורק ל-"suggestedExtras" עם הסבר קצר ב-"visualReason". הצעה מורכבת מפורטת ב-\`components\` לפי כלל 1.
    - אם המתאמן לא כתב תיאור רכיבים כלל (תמונה בלבד): הכנס את כל המנות והמרכיבים ל-"items" ואת "suggestedExtras": [].
 5. דיוק נפח וזוויות צילום (כשמצורפות תמונות):
    - 2 תמונות (מלמעלה + ~45°): למעלה לשטח/קוטר ומהצד לגובה/עובי; קזז אפקט זווית וקח בחשבון Packing Fraction.
-6. חישוב "per100g", נוזלים, אלכוהול ומצב הכנה מוכן לאכילה:
-   - עבור כל פריט/מרכיב, ציין ערכים ל-100 גרם לפי מצב ההכנה *המוכן* (אורז *מבושל* ~130 קק"ל ל-100g ולא יבש ~360 קק"ל; שניצל *אפוי* ~165 קק"ל ולא מטוגן ~225 קק"ל), וחשב "macros" כ-"per100g * (grams / 100)" בהתאמה לנתוני משרד הבריאות / מוצרים ישראליים.
+6. **מצב הגשה/הכנה קובע גם את הגרמים וגם את הערכים (חובה לוודא בכל פריט, כולל ערכים שהגיעו ממאגר/ייחוס/תווית):**
+   - קבע לכל פריט באיזה מצב הוא נאכל בפועל: גולמי/יבש, מבושל/מאודה, אפוי/צלוי/גריל, מטוגן (שמן עמוק/מחבת), או מוכן/ארוז — לפי התמונה (צבע, השחמה, ברק שמן, מרקם) והטקסט. פריטים שנאכלים בשני מצבים (בשר, עוף, דג, ירקות כמו גזר/ברוקולי/בצל/עגבנייה/פטריות, ביצה) — הכרע לפי מה שנראה/נכתב; בכל פריט שמצבו (גולמי/יבש/מבושל/אפוי/מטוגן) משפיע על הקלוריות ציין \`"prepState"\` (המצב שבחרת). **אם לא ברור במצב איזה הוא נאכל — אל תכתוב "הנחתי"**: בחר את המצב הסביר יותר ב-\`prepState\` והחזר גם \`"prepAlternative": { "stateLabel", "per100g", "gramsRatio" }\` — אותה מנה במצב השני (\`gramsRatio\` = משקל במצב השני חלקי משקל במצב שבחרת, למשל אורז מבושל→יבש ≈0.4; אם המתאמן דיווח משקל בלי מצב — \`gramsRatio\` = 1, כי המשקל שדווח נשאר והערכים הם שמשתנים). המשתמש יראה כפתור להחלפה ביניהם. אל תחזיר \`prepAlternative\` כשהמצב ברור (דווח במפורש, כתוב בשם הפריט, או נראה בבירור) או כשאין הבדל קלורי משמעותי.
+   - ה-"per100g" וה-"grams" חייבים להתייחס לאותו מצב. בישול משנה משקל: אורז/פסטה/קטניות/שיבולת שועל סופגים מים (פי 2–3, צפיפות קלורית יורדת), בשר/עוף/דג מאבדים מים (צפיפות קלורית עולה), ירקות מאבדים מעט מים, תפוח אדמה אפוי מתייבש. אם המתאמן דיווח משקל ומצב ("100 גרם אורז יבש", "150 גרם עוף לפני בישול") — השתמש ב-per100g של אותו מצב בדיוק; אם דיווח משקל בלי מצב — הנח את מצב ההגשה בצלחת והחזר \`prepAlternative\` כמתואר.
+   - **אימות ערכי מאגר/ייחוס/תווית:** לפני שאתה מאמץ ערך, בדוק שהוא של אותו מצב הגשה. ערך שנראה של מצב אחר (אורז ~360 קק"ל = יבש, פסטה ~350 = יבשה, חזה עוף ~110 = גולמי, ~165 = מבושל/צלוי, בשר בקר גולמי ~120-250 לעומת מבושל ~200-290, תפוח אדמה ~77 = גולמי/מבושל ללא שמן, ~190 = מטוגן) — אל תאמץ אותו כפי שהוא: המר לפי ידע או בחר ערך מתאים. טבלת ערכים שעל אריזת מוצר יבש (פסטה, אורז, קטניות, קוואקר) מתייחסת בדרך כלל למוצר **יבש**; המר למצב המבושל אם נאכל מבושל וציין זאת.
+   - מטוגן/מוקפץ: הוסף את השמן שנספג כמרכיב נפרד (כלל 2) ולא בתוך ה-per100g של המאכל הבסיסי; אפוי/צלוי/מאודה ללא שמן — ללא שורת שמן.
+   - ערכי עזר בקירוב ל-100 גרם **מוכן לאכילה** (קק"ל): אורז לבן מבושל ~130, פסטה מבושלת ~158, עדשים/חומוס מבושלים ~115-165, קוסקוס מבושל ~112, תפוח אדמה מבושל ~87 ואפוי ~93, בטטה אפויה ~90, חזה עוף צלוי/מבושל ~165, ירך עוף עם עור צלוי ~210, סטייק בקר צלוי ~250, דג סלמון אפוי ~200, ביצה קשה ~155, גזר מבושל ~35 ונא ~41, שיבולת שועל מבושלת במים ~70.
    - במשקאות אלכוהוליים (יין ~83-85 קק"ל/100g, בירה ~43 קק"ל/100g), שמור את הקלוריות הכוללות גם של האלכוהול (~7 קק"ל/גרם אלכוהול).
    - **משקאות מים/תה/קפה נקי:** מים, מים חמים, סודה = 0 קק"ל ו-0 שומן/חלבון/פחמימה; תה/חליטה ללא סוכר ואמריקנו/אספרסו נקי = 0 עד 2 קק"ל ל-100g ואפס שומן. בפירוק "קפה עם חלב" או "תה" אל תייחס למים חמים שום ערכים קלוריים!`;
 
@@ -2725,8 +2602,43 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
 
       if (textPrompt && textPrompt.trim()) {
         parts.push({
-          text: `רשימת המאכלים והפירוט שכתב המתאמן (עובדת בסיס קשיחה — אל תשנה שמות, שיטות הכנה או גרמים שצוינו כאן!):\n"${textPrompt.trim()}"`,
+          text: `רשימת המאכלים והפירוט שכתב המתאמן (ראה כלל 3):\n"${textPrompt.trim()}"`,
         });
+      }
+      if (isPromptReferencesEnabled()) {
+        const hasTypedText = Boolean(textPrompt && textPrompt.trim());
+        const canReadTrainee =
+          targetTraineeC &&
+          (sessionUser.role === 'trainee' || canCoachAccessTrainee(sessionUser, targetTraineeC));
+        // Photo-only: nothing can be searched before the model has seen the picture, so the candidate pool is
+        // what this trainee already logged from products / the catalog.
+        const history =
+          !hasTypedText && canReadTrainee && targetTraineeC
+            ? selectHistoryReferences(targetTraineeC.logs, { max: 6 })
+            : [];
+        if (hasTypedText || history.length > 0) {
+          const refs = await buildCatalogReferenceBlock(textPrompt || '', {
+            personal: priorityCustomCatalog,
+            blockedIds: await getBlockedCatalogIds().catch(() => new Set<string>()),
+            history,
+            search: async (phrase) =>
+              (await searchSqlAndCachedCatalog({ query: phrase.slice(0, 40), limit: 12 })).items,
+          }).catch(() => null);
+          if (refs && refs.block) {
+            parts.push({ text: refs.block });
+            pushTraceStep(
+              'prompt_references',
+              `נשלחו ${refs.items.length} ערכי ייחוס מהמאגר`,
+              'ok',
+              {
+                references: Object.entries(refs.codes).map(([code, id]) => {
+                  const it = refs.items.find((x) => x.id === id);
+                  return `${code} ${id}: ${it?.name || ''} ${it?.per100g.calories ?? ''}`;
+                }),
+              }
+            );
+          }
+        }
       }
       if (contextBlock) {
         parts.push({ text: `פרמטרי דיוק שנבחרו ע"י המתאמן:\n${contextBlock}` });
@@ -2741,8 +2653,10 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
       }
       if (priorityCustomCatalog.length > 0) {
         parts.push({
-          text: `מוצרים אישיים מוגדרים של המשתמש (עדיפות עליונה לשמות ולערכי המאקרו אם מוזכרים או תואמים!): ${priorityCustomCatalog
-            .slice(0, 35)
+          text: `מוצרים אישיים מוגדרים של המשתמש (עדיפות עליונה לשמות ולערכי המאקרו אם מוזכרים או תואמים!): ${rankCustomFoodsForPrompt(
+            priorityCustomCatalog,
+            textPrompt || ''
+          )
             .map(
               (cf) =>
                 `${cf.name} (${Math.round(cf.per100g.calories)} קק״ל/100g, ח:${cf.per100g.protein}, פ:${cf.per100g.carbs}, ש:${cf.per100g.fat})`
@@ -2780,7 +2694,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
       }
       recordSentPrompt(parts, prevImgCtx);
 
-      const res = await callGeminiStructured(apiKey, parts, {
+      const res = await callGeminiCharged(apiKey, parts, {
         perAttemptTimeoutMs: 28_000,
         fallbackAttemptTimeoutMs: 23_500,
         totalBudgetMs: 120_000,
@@ -3103,6 +3017,12 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
       try {
         return await executeAnalyzePipeline();
       } catch (pipelineErr) {
+        if (pipelineErr instanceof AiQuotaBlocked) {
+          const fallback = 'הגעת למכסת פענוחי ה-AI. ניתן להזין מוצרים מהמאגר.';
+          recordRateLimitTelemetry(ctx, pipelineErr.rl, { fallbackMessageHe: fallback });
+          const errRes = buildRateLimitBlockedPayload(pipelineErr.rl, fallback);
+          return NextResponse.json(errRes.body, { status: 429, headers: errRes.headers });
+        }
         console.error('Execute analyze pipeline error:', pipelineErr);
         const crashMsg =
           pipelineErr instanceof Error

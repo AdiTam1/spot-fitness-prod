@@ -1,6 +1,15 @@
 ﻿'use client';
 
+import { clearStepsHistoryCache } from '@/lib/stepsHistoryClient';
 import { applyWeighIn } from '@/lib/weightHistory';
+import { conflictBasesForSave } from '@/lib/mealHistoryMerge';
+import { requestDecision } from '@/lib/decisionPrompt';
+import { buildConflictDialogDetail, toLiteItems, type ConflictServerDetail } from '@/lib/conflictDetail';
+import {
+  coachConflictKey,
+  recentCoachConflictChoice,
+  rememberCoachConflictChoice,
+} from '@/lib/coachConflictDecision';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Modal } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
@@ -10,6 +19,7 @@ import {
 } from '@/lib/traineeSanitize';
 import {
   applyPendingOutboxOverlayToTrainees,
+  claimOutboxItem,
   clearOfflineOutbox,
   discardDeadLetterOutboxItems,
   enqueueOfflineOutboxItem,
@@ -17,8 +27,10 @@ import {
   generateOutboxItemId,
   getOfflineOutboxItems,
   pruneOutboxItemsNotOwnedBy,
+  removeOfflineOutboxItem,
   retryDeadLetterOutboxItems,
   subscribeOfflineOutboxChanges,
+  subscribeOutboxEvictions,
 } from '@/lib/offlineOutbox';
 import {
   Crown,
@@ -149,6 +161,14 @@ import {
   syncExistingWebPushIfGranted,
   unregisterWebPushOnLogout,
 } from '@/lib/webPushClient';
+
+type ConflictEditor = 'coach' | 'trainee' | 'other_coach';
+function editorForConflictCode(code: string): ConflictEditor {
+  return code === 'MEAL_EDITED_BY_COACH' ? 'coach' : code === 'MEAL_EDITED_BY_OTHER_COACH' ? 'other_coach' : 'trainee';
+}
+function otherSideLabel(editor: ConflictEditor): string {
+  return editor === 'coach' ? 'המאמן' : editor === 'other_coach' ? 'מאמן אחר' : 'המתאמן';
+}
 
 export default function HomePage() {
   const [currentUser, setCurrentUser] = useState<AuthSessionUser | null>(null);
@@ -502,6 +522,41 @@ export default function HomePage() {
             autoClose: 8000,
           });
         },
+        // the blocking dialog (ConflictDecisionHost); same key as the online save path, so one question is asked once
+        onEditConflict: (item, info) => {
+          const meal = (item.payload as { meal?: { items?: LoggedFoodItem[]; mealTime?: string } }).meal;
+          return requestDecision({
+            key: coachConflictKey(
+              item.traineeId,
+              item.date,
+              item.mealSlotId || String(item.payload?.mealSlotId || ''),
+              info.eventId
+            ),
+            editor: editorForConflictCode(info.code),
+            mealLabel: item.label,
+            detail: buildConflictDialogDetail({
+              mealName: item.label,
+              date: item.date,
+              baseLite: item.conflictBase ?? null,
+              mineItems: meal?.items ?? [],
+              mineMealTime: meal?.mealTime,
+              mineEditedAt: new Date(item.queuedAt).toISOString(),
+              server: info.detail ?? null,
+            }),
+          });
+        },
+        onConflictResolved: (_item, outcome, code) => {
+          const other = otherSideLabel(editorForConflictCode(code));
+          notifications.show({
+            title: outcome === 'kept_mine' ? 'נשמרה הגרסה שלך' : `נטענה הגרסה של ${other}`,
+            message:
+              outcome === 'kept_mine'
+                ? `הגרסה של ${other} נשמרה בהיסטוריית הארוחה וניתן להחזיר אותה.`
+                : 'הגרסה שלך נשמרה בהיסטוריית הארוחה וניתן להחזיר אותה.',
+            color: 'teal',
+            autoClose: 7000,
+          });
+        },
         onDeadLetter: (item, errorMsg) => {
           notifications.show({
             title: `שמירת ${item.label || 'הנתונים'} נכשלה לאחר מספר ניסיונות`,
@@ -566,6 +621,15 @@ export default function HomePage() {
     const unsubscribeBroadcast = subscribeOfflineOutboxChanges(() => {
       void refreshOutboxCount();
     });
+    const unsubscribeEvictions = subscribeOutboxEvictions((count) => {
+      notifications.show({
+        id: 'outbox-evicted',
+        title: 'חלק מהשינויים המקומיים לא נשמרו',
+        message: `האחסון במכשיר מלא או שתור האופליין הגיע למגבלה — ${count} שינויים ישנים שטרם סונכרנו הוסרו מהתור. חבר את המכשיר לרשת ובדוק את הארוחות האחרונות.`,
+        color: 'red',
+        autoClose: 10000,
+      });
+    });
     const goOnline = () => {
       setIsOffline(false);
       if (currentUserRef.current?.id) {
@@ -577,6 +641,7 @@ export default function HomePage() {
     window.addEventListener('offline', goOffline);
     return () => {
       unsubscribeBroadcast();
+      unsubscribeEvictions();
       if (outboxRetryTimerRef.current) {
         clearTimeout(outboxRetryTimerRef.current);
         outboxRetryTimerRef.current = null;
@@ -1870,6 +1935,18 @@ export default function HomePage() {
         ? 'trainee-self-update'
         : 'coach-update-trainee-log';
 
+    // What this client had seen of the meal BEFORE the edit (the full local meal, not the slimmed granular one).
+    // A meal copy that exists but carries no history (slim roster copy) sends no base at all: it cannot know,
+    // so it must not claim "I have seen no events". '' is sent only when the slot was empty before the edit.
+    const knownEventBases =
+      granular.kind === 'upsert-meal-slot' && prevProfile
+        ? conflictBasesForSave(
+            actorRole,
+            prevProfile.logs?.[granular.date]?.meals?.[granular.mealSlotId],
+            String(currentUser?.id || '')
+          )
+        : [];
+
     const requestPayload: Record<string, unknown> =
       granular.kind === 'patch-day-metrics'
         ? {
@@ -1885,6 +1962,8 @@ export default function HomePage() {
             date: granular.date,
             mealSlotId: granular.mealSlotId,
             meal: granular.meal,
+            // lets the server detect that the OTHER side (coach <-> trainee) changed this meal after we last saw it
+            ...Object.fromEntries(knownEventBases.map((b) => [b.field, b.id])),
           }
         : {
             action,
@@ -1896,7 +1975,17 @@ export default function HomePage() {
     const granularSlotId =
       granular.kind === 'upsert-meal-slot' ? granular.mealSlotId : undefined;
 
-    const tryQueueOfflineFallback = async (reasonMsg: string): Promise<boolean> => {
+    // what the user last saw of the meal before this edit: shown later by the conflict dialog if the queued edit conflicts
+    const conflictBaseForQueue = (() => {
+      if (granular.kind !== 'upsert-meal-slot' || !prevProfile) return undefined;
+      const before = prevProfile.logs?.[granular.date]?.meals?.[granular.mealSlotId];
+      return before ? { items: toLiteItems(before.items), mealTime: before.mealTime } : undefined;
+    })();
+
+    const tryQueueOfflineFallback = async (
+      reasonMsg: string,
+      queueOpts?: { silent?: boolean; noRetryTimer?: boolean }
+    ): Promise<boolean> => {
       if (!isGranularOutboxEligible || !idemKey || !actorUserId) return false;
       const queued = await enqueueOfflineOutboxItem({
         id: idemKey,
@@ -1908,16 +1997,20 @@ export default function HomePage() {
         action: granular.kind as 'patch-day-metrics' | 'upsert-meal-slot',
         payload: requestPayload,
         label: contextMeta?.operationLabel || contextMeta?.mealSlotName || 'נתונים',
+        ...(conflictBaseForQueue ? { conflictBase: conflictBaseForQueue } : {}),
       });
       if (!queued) return false;
       await refreshOutboxCount(actorUserId);
-      notifications.show({
-        title: 'נשמר מקומית (תור אופליין)',
-        message: `${reasonMsg} — השינוי יסתנכרן אוטומטית כשהחיבור יתייצב.`,
-        color: 'yellow',
-        autoClose: 5000,
-      });
+      if (!queueOpts?.silent) {
+        notifications.show({
+          title: 'נשמר מקומית (תור אופליין)',
+          message: `${reasonMsg} — השינוי יסתנכרן אוטומטית כשהחיבור יתייצב.`,
+          color: 'yellow',
+          autoClose: 5000,
+        });
+      }
       if (
+        !queueOpts?.noRetryTimer &&
         typeof window !== 'undefined' &&
         window.navigator.onLine &&
         !outboxRetryTimerRef.current
@@ -1973,11 +2066,138 @@ export default function HomePage() {
       }
     }
 
-    const { res, payloadKB, durationMs, timedOut, networkError } =
-      await postDataActionDetailed(
-        requestPayload,
-        idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
-      );
+    let conflictPersisted = false;
+    let posted = await postDataActionDetailed(
+      requestPayload,
+      idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
+    );
+    if (posted.res?.status === 412 && granular.kind === 'upsert-meal-slot') {
+      const conflict = (await posted.res.clone().json().catch(() => null)) as {
+        code?: string;
+        conflictEventId?: string;
+        detail?: ConflictServerDetail | null;
+      } | null;
+      if (
+        conflict?.code === 'MEAL_EDITED_BY_COACH' ||
+        conflict?.code === 'MEAL_EDITED_BY_TRAINEE' ||
+        conflict?.code === 'MEAL_EDITED_BY_OTHER_COACH'
+      ) {
+        const decisionKey = coachConflictKey(
+          granular.traineeId,
+          granular.date,
+          granular.mealSlotId,
+          String(conflict.conflictEventId || '')
+        );
+        // Safety net: persist the unsaved change BEFORE asking, so leaving or killing the app while the
+        // dialog is open loses nothing (the offline queue asks again next time the user is back).
+        conflictPersisted = await tryQueueOfflineFallback('', { silent: true, noRetryTimer: true });
+        // while this path waits for the user, the queue flush must not act on the same item
+        const releaseClaim = conflictPersisted ? claimOutboxItem(idemKey) : () => {};
+        const editor = editorForConflictCode(conflict.code);
+        const otherLabel = otherSideLabel(editor);
+        try {
+          const remembered = recentCoachConflictChoice(decisionKey);
+          const choice =
+            remembered ??
+            (await requestDecision({
+              key: decisionKey,
+              editor,
+              mealLabel: contextMeta?.mealSlotName,
+              detail: buildConflictDialogDetail({
+                mealName: contextMeta?.mealSlotName,
+                date: granular.date,
+                baseMeal: prevProfile?.logs?.[granular.date]?.meals?.[granular.mealSlotId],
+                mineItems: granular.meal.items,
+                mineMealTime: granular.meal.mealTime,
+                mineEditedAt: new Date().toISOString(),
+                server: conflict.detail ?? null,
+              }),
+            }));
+          if (choice !== 'defer' && !remembered) rememberCoachConflictChoice(decisionKey, choice);
+          if (choice === 'defer' && conflictPersisted) {
+            // nobody could answer (app in the background / dialog withdrawn): the change stays queued
+            notifications.show({
+              title: 'ההחלטה נדחתה',
+              message: 'השינוי שלך שמור במכשיר ונשאל שוב כשתחזור לאפליקציה.',
+              color: 'yellow',
+              autoClose: 6000,
+            });
+            return;
+          }
+          if (choice === 'keep_mine') {
+            // explicit override chosen by the user; kept on the payload so a queued retry of this same request
+            // does not ask again. The server keeps the other side's version in the meal history.
+            Object.assign(requestPayload, { overrideConcurrentEdit: true });
+            posted = await postDataActionDetailed(
+              requestPayload,
+              idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
+            );
+            if (posted.res?.ok) {
+              if (conflictPersisted) {
+                await removeOfflineOutboxItem(idemKey);
+                conflictPersisted = false;
+                await refreshOutboxCount(actorUserId);
+              }
+              notifications.show({
+                title: 'נשמרה הגרסה שלך',
+                message: `הגרסה של ${otherLabel} נשמרה בהיסטוריית הארוחה וניתן להחזיר אותה.`,
+                color: 'teal',
+                autoClose: 7000,
+              });
+              // learn the other side's events (one refetch, only after a resolved conflict) so the next save is not stale
+              lastSyncVersionRef.current = null;
+              void fetchAuthorizedData({ force: true });
+            }
+          } else if (choice === 'take_theirs') {
+            // the user's version goes into the meal history (nothing else changes on the server), then the
+            // other side's version is loaded as the current one
+            const discard = await postDataActionDetailed(
+              { ...requestPayload, discardConflictingEdit: true },
+              idemKey ? { 'X-Idempotency-Key': idemKey } : undefined
+            );
+            if (discard.res?.ok) {
+              if (conflictPersisted) {
+                await removeOfflineOutboxItem(idemKey);
+                conflictPersisted = false;
+                await refreshOutboxCount(actorUserId);
+              }
+              notifications.show({
+                title: `נטענה הגרסה של ${otherLabel}`,
+                message: 'הגרסה שלך נשמרה בהיסטוריית הארוחה וניתן להחזיר אותה.',
+                color: 'teal',
+                autoClose: 7000,
+              });
+              lastSyncVersionRef.current = null;
+              await fetchAuthorizedData({ force: true });
+              return;
+            }
+            if (conflictPersisted) {
+              // could not record the user's version right now: it stays queued and the remembered answer
+              // finishes the job on the next sync, so nothing is lost
+              notifications.show({
+                title: 'הגרסה שלך עדיין לא נשמרה בהיסטוריה',
+                message: 'אין חיבור יציב כרגע. ננסה שוב אוטומטית.',
+                color: 'yellow',
+                autoClose: 6000,
+              });
+              if (typeof window !== 'undefined' && !outboxRetryTimerRef.current) {
+                outboxRetryTimerRef.current = setTimeout(() => {
+                  outboxRetryTimerRef.current = null;
+                  if (currentUserRef.current?.id && window.navigator.onLine) {
+                    void flushPendingOutboxNow({ ignoreBackoff: true });
+                  }
+                }, 15000);
+              }
+              return;
+            }
+            posted = discard;
+          }
+        } finally {
+          releaseClaim();
+        }
+      }
+    }
+    const { res, payloadKB, durationMs, timedOut, networkError } = posted;
     if (!res || !res.ok) {
       const isTransientOutage =
         networkError ||
@@ -2004,6 +2224,12 @@ export default function HomePage() {
         }
       }
 
+      if (conflictPersisted && !isTransientOutage) {
+        // the safety copy of a conflicting change must not outlive a definitive failure
+        await removeOfflineOutboxItem(idemKey);
+        conflictPersisted = false;
+        await refreshOutboxCount(actorUserId);
+      }
       const errInfo = await parseApiErrorDetails(
         res,
         'שגיאה בשמירת הנתונים בשרת',
@@ -2135,6 +2361,7 @@ export default function HomePage() {
     setPendingOutboxCount(0);
     setDeadLetterOutboxCount(0);
     void clearOfflineOutbox();
+    clearStepsHistoryCache();
     try {
       await Promise.all([
         configureBackgroundStepsSync({
@@ -3571,6 +3798,39 @@ export default function HomePage() {
     [coachPreviewTraineeId, forceRollbackRefresh]
   );
 
+  /**
+   * Patches ONE meal returned by a rollback / restore into the local state (no full download). Returns false when the
+   * answer carries no meal (older server): the caller then falls back to a forced refresh.
+   */
+  const applyServerMeal = (json: {
+    traineeId?: string;
+    date?: string;
+    mealSlotId?: string;
+    meal?: LoggedMealEntry | null;
+  } | null): boolean => {
+    if (!json?.meal || !json.traineeId || !json.date || !json.mealSlotId) return false;
+    const { traineeId, date, mealSlotId, meal } = json as Required<Pick<typeof json, 'traineeId' | 'date' | 'mealSlotId'>> & { meal: LoggedMealEntry };
+    const patch = (list: TraineeProfile[]): TraineeProfile[] =>
+      list.map((t) => {
+        if (t.id !== traineeId) return t;
+        const day = t.logs?.[date] ?? {
+          date,
+          dayType: 'workout' as const,
+          waterCups: 0,
+          waterGoal: 12,
+          weightKg: t.currentWeight,
+          meals: {},
+        };
+        return {
+          ...t,
+          logs: { ...t.logs, [date]: { ...day, meals: { ...(day.meals || {}), [mealSlotId]: meal } } },
+        };
+      });
+    traineesRef.current = patch(traineesRef.current);
+    setTrainees(patch);
+    return true;
+  };
+
   const handleRestoreCoachDeletedItem = async (params: {
     date: string;
     mealSlotId: string;
@@ -3593,12 +3853,7 @@ export default function HomePage() {
       return { error: errMsg };
     }
     const json = await res.json().catch(() => null);
-    if (json?.trainee) {
-      setTrainees((prev) =>
-        prev.map((t) => (t.id === json.trainee.id ? json.trainee : t))
-      );
-    }
-    await forceRollbackRefresh();
+    if (!applyServerMeal(json)) await forceRollbackRefresh();
     return {};
   };
 
@@ -3623,12 +3878,7 @@ export default function HomePage() {
       return { error: errMsg };
     }
     const json = await res.json().catch(() => null);
-    if (json?.trainee) {
-      setTrainees((prev) =>
-        prev.map((t) => (t.id === json.trainee.id ? json.trainee : t))
-      );
-    }
-    await forceRollbackRefresh();
+    if (!applyServerMeal(json)) await forceRollbackRefresh();
     return {};
   };
 

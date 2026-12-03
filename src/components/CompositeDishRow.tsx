@@ -25,6 +25,7 @@ import {
   stripNestedComponents,
 } from '@/lib/compositeDishes';
 import { parseOptionalDecimal } from '@/lib/numericInput';
+import { hasPrepAlternative, swapPrepState } from '@/lib/prepState';
 
 export interface ItemFieldDraft {
   grams?: string | number;
@@ -50,6 +51,39 @@ interface CompositeDishRowProps {
   onSyncBackPreset?: (dish: LoggedFoodItem) => void;
   itemDraft?: ItemFieldDraft;
   onDraftChange?: (id: string, draft: ItemFieldDraft | null) => void;
+}
+
+/** Shows the serving state the AI chose and swaps to the other one (e.g. מבושל <-> יבש) with one tap. */
+function PrepStateToggle({ item, onSwap }: { item: LoggedFoodItem; onSwap: (next: LoggedFoodItem) => void }) {
+  if (!hasPrepAlternative(item)) return null;
+  return (
+    <button
+      type="button"
+      aria-label={`החלף מצב ${item.name} מ${item.prepState} ל${item.prepAlternative.stateLabel}`}
+      onClick={(e) => {
+        e.stopPropagation();
+        onSwap(swapPrepState(item));
+      }}
+      className="glass"
+      style={{
+        height: 26,
+        padding: '0 9px',
+        borderRadius: 999,
+        fontSize: 11.5,
+        fontWeight: 700,
+        color: 'var(--accent)',
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 4,
+        cursor: 'pointer',
+      }}
+    >
+      <RefreshCw size={11} />
+      <span>
+        {item.prepState} · החלף ל{item.prepAlternative.stateLabel}
+      </span>
+    </button>
+  );
 }
 
 function CheckboxPill({
@@ -383,6 +417,17 @@ export function CompositeDishRow({
               ? ` · קודם: ${item.coachPrevSummary}`
               : ''}
           </div>
+          {!isComposite && (
+            <div>
+              <PrepStateToggle
+                item={item}
+                onSwap={(next) => {
+                  onDraftChange?.(item.id, null);
+                  onUpdateItem(next);
+                }}
+              />
+            </div>
+          )}
         </div>
 
         {/* סטפר מהיר (- / +) שעובד גם על מנה שלמה בפרופורציה! */}
@@ -636,6 +681,24 @@ export function CompositeDishRow({
                               הערכת AI
                             </span>
                           )}
+                          <PrepStateToggle
+                            item={comp}
+                            onSwap={(next) => {
+                              setCompDrafts((prev) => {
+                                const rest = { ...prev };
+                                delete rest[comp.id];
+                                return rest;
+                              });
+                              onUpdateItem(
+                                recalculateParentDish({
+                                  ...item,
+                                  components: item.components!.map((c) =>
+                                    c.id === comp.id ? stripNestedComponents(next) : c
+                                  ),
+                                })
+                              );
+                            }}
+                          />
                         </div>
                         {comp.spiceDetails && comp.spiceDetails.length > 0 && (
                           <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>

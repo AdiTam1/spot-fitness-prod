@@ -1,6 +1,7 @@
 import { recordAiUsage } from '@/lib/aiUsageLog';
 import { cleanGeminiKey } from '@/lib/geminiClient';
 import { isValidMacroSet, mergeUniqueUnits } from '@/lib/scrapers/helpers';
+import { isEnergyConsistent } from '@/lib/catalogIntegrity';
 import type { FoodUnit, MacroTargets } from '@/types/nutrition';
 
 /**
@@ -29,6 +30,8 @@ export interface AiCandidate {
   confidence: AiConfidence;
   sourceUrls: string[];
   note: string;
+  /** Plausibility checks failed: kept for an admin to approve / edit / block instead of being dropped. */
+  review?: { status: 'flagged'; reason: string };
 }
 
 export interface GroundingSource {
@@ -82,7 +85,7 @@ export type AiResolveOutcome = 'found' | 'no_data' | 'error' | 'disabled';
 export interface CandidateDecision {
   index: number;
   name: string;
-  action: 'kept' | 'downgraded' | 'dropped';
+  action: 'kept' | 'downgraded' | 'dropped' | 'flagged';
   confidence?: AiConfidence;
   reason?: string;
   calories?: number;
@@ -125,7 +128,7 @@ const SHARED_RULES = `STRICT RULES
 - Never blend flavours, sizes or variants. If several different products could match, return each as a separate candidate (max 3).
 - If you cannot identify the product at all, return {"no_data": true, "candidates": []}. Do not invent a product.
 - Values are per 100 g (or per 100 ml: set basis to "per100ml").
-- Some packages hold SEVERAL components with a separate nutrition table each (for example pancakes + a syrup sachet). NEVER add up or mix the per-100 g columns of different tables. Either describe the main component only and say so in "note", or give the whole package as sold: add each component's per-serving amounts, divide by the total package weight and multiply by 100. The package total (e.g. "176 kcal per pack") must agree with what you return.
+- If the pack has several components with separate nutrition tables (e.g. pancakes + syrup), use the main component's table only and say so in "note". Never add up columns of different tables.
 - units: list ONLY the household measures that make sense for THIS product so a user can log it quickly, each with its weight in grams: for example a teaspoon (about 5 g of sugar/powder), a tablespoon (about 15 g), one unit/piece if the product is individually portioned, the serving size printed on the label, the whole package weight. Use Hebrew labels such as "כפית", "כף", "יחידה", "מנה", "חבילה שלמה". Omit measures that do not fit (no teaspoon for a bar of chocolate).
 - Hebrew for name, brand, category, note, unit labels. Keep the product name as sold in Israel.`;
 
@@ -278,16 +281,6 @@ function num(v: unknown): number {
   return Number.isFinite(n) ? n : NaN;
 }
 
-/**
- * kcal must roughly match 4P + 4C + 9F. The label is allowed to be much LOWER than that sum: fibre and polyols
- * (sorbitol, maltitol...) are counted inside "carbohydrates" but give 0-2.4 kcal/g (a real protein pancake label:
- * 316 kcal vs 466 by 4/4/9, 32 % lower). A label ABOVE the sum is not explained by anything, so that side stays tight.
- */
-function isEnergyConsistent(m: MacroTargets): boolean {
-  const expected = 4 * m.protein + 4 * m.carbs + 9 * m.fat;
-  if (m.calories >= expected) return m.calories - expected <= Math.max(40, 0.3 * m.calories);
-  return expected - m.calories <= Math.max(40, 0.45 * expected);
-}
 
 export function validateAiCandidatesDetailed(
   parsed: Record<string, unknown> | null,
@@ -323,12 +316,22 @@ export function validateAiCandidatesDetailed(
       decisions.push({ index, name, action: 'dropped', reason, calories: macros.calories, macros: macroText });
 
     if (name.length < 2) return drop('שם חסר או קצר מדי');
-    if (!isValidMacroSet(macros)) return drop('ערכים תזונתיים לא תקינים או אפס');
+    const nums = [macros.calories, macros.protein, macros.carbs, macros.fat];
+    // Not numbers at all, negative, or everything zero: nothing an admin could review.
+    if (!nums.every((n) => Number.isFinite(n) && n >= 0) || nums.every((n) => n === 0)) {
+      return drop('ערכים תזונתיים חסרים, שליליים או אפס');
+    }
+    // Numbers that fail the plausibility checks are NOT thrown away: they are kept as `flagged` so the user sees
+    // the product with an "invalid values" badge and an admin can approve, correct or block it.
     // Printed labels can exceed 100 g slightly (a real protein-pancake label sums to 110.7 g per 100 g); mixed
-    // columns of different tables overshoot far more (and carbs/protein/fat > 100 are already rejected above).
-    if (macros.protein + macros.carbs + macros.fat > 115) return drop('סכום חלבון+פחמימה+שומן גבוה מ-115 ל-100 גרם');
-    if (!isEnergyConsistent(macros)) {
-      return drop(`אי-התאמה אנרגטית: ${macros.calories} קק״ל מול ${Math.round(4 * macros.protein + 4 * macros.carbs + 9 * macros.fat)} לפי 4/4/9`);
+    // columns of different tables overshoot far more.
+    let flagReason = '';
+    if (!isValidMacroSet(macros)) {
+      flagReason = 'ערך חורג מהטווח האפשרי ל-100 גרם (מעל 100 גרם של מרכיב או מעל 950 קק״ל)';
+    } else if (macros.protein + macros.carbs + macros.fat > 115) {
+      flagReason = 'סכום חלבון+פחמימה+שומן גבוה מ-115 ל-100 גרם';
+    } else if (!isEnergyConsistent(macros)) {
+      flagReason = `אי-התאמה אנרגטית: ${macros.calories} קק״ל מול ${Math.round(4 * macros.protein + 4 * macros.carbs + 9 * macros.fat)} לפי 4/4/9`;
     }
 
     const claimedUrls = (Array.isArray(c.source_urls) ? (c.source_urls as unknown[]) : [])
@@ -336,8 +339,8 @@ export function validateAiCandidatesDetailed(
       .filter((u) => /^https?:\/\//i.test(u))
       .slice(0, 5);
     const groundedUrls = claimedUrls.filter((u) => urlMatchesGrounding(u, sources));
-    let confidence: AiConfidence = c.confidence === 'sourced' ? 'sourced' : 'estimate';
-    const claimedSourced = confidence === 'sourced';
+    let confidence: AiConfidence = c.confidence === 'sourced' && !flagReason ? 'sourced' : 'estimate';
+    const claimedSourced = c.confidence === 'sourced';
     let note = String(c.note ?? '').trim().slice(0, 200);
     let downgradeReason = '';
     if (confidence === 'sourced') {
@@ -355,6 +358,7 @@ export function validateAiCandidatesDetailed(
 
     const basis = c.basis === 'per100ml' ? 'per100ml' : 'per100g';
     out.push({
+      ...(flagReason ? { review: { status: 'flagged' as const, reason: flagReason } } : {}),
       name,
       brand: String(c.brand ?? '').trim().slice(0, 60),
       category: String(c.category ?? '').trim().slice(0, 40),
@@ -367,18 +371,21 @@ export function validateAiCandidatesDetailed(
     decisions.push({
       index,
       name,
-      action: claimedSourced && confidence === 'estimate' ? 'downgraded' : 'kept',
+      action: flagReason ? 'flagged' : claimedSourced && confidence === 'estimate' ? 'downgraded' : 'kept',
       confidence,
-      reason: downgradeReason || (confidence === 'sourced' ? 'מקור אומת' : 'השערה לפי המודל'),
+      reason: flagReason
+        ? `נשמר לבדיקת מנהל (לא מוצג כאמין): ${flagReason}`
+        : downgradeReason || (confidence === 'sourced' ? 'מקור אומת' : 'השערה לפי המודל'),
       calories: macros.calories,
       macros: macroText,
       citedUrls: claimedUrls,
       groundedUrls,
     });
   });
-  // Sourced first, then estimates; at most 3.
+  // Plausible products first (sourced before estimates), flagged ones last; at most 3.
+  const rank = (x: AiCandidate) => (x.review ? 2 : x.confidence === 'sourced' ? 0 : 1);
   return {
-    candidates: out.sort((a, b) => Number(b.confidence === 'sourced') - Number(a.confidence === 'sourced')).slice(0, 3),
+    candidates: out.sort((a, b) => rank(a) - rank(b)).slice(0, 3),
     decisions,
     rawCount: list.length,
   };
@@ -414,24 +421,29 @@ export function getBarcodeAiModels(): string[] {
  * The url_context tool lets the model read the pages it found, and reports which pages it really retrieved.
  * That report is our evidence for a cited source: gemini-3.x flash searches during its thinking phase and then
  * returns NO groundingMetadata, so grounding chunks alone cannot verify anything on those models.
- * Kill switch: BARCODE_AI_URL_CONTEXT=0.
+ * OFF by default (opt-in with BARCODE_AI_URL_CONTEXT=1): the first production runs with it on timed out twice
+ * (>24 s per model) where the same lookup without it answered in ~19 s.
  */
 export function isUrlContextEnabled(): boolean {
-  return !/^(0|false|no|off)$/i.test(String(process.env.BARCODE_AI_URL_CONTEXT || '').trim());
+  return /^(1|true|yes|on)$/i.test(String(process.env.BARCODE_AI_URL_CONTEXT || '').trim());
 }
 
 /**
  * Moderate "thinking": default (high) thinking timed out, but `low` made gemini-3.6-flash answer in 23 tokens
  * WITHOUT running any web search ({"no_data": true}). `medium` keeps it deciding to search without the long wait.
  */
-function thinkingConfigFor(model: string): Record<string, unknown> | undefined {
-  if (/^gemini-2\.5/.test(model)) return { thinkingBudget: 2048 };
-  if (/^gemini-3/.test(model)) return { thinkingLevel: 'medium' };
+function thinkingConfigFor(model: string, degraded = false): Record<string, unknown> | undefined {
+  if (/^gemini-2\.5/.test(model)) return { thinkingBudget: degraded ? 512 : 2048 };
+  // After a failed first attempt the retry trades depth for speed: it must fit in the remaining budget.
+  if (/^gemini-3/.test(model)) return { thinkingLevel: degraded ? 'low' : 'medium' };
   return undefined;
 }
 
-// Two attempts must fit inside the route's 60 s limit (maxDuration) and the client's 55 s timeout.
-const PER_MODEL_TIMEOUT_MS = 24_000;
+// Everything must fit inside the route's 60 s limit (maxDuration) and the client's 55 s timeout.
+// Measured: a search-grounded call with medium thinking takes 19 s and sometimes more than 24 s (two 24 s timeouts
+// in a row on 2026-12-02), so the first attempt gets most of the budget; the fallback is a quicker, lower-thinking try.
+const FIRST_ATTEMPT_TIMEOUT_MS = 34_000;
+const FALLBACK_TIMEOUT_MS = 24_000;
 const TOTAL_BUDGET_MS = 50_000;
 
 /**
@@ -456,7 +468,12 @@ export async function callGeminiGrounded(
     const remaining = TOTAL_BUDGET_MS - (Date.now() - startedAt);
     if (remaining < 6_000) break;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.min(PER_MODEL_TIMEOUT_MS, remaining));
+    // An HTTP 400 retry (url_context rejected) is not a degraded attempt; any other earlier failure is.
+    const degraded = attempts.some((a) => a.errorKind !== 'http_400');
+    const timer = setTimeout(
+      () => controller.abort(),
+      Math.min(degraded ? FALLBACK_TIMEOUT_MS : FIRST_ATTEMPT_TIMEOUT_MS, remaining)
+    );
     const attemptStartedAt = Date.now();
     const record = (
       ok: boolean,
@@ -517,7 +534,7 @@ export async function callGeminiGrounded(
           tools: sentWithUrlContext ? [{ google_search: {} }, { url_context: {} }] : [{ google_search: {} }],
           generationConfig: {
             temperature: 0.1,
-            ...(thinkingConfigFor(model) ? { thinkingConfig: thinkingConfigFor(model) } : {}),
+            ...(thinkingConfigFor(model, degraded) ? { thinkingConfig: thinkingConfigFor(model, degraded) } : {}),
           },
         }),
         signal: controller.signal,
@@ -686,6 +703,31 @@ async function resolveWithAi(
       decisions: v.decisions,
     }),
   };
+}
+
+/**
+ * When every candidate was dropped (e.g. impossible macros) the model may still have identified the product.
+ * Returns that identity (name/brand/size) only when the model said the barcode is on a cited page: it is kept
+ * as a name-only hint (never as nutrition data).
+ */
+export function identityHintFromResult(
+  result: AiResolveResult
+): { name: string; brand?: string; sizeText?: string; sourceUrl?: string } | null {
+  const parsed = result.details?.parsedJson as { candidates?: unknown } | undefined;
+  const list = Array.isArray(parsed?.candidates) ? (parsed!.candidates as unknown[]) : [];
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+    const c = raw as Record<string, unknown>;
+    const name = String(c.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const urls = (Array.isArray(c.source_urls) ? (c.source_urls as unknown[]) : [])
+      .map((u) => String(u ?? '').trim())
+      .filter((u) => /^https?:\/\//i.test(u));
+    if (name.length < 3 || c.barcode_on_page !== true || urls.length === 0) continue;
+    const brand = String(c.brand ?? '').trim().slice(0, 80);
+    const size = String(c.size ?? '').trim().slice(0, 40);
+    return { name, ...(brand ? { brand } : {}), ...(size ? { sizeText: size } : {}), sourceUrl: urls[0] };
+  }
+  return null;
 }
 
 export function resolveBarcodeWithAi(code: string, identity?: AiKnownIdentity | null): Promise<AiResolveResult> {

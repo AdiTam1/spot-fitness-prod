@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { AuthSessionUser, UserRole } from '@/types/nutrition';
 import { checkRateLimit } from '@/lib/serverAuth';
-import { consumePersistentRateLimitsSql } from '@/lib/supabase';
+import { consumePersistentRateLimitsSql, refundPersistentRateLimitSql } from '@/lib/supabase';
 
 export type RateLimitScope =
   | 'ai_analyze'
@@ -138,9 +138,17 @@ function buildLimitMessageHe(
  * 1. חסימת דקה מיידית בזיכרון (0ms, מונעת ספאם לפני גישה ל-DB).
  * 2. חסימת שעה ויום עמידה ב-Supabase עבור קריאות AI יקרות (עם נסיגה לזיכרון אם טרם הורצה המיגרציה).
  */
+export type RateLimitPhase = 'all' | 'minute' | 'persistent';
+
+/**
+ * `phase`: 'all' (default, legacy) = minute + hour/day. 'minute' = only the cheap in-memory burst limit
+ * (safe to run before the body is parsed). 'persistent' = only the hour/day budget, to be charged right
+ * before the expensive call so rejected/malformed requests never burn the user's daily quota.
+ */
 export async function consumeRoleRateLimit(
   user: Pick<AuthSessionUser, 'id' | 'role'>,
-  scope: RateLimitScope
+  scope: RateLimitScope,
+  phase: RateLimitPhase = 'all'
 ): Promise<RoleRateLimitResult> {
   const role = normalizeRole(user.role);
   const cfg = ROLE_RATE_LIMIT_POLICIES[scope];
@@ -160,7 +168,10 @@ export async function consumeRoleRateLimit(
 
   // חלון 1: דקה בזיכרון השרת (0ms)
   const minKey = `rl:m:${scope}:${role}:${user.id}`;
-  const minRes = checkRateLimit(minKey, quota.perMinute, 60);
+  const minRes =
+    phase === 'persistent'
+      ? { allowed: true, remaining: quota.perMinute, resetInSec: 0 }
+      : checkRateLimit(minKey, quota.perMinute, 60);
   if (!minRes.allowed) {
     return {
       allowed: false,
@@ -172,6 +183,10 @@ export async function consumeRoleRateLimit(
       remainingMinute: 0,
       messageHe: buildLimitMessageHe(cfg.labelHe, 'minute', quota, minRes.resetInSec),
     };
+  }
+
+  if (phase === 'minute') {
+    return { allowed: true, role, scope, quota, remainingMinute: minRes.remaining };
   }
 
   // חלונות 2–3: שעה ויום ב-Supabase (עמיד בין אתחולי Serverless) עבור נתיבים מתוקצבים
@@ -257,6 +272,26 @@ export async function consumeRoleRateLimit(
     remainingDay: dayRes.remaining,
     persistent: false,
   };
+}
+
+/** Max quota refunds per actor and day (system faults only). 0 disables. */
+export const QUOTA_REFUND_DAILY_CAP = 5;
+
+/**
+ * Gives back one hour+day hit after a SYSTEM failure (provider down, timeout) so the user is not charged for
+ * an answer they never got. Capped per day in the DB; fail-open (no refund) when the migration is missing.
+ * The in-memory fallback counters are refunded too, best-effort.
+ */
+export async function refundRoleRateLimit(
+  user: Pick<AuthSessionUser, 'id' | 'role'>,
+  scope: RateLimitScope
+): Promise<boolean> {
+  const role = normalizeRole(user.role);
+  if (!ROLE_RATE_LIMIT_POLICIES[scope].persistHourlyDaily) return false;
+  return refundPersistentRateLimitSql({
+    actorKey: `${scope}:${role}:${user.id}`,
+    dailyRefundCap: QUOTA_REFUND_DAILY_CAP,
+  });
 }
 
 export interface RateLimitTelemetrySink {

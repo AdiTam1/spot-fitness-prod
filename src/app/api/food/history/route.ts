@@ -34,6 +34,8 @@ export const GET = withTelemetryHandler('/api/food/history', async (request: Nex
   return NextResponse.json({ items, tableReady });
 });
 
+const ALLOWED_SOURCES = new Set(['local', 'moh', 'openfoodfacts', 'scraper', 'custom']);
+
 interface IncomingHistoryEntry {
   item: FoodCatalogItem;
   actionKind?: 'picked' | 'barcode' | 'logged';
@@ -86,83 +88,92 @@ export const POST = withTelemetryHandler('/api/food/history', async (request: Ne
     const mapped = rawEntries
       .slice(0, 20)
       .map((entry) => {
-        const it = entry?.item;
-        if (!it?.name || !it?.per100g) return null;
-        const per100g = roundMacros(it.per100g);
-        if (!isValidMacroSet(per100g)) return null;
+        try {
+          const it = entry?.item;
+          if (!it?.name || !it?.per100g) return null;
+          const per100g = roundMacros(it.per100g);
+          if (!isValidMacroSet(per100g)) return null;
 
-        const cleanName = sanitizeText(it.name, 180);
-        if (!cleanName) return null;
+          const cleanName = sanitizeText(it.name, 180);
+          if (!cleanName) return null;
 
-        const barcode = it.barcode
-          ? it.barcode.replace(/[^0-9]/g, '').slice(0, 20) || undefined
-          : undefined;
-        const catalogId = it.id ? sanitizeText(it.id, 120) : undefined;
-        const foodKey =
-          catalogId ||
-          (barcode ? `bc-${barcode}` : `nm-${normalizeFoodKey(cleanName)}-${per100g.calories}`);
+          const barcode =
+            typeof it.barcode === 'string'
+              ? it.barcode.replace(/[^0-9]/g, '').slice(0, 20) || undefined
+              : undefined;
+          const catalogId = it.id ? sanitizeText(it.id, 120) : undefined;
+          const foodKey =
+            catalogId ||
+            (barcode ? `bc-${barcode}` : `nm-${normalizeFoodKey(cleanName)}-${per100g.calories}`);
 
-        const safeUnits: FoodUnit[] = Array.isArray(it.units)
-          ? it.units
-              .slice(0, 8)
-              .filter(
-                (u) =>
-                  u &&
-                  typeof u.label === 'string' &&
-                  Number.isFinite(Number(u.grams)) &&
-                  Number(u.grams) > 0 &&
-                  Number(u.grams) <= 5000
-              )
-              .map((u) => ({
-                label: sanitizeText(u.label, 60),
-                grams: Math.round(Number(u.grams)),
-              }))
-          : [{ label: '100 גרם', grams: 100 }];
+          const safeUnits: FoodUnit[] = Array.isArray(it.units)
+            ? it.units
+                .slice(0, 8)
+                .filter(
+                  (u) =>
+                    u &&
+                    typeof u.label === 'string' &&
+                    Number.isFinite(Number(u.grams)) &&
+                    Number(u.grams) > 0 &&
+                    Number(u.grams) <= 5000
+                )
+                .map((u) => ({
+                  label: sanitizeText(u.label, 60),
+                  grams: Math.round(Number(u.grams)),
+                }))
+            : [{ label: '100 גרם', grams: 100 }];
 
-        let safeSourceUrl: string | undefined;
-        if (it.sourceUrl) {
-          try {
-            safeSourceUrl = assertAllowedScraperUrl(it.sourceUrl, it.sourceSiteId).toString();
-          } catch {
-            safeSourceUrl = undefined;
+          let safeSourceUrl: string | undefined;
+          if (it.sourceUrl) {
+            try {
+              safeSourceUrl = assertAllowedScraperUrl(it.sourceUrl, it.sourceSiteId).toString();
+            } catch {
+              safeSourceUrl = undefined;
+            }
           }
-        }
 
-        let safeImageUrl: string | undefined;
-        if (typeof it.imageDataUrl === 'string') {
-          const trimmedImg = it.imageDataUrl.trim();
-          if (
-            (/^https:\/\//i.test(trimmedImg) || trimmedImg.startsWith('/api/media/view?path=')) &&
-            trimmedImg.length <= 500
-          ) {
-            safeImageUrl = trimmedImg;
+          let safeImageUrl: string | undefined;
+          if (typeof it.imageDataUrl === 'string') {
+            const trimmedImg = it.imageDataUrl.trim();
+            if (
+              (/^https:\/\//i.test(trimmedImg) || trimmedImg.startsWith('/api/media/view?path=')) &&
+              trimmedImg.length <= 500
+            ) {
+              safeImageUrl = trimmedImg;
+            }
           }
-        }
 
-        return {
-          foodKey,
-          catalogId,
-          name: cleanName,
-          brand: it.brand ? sanitizeText(it.brand, 100) : undefined,
-          category: sanitizeText(it.category || 'מאגר מוצרים', 100),
-          barcode,
-          per100g,
-          units: safeUnits.length > 0 ? safeUnits : [{ label: '100 גרם', grams: 100 }],
-          lastUnitLabel: entry.lastUnitLabel ? sanitizeText(entry.lastUnitLabel, 80) : undefined,
-          lastGrams:
-            entry.lastGrams && Number.isFinite(entry.lastGrams)
-              ? Math.max(1, Math.min(5000, Math.round(entry.lastGrams)))
-              : undefined,
-          source: it.source || 'local',
-          sourceSiteId: it.sourceSiteId,
-          sourceSiteName: it.sourceSiteName ? sanitizeText(it.sourceSiteName, 80) : undefined,
-          sourceUrl: safeSourceUrl,
-          imageUrl: safeImageUrl,
-          actionKind:
-            entry.actionKind === 'barcode' || entry.actionKind === 'logged'
-              ? entry.actionKind
-              : ('picked' as const),
-        };
+          return {
+            foodKey,
+            catalogId,
+            name: cleanName,
+            brand: it.brand ? sanitizeText(it.brand, 100) : undefined,
+            category: sanitizeText(it.category || 'מאגר מוצרים', 100),
+            barcode,
+            per100g,
+            units: safeUnits.length > 0 ? safeUnits : [{ label: '100 גרם', grams: 100 }],
+            lastUnitLabel: entry.lastUnitLabel ? sanitizeText(entry.lastUnitLabel, 80) : undefined,
+            lastGrams:
+              entry.lastGrams && Number.isFinite(entry.lastGrams)
+                ? Math.max(1, Math.min(5000, Math.round(entry.lastGrams)))
+                : undefined,
+            source: ALLOWED_SOURCES.has(String(it.source)) ? it.source : 'local',
+            sourceSiteId:
+              typeof it.sourceSiteId === 'string' && /^[a-z0-9_-]{1,40}$/i.test(it.sourceSiteId)
+                ? it.sourceSiteId
+                : undefined,
+            sourceSiteName: it.sourceSiteName ? sanitizeText(it.sourceSiteName, 80) : undefined,
+            sourceUrl: safeSourceUrl,
+            imageUrl: safeImageUrl,
+            actionKind:
+              entry.actionKind === 'barcode' || entry.actionKind === 'logged'
+                ? entry.actionKind
+                : ('picked' as const),
+          };
+        } catch {
+          // one malformed entry must not fail the whole batch
+          return null;
+        }
       })
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
 

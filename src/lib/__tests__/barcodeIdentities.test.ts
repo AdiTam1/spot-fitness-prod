@@ -206,6 +206,57 @@ describe('read paths', () => {
   });
 });
 
+describe('AI lookup whose candidates are all dropped', () => {
+  const answer = (over: Record<string, unknown>) => async () =>
+    ({
+      text: JSON.stringify({
+        candidates: [{
+          name: 'זוג פנקייק חלבון בתוספת סירופ', brand: 'פרוטאין מקס', size: '60 גרם', category: 'חטיפים',
+          confidence: 'sourced', basis: 'per100g',
+          per100: { calories: 0, protein: 0, carbs: 0, fat: 0 }, // nothing usable at all (implausible numbers are flagged instead)
+          units: [{ label: 'חבילה שלמה', grams: 60 }], barcode_on_page: true,
+          source_urls: ['https://foodpedia.co.il/p/1'], note: '', ...over,
+        }],
+      }),
+      sources: [],
+      model: 'test-model',
+    }) as never;
+
+  it('keeps the identified name as an identity hint and returns it to the client', async () => {
+    const m = await import('../barcodeIdentities');
+    m.resetBarcodeIdentitiesForTests();
+    const ai = await import('../barcodeAi');
+    ai.setBarcodeAiModelForTests(answer({}));
+    const route = (await import('../../app/api/food/ai-lookup/route')) as unknown as Record<string, Handler>;
+    const code = ean13('729002039875');
+    const res = await route.GET(mk(`/api/food/ai-lookup?code=${code}`, 'GET', traineeCookie));
+    const body = (await res.json()) as Record<string, any>;
+    assert.equal(body.status, 'no_data');
+    assert.equal(body.items.length, 0, 'no nutrition values are returned');
+    assert.equal(body.identity.name, 'זוג פנקייק חלבון בתוספת סירופ');
+    assert.deepEqual(body.identity.sources, ['ai_lookup']);
+    await m.flushBarcodeIdentities();
+    assert.equal((await m.getBarcodeIdentity(code))?.brand, 'פרוטאין מקס');
+    // the cached no_data answer still carries the identity
+    const again = (await (await route.GET(mk(`/api/food/ai-lookup?code=${code}`, 'GET', traineeCookie))).json()) as Record<string, any>;
+    assert.equal(again.status, 'no_data');
+    assert.equal(again.identity?.name, 'זוג פנקייק חלבון בתוספת סירופ');
+  });
+
+  it('does not keep an identity when the barcode was not confirmed on a cited page', async () => {
+    const m = await import('../barcodeIdentities');
+    m.resetBarcodeIdentitiesForTests();
+    const ai = await import('../barcodeAi');
+    ai.setBarcodeAiModelForTests(answer({ barcode_on_page: false }));
+    const route = (await import('../../app/api/food/ai-lookup/route')) as unknown as Record<string, Handler>;
+    const code = ean13('729002039876');
+    const body = (await (await route.GET(mk(`/api/food/ai-lookup?code=${code}`, 'GET', traineeCookie))).json()) as Record<string, any>;
+    assert.equal(body.status, 'no_data');
+    assert.equal(body.identity, undefined);
+    assert.equal(m.pendingBarcodeIdentityCount(), 0);
+  });
+});
+
 describe('OFF live lookup name decoding', () => {
   it('decodes HTML entities in the product name and brand', async () => {
     const { fetchOffProductByBarcode } = await import('../barcodeLookup');

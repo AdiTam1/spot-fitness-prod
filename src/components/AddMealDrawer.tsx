@@ -157,7 +157,7 @@ import {
   handlePossibleAuthRejection,
   useSpotUnsavedEditing,
 } from '@/lib/webVersionGuard';
-import { resolveMealPhotos } from '@/lib/mealHistory';
+import { adoptServerMealState, resolveMealPhotos } from '@/lib/mealHistory';
 import {
   getClientRuntimeContext,
   trackClientEvent,
@@ -441,6 +441,8 @@ export function AddMealDrawer({
     status: 'loading' | 'found' | 'cached' | 'not_needed' | 'no_data' | 'error' | 'quota' | 'disabled' | 'cancelled';
     items: FoodCatalogItem[];
     message?: string;
+    /** Name-only identification (no nutrition values), from the AI answer or the identity table. */
+    identity?: { name: string; brand?: string; sizeText?: string; sources?: string[] };
   } | null>(null);
   const aiAbortRef = useRef<AbortController | null>(null);
   const [sourceGroup, setSourceGroup] = useState<SemanticSourceGroup>('all');
@@ -468,6 +470,11 @@ export function AddMealDrawer({
   const [customItemTime, setCustomItemTime] = useState<string>('');
   const [cameraChooserOpen, setCameraChooserOpen] = useState(false);
   const [mealItemsPhotoPickerOpen, setMealItemsPhotoPickerOpen] = useState(false);
+  // Editing of what is already saved on the meal: photos the user removed, and the free-text description.
+  // `null` = description untouched (the saved/typed note is kept); a string (even '') = the user's explicit value.
+  const [removedPhotoUrls, setRemovedPhotoUrls] = useState<string[]>([]);
+  const [mealDescription, setMealDescription] = useState<string | null>(null);
+  const [descriptionEditorOpen, setDescriptionEditorOpen] = useState(false);
   const [heroLightboxOpen, setHeroLightboxOpen] = useState(false);
   // Enlarged view of a photo picked for AI analysis (before analysis runs)
   const [captureLightboxIdx, setCaptureLightboxIdx] = useState<number | null>(null);
@@ -652,6 +659,42 @@ export function AddMealDrawer({
   const dismissedExtrasKeysRef = useRef<Set<string>>(new Set());
   const itemsRef = useRef<LoggedFoodItem[]>(items);
   itemsRef.current = items;
+  const existingEntryRef = useRef(existingEntry);
+  existingEntryRef.current = existingEntry;
+  // id of the newest rollback event the local draft has already adopted (idempotent, order-independent)
+  const lastAdoptedRollbackIdRef = useRef<string | null>(null);
+  // ids of the AI suggestions the SERVER last provided, so one the server later removes can leave the list too
+  const serverExtraIdsRef = useRef<Set<string>>(new Set());
+
+  // After a server-side rollback the server meal is the source of truth: REPLACE the local draft.
+  // (The sync effect below only appends unseen items, so without this a rolled-back meal is shown
+  // merged with the current items and saving it writes the inflated list back.)
+  const adoptServerMealAfterRollback = (onlyIfRolledBack = false) => {
+    const fresh = existingEntryRef.current;
+    if (!fresh) return;
+    // The rollback answer is patched into the page state without any network wait afterwards, so this ref can still
+    // be the pre-rollback meal here: then the sync effect (it sees the new rollback event) adopts it on the next render.
+    if (onlyIfRolledBack && fresh.history?.[0]?.kind !== 'rollback_snapshot') return;
+    const adopted = adoptServerMealState(fresh, mealSlot?.timeHint || '');
+    deletedLocalIdsRef.current.clear();
+    itemScaleBaseRef.current = {};
+    setItems(adopted.items);
+    setItemFieldDrafts({});
+    setEditingItemId(null);
+    setSelectionMode(false);
+    setSelectedIds(new Set());
+    setPreCorrectionItems(null);
+    setMealTime(adopted.mealTime);
+    setSuggestedExtras(
+      filterUnacceptedSuggestedExtras(
+        fresh.aiSuggestedExtras,
+        adopted.items,
+        dismissedExtrasKeysRef.current
+      )
+    );
+    const head = fresh.history?.[0];
+    if (head?.kind === 'rollback_snapshot') lastAdoptedRollbackIdRef.current = head.id;
+  };
   const isSlotBgProcessing = Boolean(slotBgProcessingJob);
   const progressTicker = useAiProgressMessage(
     aiLoading || isSlotBgProcessing,
@@ -666,6 +709,10 @@ export function AddMealDrawer({
       if (lastOpenedKeyRef.current !== openKey) {
         lastOpenedKeyRef.current = openKey;
         hadInitialItemsRef.current = Boolean(existingEntry?.items?.length);
+        const openHead = existingEntry?.history?.[0];
+        lastAdoptedRollbackIdRef.current =
+          openHead?.kind === 'rollback_snapshot' ? openHead.id : null;
+        serverExtraIdsRef.current = new Set((existingEntry?.aiSuggestedExtras || []).map((x) => x.id));
         setItems(existingEntry?.items ? [...existingEntry.items] : []);
         dismissedExtrasKeysRef.current = new Set();
         setSuggestedExtras(
@@ -686,6 +733,9 @@ export function AddMealDrawer({
         stopCorrectionVoice(false);
         setPhotoDataUrl(entryPhotos[0] || existingEntry?.photoDataUrl);
         setPhotoItems([]);
+        setRemovedPhotoUrls([]);
+        setMealDescription(null);
+        setDescriptionEditorOpen(false);
         setPhotoSizeKB(null);
         setPhotoFormatLabel('WebP');
         setPhotoNote('');
@@ -754,6 +804,15 @@ export function AddMealDrawer({
         }
         stopVoiceRecording(false);
       } else {
+        // A rollback that arrives through the server data (whatever the timing of the awaited
+        // call in the history tab) replaces the local draft once; never merge it into stale items.
+        const rollbackHead = existingEntry?.history?.[0];
+        if (
+          rollbackHead?.kind === 'rollback_snapshot' &&
+          rollbackHead.id !== lastAdoptedRollbackIdRef.current
+        ) {
+          adoptServerMealAfterRollback();
+        }
         const unackedCompletedAdjust = backgroundAiJobs.find(
           (j) =>
             j.status === 'completed' &&
@@ -805,6 +864,14 @@ export function AddMealDrawer({
               return incomingNew.length > 0 ? [...prev, ...incomingNew] : prev;
             });
           }
+        }
+        // A suggestion the server provided earlier and no longer provides (replaced / cleared by an AI run) leaves
+        // the list; suggestions that only exist locally are never touched.
+        const serverExtraIds = new Set((existingEntry?.aiSuggestedExtras || []).map((x) => x.id));
+        const droppedByServer = Array.from(serverExtraIdsRef.current).filter((id) => !serverExtraIds.has(id));
+        serverExtraIdsRef.current = serverExtraIds;
+        if (droppedByServer.length > 0) {
+          setSuggestedExtras((prev) => prev.filter((x) => !droppedByServer.includes(x.id)));
         }
         if (existingEntry?.aiSuggestedExtras && existingEntry.aiSuggestedExtras.length > 0) {
           const mergedCurrentItems = [
@@ -1066,7 +1133,10 @@ export function AddMealDrawer({
       ai.push(it);
     }
     const similar = (server ? server.similar : []).filter((it) => !seen.has(it.id));
-    return { exact, ai, similar, identity: server?.identity ?? null, synced: Boolean(server) };
+    const identity =
+      server?.identity ??
+      (aiLookup && aiLookup.key === `bc:${barcodeQueryCode}` ? aiLookup.identity ?? null : null);
+    return { exact, ai, similar, identity, synced: Boolean(server) };
   }, [barcodeQueryCode, barcodeSearch, instantLocalResults, aiLookup]);
 
   const baseSearchResults = useMemo(() => {
@@ -1166,6 +1236,7 @@ export function AddMealDrawer({
           status?: string;
           items?: FoodCatalogItem[];
           message?: string;
+          identity?: { name: string; brand?: string; sizeText?: string; sources?: string[] };
         } | null;
         if (controller.signal.aborted) return;
         const status = (res.ok && data?.status ? data.status : 'error') as NonNullable<typeof aiLookup>['status'];
@@ -1174,6 +1245,7 @@ export function AddMealDrawer({
           status,
           items: Array.isArray(data?.items) ? (data!.items as FoodCatalogItem[]) : [],
           message: data?.message,
+          identity: data?.identity,
         });
       } catch {
         // A user cancel or a newer query replaces the state itself; a network error or the 55 s timeout must
@@ -1441,6 +1513,10 @@ export function AddMealDrawer({
         }
         const dbBrands = (Array.isArray(data.availableBrands) ? data.availableBrands : []) as string[];
         const needsLive = Boolean(data.needsLiveFallback) && cleanLen >= 3;
+        if (data.dbDegraded) {
+          // the full catalog could not be queried: say so instead of silently showing fewer results
+          setSearchError('המאגר המלא לא זמין כרגע — מוצגות תוצאות חלקיות מהמאגר המקומי. אפשר לנסות שוב בעוד רגע.');
+        }
         const mCount = data.mohCount || 0;
         const sCount = data.scraperCount || data.syncedCount || 0;
         const semOn = typeof data.semanticSearchEnabled === 'boolean'
@@ -1842,6 +1918,8 @@ export function AddMealDrawer({
   };
 
   const handleSelectCatalogFood = async (food: FoodCatalogItem, openPortion = true) => {
+    // AI values that failed the plausibility checks wait for an admin and cannot be logged meanwhile.
+    if (food.aiReview === 'flagged') return;
     if (!openPortion) {
       setSelectedFood(null);
       return;
@@ -2359,6 +2437,7 @@ export function AddMealDrawer({
           labelInputOpen: angle === 'label',
         });
       }
+      setRemovedPhotoUrls((prev) => prev.filter((u) => !newEntries.some((n) => n.dataUrl === u)));
       setPhotoItems((prev) => {
         const merged = [...newEntries, ...prev].slice(0, maxNewPhotoItems);
         setPhotoDataUrl(merged[0]?.dataUrl || existingPhotos[0]);
@@ -2972,9 +3051,19 @@ export function AddMealDrawer({
       ...initialEntryPhotos,
     ];
     return merged
-      .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx)
+      .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx && !removedPhotoUrls.includes(u))
       .slice(0, 8);
-  }, [photoItems, photoDataUrl, initialEntryPhotos]);
+  }, [photoItems, photoDataUrl, initialEntryPhotos, removedPhotoUrls]);
+
+  const removeMealPhoto = (url: string) => {
+    setPhotoItems((prev) => prev.filter((im) => im.dataUrl !== url));
+    setRemovedPhotoUrls((prev) => (prev.includes(url) ? prev : [...prev, url]));
+    setActiveHeroPhotoIdx(0);
+  };
+
+  /** The description that will be saved: an explicit edit wins (including clearing it), otherwise the old rule. */
+  const currentDescription =
+    mealDescription !== null ? mealDescription : photoNote.trim() ? photoNote : existingEntry?.photoNote || '';
 
   const hasPendingItemFieldEdits = useMemo(
     () =>
@@ -3052,7 +3141,9 @@ export function AddMealDrawer({
       if (allMealPhotos[idx] !== initialEntryPhotos[idx]) return true;
     }
 
-    if (photoNote.trim() && photoNote !== (existingEntry?.photoNote || '')) return true;
+    if (mealDescription !== null) {
+      if (mealDescription.trim() !== (existingEntry?.photoNote || '').trim()) return true;
+    } else if (photoNote.trim() && photoNote !== (existingEntry?.photoNote || '')) return true;
 
     const baselineTime =
       normalizeHhMmTime(existingEntry?.mealTime || mealSlot?.timeHint || '') || '';
@@ -3067,6 +3158,7 @@ export function AddMealDrawer({
     items,
     allMealPhotos,
     photoNote,
+    mealDescription,
     hasPendingItemFieldEdits,
     saveAsPreset,
     onSavedMealAction,
@@ -3145,10 +3237,9 @@ export function AddMealDrawer({
     setSavingMeal(true);
     setSaveErrorMsg(null);
     try {
-      const primaryPhoto = allMealPhotos[0] || photoDataUrl;
-      const effectivePhotoNote = photoNote.trim()
-        ? photoNote
-        : existingEntry?.photoNote || '';
+      const primaryPhoto =
+        allMealPhotos[0] || (photoDataUrl && !removedPhotoUrls.includes(photoDataUrl) ? photoDataUrl : undefined);
+      const effectivePhotoNote = mealDescription !== null ? mealDescription.trim() : currentDescription;
       const remainingSuggestedExtras = filterUnacceptedSuggestedExtras(
         suggestedExtras,
         finalItems,
@@ -4244,10 +4335,83 @@ export function AddMealDrawer({
                 : ''}
             </span>
           </button>
+          <button
+            type="button"
+            className="glass"
+            aria-expanded={descriptionEditorOpen}
+            onClick={() => setDescriptionEditorOpen((v) => !v)}
+            style={{
+              padding: '7px 11px',
+              borderRadius: 999,
+              fontSize: 12.5,
+              fontWeight: 700,
+              fontFamily: 'inherit',
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
+              borderColor: descriptionEditorOpen ? 'var(--accent)' : undefined,
+              color: descriptionEditorOpen ? 'var(--accent)' : 'var(--text)',
+            }}
+          >
+            <FileText size={14} />
+            <span>תיאור</span>
+          </button>
         </div>
       </div>
       {mealItemsPhotoPickerOpen &&
         renderPhotoSourceOptions(true, () => setMealItemsPhotoPickerOpen(false))}
+      {mealItemsPhotoPickerOpen && allMealPhotos.length > 0 && (
+        <div style={{ display: 'flex', gap: 8, overflowX: 'auto', padding: '2px 0' }}>
+          {allMealPhotos.map((url, idx) => (
+            <div key={`${url.slice(0, 24)}-${idx}`} style={{ position: 'relative', flex: '0 0 auto' }}>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={url}
+                alt={`תמונת הארוחה ${idx + 1}`}
+                style={{ width: 64, height: 64, objectFit: 'cover', borderRadius: 12, display: 'block' }}
+              />
+              <button
+                type="button"
+                aria-label={`הסר תמונה ${idx + 1} מהארוחה`}
+                onClick={() => removeMealPhoto(url)}
+                style={{
+                  position: 'absolute',
+                  insetBlockStart: -6,
+                  insetInlineStart: -6,
+                  width: 24,
+                  height: 24,
+                  borderRadius: 999,
+                  border: 0,
+                  background: 'var(--danger, #e5484d)',
+                  color: '#fff',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                  padding: 0,
+                }}
+              >
+                <Trash2 size={13} strokeWidth={2.4} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {descriptionEditorOpen && (
+        <Textarea
+          label="תיאור הארוחה"
+          description="אפשר לערוך, להוסיף או למחוק את התיאור (בדרך כלל מגיע מה-AI ומהשמות)"
+          autosize
+          minRows={2}
+          maxRows={6}
+          maxLength={500}
+          value={currentDescription}
+          onChange={(e) => setMealDescription(e.currentTarget.value)}
+        />
+      )}
     </div>
   );
 
@@ -6107,11 +6271,13 @@ export function AddMealDrawer({
                         {searchError
                           ? 'הבדיקה במקורות החיצוניים לא הושלמה, ולכן ייתכן שהמוצר קיים.'
                           : barcodeSections.identity
-                          ? `המוצר מזוהה: ${[barcodeSections.identity.name, barcodeSections.identity.sizeText].filter(Boolean).join(' · ')}, אבל אין לנו עבורו ערכים תזונתיים.`
+                          ? `המוצר מזוהה${barcodeSections.identity.sources?.includes('ai_lookup') ? ' (זיהוי AI, לא מאומת)' : ''}: ${[barcodeSections.identity.name, barcodeSections.identity.sizeText].filter(Boolean).join(' · ')}, אבל אין לנו עבורו ערכים תזונתיים.`
                           : 'המוצר שחיפשת לא קיים במאגר שלנו.'}
                       </span>
                       <span style={{ fontSize: 13, color: 'var(--text-2)' }}>
-                        {barcodeSections.ai.length > 0
+                        {barcodeSections.ai.length > 0 && barcodeSections.ai.every((x) => x.aiReview === 'flagged')
+                          ? 'AI זיהה את המוצר אבל הערכים שמצא לא עוברים בדיקת תקינות (למטה, מסומנים "ערכים לא תקינים"). הם הועברו לבדיקת מנהל ולא ניתן להוסיף אותם כרגע. אפשר להוסיף את המוצר כמוצר אישי עם הערכים מהאריזה.'
+                          : barcodeSections.ai.length > 0
                           ? 'AI מצא התאמות ברשת (למטה, מסומנות). ערכי AI לא מאומתים — כדאי לוודא מול האריזה, ובחירת מוצר מהן תעזור לאמת אותו עבור כולם.'
                           : aiFetched?.status === 'quota'
                           ? aiFetched.message || 'הגעת למכסת זיהוי המוצרים ב-AI כרגע.'
@@ -6336,7 +6502,9 @@ export function AddMealDrawer({
                             <div style={sectionHeadingStyle}>
                               נמצא ע״י AI · {aiSection.count}
                               <span style={{ display: 'block', fontWeight: 500, color: 'var(--text-muted)', marginTop: 2 }}>
-                                ערכים משוערים שנמצאו ברשת — כדאי לוודא מול האריזה
+                                {barcodeSections?.ai.some((x) => x.aiReview === 'flagged')
+                                  ? 'מוצרים עם סימון "ערכים לא תקינים" ממתינים לבדיקת מנהל ולא ניתן להוסיף אותם כרגע'
+                                  : 'ערכים משוערים שנמצאו ברשת — כדאי לוודא מול האריזה'}
                               </span>
                             </div>
                           )}
@@ -6362,6 +6530,12 @@ export function AddMealDrawer({
                               role="option"
                               aria-selected={isSelected}
                               onClick={() => void handleSelectCatalogFood(food)}
+                              aria-disabled={food.aiReview === 'flagged' || undefined}
+                              title={
+                                food.aiReview === 'flagged'
+                                  ? 'הערכים לא עברו בדיקת תקינות וממתינים לבדיקת מנהל — לא ניתן להוסיף כרגע'
+                                  : undefined
+                              }
                               style={{
                                 flex: 1,
                                 minWidth: 0,
@@ -6369,7 +6543,8 @@ export function AddMealDrawer({
                                 background: 'transparent',
                                 border: 'none',
                                 textAlign: 'right',
-                                cursor: 'pointer',
+                                cursor: food.aiReview === 'flagged' ? 'not-allowed' : 'pointer',
+                                opacity: food.aiReview === 'flagged' ? 0.78 : 1,
                                 color: 'inherit',
                                 fontFamily: 'inherit',
                                 display: 'flex',
@@ -6475,8 +6650,17 @@ export function AddMealDrawer({
                                         padding: '0 6px',
                                         borderRadius: 999,
                                         background:
-                                          aiBadge.kind === 'sourced' ? 'rgba(59, 130, 246, 0.16)' : 'rgba(245, 158, 11, 0.18)',
-                                        color: aiBadge.kind === 'sourced' ? '#60a5fa' : '#f59e0b',
+                                          aiBadge.kind === 'sourced'
+                                            ? 'rgba(59, 130, 246, 0.16)'
+                                            : aiBadge.kind === 'invalid'
+                                            ? 'rgba(239, 68, 68, 0.16)'
+                                            : 'rgba(245, 158, 11, 0.18)',
+                                        color:
+                                          aiBadge.kind === 'sourced'
+                                            ? '#60a5fa'
+                                            : aiBadge.kind === 'invalid'
+                                            ? 'var(--danger-text)'
+                                            : '#f59e0b',
                                         fontWeight: 700,
                                         fontSize: 11.5,
                                       }}
@@ -6730,7 +6914,7 @@ export function AddMealDrawer({
                                   cursor: 'pointer',
                                 }}
                               >
-                                <X size={16} strokeWidth={2.4} />
+                                <Trash2 size={16} strokeWidth={2.2} />
                               </button>
                               <div
                                 style={{
@@ -8175,11 +8359,14 @@ export function AddMealDrawer({
                 }
                 onRollbackToEntry={
                   onRollbackMealHistory
-                    ? (historyEntryId) =>
-                        onRollbackMealHistory({
+                    ? async (historyEntryId) => {
+                        const res = await onRollbackMealHistory({
                           mealSlotId: mealSlot.id,
                           historyEntryId,
-                        })
+                        });
+                        if (!res || !res.error) adoptServerMealAfterRollback(true);
+                        return res;
+                      }
                     : undefined
                 }
               />

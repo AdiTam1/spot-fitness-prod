@@ -226,6 +226,9 @@ export interface FoodCatalogItem {
   aiNote?: string;
   /** True once a coach/admin or 3 different users confirmed an AI product (it then also lives in the catalog). */
   aiTrusted?: boolean;
+  /** AI values that failed the plausibility checks: shown with a badge, not addable until an admin reviews them. */
+  aiReview?: 'flagged';
+  aiReviewReason?: string;
 }
 
 export type CustomFoodScope =
@@ -283,7 +286,20 @@ export type FoodInputConfidence =
   | 'visual-estimate'
   | 'catalog';
 
+/** Other serving state of the same portion. `gramsRatio` = weight in that state / weight in the current state (1 = same grams). */
+export interface PrepAlternative {
+  stateLabel: string;
+  per100g: MacroTargets;
+  gramsRatio: number;
+}
+
 export interface LoggedFoodItem {
+  /** Set while mapping the model answer (`grams_defaulted`, `per100g_clamped`); moved to the grounding decision, never persisted. */
+  aiQualityFlags?: string[];
+  /** What the model says its per100g is based on when it was shown catalog references. Transient (grounding only). */
+  aiValueBasis?: 'own' | 'catalog' | 'blend' | 'label';
+  /** The reference code (R1..) the model relied on. Transient. */
+  aiRefId?: string;
   id: string;
   name: string;
   unitLabel: string;
@@ -304,6 +320,10 @@ export interface LoggedFoodItem {
   componentRole?: FoodComponentRole;
   spiceDetails?: string[];
   inputConfidence?: FoodInputConfidence;
+  /** Serving state this item's grams/per100g refer to, e.g. 'מבושל' / 'גולמי' / 'אפוי' / 'מטוגן'. */
+  prepState?: string;
+  /** The same portion in the other state, offered when the state could not be told (UI button swaps). */
+  prepAlternative?: PrepAlternative;
   sourcePresetId?: string;
   recipeYieldGrams?: number;
   /** חיווי זמני לעריכת מאמן שטרם נצפתה ע"י המתאמן עצמו */
@@ -382,7 +402,9 @@ export type MealHistoryEventKind =
   | 'coach_ai'
   | 'coach_feedback'
   | 'restore_deleted'
-  | 'rollback_snapshot';
+  | 'rollback_snapshot'
+  | 'conflict_override'
+  | 'conflict_discard';
 
 export interface MealHistoryItemChange {
   itemId: string;
@@ -916,6 +938,8 @@ export interface AiGeminiUsageMetadata {
   candidatesTokenCount?: number;
   totalTokenCount?: number;
   thoughtsTokenCount?: number;
+  /** Prompt tokens served from Gemini's implicit/explicit cache (cheaper). */
+  cachedContentTokenCount?: number;
 }
 
 export interface AiGeminiAttemptRecord {
@@ -955,6 +979,23 @@ export interface AiGroundingDecisionRecord {
   calorieDeltaPer100g: number;
   isAnomalousDrift?: boolean;
   reason?: string;
+  /** Why a catalog match replaced the model's values (custom / agrees_with_model / brand_match / corroborated). */
+  acceptReason?: string;
+  /** A catalog match existed but disagreed with the model and no independent row corroborated it: model values kept. */
+  needsReview?: boolean;
+  rejectedCatalog?: { id: string; name: string; per100g: MacroTargets; sourceKey: string };
+  /** Catalog rows excluded because their own macros are impossible / energy-inconsistent. */
+  suspectCatalogSkipped?: number;
+  /** Catalog rows excluded because an admin blocked them. */
+  blockedCatalogSkipped?: number;
+  /** Problems inside the model's own answer: `macros_vs_per100g`, `model_invalid_range`, `model_macro_sum_over_115`, `model_energy_mismatch`. */
+  modelConsistencyIssues?: string[];
+  /** The matched row is a personal product whose own macros are impossible / energy-inconsistent. */
+  matchedCustomSuspect?: boolean;
+  /** The model chose its own estimate / a blend while references were shown, so catalog replacement was skipped. */
+  modelValueBasis?: 'own' | 'catalog' | 'blend' | 'label';
+  modelRefId?: string;
+  catalogOverrideSkipped?: boolean;
 }
 
 export interface AiTraceForensics {

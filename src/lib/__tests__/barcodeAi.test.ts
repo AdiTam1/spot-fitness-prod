@@ -71,41 +71,74 @@ describe('validateAiCandidates', () => {
     assert.equal(wrongHost.confidence, 'estimate');
   });
 
-  it('drops invalid, all-zero and energy-inconsistent values', () => {
+  it('drops all-zero, non-numeric and nameless candidates', () => {
     const bad = [
       good({ per100: { calories: 0, protein: 0, carbs: 0, fat: 0 } }),
-      good({ per100: { calories: 120, protein: 50, carbs: 60, fat: 50 } }), // 4*50+4*60+9*50 = 890 vs 120
       good({ per100: { calories: 'x', protein: 1, carbs: 1, fat: 1 } }),
+      good({ per100: { calories: -5, protein: 1, carbs: 1, fat: 1 } }),
       good({ name: '' }),
     ];
     assert.deepEqual(validateAiCandidates({ candidates: bad }, GROUND), []);
   });
 
-  it('accepts real labels whose kcal is far below 4/4/9 (fibre/polyols) but not the summed two-table values', () => {
+  it('keeps implausible numbers as FLAGGED (estimate, for admin review) instead of dropping them', () => {
+    const out = validateAiCandidates(
+      {
+        candidates: [
+          good({ name: 'א', per100: { calories: 120, protein: 50, carbs: 60, fat: 50 } }), // energy/sum
+          good({ name: 'ב מוצר', per100: { calories: 496, protein: 48, carbs: 130, fat: 4.7 } }), // carbs > 100 g
+        ],
+      },
+      GROUND
+    ).filter((c) => c.name.length > 1);
+    assert.equal(out.length, 1, 'one-char name is dropped, the other is kept');
+    const [flagged] = out;
+    assert.equal(flagged.review?.status, 'flagged');
+    assert.match(flagged.review!.reason, /חורג|סכום|אנרגטית/);
+    assert.equal(flagged.confidence, 'estimate', 'a flagged product is never "sourced"');
+  });
+
+  it('ranks plausible products before flagged ones', () => {
+    const out = validateAiCandidates(
+      {
+        candidates: [
+          good({ name: 'לא תקין', per100: { calories: 496, protein: 48, carbs: 130, fat: 4.7 } }),
+          good({ name: 'תקין' }),
+        ],
+      },
+      GROUND
+    );
+    assert.deepEqual(out.map((c) => c.name), ['תקין', 'לא תקין']);
+    assert.equal(out[0].review, undefined);
+  });
+
+  it('accepts real labels whose kcal is far below 4/4/9 (fibre/polyols) and flags the summed two-table values', () => {
     // Protein Maxx pancake, label per 100 g: 316 kcal, P 48, C 58, F 4.7 (4/4/9 gives 466)
     const real = validateAiCandidates(
       { candidates: [good({ per100: { calories: 316, protein: 48, carbs: 58, fat: 4.7 } })] },
       GROUND
     );
     assert.equal(real.length, 1);
-    // What the model returned: pancake + syrup columns added up (496 kcal, carbs 130 > 100 g)
+    assert.equal(real[0].review, undefined, 'the real label is not flagged');
+    // What the model returned: pancake + syrup columns added up (496 kcal, carbs 130 > 100 g) -> flagged, not trusted
     const summed = validateAiCandidates(
       { candidates: [good({ per100: { calories: 496, protein: 48, carbs: 130, fat: 4.7 } })] },
       GROUND
     );
-    assert.deepEqual(summed, []);
-    // A label ABOVE the 4/4/9 sum stays rejected (nothing explains it)
+    assert.equal(summed.length, 1);
+    assert.equal(summed[0].review?.status, 'flagged');
+    // A label ABOVE the 4/4/9 sum is flagged too (nothing explains it)
     const above = validateAiCandidates(
       { candidates: [good({ per100: { calories: 600, protein: 10, carbs: 30, fat: 10 } })] },
       GROUND
     );
-    assert.deepEqual(above, []);
+    assert.equal(above[0]?.review?.status, 'flagged');
   });
 
   it('prompts forbid mixing the tables of several components', async () => {
     const { buildBarcodePrompt, buildTextPrompt } = await import('../barcodeAi');
-    assert.match(buildBarcodePrompt('7290020398758'), /NEVER add up or mix/);
-    assert.match(buildTextPrompt('פנקייק'), /NEVER add up or mix/);
+    assert.match(buildBarcodePrompt('7290020398758'), /Never add up columns of different tables/);
+    assert.match(buildTextPrompt('פנקייק'), /Never add up columns of different tables/);
   });
 
   it('honours no_data and an empty list', () => {

@@ -7,6 +7,8 @@ import {
   scoreSynonymTextMatch,
 } from '@/lib/foodSynonyms';
 import { getSemanticSearchEnabledFast } from '@/lib/serverStore';
+import { assessCatalogItemIntegrity, assessMacroIntegrity } from '@/lib/catalogIntegrity';
+import { getBlockedCatalogIds } from '@/lib/catalogGroundingBlocks';
 import {
   getOrCreateQueryEmbeddingText,
   searchFoodCatalogSql,
@@ -316,6 +318,18 @@ function areHebrewTokensCompatible(qt: string, ct: string): boolean {
   return false;
 }
 
+/** How many core tokens of `text` match a core token of `candidateName` (Hebrew prefix / plural aware). */
+export function tokenOverlap(text: string, candidateName: string): number {
+  const qTokens = new Set(getCoreTokens(text));
+  const cTokens = getCoreTokens(candidateName);
+  if (qTokens.size === 0 || cTokens.length === 0) return 0;
+  let n = 0;
+  for (const qt of qTokens) {
+    if (cTokens.some((ct) => areHebrewTokensCompatible(qt, ct))) n += 1;
+  }
+  return n;
+}
+
 function passesCaloriePlausibility(
   aiPer100g: MacroTargets | undefined,
   candidatePer100g: MacroTargets,
@@ -456,17 +470,35 @@ function derivePer100gFromMacros(macros: MacroTargets, grams: number): MacroTarg
   };
 }
 
-function findBestCandidate(
+export interface RankedCandidate {
+  item: FoodCatalogItem;
+  score: number;
+  tier: AiGroundingSource;
+}
+
+/**
+ * All pool members that pass the match score threshold, best first. Non-custom rows whose own macros are
+ * impossible or arithmetically inconsistent (see catalogIntegrity.ts) are excluded and only counted: a scraped
+ * typo must not be able to override the model.
+ */
+export function rankCandidates(
   queryName: string,
   pool: FoodCatalogItem[],
+  tier: AiGroundingSource,
   aiPer100g?: MacroTargets,
   skipCaloriePlausibility = false,
   semanticEnabled = false,
-  isSemanticDbPool = false
-): { item: FoodCatalogItem; score: number } | undefined {
-  let best: FoodCatalogItem | undefined;
-  let bestScore = 0;
+  isSemanticDbPool = false,
+  blockedIds?: ReadonlySet<string>
+): { ranked: RankedCandidate[]; suspectSkipped: number; blockedSkipped: number } {
+  const ranked: RankedCandidate[] = [];
+  let suspectSkipped = 0;
+  let blockedSkipped = 0;
   for (const cand of pool) {
+    if (blockedIds && blockedIds.has(cand.id)) {
+      blockedSkipped += 1;
+      continue;
+    }
     const score = scoreCatalogMatch(
       queryName,
       cand,
@@ -475,12 +507,166 @@ function findBestCandidate(
       semanticEnabled,
       isSemanticDbPool
     );
-    if (score > bestScore) {
-      bestScore = score;
-      best = cand;
+    if (score < 76) continue;
+    // Personal products are authored by a coach/user and are never skipped here; a suspect one is flagged on the
+    // decision instead (see `matchedCustomSuspect`).
+    if (cand.source !== 'custom' && !assessCatalogItemIntegrity(cand).ok) {
+      suspectSkipped += 1;
+      continue;
     }
+    ranked.push({ item: cand, score, tier });
   }
-  return best && bestScore >= 76 ? { item: best, score: bestScore } : undefined;
+  ranked.sort((a, b) => b.score - a.score);
+  return { ranked, suspectSkipped, blockedSkipped };
+}
+
+/**
+ * Trust thresholds for replacing the model's per-100 g values with a catalog match. Defaults are reasoned, not
+ * tuned on data (GAPS S2): use GET /api/admin/ai-grounding-stats to inspect the real ratio distribution and
+ * override with env AI_GROUNDING_THRESHOLDS='{"agreeMin":0.7,"agreeMax":1.4}' (no redeploy of code, only env).
+ */
+export interface GroundingThresholds {
+  /** Catalog kcal / model kcal inside [agreeMin, agreeMax] = "agrees with the model". */
+  agreeMin: number;
+  agreeMax: number;
+  /** An absolute kcal difference this small is also agreement (low-calorie items). */
+  agreeAbsKcal: number;
+  /** Two independent catalog rows corroborate each other inside this relative band... */
+  corroborateRatio: number;
+  /** ...or this absolute kcal difference. */
+  corroborateAbsKcal: number;
+}
+
+export const DEFAULT_GROUNDING_THRESHOLDS: GroundingThresholds = {
+  agreeMin: 0.8,
+  agreeMax: 1.25,
+  agreeAbsKcal: 15,
+  corroborateRatio: 0.15,
+  corroborateAbsKcal: 10,
+};
+
+const THRESHOLD_LIMITS: Record<keyof GroundingThresholds, [number, number]> = {
+  agreeMin: [0.3, 1],
+  agreeMax: [1, 3],
+  agreeAbsKcal: [0, 60],
+  corroborateRatio: [0.02, 0.5],
+  corroborateAbsKcal: [0, 40],
+};
+
+/** Parses the env override; every field is clamped, anything invalid falls back to the defaults. */
+export function parseGroundingThresholds(raw: string | undefined | null): GroundingThresholds {
+  const out: GroundingThresholds = { ...DEFAULT_GROUNDING_THRESHOLDS };
+  if (!raw) return out;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return out;
+    for (const key of Object.keys(THRESHOLD_LIMITS) as Array<keyof GroundingThresholds>) {
+      const v = Number(parsed[key]);
+      if (parsed[key] === undefined || !Number.isFinite(v)) continue;
+      const [lo, hi] = THRESHOLD_LIMITS[key];
+      out[key] = Math.min(hi, Math.max(lo, v));
+    }
+  } catch {
+    return { ...DEFAULT_GROUNDING_THRESHOLDS };
+  }
+  return out;
+}
+
+export function getGroundingThresholds(): GroundingThresholds {
+  return parseGroundingThresholds(process.env.AI_GROUNDING_THRESHOLDS);
+}
+
+export type CatalogAcceptReason =
+  | 'custom'
+  | 'agrees_with_model'
+  | 'brand_match'
+  | 'corroborated'
+  | 'disagrees_uncorroborated';
+
+function caloriesClose(a: number, b: number, ratioTol: number, absTol: number): boolean {
+  return Math.abs(a - b) <= Math.max(absTol, ratioTol * Math.max(a, b));
+}
+
+function provenanceKey(item: FoodCatalogItem): string {
+  return `${item.source || 'unknown'}:${item.sourceSiteId || ''}`;
+}
+
+export function queryMentionsBrand(queryName: string, item: FoodCatalogItem): boolean {
+  const brand = (item.brand || '').trim();
+  if (brand.length < 3) return false;
+  const words = queryName
+    .toLowerCase()
+    .split(/[\s,.;:()/\-"'׳״]+/)
+    .filter(Boolean);
+  const tokens = brand
+    .toLowerCase()
+    .split(/[\s/,\-]+/)
+    .filter((t) => t.length >= 3);
+  // Whole-word match (one Hebrew prefix letter allowed): a 2-letter brand token must not match inside any word.
+  return tokens.some((t) =>
+    words.some((w) => w === t || (w.length === t.length + 1 && HEBREW_PREFIXES.has(w[0]) && w.slice(1) === t))
+  );
+}
+
+/**
+ * Should a catalog match replace the model's per-100 g values? The catalog is not ground truth (scrapers, OFF
+ * and AI-confirmed rows can be wrong), so a replacement needs one of: a personal product (authored by a coach
+ * or the user), agreement with the model's own estimate, a brand named in the query, or a second catalog row
+ * from an independent source that lands on the same calories. Otherwise the model's values are kept and the
+ * disagreement is recorded for review.
+ */
+export function decideCatalogAcceptance(params: {
+  queryName: string;
+  geminiPer100g: MacroTargets;
+  candidate: FoodCatalogItem;
+  others: FoodCatalogItem[];
+  thresholds?: GroundingThresholds;
+}): { accept: boolean; reason: CatalogAcceptReason } {
+  const { queryName, geminiPer100g, candidate, others } = params;
+  const t = params.thresholds ?? getGroundingThresholds();
+  if (candidate.source === 'custom') return { accept: true, reason: 'custom' };
+  const cal = candidate.per100g.calories;
+  const g = geminiPer100g.calories;
+  const ratio = cal / Math.max(1, g);
+  if (
+    (ratio >= t.agreeMin && ratio <= t.agreeMax) ||
+    Math.abs(cal - g) <= t.agreeAbsKcal
+  ) {
+    return { accept: true, reason: 'agrees_with_model' };
+  }
+  if (queryMentionsBrand(queryName, candidate)) return { accept: true, reason: 'brand_match' };
+  const myProv = provenanceKey(candidate);
+  const corroborated = others.some(
+    (o) =>
+      o.id !== candidate.id &&
+      provenanceKey(o) !== myProv &&
+      caloriesClose(o.per100g.calories, cal, t.corroborateRatio, t.corroborateAbsKcal)
+  );
+  if (corroborated) return { accept: true, reason: 'corroborated' };
+  return { accept: false, reason: 'disagrees_uncorroborated' };
+}
+
+function pickAcceptedCandidate(
+  queryName: string,
+  geminiPer100g: MacroTargets,
+  ranked: RankedCandidate[]
+): {
+  accepted?: { cand: RankedCandidate; reason: CatalogAcceptReason };
+  rejected?: RankedCandidate;
+} {
+  const ordered = [...ranked].sort((a, b) => b.score - a.score);
+  let rejected: RankedCandidate | undefined;
+  for (const cand of ordered) {
+    const d = decideCatalogAcceptance({
+      queryName,
+      geminiPer100g,
+      candidate: cand.item,
+      others: ordered.filter((o) => o !== cand).map((o) => o.item),
+    });
+    if (d.accept) return { accepted: { cand, reason: d.reason }, rejected };
+    rejected = rejected || cand;
+  }
+  return { rejected };
 }
 
 async function querySupabaseCatalogWithTimeout(
@@ -541,13 +727,86 @@ function isMacroDriftAnomalous(
   return false;
 }
 
-async function groundSingleFlatItemWithAudit(
+/** State shared by every item of ONE grounding request. */
+export interface GroundingShared {
+  blockedIds?: ReadonlySet<string>;
+  /** Catalog lookups already started in this request, by normalised query (the same ingredient repeats a lot). */
+  sqlCache: Map<string, Promise<{ items: FoodCatalogItem[]; usedSemanticRrf: boolean }>>;
+  /** Caps parallel catalog / embedding lookups: items x components can otherwise be dozens at once. */
+  run: <T>(task: () => Promise<T>) => Promise<T>;
+}
+
+export const GROUNDING_MAX_PARALLEL = 6;
+
+export function createLimiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  const next = () => {
+    active -= 1;
+    const w = waiting.shift();
+    if (w) w();
+  };
+  return async <T,>(task: () => Promise<T>): Promise<T> => {
+    if (active >= max) await new Promise<void>((resolve) => waiting.push(resolve));
+    active += 1;
+    try {
+      return await task();
+    } finally {
+      next();
+    }
+  };
+}
+
+function lookupCatalogShared(
+  query: string,
+  semanticEnabled: boolean,
+  shared?: GroundingShared
+): Promise<{ items: FoodCatalogItem[]; usedSemanticRrf: boolean }> {
+  if (!shared) return querySupabaseCatalogWithTimeout(query, semanticEnabled);
+  const key = `${semanticEnabled ? 's' : 'l'}|${getCoreTokens(query).slice(0, 3).join(' ')}`;
+  let p = shared.sqlCache.get(key);
+  if (!p) {
+    p = shared.run(() => querySupabaseCatalogWithTimeout(query, semanticEnabled));
+    shared.sqlCache.set(key, p);
+  }
+  return p;
+}
+
+/** Consistency problems inside one model answer (empty = consistent). Exported for tests. */
+export function modelConsistencyIssuesOf(
   item: LoggedFoodItem,
+  grams: number,
+  per100g: MacroTargets
+): string[] {
+  const issues: string[] = [];
+  if (item.per100g && sanitizePer100g(item.per100g)) {
+    const derived = (per100g.calories * grams) / 100;
+    const reported = Number(item.macros?.calories);
+    if (Number.isFinite(reported) && Math.abs(reported - derived) > Math.max(25, 0.25 * Math.max(reported, derived))) {
+      issues.push('macros_vs_per100g');
+    }
+  }
+  const integrity = assessMacroIntegrity(per100g, item.name);
+  if (!integrity.ok) issues.push(...integrity.issues.map((i) => `model_${i}`));
+  return issues;
+}
+
+async function groundSingleFlatItemWithAudit(
+  rawItem: LoggedFoodItem,
   priorityCatalog: FoodCatalogItem[] | undefined,
   semanticEnabled: boolean,
   path: string,
-  parentName?: string
+  parentName?: string,
+  shared?: GroundingShared
 ): Promise<{ item: LoggedFoodItem; decision: AiGroundingDecisionRecord }> {
+  const blockedIds = shared?.blockedIds;
+  // Quality flags set while mapping the model answer are for the decision record only: they are not persisted.
+  const { aiQualityFlags: qualityFlags, aiValueBasis, aiRefId, ...item } = rawItem;
+  // The model saw catalog references and decided its own estimate (or a blend) is better for this item:
+  // only the user's personal products may still override it.
+  const modelOwnsValues = aiValueBasis === 'own' || aiValueBasis === 'blend' || aiValueBasis === 'label';
+  // Label / calorie-tag values the user attached beat everything, even a personal product.
+  const labelLocked = aiValueBasis === 'label';
   const grams = clampGrams(item.grams, 100);
   const validAiPer100g =
     sanitizePer100g(item.per100g) || derivePer100gFromMacros(item.macros, grams);
@@ -575,6 +834,13 @@ async function groundSingleFlatItemWithAudit(
       },
     };
   }
+
+  // The model reports per100g AND macros for the same item. Grounding recomputes macros from per100g x grams, so a
+  // disagreement between the two (or a per100g that breaks 4/4/9) is the only trace of an unreliable answer.
+  const modelConsistencyIssues = [
+    ...(qualityFlags || []),
+    ...modelConsistencyIssuesOf(item, grams, validAiPer100g),
+  ];
 
   const bevGuard = inspectBeverageOrWaterGuard(item.name, grams);
   if (bevGuard.kind === 'water' && bevGuard.lockPer100g) {
@@ -609,48 +875,76 @@ async function groundSingleFlatItemWithAudit(
 
   let matched: { item: FoodCatalogItem; score: number } | undefined;
   let source: AiGroundingSource = 'gemini';
+  let acceptReason: CatalogAcceptReason | undefined;
+  let rejectedCandidate: RankedCandidate | undefined;
+  let suspectSkipped = 0;
+  let blockedSkipped = 0;
+  const ranked: RankedCandidate[] = [];
 
-  if (Array.isArray(priorityCatalog) && priorityCatalog.length > 0) {
-    matched = findBestCandidate(
+  const evaluate = (): boolean => {
+    const res = pickAcceptedCandidate(item.name, validAiPer100g, ranked);
+    if (res.rejected && !rejectedCandidate) rejectedCandidate = res.rejected;
+    if (!res.accepted) return false;
+    matched = { item: res.accepted.cand.item, score: res.accepted.cand.score };
+    source = res.accepted.cand.tier;
+    acceptReason = res.accepted.reason;
+    rejectedCandidate = undefined;
+    return true;
+  };
+
+  if (!labelLocked && Array.isArray(priorityCatalog) && priorityCatalog.length > 0) {
+    const r = rankCandidates(
       item.name,
       priorityCatalog,
+      'custom_catalog',
       validAiPer100g,
       true,
       semanticEnabled,
-      false
+      false,
+      blockedIds
     );
-    if (matched) source = 'custom_catalog';
+    suspectSkipped += r.suspectSkipped;
+    blockedSkipped += r.blockedSkipped;
+    ranked.push(...r.ranked);
+    evaluate();
   }
 
-  if (!matched) {
-    matched = findBestCandidate(
+  if (!matched && !modelOwnsValues) {
+    const r = rankCandidates(
       item.name,
       ISRAELI_FOOD_CATALOG,
+      'local_catalog',
       validAiPer100g,
       false,
       semanticEnabled,
-      false
+      false,
+      blockedIds
     );
-    if (matched) source = 'local_catalog';
+    suspectSkipped += r.suspectSkipped;
+    blockedSkipped += r.blockedSkipped;
+    ranked.push(...r.ranked);
+    evaluate();
   }
 
-  if (!matched && bevGuard.kind === 'none') {
-    const dbLookup = await querySupabaseCatalogWithTimeout(
-      item.name,
-      semanticEnabled
-    );
+  // The SQL catalog is asked when nothing earlier was accepted. This now includes the case where an earlier
+  // match disagreed with the model: the SQL rows may corroborate it or offer a candidate that agrees.
+  if (!matched && !modelOwnsValues && bevGuard.kind === 'none') {
+    const dbLookup = await lookupCatalogShared(item.name, semanticEnabled, shared);
     if (dbLookup.items.length > 0) {
-      matched = findBestCandidate(
+      const r = rankCandidates(
         item.name,
         dbLookup.items,
+        dbLookup.usedSemanticRrf ? 'sql_semantic_rrf' : 'sql_lexical',
         validAiPer100g,
         false,
         semanticEnabled,
-        dbLookup.usedSemanticRrf
+        dbLookup.usedSemanticRrf,
+        blockedIds
       );
-      if (matched) {
-        source = dbLookup.usedSemanticRrf ? 'sql_semantic_rrf' : 'sql_lexical';
-      }
+      suspectSkipped += r.suspectSkipped;
+    blockedSkipped += r.blockedSkipped;
+      ranked.push(...r.ranked);
+      evaluate();
     }
   }
 
@@ -702,6 +996,32 @@ async function groundSingleFlatItemWithAudit(
       calorieDeltaPer100g,
       isAnomalousDrift: anomalous,
       ...(clampReason ? { reason: clampReason } : {}),
+      ...(acceptReason && matched ? { acceptReason } : {}),
+      ...(suspectSkipped > 0 ? { suspectCatalogSkipped: suspectSkipped } : {}),
+      ...(blockedSkipped > 0 ? { blockedCatalogSkipped: blockedSkipped } : {}),
+      ...(modelConsistencyIssues.length > 0 ? { modelConsistencyIssues } : {}),
+      ...(aiValueBasis ? { modelValueBasis: aiValueBasis } : {}),
+      ...(aiRefId ? { modelRefId: aiRefId } : {}),
+      ...(modelOwnsValues && !matched ? { catalogOverrideSkipped: true } : {}),
+      ...(matched && matched.item.source === 'custom' && !assessCatalogItemIntegrity(matched.item).ok
+        ? { matchedCustomSuspect: true }
+        : {}),
+      ...(rejectedCandidate && !matched
+        ? {
+            needsReview: true,
+            rejectedCatalog: {
+              id: rejectedCandidate.item.id,
+              name: rejectedCandidate.item.name,
+              per100g: rejectedCandidate.item.per100g,
+              sourceKey: provenanceKey(rejectedCandidate.item),
+            },
+            ...(clampReason
+              ? {}
+              : {
+                  reason: `הקטלוג חולק על המודל ללא אישוש (${rejectedCandidate.item.per100g.calories} מול ${validAiPer100g.calories} קק"ל/100g) — נשמרו ערכי המודל`,
+                }),
+          }
+        : {}),
     },
   };
 }
@@ -799,6 +1119,12 @@ export async function groundAndNormalizeAiItemsWithAudit(
     };
   }
   const semanticEnabled = await getSemanticSearchEnabledFast().catch(() => false);
+  const blockedIds = await getBlockedCatalogIds().catch(() => new Set<string>());
+  const shared: GroundingShared = {
+    blockedIds,
+    sqlCache: new Map(),
+    run: createLimiter(GROUNDING_MAX_PARALLEL),
+  };
   const decisions: AiGroundingDecisionRecord[] = [];
 
   const grounded = await Promise.all(
@@ -811,15 +1137,20 @@ export async function groundAndNormalizeAiItemsWithAudit(
               priorityCatalog,
               semanticEnabled,
               `${idx}.${cIdx}`,
-              item.name
+              item.name,
+              shared
             )
           )
         );
         for (const r of compResults) {
           decisions.push(r.decision);
         }
+        const { aiQualityFlags: _parentFlags, aiValueBasis: _pb, aiRefId: _pr, ...parentRest } = item;
+        void _parentFlags;
+        void _pb;
+        void _pr;
         return recalculateParentDish({
-          ...item,
+          ...parentRest,
           components: compResults.map((r) => r.item),
         });
       }
@@ -827,7 +1158,9 @@ export async function groundAndNormalizeAiItemsWithAudit(
         item,
         priorityCatalog,
         semanticEnabled,
-        `${idx}`
+        `${idx}`,
+        undefined,
+        shared
       );
       decisions.push(res.decision);
       return res.item;
