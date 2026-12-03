@@ -4394,7 +4394,7 @@ export function AddMealDrawer({
                   padding: 0,
                 }}
               >
-                <X size={14} strokeWidth={2.6} />
+                <Trash2 size={13} strokeWidth={2.4} />
               </button>
             </div>
           ))}
@@ -6914,7 +6914,7 @@ export function AddMealDrawer({
                                   cursor: 'pointer',
                                 }}
                               >
-                                <X size={16} strokeWidth={2.4} />
+                                <Trash2 size={16} strokeWidth={2.2} />
                               </button>
                               <div
                                 style={{
