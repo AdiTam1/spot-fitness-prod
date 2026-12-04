@@ -27,6 +27,7 @@ import {
   partialToIdentity,
   rejectedToQueueRow,
 } from '../scrapers/foodiepediaImport';
+import { foodiepediaCoreName, mergeBarcodeDuplicates } from '../scrapers/foodiepediaDedupe';
 import { REVIEW_REASONS, REVIEW_REASON_LABELS, classifyReviewFields, isReviewReason } from '../catalogReviewShared';
 import { buildApprovedCatalogItem, macroCalorieMismatch, parseApproveMacros, type CatalogReviewEntry } from '../catalogReviewQueue';
 import { ALLOWED_SCRAPER_HOSTS } from '../scrapers/helpers';
@@ -899,5 +900,70 @@ describe('review queue reason tags', () => {
     const out = parseFoodiepediaEncyclopediaPage(noName, 'https://foodiepedia.co.il/product/x/');
     assert.equal(out.kind, 'invalid');
     if (out.kind === 'invalid') assert.equal(out.reason, 'invalid_name');
+  });
+});
+
+describe('foodiepedia duplicate merge before import', () => {
+  const mk = (id: string, name: string, brand: string | undefined, m: [number, number, number, number], barcode?: string, url = 'https://foodiepedia.co.il/x/') => {
+    const item = {
+      id, name, ...(brand ? { brand } : {}), category: 'c', ...(barcode ? { barcode } : {}),
+      per100g: { calories: m[0], protein: m[1], carbs: m[2], fat: m[3] },
+      units: [{ label: '100 גרם', grams: 100 }], source: 'scraper', sourceSiteId: 'foodiepedia', sourceSiteName: 'פודיפדיה', sourceUrl: url,
+    } as never;
+    const details = {
+      catalogId: id, sourceSiteId: 'foodiepedia', sourceUrl: url, ...(barcode ? { barcode } : {}),
+      categoryPath: barcode ? ['יבשים', 'פסטה'] : [], allergensContain: [], allergensMayContain: [], nutrients: { calories_kcal: m[0] },
+      ...(barcode ? { manufacturer: 'אסם' } : {}),
+    } as never;
+    return { item, details } as { item: import('@/types/nutrition').FoodCatalogItem; details: import('../scrapers/foodiepediaParser').FoodCatalogDetails };
+  };
+  const E = () => mk('foodiepedia-p-פסטה-פוסילי', 'פסטה פוסילי', 'מוטלו', [354, 11, 74, 1.1], undefined, 'https://foodiepedia.co.il/product/פסטה-פוסילי/');
+  const N = () => mk('foodiepedia-7290000000017', 'פסטה פוסילי מוטלו 500 גרם', 'מוטלו', [354, 11, 74, 1.1], '7290000000017', 'https://foodiepedia.co.il/מחירים/x-7290000000017/');
+
+  it('core name drops the brand and the size', () => {
+    assert.equal(foodiepediaCoreName('פסטה פוסילי מוטלו 500 גרם', 'מוטלו'), 'פסטה פוסילי');
+    assert.equal(foodiepediaCoreName('משקה 1.5 ליטר קולה', undefined), 'משקה קולה');
+  });
+
+  it('a price-page product that is clearly the /product/ product gets its barcode attached, no second row', () => {
+    const r = mergeBarcodeDuplicates([E(), N()]);
+    assert.equal(r.lines.length, 1);
+    assert.deepEqual(r.merged, [{ keptId: 'foodiepedia-p-פסטה-פוסילי', droppedId: 'foodiepedia-7290000000017' }]);
+    const l = r.lines[0];
+    assert.equal(l.item.id, 'foodiepedia-p-פסטה-פוסילי');
+    assert.equal(l.item.barcode, '7290000000017');
+    assert.equal(l.item.name, 'פסטה פוסילי');
+    assert.equal(l.details.catalogId, 'foodiepedia-p-פסטה-פוסילי');
+    assert.equal(l.details.barcode, '7290000000017');
+    assert.equal(l.details.manufacturer, 'אסם');
+    assert.deepEqual(l.details.categoryPath, ['יבשים', 'פסטה']);
+    assert.equal(l.details.sourceUrl, 'https://foodiepedia.co.il/product/פסטה-פוסילי/');
+  });
+
+  it('different brand, missing brand, or different macros are NOT merged', () => {
+    const otherBrand = { ...N(), item: { ...N().item, brand: 'אחר' } };
+    assert.equal(mergeBarcodeDuplicates([E(), otherBrand]).lines.length, 2);
+    const noBrandN = mk('foodiepedia-1', 'פסטה פוסילי 500 גרם', undefined, [354, 11, 74, 1.1], '7290000000024');
+    const noBrandE = mk('foodiepedia-p-x', 'פסטה פוסילי', undefined, [354, 11, 74, 1.1]);
+    assert.equal(mergeBarcodeDuplicates([noBrandE, noBrandN]).lines.length, 2);
+    const cookedN = mk('foodiepedia-7290000000031', 'פסטה פוסילי מוטלו', 'מוטלו', [142, 5, 29, 0.5], '7290000000031');
+    assert.equal(mergeBarcodeDuplicates([E(), cookedN]).lines.length, 2);
+  });
+
+  it('ambiguous matches (two barcodes for one product) stay separate rows', () => {
+    const N2 = mk('foodiepedia-7290000000024', 'פסטה פוסילי מוטלו 1 ק"ג', 'מוטלו', [354, 11, 74, 1.1], '7290000000024');
+    const r = mergeBarcodeDuplicates([E(), N(), N2]);
+    assert.equal(r.lines.length, 3);
+    assert.equal(r.merged.length, 0);
+    assert.equal(r.ambiguous, 2);
+  });
+
+  it('is idempotent and never changes lines that have no counterpart', () => {
+    const other = mk('foodiepedia-p-חלב', 'חלב 3%', 'תנובה', [60, 3, 5, 3]);
+    const once = mergeBarcodeDuplicates([E(), N(), other]);
+    assert.equal(once.lines.length, 2);
+    const twice = mergeBarcodeDuplicates(once.lines);
+    assert.deepEqual(twice.lines, once.lines);
+    assert.equal(twice.merged.length, 0);
   });
 });
