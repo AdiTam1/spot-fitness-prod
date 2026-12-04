@@ -2,13 +2,7 @@
 
 import { useCallback, useState } from 'react';
 import { Check, ChevronDown, ChevronUp, ExternalLink, Loader2, RefreshCw, X } from 'lucide-react';
-import { macroCalorieMismatch, type CatalogReviewEntry } from '@/lib/catalogReviewShared';
-
-const REASON_HE: Record<string, string> = {
-  not_per_100g: 'הערכים בדף אינם ל-100 גרם',
-  missing_macro_labels: 'חסר אחד מארבעת הערכים (קלוריות/חלבון/פחמימות/שומן)',
-  invalid_macro_values: 'ערכים בלתי אפשריים ל-100 גרם (למשל טבלאות שאוחדו)',
-};
+import { REVIEW_REASONS, REVIEW_REASON_LABELS, classifyReviewFields, macroCalorieMismatch, type CatalogReviewEntry } from '@/lib/catalogReviewShared';
 
 type Draft = { calories: string; protein: string; carbs: string; fat: string };
 const FIELDS: Array<[keyof Draft, string]> = [
@@ -32,18 +26,21 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
   const [tableReady, setTableReady] = useState(true);
   const [items, setItems] = useState<CatalogReviewEntry[]>([]);
   const [pendingCount, setPendingCount] = useState<number | null>(null);
+  const [reasonFilter, setReasonFilter] = useState<string>('');
+  const [reasonCounts, setReasonCounts] = useState<Record<string, number>>({});
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (reason: string = reasonFilter) => {
     setLoading(true);
     try {
-      const res = await fetch('/api/admin/catalog-review?limit=10', { cache: 'no-store' });
+      const res = await fetch(`/api/admin/catalog-review?limit=10${reason ? `&reason=${encodeURIComponent(reason)}` : ''}`, { cache: 'no-store' });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || 'טעינת תור הבדיקה נכשלה');
       setTableReady(Boolean(data.tableReady));
       setItems(data.items || []);
       setPendingCount(data.pendingCount ?? 0);
+      setReasonCounts(data.reasonCounts || {});
       setDrafts((prev) => {
         const next = { ...prev };
         for (const it of data.items as CatalogReviewEntry[]) {
@@ -66,7 +63,7 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
     } finally {
       setLoading(false);
     }
-  }, [onNotify]);
+  }, [onNotify, reasonFilter]);
 
   const act = async (id: string, action: 'approve' | 'dismiss') => {
     setBusyId(id);
@@ -129,7 +126,7 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
         }}
       >
         <span>
-          אישור מוצרים שנדחו (ערכים תזונתיים לא אמינים)
+          אישור מוצרים שנדחו (ערכים חסרים או לא אמינים)
           {pendingCount !== null && pendingCount > 0 ? ` — ${pendingCount} ממתינים` : ''}
         </span>
         {open ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
@@ -142,6 +139,33 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
               {loading ? <Loader2 size={12} className="spot-spinner" /> : <RefreshCw size={12} />} רענן
             </button>
             <span>מוצר נכנס לקטלוג רק אחרי שתזין ערכים ל-100 גרם ותאשר.</span>
+          </div>
+
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {[{ id: '', label: 'הכל', count: pendingCount ?? 0 }, ...REVIEW_REASONS.map((r) => ({ id: r as string, label: REVIEW_REASON_LABELS[r], count: reasonCounts[r] ?? 0 }))].map((t) => {
+              const active = reasonFilter === t.id;
+              return (
+                <button
+                  key={t.id || 'all'}
+                  type="button"
+                  className="btn-surface"
+                  disabled={loading}
+                  onClick={() => {
+                    setReasonFilter(t.id);
+                    void load(t.id);
+                  }}
+                  style={{
+                    padding: '4px 10px',
+                    fontSize: 11.5,
+                    fontWeight: active ? 800 : 600,
+                    opacity: t.count === 0 && !active ? 0.5 : 1,
+                    outline: active ? '2px solid var(--accent, #d4880f)' : 'none',
+                  }}
+                >
+                  {t.label} ({t.count})
+                </button>
+              );
+            })}
           </div>
 
           {!tableReady && (
@@ -158,6 +182,10 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
             const n = numeric(d);
             const mismatch = n && Object.values(n).every(Number.isFinite) && macroCalorieMismatch(n);
             const busy = busyId === it.id;
+            const issues = classifyReviewFields(it.extracted);
+            const issueList = Object.values(issues);
+            const hasMissing = issueList.some((x) => x.state === 'missing');
+            const hasImplausible = issueList.some((x) => x.state === 'implausible');
             return (
               <div key={it.id} style={{ border: '1px solid var(--border-subtle)', borderRadius: 12, padding: 12, display: 'grid', gap: 8 }}>
                 <div style={{ fontWeight: 800, fontSize: 13.5 }}>{it.name}</div>
@@ -165,7 +193,9 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
                   {it.brand && <span>מותג: {it.brand}</span>}
                   {it.barcode && <span dir="ltr">ברקוד: {it.barcode}</span>}
                   <span>מקור: {it.sourceSiteId}</span>
-                  <span style={{ color: 'var(--warn-text)' }}>{REASON_HE[it.reason] || it.reason}</span>
+                  <span style={{ color: 'var(--warn-text)' }}>{(REVIEW_REASON_LABELS as Record<string, string>)[it.reason] || it.reason}</span>
+                  {hasMissing && <span style={{ color: 'var(--warn-text)', fontWeight: 800 }}>• יש ערך חסר</span>}
+                  {hasImplausible && <span style={{ color: 'var(--danger-text, #c0392b)', fontWeight: 800 }}>• יש ערך לא אמין</span>}
                 </div>
                 {it.rawRows.length > 0 && (
                   <div style={{ fontSize: 11.5, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
@@ -189,6 +219,14 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
                         onChange={(e) => setDrafts((p) => ({ ...p, [it.id]: { ...p[it.id], [key]: e.target.value } }))}
                         style={{ width: 96, padding: '5px 8px', borderRadius: 8, border: '1px solid var(--border-subtle)', background: 'var(--card)', color: 'var(--text-primary)' }}
                       />
+                      {issues[key].state === 'missing' && (
+                        <span style={{ color: 'var(--warn-text)', fontWeight: 700 }}>חסר בדף</span>
+                      )}
+                      {issues[key].state === 'implausible' && (
+                        <span style={{ color: 'var(--danger-text, #c0392b)', fontWeight: 700 }}>
+                          בדף: {(issues[key] as { value: number }).value} — לא אמין
+                        </span>
+                      )}
                     </label>
                   ))}
                 </div>

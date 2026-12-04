@@ -27,6 +27,10 @@ import {
   partialToIdentity,
   rejectedToQueueRow,
 } from '../scrapers/foodiepediaImport';
+import { undoCatalogMerge } from '../catalogMergeLog';
+import { MERGE_STATUSES, isMergeStatus, summarizeSide } from '../catalogMergeShared';
+import { attachBarcodesFromPartials, foodiepediaCoreName, mergeBarcodeDuplicates } from '../scrapers/foodiepediaDedupe';
+import { REVIEW_REASONS, REVIEW_REASON_LABELS, classifyReviewFields, isReviewReason } from '../catalogReviewShared';
 import { buildApprovedCatalogItem, macroCalorieMismatch, parseApproveMacros, type CatalogReviewEntry } from '../catalogReviewQueue';
 import { ALLOWED_SCRAPER_HOSTS } from '../scrapers/helpers';
 import { ISRAELI_SCRAPERS } from '../scrapers/israeliScrapers';
@@ -839,5 +843,205 @@ describe('foodiepedia zero-calorie products (teas, baking powder)', () => {
     const rej = [{ id: 'foodiepedia-p-a' }, { id: 'foodiepedia-p-b' }];
     const lines = [{ item: { id: 'foodiepedia-p-a' } }] as never;
     assert.deepEqual(withoutImportedIds(rej, lines), [{ id: 'foodiepedia-p-b' }]);
+  });
+});
+
+describe('review queue: missing vs unreliable values', () => {
+  it('tells an absent value from an impossible one, per field', () => {
+    const r = classifyReviewFields({ calories: 228, protein: 764, carbs: 49.3, fat: undefined });
+    assert.deepEqual(r.calories, { state: 'ok' });
+    assert.deepEqual(r.protein, { state: 'implausible', value: 764 });
+    assert.deepEqual(r.carbs, { state: 'ok' });
+    assert.deepEqual(r.fat, { state: 'missing' });
+  });
+
+  it('null / NaN / missing object are "missing"; negatives and kcal > 950 are implausible', () => {
+    const r = classifyReviewFields({ calories: 1200, protein: -1, carbs: null, fat: Number.NaN });
+    assert.deepEqual(r.calories, { state: 'implausible', value: 1200 });
+    assert.deepEqual(r.protein, { state: 'implausible', value: -1 });
+    assert.equal(r.carbs.state, 'missing');
+    assert.equal(r.fat.state, 'missing');
+    assert.equal(classifyReviewFields(undefined).calories.state, 'missing');
+  });
+});
+
+describe('review queue reason tags', () => {
+  const pasta = fx('foodiepedia-encyclopedia-pasta.html');
+
+  it('every reason has a label and is a known filter value', () => {
+    assert.ok(REVIEW_REASONS.length >= 4);
+    for (const r of REVIEW_REASONS) {
+      assert.ok(REVIEW_REASON_LABELS[r].length > 0);
+      assert.equal(isReviewReason(r), true);
+    }
+    assert.equal(isReviewReason('drop table'), false);
+    assert.equal(isReviewReason(undefined), false);
+  });
+
+  it('every reason the encyclopedia parser really emits is a known tag', () => {
+    const URL_ = 'https://foodiepedia.co.il/product/פסטה-פוסילי/';
+    const cases = [
+      pasta.replace('מחושב ל-100 גרם', 'מחושב ל-100 מ"ל'),
+      pasta.replaceAll('font-medium">שומנים<', 'font-medium">אחר<'),
+      pasta.replaceAll('<span class="num">74</span>', '<span class="num">740</span>'),
+    ];
+    const seen = new Set<string>();
+    for (const html of cases) {
+      const out = parseFoodiepediaEncyclopediaPage(html, URL_);
+      assert.equal(out.kind, 'invalid');
+      if (out.kind === 'invalid') {
+        assert.equal(isReviewReason(out.reason), true, out.reason);
+        seen.add(out.reason);
+      }
+    }
+    assert.deepEqual([...seen].sort(), ['invalid_macro_values', 'missing_macro_labels', 'not_per_100g']);
+  });
+
+  it('a product without a readable name is tagged invalid_name', () => {
+    const noName = pasta.replace(/"name":"פסטה פוסילי"/, '"name":"."').replace(/<h1([^>]*)>[^<]*<\/h1>/, '<h1$1>.</h1>');
+    const out = parseFoodiepediaEncyclopediaPage(noName, 'https://foodiepedia.co.il/product/x/');
+    assert.equal(out.kind, 'invalid');
+    if (out.kind === 'invalid') assert.equal(out.reason, 'invalid_name');
+  });
+});
+
+describe('foodiepedia duplicate merge before import', () => {
+  const mk = (id: string, name: string, brand: string | undefined, m: [number, number, number, number], barcode?: string, url = 'https://foodiepedia.co.il/x/') => {
+    const item = {
+      id, name, ...(brand ? { brand } : {}), category: 'c', ...(barcode ? { barcode } : {}),
+      per100g: { calories: m[0], protein: m[1], carbs: m[2], fat: m[3] },
+      units: [{ label: '100 גרם', grams: 100 }], source: 'scraper', sourceSiteId: 'foodiepedia', sourceSiteName: 'פודיפדיה', sourceUrl: url,
+    } as never;
+    const details = {
+      catalogId: id, sourceSiteId: 'foodiepedia', sourceUrl: url, ...(barcode ? { barcode } : {}),
+      categoryPath: barcode ? ['יבשים', 'פסטה'] : [], allergensContain: [], allergensMayContain: [], nutrients: { calories_kcal: m[0] },
+      ...(barcode ? { manufacturer: 'אסם' } : {}),
+    } as never;
+    return { item, details } as { item: import('@/types/nutrition').FoodCatalogItem; details: import('../scrapers/foodiepediaParser').FoodCatalogDetails };
+  };
+  const E = () => mk('foodiepedia-p-פסטה-פוסילי', 'פסטה פוסילי', 'מוטלו', [354, 11, 74, 1.1], undefined, 'https://foodiepedia.co.il/product/פסטה-פוסילי/');
+  const N = () => mk('foodiepedia-7290000000017', 'פסטה פוסילי מוטלו 500 גרם', 'מוטלו', [354, 11, 74, 1.1], '7290000000017', 'https://foodiepedia.co.il/מחירים/x-7290000000017/');
+
+  it('core name drops the brand and the size', () => {
+    assert.equal(foodiepediaCoreName('פסטה פוסילי מוטלו 500 גרם', 'מוטלו'), 'פסטה פוסילי');
+    assert.equal(foodiepediaCoreName('משקה 1.5 ליטר קולה', undefined), 'משקה קולה');
+  });
+
+  it('a price-page product that is clearly the /product/ product gets its barcode attached, no second row', () => {
+    const r = mergeBarcodeDuplicates([E(), N()]);
+    assert.equal(r.lines.length, 1);
+    assert.deepEqual(r.merged.map((m) => [m.keptId, m.droppedId, m.barcode]), [['foodiepedia-p-פסטה-פוסילי', 'foodiepedia-7290000000017', '7290000000017']]);
+    assert.equal(r.merged[0].kept.item.barcode, undefined, 'snapshot is the state BEFORE the merge');
+    assert.equal(r.merged[0].dropped.item.name, 'פסטה פוסילי מוטלו 500 גרם');
+    const l = r.lines[0];
+    assert.equal(l.item.id, 'foodiepedia-p-פסטה-פוסילי');
+    assert.equal(l.item.barcode, '7290000000017');
+    assert.equal(l.item.name, 'פסטה פוסילי');
+    assert.equal(l.details.catalogId, 'foodiepedia-p-פסטה-פוסילי');
+    assert.equal(l.details.barcode, '7290000000017');
+    assert.equal(l.details.manufacturer, 'אסם');
+    assert.deepEqual(l.details.categoryPath, ['יבשים', 'פסטה']);
+    assert.equal(l.details.sourceUrl, 'https://foodiepedia.co.il/product/פסטה-פוסילי/');
+  });
+
+  it('different brand, missing brand, or different macros are NOT merged', () => {
+    const otherBrand = { ...N(), item: { ...N().item, brand: 'אחר' } };
+    assert.equal(mergeBarcodeDuplicates([E(), otherBrand]).lines.length, 2);
+    const noBrandN = mk('foodiepedia-1', 'פסטה פוסילי 500 גרם', undefined, [354, 11, 74, 1.1], '7290000000024');
+    const noBrandE = mk('foodiepedia-p-x', 'פסטה פוסילי', undefined, [354, 11, 74, 1.1]);
+    assert.equal(mergeBarcodeDuplicates([noBrandE, noBrandN]).lines.length, 2);
+    const cookedN = mk('foodiepedia-7290000000031', 'פסטה פוסילי מוטלו', 'מוטלו', [142, 5, 29, 0.5], '7290000000031');
+    assert.equal(mergeBarcodeDuplicates([E(), cookedN]).lines.length, 2);
+  });
+
+  it('ambiguous matches (two barcodes for one product) stay separate rows', () => {
+    const N2 = mk('foodiepedia-7290000000024', 'פסטה פוסילי מוטלו 1 ק"ג', 'מוטלו', [354, 11, 74, 1.1], '7290000000024');
+    const r = mergeBarcodeDuplicates([E(), N(), N2]);
+    assert.equal(r.lines.length, 3);
+    assert.equal(r.merged.length, 0);
+    assert.equal(r.ambiguous, 2);
+  });
+
+  it('calories-only price pages add their barcode to the one matching /product/ row', () => {
+    const P = (barcode: string, name = 'פסטה פוסילי מוטלו 500 גרם', cal = 354, brand: string | undefined = 'מוטלו') => ({ id: `foodiepedia-${barcode}`, name, brand, barcode, extractedMacros: { calories: cal } });
+    const ok = attachBarcodesFromPartials([E()], [P('7290000000017')]);
+    assert.deepEqual(ok.attached.map((a) => [a.itemId, a.barcode]), [['foodiepedia-p-פסטה-פוסילי', '7290000000017']]);
+    assert.equal(ok.lines[0].item.barcode, '7290000000017');
+    assert.equal(ok.lines[0].details.barcode, '7290000000017');
+    assert.equal(ok.lines[0].item.per100g.calories, 354, 'macros are never taken from the partial');
+    // different calories, other brand, no brand: nothing attached
+    assert.equal(attachBarcodesFromPartials([E()], [P('7290000000017', undefined, 200)]).attached.length, 0);
+    assert.equal(attachBarcodesFromPartials([E()], [P('7290000000017', undefined, 354, 'אחר')]).attached.length, 0);
+    assert.equal(attachBarcodesFromPartials([E()], [P('7290000000017', undefined, 354, '')]).attached.length, 0);
+    // two barcodes for one product, or a row that already has a barcode: ambiguous / untouched
+    const two = attachBarcodesFromPartials([E()], [P('7290000000017'), P('7290000000024', 'פסטה פוסילי מוטלו 1 ק"ג')]);
+    assert.equal(two.attached.length, 0);
+    assert.equal(two.ambiguous, 2);
+    assert.equal(attachBarcodesFromPartials([N()], [P('7290000000024')]).attached.length, 0);
+  });
+
+  it('a pair an admin undid is never merged again', () => {
+    const r = mergeBarcodeDuplicates([E(), N()], new Set(['foodiepedia-p-פסטה-פוסילי|foodiepedia-7290000000017']));
+    assert.equal(r.lines.length, 2);
+    assert.equal(r.merged.length, 0);
+  });
+
+  it('is idempotent and never changes lines that have no counterpart', () => {
+    const other = mk('foodiepedia-p-חלב', 'חלב 3%', 'תנובה', [60, 3, 5, 3]);
+    const once = mergeBarcodeDuplicates([E(), N(), other]);
+    assert.equal(once.lines.length, 2);
+    const twice = mergeBarcodeDuplicates(once.lines);
+    assert.deepEqual(twice.lines, once.lines);
+    assert.equal(twice.merged.length, 0);
+  });
+});
+
+describe('merge log: summaries and undo', () => {
+  const side = (id: string, name: string, extra: object = {}) => ({
+    item: { id, name, brand: 'מוטלו', per100g: { calories: 354, protein: 11, carbs: 74, fat: 1.1 }, units: [{ label: '100 גרם', grams: 100 }], sourceUrl: `https://foodiepedia.co.il/${id}/`, ...extra },
+    details: { catalogId: id, sourceSiteId: 'foodiepedia', sourceUrl: `https://foodiepedia.co.il/${id}/`, categoryPath: [], allergensContain: [], allergensMayContain: [], nutrients: {} },
+  });
+  const entry = () =>
+    ({
+      id: 'k|d', status: 'applied', barcode: '7290000000017', kept: summarizeSide(side('k', 'פסטה')), dropped: summarizeSide(side('d', 'פסטה מוטלו 500 גרם')),
+      keptSnapshot: side('k', 'פסטה'), droppedSnapshot: side('d', 'פסטה מוטלו 500 גרם', { barcode: '7290000000017' }),
+    }) as never as Parameters<typeof undoCatalogMerge>[0];
+
+  it('summarizeSide extracts what the card needs and tolerates a broken snapshot', () => {
+    const s = summarizeSide(side('k', 'פסטה'));
+    assert.deepEqual([s.id, s.name, s.brand, s.calories, s.protein, s.carbs, s.fat], ['k', 'פסטה', 'מוטלו', 354, 11, 74, 1.1]);
+    assert.equal(summarizeSide(null).name, '');
+    assert.equal(summarizeSide({ item: { id: 'x', per100g: { calories: 'a' } } }).calories, 0);
+  });
+
+  it('undo restores in a safe order: folded product back, then the kept row', async () => {
+    const calls: string[] = [];
+    const ok = { ok: true };
+    const r = await undoCatalogMerge(entry(), {
+      saveItems: async (i) => { calls.push(`items:${i[0].id}`); return ok; },
+      saveDetails: async (d) => { calls.push(`details:${d[0].catalogId}`); return ok; },
+      restoreKeptRow: async (id, bc) => { calls.push(`restore:${id}:${bc}`); return ok; },
+      replaceKeptDetails: async (id) => { calls.push(`replace:${id}`); return ok; },
+    });
+    assert.equal(r.ok, true);
+    assert.deepEqual(calls, ['items:d', 'details:d', 'restore:k:7290000000017', 'replace:k']);
+  });
+
+  it('a failing step stops the undo and reports it (nothing later runs)', async () => {
+    const calls: string[] = [];
+    const r = await undoCatalogMerge(entry(), {
+      saveItems: async () => ({ ok: true }),
+      saveDetails: async () => ({ ok: false, error: 'db down' }),
+      restoreKeptRow: async () => { calls.push('restore'); return { ok: true }; },
+      replaceKeptDetails: async () => { calls.push('replace'); return { ok: true }; },
+    });
+    assert.deepEqual(r, { ok: false, error: 'db down' });
+    assert.deepEqual(calls, []);
+  });
+
+  it('status helpers', () => {
+    assert.equal(isMergeStatus('undone'), true);
+    assert.equal(isMergeStatus('x'), false);
+    assert.deepEqual(MERGE_STATUSES, ['applied', 'confirmed', 'undone']);
   });
 });

@@ -28,6 +28,7 @@ import {
 } from '@/types/nutrition';
 import { AdminScraperDiagnosticsCard } from './AdminScraperDiagnosticsCard';
 import { AdminCatalogReviewCard } from './AdminCatalogReviewCard';
+import { AdminCatalogMergesCard } from './AdminCatalogMergesCard';
 import { AdminWorkerHealthCard } from './AdminWorkerHealthCard';
 import { evaluateWorkerHealth } from '@/lib/scrapers/workerHealth';
 import { buildVercelRunWarning, VercelRunKind } from '@/lib/scrapers/vercelSyncWarning';
@@ -1975,6 +1976,7 @@ export function AdminScrapersPanel({
       />
 
       <AdminCatalogReviewCard onNotify={onNotify} />
+      <AdminCatalogMergesCard onNotify={onNotify} />
 
       {/* גריד הסקרייפרים */}
       <div
