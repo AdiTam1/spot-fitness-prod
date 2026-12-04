@@ -32,7 +32,20 @@ const partialFile = path.join(path.dirname(file), 'partial.jsonl');
 
 async function main() {
   const { lines: parsedLines, skipped } = parseFoodiepediaJsonl(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
-  const dedupe = mergeBarcodeDuplicates(parsedLines);
+  // Merging needs the log table (so every merge can be reviewed / undone). With the table missing it is switched off.
+  const supa = await import('../src/lib/supabase');
+  const { loadUndonePairs, recordMerges } = await import('../src/lib/catalogMergeLog');
+  let undone = new Set<string>();
+  let logReady: boolean | null = null; // null = Supabase not configured here (dry run without env): not checked
+  if (supa.isSupabaseConfigured && supa.supabase) {
+    const r = await loadUndonePairs();
+    logReady = r.tableReady;
+    undone = r.pairs;
+  }
+  const dedupe =
+    logReady === false
+      ? { lines: parsedLines, merged: [], ambiguous: 0 }
+      : mergeBarcodeDuplicates(parsedLines, undone);
   const lines = dedupe.lines;
   const { rows: rejectedAll, skipped: rejectedSkipped } = parseFoodiepediaRejectedJsonl(
     fs.existsSync(rejectedFile) ? fs.readFileSync(rejectedFile, 'utf8') : ''
@@ -41,18 +54,33 @@ async function main() {
   const { rows: partial } = parseFoodiepediaPartialJsonl(fs.existsSync(partialFile) ? fs.readFileSync(partialFile, 'utf8') : '');
   console.log(`${partial.length} calories-only products (kept as barcode identities + details; not searchable foods, macros are unknown)`);
   console.log(`${lines.length} unique products (${skipped} malformed/foreign lines skipped) in ${file}`);
-  console.log(`${dedupe.merged.length} price-page products match exactly one /product/ product: the barcode is added to the existing row instead of creating a second one (${dedupe.ambiguous} ambiguous, kept separate)`);
+  if (logReady === false) {
+    console.log('catalog_merge_log does not exist (run migration 20261206_catalog_merge_log.sql): duplicate merging is OFF, price-page products are imported as separate rows.');
+  } else {
+    console.log(
+      `${dedupe.merged.length} price-page products match exactly one /product/ product: the barcode is added to the existing row instead of creating a second one (${dedupe.ambiguous} ambiguous, kept separate, ${undone.size} pairs an admin undid are skipped)${logReady === null ? ' [merge log not checked: no Supabase env]' : ''}`
+    );
+  }
   console.log(`${rejected.length} rejected products waiting for admin review (${rejectedSkipped} malformed lines skipped)`);
   if (!apply) {
     console.log('Dry run — pass --apply to write.');
     return;
   }
-  const { supabase, isSupabaseConfigured, upsertFoodCatalogItemsToSupabase } = await import('../src/lib/supabase');
+  const { supabase, isSupabaseConfigured, upsertFoodCatalogItemsToSupabase } = supa;
   const { queueRejectedItems } = await import('../src/lib/catalogReviewQueue');
   const { queueBarcodeIdentity, flushBarcodeIdentities } = await import('../src/lib/barcodeIdentities');
   if (!isSupabaseConfigured || !supabase) {
     console.error('SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are not set.');
     process.exit(2);
+  }
+  // Log every merge BEFORE writing anything: if this fails nothing is imported, so no merge exists without a record.
+  if (dedupe.merged.length > 0) {
+    const rec = await recordMerges(dedupe.merged);
+    if (!rec.ok) {
+      console.error(`Could not record the merges (${rec.error}). Nothing was imported.`);
+      process.exit(1);
+    }
+    console.log(`${rec.saved} merges recorded in catalog_merge_log (review / undo them in the admin dashboard).`);
   }
   const deps = {
     saveItems: (items: Parameters<typeof upsertFoodCatalogItemsToSupabase>[0]) => upsertFoodCatalogItemsToSupabase(items),

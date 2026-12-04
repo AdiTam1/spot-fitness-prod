@@ -42,9 +42,18 @@ export function isSameFoodiepediaProduct(a: FoodCatalogItem, b: FoodCatalogItem)
   );
 }
 
+export interface MergeRecord {
+  keptId: string;
+  droppedId: string;
+  barcode: string;
+  /** The two lines exactly as they were BEFORE the merge (needed to undo it). */
+  kept: FoodiepediaLine;
+  dropped: FoodiepediaLine;
+}
+
 export interface DedupeResult {
   lines: FoodiepediaLine[];
-  merged: Array<{ keptId: string; droppedId: string }>;
+  merged: MergeRecord[];
   /** Price-page products that matched several candidates (or a candidate matched by several): left as separate rows. */
   ambiguous: number;
 }
@@ -52,7 +61,8 @@ export interface DedupeResult {
 const isEncyclopedia = (l: FoodiepediaLine) => !l.item.barcode && l.item.id.startsWith('foodiepedia-p-');
 const isPriced = (l: FoodiepediaLine) => Boolean(l.item.barcode) && !l.item.id.startsWith('foodiepedia-p-');
 
-export function mergeBarcodeDuplicates(lines: FoodiepediaLine[]): DedupeResult {
+/** `skipPairs`: '<keptId>|<droppedId>' pairs an admin undid; they are never merged again. */
+export function mergeBarcodeDuplicates(lines: FoodiepediaLine[], skipPairs: ReadonlySet<string> = new Set()): DedupeResult {
   const encyclopedia = lines.filter(isEncyclopedia);
   const priced = lines.filter(isPriced);
 
@@ -66,7 +76,7 @@ export function mergeBarcodeDuplicates(lines: FoodiepediaLine[]): DedupeResult {
   const claimedBy = new Map<FoodiepediaLine, number>();
   for (const n of priced) {
     const k = `${normalizeFoodKey(n.item.brand || '')}|${foodiepediaCoreName(n.item.name, n.item.brand)}`;
-    const c = (byKey.get(k) ?? []).filter((e) => isSameFoodiepediaProduct(e.item, n.item));
+    const c = (byKey.get(k) ?? []).filter((e) => !skipPairs.has(`${e.item.id}|${n.item.id}`) && isSameFoodiepediaProduct(e.item, n.item));
     if (c.length === 0) continue;
     candidatesOf.set(n, c);
     for (const e of c) claimedBy.set(e, (claimedBy.get(e) ?? 0) + 1);
@@ -101,7 +111,7 @@ export function mergeBarcodeDuplicates(lines: FoodiepediaLine[]): DedupeResult {
     } as FoodiepediaLine['details'];
     replaced.set(e, { item, details });
     dropped.add(n);
-    merged.push({ keptId: e.item.id, droppedId: n.item.id });
+    merged.push({ keptId: e.item.id, droppedId: n.item.id, barcode: n.item.barcode as string, kept: e, dropped: n });
   }
 
   return {
