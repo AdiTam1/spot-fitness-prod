@@ -6,6 +6,7 @@ Loaded at the start of every session. Kept short on purpose. Details: [`docs/ARC
 - All code, comments, commit messages, docs, and internal reasoning: **English**.
 - Explanations and questions addressed to the owner: **Hebrew**.
 - End-user UI strings stay in Hebrew (the product is Hebrew/RTL).
+- Tool-call descriptions and prompts written for subagents: **English**. Keep Hebrew explanations to the owner short.
 
 ## What it is
 SPOT Fitness: a Hebrew (RTL) nutrition and performance tracking system for coaches and trainees. PWA + Android app (Capacitor wrapping the live website). AI meal analysis from photo/text/voice via Gemini, an Israeli food catalog (scrapers + Open Food Facts), push notifications, step counter.
