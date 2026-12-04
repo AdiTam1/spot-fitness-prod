@@ -22,7 +22,7 @@ import {
   withoutImportedIds,
   rejectedToQueueRow,
 } from '../src/lib/scrapers/foodiepediaImport';
-import { mergeBarcodeDuplicates } from '../src/lib/scrapers/foodiepediaDedupe';
+import { attachBarcodesFromPartials, mergeBarcodeDuplicates } from '../src/lib/scrapers/foodiepediaDedupe';
 
 const apply = process.argv.includes('--apply');
 const file = path.resolve(process.argv.find((a) => a.startsWith('--file='))?.slice(7) ?? '.data/foodiepedia/items.jsonl');
@@ -46,12 +46,14 @@ async function main() {
     logReady === false
       ? { lines: parsedLines, merged: [], ambiguous: 0 }
       : mergeBarcodeDuplicates(parsedLines, undone);
-  const lines = dedupe.lines;
+  const { rows: partial } = parseFoodiepediaPartialJsonl(fs.existsSync(partialFile) ? fs.readFileSync(partialFile, 'utf8') : '');
+  const attach = attachBarcodesFromPartials(dedupe.lines, partial);
+  const lines = attach.lines;
   const { rows: rejectedAll, skipped: rejectedSkipped } = parseFoodiepediaRejectedJsonl(
     fs.existsSync(rejectedFile) ? fs.readFileSync(rejectedFile, 'utf8') : ''
   );
   const rejected = withoutImportedIds(rejectedAll, lines);
-  const { rows: partial } = parseFoodiepediaPartialJsonl(fs.existsSync(partialFile) ? fs.readFileSync(partialFile, 'utf8') : '');
+  console.log(`${attach.attached.length} calories-only price pages match exactly one /product/ product: the barcode is added to that product (${attach.ambiguous} ambiguous, skipped)`);
   console.log(`${partial.length} calories-only products (kept as barcode identities + details; not searchable foods, macros are unknown)`);
   console.log(`${lines.length} unique products (${skipped} malformed/foreign lines skipped) in ${file}`);
   if (logReady === false) {

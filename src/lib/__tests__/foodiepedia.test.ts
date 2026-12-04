@@ -29,7 +29,7 @@ import {
 } from '../scrapers/foodiepediaImport';
 import { undoCatalogMerge } from '../catalogMergeLog';
 import { MERGE_STATUSES, isMergeStatus, summarizeSide } from '../catalogMergeShared';
-import { foodiepediaCoreName, mergeBarcodeDuplicates } from '../scrapers/foodiepediaDedupe';
+import { attachBarcodesFromPartials, foodiepediaCoreName, mergeBarcodeDuplicates } from '../scrapers/foodiepediaDedupe';
 import { REVIEW_REASONS, REVIEW_REASON_LABELS, classifyReviewFields, isReviewReason } from '../catalogReviewShared';
 import { buildApprovedCatalogItem, macroCalorieMismatch, parseApproveMacros, type CatalogReviewEntry } from '../catalogReviewQueue';
 import { ALLOWED_SCRAPER_HOSTS } from '../scrapers/helpers';
@@ -960,6 +960,24 @@ describe('foodiepedia duplicate merge before import', () => {
     assert.equal(r.lines.length, 3);
     assert.equal(r.merged.length, 0);
     assert.equal(r.ambiguous, 2);
+  });
+
+  it('calories-only price pages add their barcode to the one matching /product/ row', () => {
+    const P = (barcode: string, name = 'פסטה פוסילי מוטלו 500 גרם', cal = 354, brand: string | undefined = 'מוטלו') => ({ id: `foodiepedia-${barcode}`, name, brand, barcode, extractedMacros: { calories: cal } });
+    const ok = attachBarcodesFromPartials([E()], [P('7290000000017')]);
+    assert.deepEqual(ok.attached.map((a) => [a.itemId, a.barcode]), [['foodiepedia-p-פסטה-פוסילי', '7290000000017']]);
+    assert.equal(ok.lines[0].item.barcode, '7290000000017');
+    assert.equal(ok.lines[0].details.barcode, '7290000000017');
+    assert.equal(ok.lines[0].item.per100g.calories, 354, 'macros are never taken from the partial');
+    // different calories, other brand, no brand: nothing attached
+    assert.equal(attachBarcodesFromPartials([E()], [P('7290000000017', undefined, 200)]).attached.length, 0);
+    assert.equal(attachBarcodesFromPartials([E()], [P('7290000000017', undefined, 354, 'אחר')]).attached.length, 0);
+    assert.equal(attachBarcodesFromPartials([E()], [P('7290000000017', undefined, 354, '')]).attached.length, 0);
+    // two barcodes for one product, or a row that already has a barcode: ambiguous / untouched
+    const two = attachBarcodesFromPartials([E()], [P('7290000000017'), P('7290000000024', 'פסטה פוסילי מוטלו 1 ק"ג')]);
+    assert.equal(two.attached.length, 0);
+    assert.equal(two.ambiguous, 2);
+    assert.equal(attachBarcodesFromPartials([N()], [P('7290000000024')]).attached.length, 0);
   });
 
   it('a pair an admin undid is never merged again', () => {

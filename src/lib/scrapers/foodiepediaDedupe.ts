@@ -120,3 +120,55 @@ export function mergeBarcodeDuplicates(lines: FoodiepediaLine[], skipPairs: Read
     ambiguous,
   };
 }
+
+export interface BarcodeAttachResult {
+  lines: FoodiepediaLine[];
+  /** '<itemId>' -> barcode that was added. */
+  attached: Array<{ itemId: string; barcode: string; partialName: string }>;
+  ambiguous: number;
+}
+
+/**
+ * Price pages that only carry calories (no protein/carbs/fat) cannot become foods, but their barcode can be attached
+ * to the /product/ row that is clearly the same product: same brand, same core name, calories within max(5, 3%),
+ * and strictly 1:1 in both directions. Rows that already have a barcode are never touched.
+ */
+export function attachBarcodesFromPartials(
+  lines: FoodiepediaLine[],
+  partials: ReadonlyArray<{ id: string; name: string; brand?: string; barcode?: string; extractedMacros: { calories?: number } }>
+): BarcodeAttachResult {
+  const keyOf = (name: string, brand?: string) => `${normalizeFoodKey(brand || '')}|${foodiepediaCoreName(name, brand)}`;
+  const byKey = new Map<string, FoodiepediaLine[]>();
+  for (const l of lines) {
+    if (!isEncyclopedia(l)) continue;
+    const k = keyOf(l.item.name, l.item.brand);
+    byKey.set(k, [...(byKey.get(k) ?? []), l]);
+  }
+  const cand = new Map<(typeof partials)[number], FoodiepediaLine[]>();
+  const claimed = new Map<FoodiepediaLine, number>();
+  for (const p of partials) {
+    const cal = p.extractedMacros.calories;
+    if (!p.barcode || !p.brand || cal === undefined) continue;
+    const c = (byKey.get(keyOf(p.name, p.brand)) ?? []).filter(
+      (l) => foodiepediaCoreName(l.item.name, l.item.brand).length >= 3 && near(l.item.per100g.calories, cal, 5, 0.03)
+    );
+    if (!c.length) continue;
+    cand.set(p, c);
+    for (const l of c) claimed.set(l, (claimed.get(l) ?? 0) + 1);
+  }
+  const replaced = new Map<FoodiepediaLine, FoodiepediaLine>();
+  const attached: BarcodeAttachResult['attached'] = [];
+  let ambiguous = 0;
+  const usedBarcodes = new Set<string>();
+  for (const [p, c] of cand) {
+    if (c.length !== 1 || claimed.get(c[0]) !== 1 || usedBarcodes.has(p.barcode as string)) {
+      ambiguous++;
+      continue;
+    }
+    usedBarcodes.add(p.barcode as string);
+    const l = c[0];
+    replaced.set(l, { item: { ...l.item, barcode: p.barcode }, details: { ...l.details, barcode: p.barcode } as FoodiepediaLine['details'] });
+    attached.push({ itemId: l.item.id, barcode: p.barcode as string, partialName: p.name });
+  }
+  return { lines: lines.map((l) => replaced.get(l) ?? l), attached, ambiguous };
+}
