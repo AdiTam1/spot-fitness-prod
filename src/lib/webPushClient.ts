@@ -349,6 +349,7 @@ function normalizeWebDeepLink(
   const screen: PushDeepLinkTarget['screen'] =
     rawScreen === 'meal' ||
     rawScreen === 'journal' ||
+    rawScreen === 'saved-meals' ||
     rawScreen === 'metrics' ||
     rawScreen === 'profile' ||
     rawScreen === 'inspector' ||
@@ -358,12 +359,20 @@ function normalizeWebDeepLink(
   const pushId = String(raw.spotPushId || '').trim();
   if (!pushId && !rawScreen) return null;
 
+  const rawFocus = raw.spotFocusChat;
+  const focusChat =
+    rawFocus === true || rawFocus === '1' || rawFocus === 'true'
+      ? true
+      : undefined;
+
   return {
     pushId: pushId || `web-${Date.now()}`,
     screen,
     mealSlotId: raw.spotMealSlotId ? String(raw.spotMealSlotId) : undefined,
     traineeId: raw.spotTraineeId ? String(raw.spotTraineeId) : undefined,
     date: raw.spotDate ? String(raw.spotDate) : undefined,
+    presetId: raw.spotPresetId ? String(raw.spotPresetId) : undefined,
+    focusChat,
     kind: raw.spotKind ? String(raw.spotKind) : undefined,
   };
 }
@@ -391,6 +400,8 @@ export function subscribeWebPushLifecycle(options: {
       spotMealSlotId: params.get('spotMealSlotId') || undefined,
       spotTraineeId: params.get('spotTraineeId') || undefined,
       spotDate: params.get('spotDate') || undefined,
+      spotPresetId: params.get('spotPresetId') || undefined,
+      spotFocusChat: params.get('spotFocusChat') || undefined,
       spotKind: params.get('spotKind') || undefined,
     });
     if (coldTarget) {
@@ -400,6 +411,8 @@ export function subscribeWebPushLifecycle(options: {
       params.delete('spotMealSlotId');
       params.delete('spotTraineeId');
       params.delete('spotDate');
+      params.delete('spotPresetId');
+      params.delete('spotFocusChat');
       params.delete('spotKind');
       const remaining = params.toString();
       const nextUrl = `${window.location.pathname}${remaining ? `?${remaining}` : ''}${window.location.hash || ''}`;

@@ -26,10 +26,12 @@ export interface AndroidPushStatus {
 
 export interface PushDeepLinkTarget {
   pushId: string;
-  screen: 'meal' | 'journal' | 'metrics' | 'profile' | 'inspector' | 'app-update';
+  screen: 'meal' | 'journal' | 'saved-meals' | 'metrics' | 'profile' | 'inspector' | 'app-update';
   mealSlotId?: string;
   traineeId?: string;
   date?: string;
+  presetId?: string;
+  focusChat?: boolean;
   kind?: string;
 }
 
@@ -300,6 +302,7 @@ function normalizeTargetFromData(
   const screen: PushDeepLinkTarget['screen'] =
     rawScreen === 'meal' ||
     rawScreen === 'journal' ||
+    rawScreen === 'saved-meals' ||
     rawScreen === 'metrics' ||
     rawScreen === 'profile' ||
     rawScreen === 'inspector' ||
@@ -309,12 +312,19 @@ function normalizeTargetFromData(
   const pushId = String(
     data.spotPushId || fallbackId || `${screen}-${Date.now()}`
   );
+  const rawFocus = data.spotFocusChat;
+  const focusChat =
+    rawFocus === true || rawFocus === '1' || rawFocus === 'true'
+      ? true
+      : undefined;
   return {
     pushId,
     screen,
     mealSlotId: data.spotMealSlotId ? String(data.spotMealSlotId) : undefined,
     traineeId: data.spotTraineeId ? String(data.spotTraineeId) : undefined,
     date: data.spotDate ? String(data.spotDate) : undefined,
+    presetId: data.spotPresetId ? String(data.spotPresetId) : undefined,
+    focusChat,
     kind: data.spotKind ? String(data.spotKind) : undefined,
   };
 }

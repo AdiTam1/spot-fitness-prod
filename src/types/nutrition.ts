@@ -470,6 +470,71 @@ export interface CoachMealEditState {
   summaryText: string;
 }
 
+export type MealChatTargetKind = 'logged_meal' | 'saved_preset';
+
+export interface MealChatQuotedTarget {
+  itemId: string;
+  componentId?: string;
+  name: string;
+  parentDishName?: string;
+  grams?: number;
+  calories?: number;
+  unitLabel?: string;
+}
+
+export interface MealChatMessageReply {
+  messageId: string;
+  senderName: string;
+  senderRole: UserRole;
+  previewText: string;
+}
+
+export interface MealChatMessage {
+  id: string;
+  clientMessageId?: string;
+  senderId: string;
+  senderName: string;
+  senderRole: UserRole;
+  text: string;
+  photoUrls?: string[];
+  quotedTargets?: MealChatQuotedTarget[];
+  replyToMessage?: MealChatMessageReply;
+  createdAt: string;
+  editedAt?: string;
+  deleted?: boolean;
+  promotedOptionText?: string;
+  legacySource?: 'coach_feedback' | 'coach_question' | 'coach_question_reply';
+}
+
+export interface MealChatReadState {
+  traineeLastReadAt?: string;
+  coachLastReadAt?: string;
+  lastCoachReaderName?: string;
+  lastCoachReaderId?: string;
+}
+
+export interface MealChatSummary {
+  count: number;
+  unreadForCoach: number;
+  unreadForTrainee: number;
+  lastMessageId?: string;
+  lastSenderRole?: UserRole;
+  lastSenderName?: string;
+  lastPreview?: string;
+  lastAt?: string;
+}
+
+export interface OlderUnreadChatAlert {
+  date: string;
+  mealSlotId: string;
+  mealSlotName: string;
+  unreadCount: number;
+  lastSenderName: string;
+  lastPreview: string;
+  lastAt: string;
+  lastMessageId?: string;
+}
+
 export interface LoggedMealEntry {
   mealSlotId: string;
   items: LoggedFoodItem[];
@@ -487,6 +552,10 @@ export interface LoggedMealEntry {
   coachEditState?: CoachMealEditState;
   pendingCoachDeletedItems?: CoachDeletedItemNotice[];
   history?: MealHistoryEntry[];
+  chat?: MealChatMessage[];
+  chatReadState?: MealChatReadState;
+  /** Lightweight summary attached by roster list projection; omitted in full profile payloads. */
+  chatSummary?: MealChatSummary;
   updatedAt: string;
 }
 
@@ -819,6 +888,10 @@ export interface SavedMealPreset {
   createdAt: string;
   updatedAt: string;
   coachQuestion?: SavedMealCoachQuestion;
+  chat?: MealChatMessage[];
+  chatReadState?: MealChatReadState;
+  /** Lightweight summary attached by roster list projection; omitted in full profile payloads. */
+  chatSummary?: MealChatSummary;
 }
 
 export type MealCardShortcutId =
@@ -1095,8 +1168,14 @@ export interface TraineePushHistoryEntry {
   body: string;
   sentAt: string;
   sentByCoachName?: string;
-  targetScreen?: 'meal' | 'journal' | 'metrics' | 'profile' | 'app-update';
+  targetScreen?: 'meal' | 'journal' | 'saved-meals' | 'metrics' | 'profile' | 'app-update';
   targetMealSlotId?: string;
+  targetDate?: string;
+  presetId?: string;
+  focusChat?: boolean;
+  readAt?: string;
+  sourceChatKey?: string;
+  sourceAlertId?: string;
 }
 
 export type CoachAlertEventKey = 'meals' | 'weight' | 'workouts' | 'water';
@@ -1111,6 +1190,10 @@ export interface CoachAlertEventsConfig {
 export interface CoachPushSubscriptionSettings {
   coachId: string;
   enabled: boolean;
+  /** Defaults to true when undefined; disables chat push notifications globally for this coach. */
+  chatAlertsEnabled?: boolean;
+  /** Trainee IDs whose chat push notifications this coach specifically muted (default empty = all unmuted). */
+  mutedChatTraineeIds?: string[];
   traineeIds: string[];
   groupIds: string[];
   events: CoachAlertEventsConfig;

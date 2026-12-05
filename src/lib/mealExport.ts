@@ -19,8 +19,10 @@ import type {
   MealHistoryEntry,
   NutritionTemplate,
   TraineeProfile,
+  UserRole,
 } from '@/types/nutrition';
 import { cardioTotalsForLogs, formatCardioSummary, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
+import { getEffectiveMealChat } from '@/lib/mealChat';
 
 // ---------------------------------------------------------------- limits
 /** Max days a single request may cover (trainee-days per response). */
@@ -122,6 +124,13 @@ export interface SuspicionFlag {
   itemName?: string;
 }
 
+export interface ExportMealChatMessage {
+  at: string;
+  role: UserRole;
+  author?: string;
+  text: string;
+}
+
 export interface ExportMeal {
   slotId: string;
   slotName: string;
@@ -134,6 +143,8 @@ export interface ExportMeal {
   photoCount?: number;
   /** Coach-facing only; dropped in anonymized exports. */
   coachFeedback?: string;
+  /** Coach-facing / unified meal conversation; dropped in anonymized exports (no images exported). */
+  chatMessages?: ExportMealChatMessage[];
   ai?: ExportAiSnapshot;
   flags?: SuspicionFlag[];
 }
@@ -448,6 +459,28 @@ export function buildMealExportChunk(
         (meal.photoDataUrl ? 1 : 0);
       if (photos > 0) em.photoCount = photos; // count only: never the image itself
       if (meal.coachFeedback && !opts.anonymize) em.coachFeedback = String(meal.coachFeedback).slice(0, 600);
+      if (!opts.anonymize) {
+        const activeChat = getEffectiveMealChat(meal, { date, trainee })
+          .filter((msg) => !msg.deleted && (msg.text.trim().length > 0 || (msg.photoUrls?.length ?? 0) > 0))
+          .slice(-30);
+        if (activeChat.length > 0) {
+          em.chatMessages = activeChat.map((msg) => {
+            const text = msg.text.trim()
+              ? String(msg.text).slice(0, 600)
+              : `[${msg.photoUrls?.length ?? 0} תמונות מצורפות]`;
+            return {
+              at: msg.createdAt,
+              role: msg.senderRole,
+              ...(msg.senderName ? { author: String(msg.senderName).slice(0, 60) } : {}),
+              text,
+            };
+          });
+          if (!em.coachFeedback) {
+            const lastCoachMsg = [...activeChat].reverse().find((m) => m.senderRole !== 'trainee' && m.text.trim().length > 0);
+            if (lastCoachMsg) em.coachFeedback = String(lastCoachMsg.text).slice(0, 600);
+          }
+        }
+      }
       if (opts.includeAi) {
         const ai = buildAiSnapshot(meal, items);
         if (ai) em.ai = ai;

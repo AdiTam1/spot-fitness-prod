@@ -55,6 +55,8 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
     'src/lib/mealExportServer.ts',
     'src/lib/coachAlertEngine.ts',
     'src/lib/traineeMealPushNotifier.ts',
+    'src/app/api/chat/route.ts',
+    'src/lib/chatPushNotifier.ts',
   ];
 
   for (const rel of hotFilesBannedFromFullDbScan) {

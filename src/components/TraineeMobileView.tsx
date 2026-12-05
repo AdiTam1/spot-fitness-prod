@@ -1,9 +1,10 @@
-﻿'use client';
+'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Modal } from '@mantine/core';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
+  Bell,
   Camera,
   Plus,
   Sparkles,
@@ -44,6 +45,8 @@ import {
   DayType,
   LoggedFoodItem,
   MealCardShortcutId,
+  MealChatQuotedTarget,
+  MealChatTargetKind,
   MealTemplateSlot,
   PendingAiMealJob,
   PhotoAngleKind,
@@ -55,12 +58,17 @@ import {
   TraineeProfile,
   TraineePushPreferences,
   TraineeServingTool,
+  OlderUnreadChatAlert,
   UserRole,
   WeeklyCheckInEntry,
 } from '@/types/nutrition';
 import type { CustomFoodsMutationResult } from '@/components/CustomFoodModal';
 import { getTodayIso, sumMacros } from '@/data/israeliFoodCatalog';
 import { hasCompositeComponents } from '@/lib/compositeDishes';
+import {
+  countSavedPresetsUnreadForTrainee,
+  getMealChatSummary,
+} from '@/lib/mealChat';
 import { resolveMealPhotos } from '@/lib/mealHistory';
 import {
   ALL_MEAL_SHORTCUT_OPTIONS,
@@ -84,6 +92,10 @@ import { StepsHistoryChart } from '@/components/StepsHistoryChart';
 import { cardioTotalsForLogs, formatKm, getCardioSessions, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
 import { parseOptionalDecimal, sanitizeDecimalInput, normalizeHhMmTime } from '@/lib/numericInput';
 import { AddMealDrawer } from './AddMealDrawer';
+import {
+  buildTraineeNotificationFeed,
+  TraineeNotificationsSheet,
+} from './TraineeNotificationsSheet';
 import { ItemTimePill } from './ui/ItemTimePill';
 import { TraineeOnboardingWizard } from './TraineeOnboardingWizard';
 import { BodyMeasurementGuide } from './BodyMeasurementGuide';
@@ -245,6 +257,55 @@ interface TraineeMobileViewProps {
     historyEntryId: string;
   }) => Promise<{ error?: string } | void>;
   onRefreshDataFromServer?: () => void;
+  currentUserId?: string;
+  olderUnreadChatAlerts?: OlderUnreadChatAlert[];
+  onSendChatMessage?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+    text: string;
+    photoUrls: string[];
+    quotedTargets?: MealChatQuotedTarget[];
+    replyToMessageId?: string;
+    clientMessageId: string;
+    promoteToSlotId?: string;
+  }) => Promise<{ ok: boolean; error?: string; promotedOptionText?: string }>;
+  onEditChatMessage?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+    messageId: string;
+    text: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onDeleteChatMessage?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+    messageId: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onMarkChatRead?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+  }) => Promise<void> | void;
+  onSyncActiveChatThread?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+    since?: string;
+  }) => Promise<{ chatSyncStamp?: string }>;
+  onMarkAllNotificationsRead?: () => Promise<void> | void;
+  onLoadSpecificDate?: (dateIso: string) => Promise<void>;
   externalOpenMealRequest?: {
     traineeId: string;
     date: string;
@@ -252,12 +313,16 @@ interface TraineeMobileViewProps {
     initialTab?: string;
     openAdjustWithDraft?: boolean;
     openClarificationJobId?: string;
+    focusChat?: boolean;
+    highlightMessageId?: string;
     nonce: number;
   } | null;
   externalSectionRequest?: {
     traineeId: string;
-    section: 'journal' | 'metrics' | 'profile';
+    section: 'journal' | 'saved-meals' | 'metrics' | 'profile';
     date?: string;
+    presetId?: string;
+    focusChat?: boolean;
     nonce: number;
   } | null;
   onConsumeExternalOpenMealRequest?: (nonce: number) => void;
@@ -352,6 +417,15 @@ export function TraineeMobileView({
   onRestoreCoachDeletedItem,
   onRollbackMealHistory,
   onRefreshDataFromServer,
+  currentUserId,
+  olderUnreadChatAlerts = [],
+  onSendChatMessage,
+  onEditChatMessage,
+  onDeleteChatMessage,
+  onMarkChatRead,
+  onSyncActiveChatThread,
+  onMarkAllNotificationsRead,
+  onLoadSpecificDate,
   externalOpenMealRequest,
   externalSectionRequest,
   onConsumeExternalOpenMealRequest,
@@ -375,7 +449,8 @@ export function TraineeMobileView({
       olderLogsInfo?.hasOlderLogs &&
       !loadingOlderLogs &&
       olderLogsInfo.cutoffDateIso &&
-      selectedDate < olderLogsInfo.cutoffDateIso
+      selectedDate < olderLogsInfo.cutoffDateIso &&
+      !trainee.logs[selectedDate]
     ) {
       void onLoadOlderLogs?.();
     }
@@ -385,14 +460,14 @@ export function TraineeMobileView({
     olderLogsInfo?.cutoffDateIso,
     loadingOlderLogs,
     selectedDate,
+    trainee.logs,
     onLoadOlderLogs,
   ]);
-  const [dismissedCoachAlertIds, setDismissedCoachAlertIds] = useState<string[]>([]);
-  const [sessionPinnedCoachAlertIds, setSessionPinnedCoachAlertIds] = useState<string[]>([]);
-  const coachAlertVisitSentIdsRef = useRef<Set<string>>(new Set());
-  const coachAlertDismissedAttemptSigRef = useRef<string>('');
-  const onMarkCoachMealEditsReadRef = useRef(onMarkCoachMealEditsRead);
-  onMarkCoachMealEditsReadRef.current = onMarkCoachMealEditsRead;
+  const [notificationsSheetOpen, setNotificationsSheetOpen] = useState(false);
+  const [drawerFocusChat, setDrawerFocusChat] = useState(false);
+  const [drawerHighlightMsgId, setDrawerHighlightMsgId] = useState<string | null>(null);
+  const [externalSavedPresetId, setExternalSavedPresetId] = useState<string | null>(null);
+  const [externalFocusSavedPresetChat, setExternalFocusSavedPresetChat] = useState(false);
   const [externalOpenAdjustNonce, setExternalOpenAdjustNonce] = useState<number>(0);
   const [externalClarifyJobId, setExternalClarifyJobId] = useState<string | undefined>(undefined);
   const [calendarModalOpen, setCalendarModalOpen] = useState(false);
@@ -512,67 +587,35 @@ export function TraineeMobileView({
     setDrawerReturnTarget(null);
     setMobileSection('journal');
     setSelectedDate(externalOpenMealRequest.date);
-    const targetSlot = findTraineeMealSlotById(
-      latestTraineeRef.current,
-      externalOpenMealRequest.mealSlotId
+    const targetSlot =
+      findTraineeMealSlotById(
+        latestTraineeRef.current,
+        externalOpenMealRequest.mealSlotId
+      ) || {
+        id: externalOpenMealRequest.mealSlotId,
+        name: 'ארוחה',
+        targets: { calories: 0, protein: 0, carbs: 0, fat: 0 },
+      };
+    setExternalSavedPresetId(null);
+    setExternalFocusSavedPresetChat(false);
+    setDrawerFocusChat(Boolean(externalOpenMealRequest.focusChat));
+    setDrawerHighlightMsgId(externalOpenMealRequest.highlightMessageId || null);
+    setActiveMealSlot(targetSlot);
+    setDrawerTab(
+      externalOpenMealRequest.initialTab === 'ai-clarify'
+        ? 'meal-items'
+        : externalOpenMealRequest.initialTab || 'hub'
     );
-    if (targetSlot) {
-      setActiveMealSlot(targetSlot);
-      setDrawerTab(
-        externalOpenMealRequest.initialTab === 'ai-clarify'
-          ? 'meal-items'
-          : externalOpenMealRequest.initialTab || 'hub'
-      );
-      if (externalOpenMealRequest.openAdjustWithDraft) {
-        setExternalOpenAdjustNonce(externalOpenMealRequest.nonce);
-      }
-      if (externalOpenMealRequest.openClarificationJobId) {
-        setExternalClarifyJobId(externalOpenMealRequest.openClarificationJobId);
-      } else {
-        setExternalClarifyJobId(undefined);
-      }
+    if (externalOpenMealRequest.openAdjustWithDraft) {
+      setExternalOpenAdjustNonce(externalOpenMealRequest.nonce);
+    }
+    if (externalOpenMealRequest.openClarificationJobId) {
+      setExternalClarifyJobId(externalOpenMealRequest.openClarificationJobId);
+    } else {
+      setExternalClarifyJobId(undefined);
     }
     onConsumeExternalOpenMealRequest?.(externalOpenMealRequest.nonce);
   }, [externalOpenMealRequest, trainee.id, onConsumeExternalOpenMealRequest]);
-
-  // בכניסה של המתאמן עצמו ליומן: צמידים התראות חדשות לביקור זה ומעלים אוטומטית את אלו שכבר הוצגו בביקור קודם
-  useEffect(() => {
-    if (actorRole !== 'trainee' || isCoachPreview || mobileSection !== 'journal') return;
-    const alerts = trainee.coachMealAlerts || [];
-    const activeForVisit = alerts.filter(
-      (a) => !a.dismissed && !a.shownOnJournalVisit
-    );
-    const oldShownAlerts = alerts.filter(
-      (a) => !a.dismissed && a.shownOnJournalVisit && !sessionPinnedCoachAlertIds.includes(a.id)
-    );
-    if (activeForVisit.length > 0) {
-      const newlyVisibleIds = activeForVisit
-        .map((a) => a.id)
-        .filter((id) => !coachAlertVisitSentIdsRef.current.has(id));
-      if (newlyVisibleIds.length > 0) {
-        newlyVisibleIds.forEach((id) => coachAlertVisitSentIdsRef.current.add(id));
-        setSessionPinnedCoachAlertIds((prev) =>
-          Array.from(new Set([...prev, ...newlyVisibleIds]))
-        );
-        void onMarkCoachMealEditsReadRef.current?.({ mode: 'alert-visit' });
-      }
-    } else if (oldShownAlerts.length > 0) {
-      const oldSig = oldShownAlerts
-        .map((a) => a.id)
-        .sort()
-        .join(',');
-      if (oldSig && coachAlertDismissedAttemptSigRef.current !== oldSig) {
-        coachAlertDismissedAttemptSigRef.current = oldSig;
-        void onMarkCoachMealEditsReadRef.current?.({ mode: 'alert-visit' });
-      }
-    }
-  }, [
-    actorRole,
-    isCoachPreview,
-    mobileSection,
-    trainee.coachMealAlerts,
-    sessionPinnedCoachAlertIds,
-  ]);
 
   useEffect(() => {
     if (
@@ -583,6 +626,23 @@ export function TraineeMobileView({
       return;
     }
     lastHandledSectionNonceRef.current = externalSectionRequest.nonce;
+    if (externalSectionRequest.section === 'saved-meals') {
+      setDrawerReturnTarget(null);
+      setMobileSection('journal');
+      const fallbackSlot =
+        latestTraineeRef.current.workoutTemplate?.meals?.[0] ||
+        latestTraineeRef.current.restTemplate?.meals?.[0];
+      if (fallbackSlot) {
+        setDrawerFocusChat(false);
+        setDrawerHighlightMsgId(null);
+        setExternalSavedPresetId(externalSectionRequest.presetId || null);
+        setExternalFocusSavedPresetChat(Boolean(externalSectionRequest.focusChat));
+        setActiveMealSlot(fallbackSlot);
+        setDrawerTab('saved-meals');
+      }
+      onConsumeExternalSectionRequest?.(externalSectionRequest.nonce);
+      return;
+    }
     setMobileSection(externalSectionRequest.section);
     if (externalSectionRequest.date) {
       setSelectedDate(externalSectionRequest.date);
@@ -798,9 +858,27 @@ export function TraineeMobileView({
     return best?.slot || firstUnlogged;
   };
 
-  const openMealDrawer = (slot: MealTemplateSlot, tab = 'hub') => {
-    if (isBlockedDay) return;
+  const { unreadCount: bellUnreadCount } = useMemo(
+    () => buildTraineeNotificationFeed(trainee, olderUnreadChatAlerts),
+    [trainee, olderUnreadChatAlerts]
+  );
+
+  const openMealDrawer = (
+    slot: MealTemplateSlot,
+    tab = 'hub',
+    opts?: {
+      focusChat?: boolean;
+      highlightMessageId?: string | null;
+      savedPresetId?: string | null;
+      focusPresetChat?: boolean;
+    }
+  ) => {
+    if (isBlockedDay && !opts?.focusChat) return;
     setDrawerReturnTarget(null);
+    setDrawerFocusChat(Boolean(opts?.focusChat));
+    setDrawerHighlightMsgId(opts?.highlightMessageId || null);
+    setExternalSavedPresetId(opts?.savedPresetId ?? null);
+    setExternalFocusSavedPresetChat(Boolean(opts?.focusPresetChat));
     setActiveMealSlot(slot);
     setDrawerTab(tab);
   };
@@ -1078,6 +1156,48 @@ export function TraineeMobileView({
                       <AlertTriangle size={17} />
                     </GlassButton>
                   )}
+                  <div style={{ position: 'relative', flex: 'none' }}>
+                    <GlassButton
+                      label={
+                        bellUnreadCount > 0
+                          ? `התראות והודעות (${bellUnreadCount} שלא נקראו)`
+                          : 'התראות והודעות'
+                      }
+                      size={mobileSection === 'journal' ? 38 : 36}
+                      onClick={() => {
+                        setMeasureAlertOpen(false);
+                        setWeekStripOpen(false);
+                        setNotificationsSheetOpen(true);
+                      }}
+                    >
+                      <Bell size={16} />
+                    </GlassButton>
+                    {bellUnreadCount > 0 && (
+                      <span
+                        aria-hidden
+                        className="num-mono"
+                        style={{
+                          position: 'absolute',
+                          top: -4,
+                          left: -4,
+                          minWidth: 18,
+                          height: 18,
+                          padding: '0 4px',
+                          borderRadius: 999,
+                          background: 'var(--accent)',
+                          color: '#050608',
+                          fontSize: 10.5,
+                          fontWeight: 900,
+                          lineHeight: '18px',
+                          textAlign: 'center',
+                          pointerEvents: 'none',
+                          boxShadow: '0 0 0 2px var(--bg)',
+                        }}
+                      >
+                        {bellUnreadCount > 99 ? '99+' : bellUnreadCount}
+                      </span>
+                    )}
+                  </div>
                   <GlassButton
                     label="פתח לוח שנה חודשי"
                     size={mobileSection === 'journal' ? 38 : 36}
@@ -1355,138 +1475,6 @@ export function TraineeMobileView({
                 >
                   {greeting}, {firstName}
                 </h1>
-                {(() => {
-                  const visibleCoachAlerts = (trainee.coachMealAlerts || []).filter(
-                    (a) =>
-                      !a.dismissed &&
-                      !dismissedCoachAlertIds.includes(a.id) &&
-                      (sessionPinnedCoachAlertIds.includes(a.id) ||
-                        !a.shownOnJournalVisit ||
-                        isCoachPreview)
-                  );
-                  if (visibleCoachAlerts.length === 0) return null;
-                  return (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      {visibleCoachAlerts.slice(0, 2).map((alert) => (
-                        <div
-                          key={alert.id}
-                          className="glass"
-                          role="status"
-                          style={{
-                            borderRadius: 22,
-                            padding: '10px 14px',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 10,
-                            borderColor: 'var(--accent)',
-                          }}
-                        >
-                          <Sparkles size={18} color="var(--accent)" style={{ flexShrink: 0 }} />
-                          <div style={{ flex: 1, minWidth: 0 }}>
-                            <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--text)' }}>
-                              המאמן {alert.coachName} ערך לך את {alert.mealSlotName}
-                            </div>
-                            <div style={{ fontSize: 12, color: 'var(--text-2)' }}>
-                              {alert.summaryText}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDismissedCoachAlertIds((prev) => [...prev, alert.id]);
-                              if (actorRole === 'trainee' && !isCoachPreview) {
-                                void Promise.resolve(
-                                  onMarkCoachMealEditsRead?.({
-                                    mode: 'banner',
-                                    alertId: alert.id,
-                                    date: alert.date,
-                                    mealSlotId: alert.mealSlotId,
-                                  })
-                                )
-                                  .then((res) => {
-                                    if (res && typeof res === 'object' && 'error' in res && res.error) {
-                                      setDismissedCoachAlertIds((prev) =>
-                                        prev.filter((x) => x !== alert.id)
-                                      );
-                                    }
-                                  })
-                                  .catch(() => {
-                                    setDismissedCoachAlertIds((prev) =>
-                                      prev.filter((x) => x !== alert.id)
-                                    );
-                                  });
-                              }
-                              setSelectedDate(alert.date);
-                              const targetSlot = findTraineeMealSlotById(
-                                trainee,
-                                alert.mealSlotId
-                              );
-                              if (targetSlot) {
-                                openMealDrawer(targetSlot, 'meal-items');
-                              }
-                            }}
-                            className="btn-surface"
-                            style={{
-                              height: 36,
-                              padding: '0 14px',
-                              fontSize: 13,
-                              fontWeight: 700,
-                              cursor: 'pointer',
-                              flexShrink: 0,
-                            }}
-                          >
-                            צפה
-                          </button>
-                          <button
-                            type="button"
-                            aria-label="סגור התראת מאמן"
-                            onClick={() => {
-                              setDismissedCoachAlertIds((prev) => [...prev, alert.id]);
-                              if (actorRole === 'trainee' && !isCoachPreview) {
-                                void Promise.resolve(
-                                  onMarkCoachMealEditsRead?.({
-                                    mode: 'banner',
-                                    alertId: alert.id,
-                                    date: alert.date,
-                                    mealSlotId: alert.mealSlotId,
-                                  })
-                                )
-                                  .then((res) => {
-                                    if (res && typeof res === 'object' && 'error' in res && res.error) {
-                                      setDismissedCoachAlertIds((prev) =>
-                                        prev.filter((x) => x !== alert.id)
-                                      );
-                                    }
-                                  })
-                                  .catch(() => {
-                                    setDismissedCoachAlertIds((prev) =>
-                                      prev.filter((x) => x !== alert.id)
-                                    );
-                                  });
-                              }
-                            }}
-                            className="hit-44"
-                            style={{
-                              width: 32,
-                              height: 32,
-                              borderRadius: 999,
-                              border: 0,
-                              background: 'transparent',
-                              color: 'var(--text-2)',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              cursor: 'pointer',
-                              flexShrink: 0,
-                            }}
-                          >
-                            <X size={16} />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  );
-                })()}
               </header>
             )}
           </>
@@ -2145,9 +2133,7 @@ export function TraineeMobileView({
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                     <h2 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>ציר זמן ארוחות</h2>
                     {activeTemplate.meals.length > 0 && (() => {
-                      const answeredCount = (trainee.savedMeals || []).filter(
-                        (m) => m.coachQuestion?.status === 'answered'
-                      ).length;
+                      const unreadSavedCount = countSavedPresetsUnreadForTrainee(trainee);
                       const savedCount = trainee.savedMeals?.length || 0;
                       return (
                         <button
@@ -2157,9 +2143,9 @@ export function TraineeMobileView({
                             height: 34,
                             padding: '0 12px',
                             borderRadius: 999,
-                            border: answeredCount > 0 ? '1px solid var(--accent-soft)' : 'none',
+                            border: unreadSavedCount > 0 ? '1px solid var(--accent-soft)' : 'none',
                             background: 'var(--surface-2)',
-                            color: answeredCount > 0 ? 'var(--accent-volt)' : 'var(--text)',
+                            color: unreadSavedCount > 0 ? 'var(--accent-volt)' : 'var(--text)',
                             display: 'inline-flex',
                             alignItems: 'center',
                             gap: 6,
@@ -2172,7 +2158,12 @@ export function TraineeMobileView({
                         >
                           <Bookmark size={14} />
                           <span>
-                            הארוחות והכלים שלי{savedCount > 0 ? <> · <span className="num-mono">{savedCount}</span></> : null}
+                            הארוחות והכלים שלי
+                            {unreadSavedCount > 0 ? (
+                              <> · <span className="num-mono">חדש ({unreadSavedCount})</span></>
+                            ) : savedCount > 0 ? (
+                              <> · <span className="num-mono">{savedCount}</span></>
+                            ) : null}
                           </span>
                         </button>
                       );
@@ -2638,41 +2629,110 @@ export function TraineeMobileView({
                           </div>
                         )}
 
-                        {entry?.coachFeedback && (
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'flex-start',
-                              gap: 10,
-                              padding: '10px 12px',
-                              borderRadius: 14,
-                              background: 'var(--fill-1)',
-                              border: '1px solid var(--line-2)',
-                            }}
-                          >
-                            <MessageSquare
-                              size={15}
-                              color="currentColor"
-                              style={{ marginTop: 2, flexShrink: 0 }}
-                            />
-                            <div style={{ fontSize: 12 }}>
-                              <span
-                                style={{
-                                  fontWeight: 700,
-                                  color: 'var(--accent-volt)',
-                                  marginLeft: 6,
-                                }}
-                              >
-                                {entry.coachFeedbackAuthor
-                                  ? `${entry.coachFeedbackAuthor}:`
-                                  : 'הערת מאמן:'}
-                              </span>
-                              <span style={{ color: 'var(--text-primary)' }}>
-                                {entry.coachFeedback}
-                              </span>
-                            </div>
-                          </div>
-                        )}
+                        {(() => {
+                          const chatSummary = getMealChatSummary(entry, {
+                            date: selectedDate,
+                            trainee,
+                          });
+                          if (!chatSummary || chatSummary.count <= 0) return null;
+                          const viewerIsTrainee = actorRole === 'trainee' && !isCoachPreview;
+                          const unreadChat = viewerIsTrainee
+                            ? chatSummary.unreadForTrainee
+                            : chatSummary.unreadForCoach;
+                          return (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openMealDrawer(slot, 'meal-items', { focusChat: true });
+                              }}
+                              style={{
+                                width: '100%',
+                                textAlign: 'right',
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 10,
+                                padding: '10px 12px',
+                                borderRadius: 14,
+                                background:
+                                  unreadChat > 0
+                                    ? 'rgba(204, 255, 0, 0.08)'
+                                    : 'var(--fill-1)',
+                                border:
+                                  unreadChat > 0
+                                    ? '1px solid var(--accent-soft)'
+                                    : '1px solid var(--line-2)',
+                                cursor: 'pointer',
+                                fontFamily: 'inherit',
+                              }}
+                            >
+                              <MessageSquare
+                                size={15}
+                                color={unreadChat > 0 ? 'var(--accent-volt)' : 'currentColor'}
+                                style={{ flexShrink: 0 }}
+                              />
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    flexWrap: 'wrap',
+                                    fontSize: 12,
+                                  }}
+                                >
+                                  <span
+                                    style={{
+                                      fontWeight: 700,
+                                      color: 'var(--accent-volt)',
+                                    }}
+                                  >
+                                    {chatSummary.lastSenderName
+                                      ? `${chatSummary.lastSenderName}:`
+                                      : 'צ׳אט ארוחה'}
+                                  </span>
+                                  {unreadChat > 0 ? (
+                                    <span
+                                      style={{
+                                        padding: '1px 7px',
+                                        borderRadius: 999,
+                                        fontSize: 10.5,
+                                        fontWeight: 800,
+                                        background: 'var(--accent-volt)',
+                                        color: '#050608',
+                                      }}
+                                    >
+                                      חדש מהמאמן ({unreadChat})
+                                    </span>
+                                  ) : (
+                                    <span style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                                      ({chatSummary.count} הודעות)
+                                    </span>
+                                  )}
+                                </div>
+                                {chatSummary.lastPreview && (
+                                  <div
+                                    style={{
+                                      fontSize: 12,
+                                      color: 'var(--text-primary)',
+                                      marginTop: 2,
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                  >
+                                    {chatSummary.lastPreview}
+                                  </div>
+                                )}
+                              </div>
+                              <ChevronLeft
+                                size={14}
+                                color="var(--text-3)"
+                                style={{ flexShrink: 0 }}
+                              />
+                            </button>
+                          );
+                        })()}
 
                         {/* Row 3: Time pill + 2 circular glass shortcuts + הצג / הזן ארוחה */}
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -3555,10 +3615,78 @@ export function TraineeMobileView({
         />
       </Modal>
 
+      <TraineeNotificationsSheet
+        opened={notificationsSheetOpen}
+        onClose={() => setNotificationsSheetOpen(false)}
+        trainee={trainee}
+        olderUnreadChatAlerts={olderUnreadChatAlerts}
+        isCoachPreview={isCoachPreview}
+        onOpenMealChat={async ({
+          date,
+          mealSlotId,
+          focusChat,
+          highlightMessageId,
+          alertId,
+        }) => {
+          if (alertId && actorRole === 'trainee' && !isCoachPreview) {
+            void onMarkCoachMealEditsRead?.({
+              mode: 'banner',
+              alertId,
+              date,
+              mealSlotId,
+            });
+          }
+          if (date && !latestTraineeRef.current.logs[date] && onLoadSpecificDate) {
+            await onLoadSpecificDate(date);
+          }
+          setDrawerReturnTarget(null);
+          setMobileSection('journal');
+          setSelectedDate(date);
+          const targetSlot =
+            findTraineeMealSlotById(latestTraineeRef.current, mealSlotId) || {
+              id: mealSlotId,
+              name: 'ארוחה',
+              targets: { calories: 0, protein: 0, carbs: 0, fat: 0 },
+            };
+          setExternalSavedPresetId(null);
+          setExternalFocusSavedPresetChat(false);
+          setDrawerFocusChat(focusChat ?? true);
+          setDrawerHighlightMsgId(highlightMessageId || null);
+          setActiveMealSlot(targetSlot);
+          setDrawerTab('meal-items');
+        }}
+        onOpenSavedPresetChat={({ presetId, focusChat }) => {
+          setDrawerReturnTarget(null);
+          setMobileSection('journal');
+          const fallbackSlot =
+            latestTraineeRef.current.workoutTemplate?.meals?.[0] ||
+            latestTraineeRef.current.restTemplate?.meals?.[0] || {
+              id: 'meal-saved',
+              name: 'ארוחות שמורות',
+              targets: { calories: 0, protein: 0, carbs: 0, fat: 0 },
+            };
+          setDrawerFocusChat(false);
+          setDrawerHighlightMsgId(null);
+          setExternalSavedPresetId(presetId || null);
+          setExternalFocusSavedPresetChat(focusChat ?? true);
+          setActiveMealSlot(fallbackSlot);
+          setDrawerTab('saved-meals');
+        }}
+        onOpenSection={(section, date) => {
+          setMobileSection(section);
+          if (date) setSelectedDate(date);
+        }}
+        onMarkAllRead={onMarkAllNotificationsRead}
+      />
+
       <AddMealDrawer
         opened={Boolean(activeMealSlot)}
         onClose={() => {
           setActiveMealSlot(null);
+          setDrawerFocusChat(false);
+          setDrawerHighlightMsgId(null);
+          setExternalSavedPresetId(null);
+          setExternalFocusSavedPresetChat(false);
           if (drawerReturnTarget) {
             setMobileSection(drawerReturnTarget.section);
             setSelectedDate(drawerReturnTarget.date);
@@ -3662,6 +3790,16 @@ export function TraineeMobileView({
         onStartBackgroundAiAnalysis={onStartBackgroundAiAnalysis}
         onAcknowledgeAiJob={onAcknowledgeAiJob}
         onCancelAiJob={onCancelAiJob}
+        currentUserId={currentUserId || trainee.id}
+        focusChat={drawerFocusChat}
+        highlightMessageId={drawerHighlightMsgId}
+        externalSavedPresetId={externalSavedPresetId}
+        externalFocusSavedPresetChat={externalFocusSavedPresetChat}
+        onSendChatMessage={onSendChatMessage}
+        onEditChatMessage={onEditChatMessage}
+        onDeleteChatMessage={onDeleteChatMessage}
+        onMarkChatRead={onMarkChatRead}
+        onSyncActiveChatThread={onSyncActiveChatThread}
       />
 
       {/* מודאל עדכון שעת הזנת ארוחה */}

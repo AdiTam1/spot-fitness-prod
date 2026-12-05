@@ -199,3 +199,78 @@ describe('prompts', () => {
     assert.ok(p.includes('תחילת הנתונים') && p.includes('אנונימיים'));
   });
 });
+
+describe('unified meal chat export', () => {
+  it('exports active chat messages without image URLs or deleted messages and renders escaped HTML', () => {
+    const t = trainee();
+    t.logs['2026-11-02'].meals.lunch.chat = [
+      {
+        id: 'm1',
+        senderId: 'tr-1',
+        senderName: 'דנה כהן',
+        senderRole: 'trainee',
+        text: 'אפשר להחליף את האורז בפסטה? <img src="https://evil.test/x">',
+        photoUrls: ['https://cdn.example.com/chat-secret.jpg'],
+        createdAt: '2026-11-02T14:00:00.000Z',
+      },
+      {
+        id: 'm2',
+        senderId: 'c1',
+        senderName: 'אביב המאמן',
+        senderRole: 'coach',
+        text: 'נמחקה',
+        createdAt: '2026-11-02T14:05:00.000Z',
+        deleted: true,
+      },
+      {
+        id: 'm3',
+        senderId: 'c1',
+        senderName: 'אביב המאמן',
+        senderRole: 'coach',
+        text: 'כן, 150 גרם פסטה מבושלת מצוין!',
+        createdAt: '2026-11-02T14:10:00.000Z',
+      },
+    ];
+    delete t.logs['2026-11-02'].meals.lunch.coachFeedback;
+
+    const c = buildMealExportChunk(t, '2026-11-01', '2026-11-30', { mode: 'coach', anonymize: false, includeAi: false });
+    const exportedMeal = c.days[0].meals[0];
+    assert.equal(exportedMeal.chatMessages?.length, 2);
+    assert.equal(exportedMeal.chatMessages?.[0].role, 'trainee');
+    assert.equal(exportedMeal.chatMessages?.[1].text, 'כן, 150 גרם פסטה מבושלת מצוין!');
+    assert.equal(exportedMeal.coachFeedback, 'כן, 150 גרם פסטה מבושלת מצוין!');
+    assert.ok(!JSON.stringify(c).includes('chat-secret.jpg'));
+
+    const html = buildReportHtml(c);
+    assert.ok(html.includes('שיחה בארוחה:'));
+    assert.ok(html.includes('כן, 150 גרם פסטה מבושלת מצוין!'));
+    assert.ok(!/<img|url\(|@import|base64/i.test(html));
+    assert.ok(!/(src|href)=["']https?:/i.test(html));
+  });
+
+  it('drops chatMessages and chat PII completely when anonymize is true', () => {
+    const t = trainee();
+    t.logs['2026-11-02'].meals.lunch.chat = [
+      {
+        id: 'm1',
+        senderId: 'tr-1',
+        senderName: 'דנה כהן',
+        senderRole: 'trainee',
+        text: 'הודעה פרטית של דנה עם מאמן סודי',
+        createdAt: '2026-11-02T14:00:00.000Z',
+      },
+    ];
+    const c = buildMealExportChunk(t, '2026-11-01', '2026-11-30', {
+      mode: 'admin',
+      anonymize: true,
+      includeAi: false,
+      pseudonym: () => 'T-anon1234',
+    });
+    assert.equal(c.days[0].meals[0].chatMessages, undefined);
+    assert.equal(c.days[0].meals[0].coachFeedback, undefined);
+    const json = JSON.stringify(c);
+    assert.ok(!json.includes('הודעה פרטית'));
+    assert.ok(!json.includes('דנה'));
+  });
+});
+

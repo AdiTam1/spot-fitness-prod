@@ -1487,6 +1487,33 @@ export function computeSyncStampDigest(parts: string[]): string {
 }
 
 /**
+ * Lightweight single-row stamp lookup (~100B from Postgres) for GET /api/chat?since=... polling.
+ * Avoids touching nutrition_templates/trainee_groups or loading trainee JSONB columns when unchanged.
+ */
+export async function getTraineeChatSyncStampFromSupabase(
+  traineeId: string
+): Promise<{ stamp: string | null; status?: AccountStatus }> {
+  if (!supabase || !traineeId) return { stamp: null };
+  try {
+    const { data, error } = await supabase
+      .from('trainees')
+      .select('updated_at, status')
+      .eq('id', traineeId)
+      .maybeSingle();
+    if (error || !data) return { stamp: null };
+    const status = (data.status as AccountStatus) || 'active';
+    const upd = typeof data.updated_at === 'string' ? data.updated_at.trim() : '';
+    if (!upd) return { stamp: null, status };
+    return {
+      stamp: `chat:${computeSyncStampDigest([traineeId, upd])}`,
+      status,
+    };
+  } catch {
+    return { stamp: null };
+  }
+}
+
+/**
  * בדיקת שינויים קלת-משקל למתאמן בודד (~250 בתים בלבד מ-Supabase):
  * בודקת updated_at של שורת המתאמן, מטא-המערכת והקבוצה לפני הורדת JSON מלא.
  */

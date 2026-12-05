@@ -1,19 +1,24 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Collapse, NumberInput, TextInput } from '@mantine/core';
 import {
   Check,
   ChevronDown,
   ChevronUp,
+  Copy,
+  CornerUpLeft,
   Layers,
+  MessageSquare,
   Minus,
+  MoreVertical,
   Plus,
   RefreshCw,
   Trash2,
+  Wand2,
 } from 'lucide-react';
 import { ItemTimePill } from './ui/ItemTimePill';
-import { LoggedFoodItem } from '@/types/nutrition';
+import { LoggedFoodItem, MealChatQuotedTarget } from '@/types/nutrition';
 import {
   clampGrams,
   hasCompositeComponents,
@@ -24,8 +29,13 @@ import {
   scaleSimpleFoodItemGrams,
   stripNestedComponents,
 } from '@/lib/compositeDishes';
+import { buildQuotedTargetFromItem } from '@/lib/mealChat';
 import { parseOptionalDecimal } from '@/lib/numericInput';
 import { hasPrepAlternative, swapPrepState } from '@/lib/prepState';
+import {
+  WhatsAppContextMenu,
+  type WhatsAppContextMenuItem,
+} from './chat/WhatsAppContextMenu';
 
 export interface ItemFieldDraft {
   grams?: string | number;
@@ -51,6 +61,9 @@ interface CompositeDishRowProps {
   onSyncBackPreset?: (dish: LoggedFoodItem) => void;
   itemDraft?: ItemFieldDraft;
   onDraftChange?: (id: string, draft: ItemFieldDraft | null) => void;
+  highlightedItemId?: string | null;
+  onQuoteToChat?: (target: MealChatQuotedTarget) => void;
+  onRequestEditWithAi?: (targetId: string) => void;
 }
 
 /** Shows the serving state the AI chose and swaps to the other one (e.g. מבושל <-> יבש) with one tap. */
@@ -143,10 +156,186 @@ export function CompositeDishRow({
   onSyncBackPreset,
   itemDraft,
   onDraftChange,
+  highlightedItemId,
+  onQuoteToChat,
+  onRequestEditWithAi,
 }: CompositeDishRowProps) {
   const isComposite = hasCompositeComponents(item);
   const [compEditingId, setCompEditingId] = useState<string | null>(null);
   const [compDrafts, setCompDrafts] = useState<Record<string, ItemFieldDraft>>({});
+  const [swipeOffsets, setSwipeOffsets] = useState<Record<string, number>>({});
+  const [contextTarget, setContextTarget] = useState<{
+    target: LoggedFoodItem;
+    parent?: LoggedFoodItem;
+  } | null>(null);
+
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const gestureRef = useRef<{
+    rowKey: string;
+    target: LoggedFoodItem;
+    parent?: LoggedFoodItem;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    lockedAxis: 'x' | 'y' | null;
+    triggeredReply: boolean;
+  } | null>(null);
+
+  const cancelLongPress = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const makeRowGestureProps = (
+    rowKey: string,
+    target: LoggedFoodItem,
+    parent?: LoggedFoodItem
+  ) => ({
+    onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => {
+      if (parent) e.stopPropagation();
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      const el = e.target;
+      if (
+        el instanceof HTMLElement &&
+        el.closest('button, input, textarea, select, a, label')
+      ) {
+        return;
+      }
+      const winW = typeof window !== 'undefined' ? window.innerWidth : 400;
+      const nearEdge = e.clientX < 24 || e.clientX > winW - 24;
+      gestureRef.current = {
+        rowKey,
+        target,
+        parent,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        lockedAxis: nearEdge ? 'y' : null,
+        triggeredReply: false,
+      };
+      cancelLongPress();
+      if (e.pointerType !== 'mouse') {
+        longPressTimerRef.current = setTimeout(() => {
+          if (gestureRef.current && gestureRef.current.rowKey === rowKey) {
+            gestureRef.current.lockedAxis = 'y';
+            setContextTarget({ target, parent });
+          }
+        }, 480);
+      }
+    },
+    onPointerMove: (e: React.PointerEvent<HTMLDivElement>) => {
+      const g = gestureRef.current;
+      if (!g || g.pointerId !== e.pointerId || g.rowKey !== rowKey) return;
+      if (parent) e.stopPropagation();
+      const dx = e.clientX - g.startX;
+      const dy = e.clientY - g.startY;
+      if (Math.abs(dx) > 10 || Math.abs(dy) > 10) cancelLongPress();
+      if (!g.lockedAxis) {
+        if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) {
+          g.lockedAxis = 'y';
+          return;
+        }
+        if (onQuoteToChat && Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+          g.lockedAxis = 'x';
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (g.lockedAxis === 'x') {
+        const clamped = Math.max(-56, Math.min(56, dx));
+        setSwipeOffsets((prev) => ({ ...prev, [rowKey]: clamped }));
+        if (Math.abs(clamped) >= 42) g.triggeredReply = true;
+      }
+    },
+    onPointerUp: (e: React.PointerEvent<HTMLDivElement>) => {
+      cancelLongPress();
+      const g = gestureRef.current;
+      if (!g || g.pointerId !== e.pointerId || g.rowKey !== rowKey) return;
+      if (parent) e.stopPropagation();
+      gestureRef.current = null;
+      setSwipeOffsets((prev) => {
+        if (!(rowKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[rowKey];
+        return next;
+      });
+      if (g.triggeredReply && onQuoteToChat) {
+        onQuoteToChat(buildQuotedTargetFromItem(g.target, g.parent));
+      }
+    },
+    onPointerCancel: (e: React.PointerEvent<HTMLDivElement>) => {
+      cancelLongPress();
+      const g = gestureRef.current;
+      if (!g || g.pointerId !== e.pointerId || g.rowKey !== rowKey) return;
+      gestureRef.current = null;
+      setSwipeOffsets((prev) => {
+        if (!(rowKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[rowKey];
+        return next;
+      });
+    },
+    onContextMenu: (e: React.MouseEvent<HTMLDivElement>) => {
+      if (parent) e.stopPropagation();
+      e.preventDefault();
+      setContextTarget({ target, parent });
+    },
+  });
+
+  const contextMenuItems = useMemo<WhatsAppContextMenuItem[]>(() => {
+    if (!contextTarget) return [];
+    const { target, parent } = contextTarget;
+    const out: WhatsAppContextMenuItem[] = [];
+    if (onQuoteToChat) {
+      out.push({
+        id: 'quote-chat',
+        label: 'הגב בצ׳אט',
+        icon: <MessageSquare size={16} />,
+        onSelect: () => onQuoteToChat(buildQuotedTargetFromItem(target, parent)),
+      });
+    }
+    if (onRequestEditWithAi) {
+      out.push({
+        id: 'ai-edit',
+        label: 'תקן עם AI',
+        icon: <Wand2 size={16} />,
+        onSelect: () => onRequestEditWithAi(target.id),
+      });
+    }
+    out.push({
+      id: 'copy-name',
+      label: 'העתק',
+      icon: <Copy size={16} />,
+      onSelect: () => {
+        const line = `${target.name} (${Math.round(target.grams)}g · ${Math.round(target.macros.calories)} קק״ל)`;
+        void navigator.clipboard?.writeText(line);
+      },
+    });
+    out.push({
+      id: 'delete-target',
+      label: parent ? 'הסר מרכיב מהמנה' : 'מחק מהארוחה',
+      icon: <Trash2 size={16} />,
+      danger: true,
+      onSelect: () => {
+        if (parent && isComposite) {
+          const remaining = item.components!.filter((c) => c.id !== target.id);
+          if (remaining.length === 0) {
+            onRemoveItem(item.id);
+          } else {
+            onUpdateItem(recalculateParentDish({ ...item, components: remaining }));
+          }
+        } else {
+          onRemoveItem(target.id);
+        }
+      },
+    });
+    return out;
+  }, [contextTarget, isComposite, item, onQuoteToChat, onRemoveItem, onRequestEditWithAi, onUpdateItem]);
 
   const stepForGrams = (g: number) => (g <= 15 ? 1 : 10);
 
@@ -267,20 +456,50 @@ export function CompositeDishRow({
     </div>
   );
 
+  const topSwipeOffset = swipeOffsets[item.id] || 0;
+  const isTopHighlighted = highlightedItemId === item.id;
+
   return (
     <div
+      id={`spot-meal-item-${item.id}`}
       style={{
         borderBottom: '1px solid var(--line)',
         padding: '10px 2px',
+        position: 'relative',
+        borderRadius: isTopHighlighted ? 14 : undefined,
+        background: isTopHighlighted ? 'rgba(214, 125, 9, 0.12)' : undefined,
+        boxShadow: isTopHighlighted ? '0 0 0 1.5px var(--accent)' : undefined,
+        transition: 'background 260ms ease, box-shadow 260ms ease',
       }}
     >
+      {Math.abs(topSwipeOffset) > 10 && (
+        <div
+          aria-hidden
+          style={{
+            position: 'absolute',
+            top: 22,
+            ...(topSwipeOffset > 0 ? { left: 6 } : { right: 6 }),
+            color: 'var(--accent)',
+            opacity: Math.min(1, Math.abs(topSwipeOffset) / 42),
+            pointerEvents: 'none',
+          }}
+        >
+          <CornerUpLeft size={16} />
+        </div>
+      )}
       {/* שורה ראשית: כותרת מנה/פריט + סכום מאקרו + פס ג׳ */}
       <div
+        {...makeRowGestureProps(item.id, item)}
         style={{
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
           gap: 8,
+          transform: topSwipeOffset !== 0 ? `translateX(${topSwipeOffset}px)` : undefined,
+          transition: topSwipeOffset !== 0 ? 'none' : 'transform 160ms ease',
+          touchAction: 'pan-y',
+          WebkitTouchCallout: 'none',
+          userSelect: 'none',
         }}
       >
         {selectionMode && (
@@ -504,6 +723,31 @@ export function CompositeDishRow({
             <Plus size={15} strokeWidth={2.2} />
           </button>
         </span>
+        {(onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
+          <button
+            type="button"
+            aria-label={`אפשרויות עבור ${item.name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              setContextTarget({ target: item });
+            }}
+            style={{
+              width: 30,
+              height: 36,
+              border: 0,
+              borderRadius: 999,
+              background: 'transparent',
+              color: 'var(--text-3)',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              cursor: 'pointer',
+              flex: 'none',
+            }}
+          >
+            <MoreVertical size={15} />
+          </button>
+        )}
       </div>
 
       {/* תצוגת עריכה מורחבת: מנה מורכבת או פריט רגיל */}
@@ -597,26 +841,59 @@ export function CompositeDishRow({
                 const cDraft = compDrafts[comp.id];
                 const cConf = resolveConfidenceLabelHe(comp.inputConfidence);
                 const cStep = stepForGrams(comp.grams);
+                const compSwipeOffset = swipeOffsets[comp.id] || 0;
+                const isCompHighlighted = highlightedItemId === comp.id;
 
                 return (
                   <div
                     key={comp.id}
+                    id={`spot-meal-item-${comp.id}`}
                     style={{
+                      position: 'relative',
                       padding: '8px 10px',
                       borderRadius: 12,
-                      background: 'var(--card)',
-                      border: '1px solid var(--line)',
+                      background: isCompHighlighted
+                        ? 'rgba(214, 125, 9, 0.14)'
+                        : 'var(--card)',
+                      border: isCompHighlighted
+                        ? '1.5px solid var(--accent)'
+                        : '1px solid var(--line)',
                       display: 'flex',
                       flexDirection: 'column',
                       gap: 6,
+                      transition: 'background 260ms ease, border-color 260ms ease',
                     }}
                   >
+                    {Math.abs(compSwipeOffset) > 10 && (
+                      <div
+                        aria-hidden
+                        style={{
+                          position: 'absolute',
+                          top: 14,
+                          ...(compSwipeOffset > 0 ? { left: 6 } : { right: 6 }),
+                          color: 'var(--accent)',
+                          opacity: Math.min(1, Math.abs(compSwipeOffset) / 42),
+                          pointerEvents: 'none',
+                        }}
+                      >
+                        <CornerUpLeft size={14} />
+                      </div>
+                    )}
                     <div
+                      {...makeRowGestureProps(comp.id, comp, item)}
                       style={{
                         display: 'flex',
                         justifyContent: 'space-between',
                         alignItems: 'center',
                         gap: 8,
+                        transform:
+                          compSwipeOffset !== 0
+                            ? `translateX(${compSwipeOffset}px)`
+                            : undefined,
+                        transition: compSwipeOffset !== 0 ? 'none' : 'transform 160ms ease',
+                        touchAction: 'pan-y',
+                        WebkitTouchCallout: 'none',
+                        userSelect: 'none',
                       }}
                     >
                       {selectionMode && (
@@ -797,6 +1074,31 @@ export function CompositeDishRow({
                           <Plus size={13} />
                         </button>
                       </span>
+                      {(onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
+                        <button
+                          type="button"
+                          aria-label={`אפשרויות עבור ${comp.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setContextTarget({ target: comp, parent: item });
+                          }}
+                          style={{
+                            width: 26,
+                            height: 28,
+                            border: 0,
+                            borderRadius: 999,
+                            background: 'transparent',
+                            color: 'var(--text-3)',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            cursor: 'pointer',
+                            flexShrink: 0,
+                          }}
+                        >
+                          <MoreVertical size={13} />
+                        </button>
+                      )}
                     </div>
 
                     <Collapse in={isCompEditing}>
@@ -1095,6 +1397,22 @@ export function CompositeDishRow({
           </div>
         )}
       </Collapse>
+      <WhatsAppContextMenu
+        opened={Boolean(contextTarget)}
+        onClose={() => setContextTarget(null)}
+        previewTitle={contextTarget?.target.name}
+        previewBadge={
+          contextTarget?.parent ? contextTarget.parent.name : undefined
+        }
+        previewSubtitle={
+          contextTarget
+            ? `${Math.round(contextTarget.target.grams)}g · ${Math.round(
+                contextTarget.target.macros.calories
+              )} קק״ל · ח׳ ${contextTarget.target.macros.protein}g`
+            : undefined
+        }
+        items={contextMenuItems}
+      />
     </div>
   );
 }

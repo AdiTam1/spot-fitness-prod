@@ -87,15 +87,25 @@ export function middleware(request: NextRequest) {
     headerReqId && /^[a-zA-Z0-9_-]{8,64}$/.test(headerReqId)
       ? headerReqId
       : crypto.randomUUID();
+  const isApiRoute = pathname.startsWith('/api/');
+  const isHtmlApiExport =
+    pathname.startsWith('/api/export/') || pathname.startsWith('/api/admin/meals-export');
+
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set('x-spot-request-id', requestId);
 
-  // Per-request nonce: only scripts carrying it may run (replaces 'unsafe-inline').
-  const nonce = btoa(crypto.randomUUID());
-  const csp = buildCsp(nonce);
-  requestHeaders.set('x-nonce', nonce);
-  // Next.js reads the CSP from the request headers to stamp its own inline scripts with the nonce.
-  requestHeaders.set('Content-Security-Policy', csp);
+  let csp: string;
+  if (isApiRoute && !isHtmlApiExport) {
+    // Lean CSP for JSON/redirect API responses: avoids ~700B x 2 header FOT per poll
+    csp = "default-src 'none'; frame-ancestors 'none'";
+  } else {
+    // Per-request nonce: only scripts carrying it may run (replaces 'unsafe-inline').
+    const nonce = btoa(crypto.randomUUID());
+    csp = buildCsp(nonce);
+    requestHeaders.set('x-nonce', nonce);
+    // Next.js reads the CSP from the request headers to stamp its own inline scripts with the nonce.
+    requestHeaders.set('Content-Security-Policy', csp);
+  }
 
   const response = NextResponse.next({
     request: {
@@ -105,7 +115,7 @@ export function middleware(request: NextRequest) {
   response.headers.set('x-spot-request-id', requestId);
 
   // 2. מניעת שמירת מידע אישי ב-Cache עבור כל נתיבי ה-API
-  if (pathname.startsWith('/api/')) {
+  if (isApiRoute) {
     response.headers.set(
       'Cache-Control',
       'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0'
@@ -114,7 +124,7 @@ export function middleware(request: NextRequest) {
     response.headers.set('Expires', '0');
   }
 
-  // 3. Content-Security-Policy (nonce-based; see buildCsp)
+  // 3. Content-Security-Policy
   response.headers.set('Content-Security-Policy', csp);
 
   return response;

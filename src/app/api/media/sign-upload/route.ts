@@ -30,6 +30,7 @@ const ALLOWED_MEDIA_KINDS = new Set([
   'custom_food',
   'ai_job',
   'tool',
+  'meal_chat',
 ]);
 
 const ALLOWED_IMAGE_MIMES = new Set([
@@ -73,6 +74,7 @@ export const POST = withTelemetryHandler('/api/media/sign-upload', async (reques
 
   const rawKind = typeof body.kind === 'string' ? body.kind.trim() : 'meal';
   const kind = ALLOWED_MEDIA_KINDS.has(rawKind) ? rawKind : 'meal';
+  const allowInlineFallback = kind !== 'meal_chat';
   const contentTypeRaw0 =
     typeof body.contentType === 'string'
       ? body.contentType.toLowerCase().trim()
@@ -106,6 +108,11 @@ export const POST = withTelemetryHandler('/api/media/sign-upload', async (reques
   let ownerPrefix: string;
   if (session.role === 'trainee') {
     ownerPrefix = `trainees/${session.id}`;
+  } else if (kind === 'meal_chat' && !requestedTraineeId) {
+    return NextResponse.json(
+      { error: 'חסר מזהה מתאמן להעלאת תמונת צ׳אט' },
+      { status: 400 }
+    );
   } else if (requestedTraineeId) {
     const authTarget = await authorizeTraineeAiTargetOnServer(
       session,
@@ -153,7 +160,7 @@ export const POST = withTelemetryHandler('/api/media/sign-upload', async (reques
       return NextResponse.json(
         {
           ok: false,
-          fallbackToInline: true,
+          fallbackToInline: allowInlineFallback,
           error: presigned.error || 'לא ניתן להנפיק כתובת העלאה חתומה ב-R2',
         },
         { status: 503 }
@@ -166,7 +173,7 @@ export const POST = withTelemetryHandler('/api/media/sign-upload', async (reques
     return NextResponse.json(
       {
         ok: false,
-        fallbackToInline: true,
+        fallbackToInline: allowInlineFallback,
         error: bucketCheck.error || 'אחסון מדיה אינו זמין להעלאה',
       },
       { status: 503 }
@@ -181,7 +188,7 @@ export const POST = withTelemetryHandler('/api/media/sign-upload', async (reques
     return NextResponse.json(
       {
         ok: false,
-        fallbackToInline: true,
+        fallbackToInline: allowInlineFallback,
         error: signErr?.message || 'לא ניתן להנפיק כתובת העלאה חתומה',
       },
       { status: 503 }

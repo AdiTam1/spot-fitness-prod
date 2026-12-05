@@ -18,6 +18,10 @@ const DATA_ACTION_MAP: Record<
     category: 'meal',
     auditAction: 'coach_meal_edits_read',
   },
+  'mark-notifications-read': {
+    category: 'meal',
+    auditAction: 'notifications_marked_read',
+  },
   'restore-coach-deleted-item': {
     category: 'meal',
     auditAction: 'coach_deleted_item_restored',

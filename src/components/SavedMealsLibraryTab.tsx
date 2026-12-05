@@ -1,4 +1,4 @@
-﻿'use client';
+'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Collapse, NumberInput, Switch, TextInput, Textarea } from '@mantine/core';
@@ -9,16 +9,20 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Copy,
   Edit3,
   Heart,
   History,
   Layers,
   Loader2,
   MessageCircle,
+  MessageSquare,
   Mic,
   MicOff,
+  MoreVertical,
   Pin,
   Plus,
+  Reply,
   Ruler,
   Search,
   Share2,
@@ -31,7 +35,11 @@ import {
   DailyLog,
   FoodCatalogItem,
   LoggedFoodItem,
+  MealChatMessage,
+  MealChatQuotedTarget,
+  MealChatTargetKind,
   SavedMealPreset,
+  UserRole,
 } from '@/types/nutrition';
 import {
   ISRAELI_FOOD_CATALOG,
@@ -49,8 +57,22 @@ import {
   scaleSimpleFoodItemGrams,
   stripNestedComponents,
 } from '@/lib/compositeDishes';
+import {
+  buildQuotedTargetsFromSelectedIds,
+  countUnreadChatMessages,
+  getEffectivePresetChat,
+  getEffectivePresetChatReadState,
+  getPresetChatSummary,
+} from '@/lib/mealChat';
 import { normalizeHhMmTime, parseOptionalDecimal } from '@/lib/numericInput';
 import { ItemTimePill } from './ui/ItemTimePill';
+import { ImageLightbox } from './ui/ImageLightbox';
+import { MealChatSection } from './chat/MealChatSection';
+import { MealChatComposer } from './chat/MealChatComposer';
+import {
+  WhatsAppContextMenu,
+  type WhatsAppContextMenuItem,
+} from './chat/WhatsAppContextMenu';
 import {
   startUnifiedVoiceCapture,
   VoiceCaptureController,
@@ -73,6 +95,58 @@ interface SavedMealsLibraryTabProps {
   initialSearchQuery?: string;
   initialFilterMode?: 'all' | 'history' | 'questions';
   contextParams?: AiContextParams;
+  traineeId?: string;
+  currentUserId?: string;
+  currentUserRole?: UserRole;
+  isCoachPreview?: boolean;
+  externalDetailPresetId?: string | null;
+  externalFocusChat?: boolean;
+  onDetailModeChange?: (isDetailOpen: boolean) => void;
+  onSendChatMessage?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+    text: string;
+    photoUrls: string[];
+    quotedTargets?: MealChatQuotedTarget[];
+    replyToMessageId?: string;
+    clientMessageId: string;
+    promoteToSlotId?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onEditChatMessage?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+    messageId: string;
+    text: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onDeleteChatMessage?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+    messageId: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onMarkChatRead?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+  }) => Promise<void> | void;
+  onSyncActiveChatThread?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+    since?: string;
+  }) => Promise<{ chatSyncStamp?: string }>;
   onAddItemsToMeal: (items: LoggedFoodItem[], photoDataUrl?: string) => void;
   onOpenToolsModal: () => void;
   onSavedMealAction?: (payload: {
@@ -96,6 +170,18 @@ export function SavedMealsLibraryTab({
   initialSearchQuery = '',
   initialFilterMode = 'all',
   contextParams,
+  traineeId,
+  currentUserId,
+  currentUserRole = 'trainee',
+  isCoachPreview = false,
+  externalDetailPresetId,
+  externalFocusChat,
+  onDetailModeChange,
+  onSendChatMessage,
+  onEditChatMessage,
+  onDeleteChatMessage,
+  onMarkChatRead,
+  onSyncActiveChatThread,
   onAddItemsToMeal,
   onOpenToolsModal,
   onSavedMealAction,
@@ -104,15 +190,32 @@ export function SavedMealsLibraryTab({
   const [filterMode, setFilterMode] = useState<
     'all' | 'history' | 'questions'
   >(initialFilterMode);
-  const [selectedDetailId, setSelectedDetailId] = useState<string | null>(null);
+  const [selectedDetailId, setSelectedDetailId] = useState<string | null>(
+    externalDetailPresetId || null
+  );
   const [voiceState, setVoiceState] = useState<VoiceCaptureState>('idle');
   const voiceControllerRef = useRef<VoiceCaptureController | null>(null);
   const recordingSearchVoice = voiceState !== 'idle';
 
+  const effectiveViewerRole: UserRole =
+    currentUserRole && currentUserRole !== 'trainee'
+      ? currentUserRole
+      : isCoachPreview
+      ? 'coach'
+      : 'trainee';
+
   useEffect(() => {
     setFilterMode(initialFilterMode);
-    setSelectedDetailId(null);
-  }, [initialFilterMode]);
+    if (!externalDetailPresetId) {
+      setSelectedDetailId(null);
+    }
+  }, [initialFilterMode, externalDetailPresetId]);
+
+  useEffect(() => {
+    if (externalDetailPresetId) {
+      setSelectedDetailId(externalDetailPresetId);
+    }
+  }, [externalDetailPresetId]);
 
   useEffect(() => {
     return () => {
@@ -132,12 +235,41 @@ export function SavedMealsLibraryTab({
   const editScaleBaseRef = useRef<
     Record<string, { grams: number; macros: { calories: number; protein: number; carbs: number; fat: number } }>
   >({});
-  const [askingPresetId, setAskingPresetId] = useState<string | null>(null);
-  const [questionText, setQuestionText] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [pickedIdsByPreset, setPickedIdsByPreset] = useState<Record<string, Set<string>>>({});
   const [expandedPresetDishIds, setExpandedPresetDishIds] = useState<Set<string>>(new Set());
   const [potServingDrafts, setPotServingDrafts] = useState<Record<string, string>>({});
+
+  // Chat state per open preset detail
+  const [chatQuotedTargets, setChatQuotedTargets] = useState<MealChatQuotedTarget[]>([]);
+  const [chatReplyToMsg, setChatReplyToMsg] = useState<MealChatMessage | null>(null);
+  const [chatEditingMsg, setChatEditingMsg] = useState<MealChatMessage | null>(null);
+  const [focusChatNonce, setFocusChatNonce] = useState(0);
+  const [highlightedPresetItemId, setHighlightedPresetItemId] = useState<string | null>(null);
+  const [presetItemCtx, setPresetItemCtx] = useState<{
+    preset: SavedMealPreset;
+    item: LoggedFoodItem;
+    component?: LoggedFoodItem;
+  } | null>(null);
+  const [presetSwipeOffsets, setPresetSwipeOffsets] = useState<Record<string, number>>({});
+  const [presetLightboxImages, setPresetLightboxImages] = useState<string[]>([]);
+  const [presetLightboxIdx, setPresetLightboxIdx] = useState<number | null>(null);
+
+  const presetGestureRef = useRef<{
+    rowKey: string;
+    preset: SavedMealPreset;
+    item: LoggedFoodItem;
+    component?: LoggedFoodItem;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    lockedAxis: 'x' | 'y' | null;
+    triggered: boolean;
+  } | null>(null);
+  const presetLongPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const presetSyncStampRef = useRef<string | undefined>(undefined);
+  const presetLastActivityRef = useRef<number>(Date.now());
+  const presetLastMarkedSigRef = useRef<string>('');
 
   // מצב בניית מנה מורכבת חדשה / סיר ביתי ישירות מהספרייה
   const [creatingDishOpen, setCreatingDishOpen] = useState(false);
@@ -164,7 +296,7 @@ export function SavedMealsLibraryTab({
     const q = searchQuery.trim().toLowerCase();
     let list = [...savedMeals];
     if (filterMode === 'questions') {
-      list = list.filter((m) => Boolean(m.coachQuestion));
+      list = list.filter((m) => (getPresetChatSummary(m)?.count ?? 0) > 0);
     }
     if (q) {
       list = list.filter(
@@ -619,35 +751,16 @@ export function SavedMealsLibraryTab({
     }
   };
 
-  const handleAskCoach = async (presetId: string) => {
-    if (!onSavedMealAction || !questionText.trim()) return;
-    setBusyId(presetId);
-    try {
-      const res = await onSavedMealAction({
-        op: 'ask-question',
-        presetId,
-        question: questionText.trim(),
-      });
-      if (res.error) {
-        setFeedbackBanner({ msg: res.error, isError: true });
-        return;
-      }
-      setAskingPresetId(null);
-      setQuestionText('');
-      setFeedbackBanner({ msg: 'השאלה נשמרה ונשלחה למאמן במערכת!' });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
   const handleWhatsAppShare = async (preset: SavedMealPreset) => {
+    const activeMsgs = getEffectivePresetChat(preset).filter((m) => !m.deleted);
+    const lastTraineeMsg = [...activeMsgs]
+      .reverse()
+      .find((m) => m.senderRole === 'trainee');
     const text = `היי! אשמח להתייעץ לגבי הארוחה שלי:\n🍽️ ${preset.title}\n📊 ${Math.round(
       preset.totalCalories
     )} קק"ל · חלבון ${preset.totalProtein}g · פחמימות ${preset.totalCarbs}g · שומן ${preset.totalFat}g\nמרכיבים:\n${preset.items
       .map((it) => `• ${it.name} (${it.unitLabel})`)
-      .join('\n')}${
-      preset.coachQuestion?.question ? `\n\nשאלה: ${preset.coachQuestion.question}` : ''
-    }`;
+      .join('\n')}${lastTraineeMsg?.text ? `\n\nשאלה: ${lastTraineeMsg.text}` : ''}`;
     const url = `https://wa.me/?text=${encodeURIComponent(text)}`;
     window.open(url, '_blank', 'noopener,noreferrer');
     if (navigator.clipboard) {
@@ -718,6 +831,229 @@ export function SavedMealsLibraryTab({
   const detailPreset = selectedDetailId
     ? savedMeals.find((m) => m.id === selectedDetailId) || null
     : null;
+
+  const detailChatMessages = useMemo(
+    () => (detailPreset ? getEffectivePresetChat(detailPreset) : []),
+    [detailPreset]
+  );
+  const detailChatReadState = useMemo(
+    () => (detailPreset ? getEffectivePresetChatReadState(detailPreset) : undefined),
+    [detailPreset]
+  );
+  const detailUnreadCount = useMemo(
+    () =>
+      countUnreadChatMessages(
+        detailChatMessages,
+        detailChatReadState,
+        effectiveViewerRole
+      ),
+    [detailChatMessages, detailChatReadState, effectiveViewerRole]
+  );
+
+  useEffect(() => {
+    onDetailModeChange?.(Boolean(detailPreset));
+  }, [detailPreset, onDetailModeChange]);
+
+  useEffect(() => {
+    setChatQuotedTargets([]);
+    setChatReplyToMsg(null);
+    setChatEditingMsg(null);
+    setPresetItemCtx(null);
+    presetSyncStampRef.current = undefined;
+  }, [detailPreset?.id]);
+
+  // Mark preset chat read when opening detail view (strictly gated on !isCoachPreview)
+  useEffect(() => {
+    if (
+      !detailPreset ||
+      isCoachPreview ||
+      !traineeId ||
+      !onMarkChatRead ||
+      detailUnreadCount <= 0
+    ) {
+      return;
+    }
+    const latestId = detailChatMessages[detailChatMessages.length - 1]?.id || 'empty';
+    const sig = `${traineeId}:preset:${detailPreset.id}:${effectiveViewerRole}:${latestId}`;
+    if (presetLastMarkedSigRef.current === sig) return;
+    presetLastMarkedSigRef.current = sig;
+    void onMarkChatRead({
+      traineeId,
+      targetKind: 'saved_preset',
+      presetId: detailPreset.id,
+    });
+  }, [
+    detailPreset,
+    isCoachPreview,
+    traineeId,
+    onMarkChatRead,
+    detailUnreadCount,
+    detailChatMessages,
+    effectiveViewerRole,
+  ]);
+
+  // 8-second ?since= Active-Chat Poll ONLY while viewing preset detail chat
+  useEffect(() => {
+    if (!detailPreset || !traineeId || !onSyncActiveChatThread) return;
+    presetLastActivityRef.current = Date.now();
+    const bump = () => {
+      presetLastActivityRef.current = Date.now();
+    };
+    window.addEventListener('pointerdown', bump, { passive: true });
+    window.addEventListener('keydown', bump, { passive: true });
+
+    let cancelled = false;
+    const runSync = async () => {
+      if (cancelled || document.visibilityState !== 'visible' || !window.navigator.onLine) {
+        return;
+      }
+      if (Date.now() - presetLastActivityRef.current > 180_000) return;
+      const res = await onSyncActiveChatThread({
+        traineeId,
+        targetKind: 'saved_preset',
+        presetId: detailPreset.id,
+        since: presetSyncStampRef.current,
+      });
+      if (!cancelled && res?.chatSyncStamp) {
+        presetSyncStampRef.current = res.chatSyncStamp;
+      }
+    };
+
+    void runSync();
+    const timer = setInterval(() => {
+      void runSync();
+    }, 8000);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('pointerdown', bump);
+      window.removeEventListener('keydown', bump);
+      clearInterval(timer);
+    };
+  }, [detailPreset, traineeId, onSyncActiveChatThread]);
+
+  // Auto-scroll to preset chat section when deep-linked with focusChat
+  useEffect(() => {
+    if (!detailPreset || !externalFocusChat) return;
+    const timer = setTimeout(() => {
+      const el = document.getElementById(`spot-preset-chat-${detailPreset.id}`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setFocusChatNonce((n) => n + 1);
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [detailPreset?.id, externalFocusChat]);
+
+  const quotePresetTarget = (
+    item: LoggedFoodItem,
+    component?: LoggedFoodItem
+  ) => {
+    presetLastActivityRef.current = Date.now();
+    const qTarget: MealChatQuotedTarget = {
+      itemId: item.id,
+      ...(component
+        ? { componentId: component.id, name: component.name, parentDishName: item.name }
+        : { name: item.name }),
+      ...(Math.round((component ? component.macros : item.macros).calories) > 0
+        ? {
+            calories: Math.round(
+              (component ? component.macros : item.macros).calories
+            ),
+          }
+        : {}),
+      ...(Math.round(component ? component.grams : item.grams) > 0
+        ? { grams: Math.round(component ? component.grams : item.grams) }
+        : {}),
+    };
+    setChatEditingMsg(null);
+    setChatQuotedTargets((prev) => {
+      const key = `${qTarget.itemId}:${qTarget.componentId || ''}`;
+      if (prev.some((x) => `${x.itemId}:${x.componentId || ''}` === key)) {
+        return prev;
+      }
+      return [...prev, qTarget].slice(0, 20);
+    });
+    setFocusChatNonce((n) => n + 1);
+  };
+
+  const cancelPresetLongPress = () => {
+    if (presetLongPressTimerRef.current) {
+      clearTimeout(presetLongPressTimerRef.current);
+      presetLongPressTimerRef.current = null;
+    }
+  };
+
+  const handlePresetRowPointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    rowKey: string,
+    preset: SavedMealPreset,
+    item: LoggedFoodItem,
+    component?: LoggedFoodItem
+  ) => {
+    if (!onSendChatMessage || !traineeId) return;
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, input, label, select, textarea, a')) return;
+    const winW = typeof window !== 'undefined' ? window.innerWidth : 400;
+    const isNearEdge = e.clientX < 24 || e.clientX > winW - 24;
+    presetGestureRef.current = {
+      rowKey,
+      preset,
+      item,
+      component,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      lockedAxis: isNearEdge ? 'y' : null,
+      triggered: false,
+    };
+    cancelPresetLongPress();
+    if (e.pointerType !== 'mouse') {
+      presetLongPressTimerRef.current = setTimeout(() => {
+        if (presetGestureRef.current?.rowKey === rowKey) {
+          presetGestureRef.current.lockedAxis = 'y';
+          setPresetItemCtx({ preset, item, component });
+        }
+      }, 480);
+    }
+  };
+
+  const handlePresetRowPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const g = presetGestureRef.current;
+    if (!g || g.pointerId !== e.pointerId) return;
+    const dx = e.clientX - g.startX;
+    const dy = e.clientY - g.startY;
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+      cancelPresetLongPress();
+    }
+    if (!g.lockedAxis) {
+      if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) {
+        g.lockedAxis = 'y';
+        return;
+      }
+      if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+        g.lockedAxis = 'x';
+      }
+    }
+    if (g.lockedAxis === 'x') {
+      const clamped = Math.max(-56, Math.min(56, dx));
+      setPresetSwipeOffsets((prev) => ({ ...prev, [g.rowKey]: clamped }));
+      if (Math.abs(clamped) >= 42 && !g.triggered) {
+        g.triggered = true;
+        quotePresetTarget(g.item, g.component);
+      }
+    }
+  };
+
+  const handlePresetRowPointerEnd = (rowKey: string) => {
+    cancelPresetLongPress();
+    presetGestureRef.current = null;
+    setPresetSwipeOffsets((prev) => {
+      if (!(rowKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[rowKey];
+      return next;
+    });
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -998,14 +1334,14 @@ export function SavedMealsLibraryTab({
         </div>
       )}
 
-      {/* 3 צ׳יפים פשוטים וברורים: שמורות / היסטוריית ארוחות / התייעצות מאמן */}
+      {/* 3 צ׳יפים פשוטים וברורים: שמורות / היסטוריית ארוחות / שיחות עם מאמנים */}
       <div data-h-scroll style={{ display: 'flex', gap: 6, paddingBottom: 2 }}>
         {[
           { id: 'all', label: `ארוחות שמורות (${savedMeals.length})` },
           { id: 'history', label: `היסטוריית ארוחות (${historicalMeals.length})` },
           {
             id: 'questions',
-            label: `שאלות למאמן (${savedMeals.filter((m) => Boolean(m.coachQuestion)).length})`,
+            label: `שיחות עם מאמנים (${savedMeals.filter((m) => (getPresetChatSummary(m)?.count ?? 0) > 0).length})`,
           },
         ].map((f) => (
           <button
@@ -1157,6 +1493,12 @@ export function SavedMealsLibraryTab({
               {sortedSavedMeals.map((preset, idx) => {
                 const bg = SHORTCUT_GRADIENTS[idx % SHORTCUT_GRADIENTS.length];
                 const thumb = preset.photoDataUrl || preset.photoDataUrls?.[0];
+                const summary = getPresetChatSummary(preset);
+                const unreadForViewer =
+                  effectiveViewerRole === 'trainee'
+                    ? summary?.unreadForTrainee ?? 0
+                    : summary?.unreadForCoach ?? 0;
+                const totalChatMsgs = summary?.count ?? 0;
                 return (
                   <div
                     key={preset.id}
@@ -1180,9 +1522,12 @@ export function SavedMealsLibraryTab({
                       cursor: 'pointer',
                       position: 'relative',
                       boxShadow: '0 8px 20px -8px rgba(0, 0, 0, 0.55)',
-                      border: preset.isPinned
-                        ? '1px solid rgba(255, 255, 255, 0.45)'
-                        : '1px solid rgba(255, 255, 255, 0.14)',
+                      border:
+                        unreadForViewer > 0
+                          ? '1.5px solid var(--accent-volt)'
+                          : preset.isPinned
+                          ? '1px solid rgba(255, 255, 255, 0.45)'
+                          : '1px solid rgba(255, 255, 255, 0.14)',
                     }}
                   >
                     <div
@@ -1275,6 +1620,32 @@ export function SavedMealsLibraryTab({
                       >
                         {Math.round(preset.totalCalories)} קק״ל · {preset.items.length} מרכיבים
                       </div>
+                      {(unreadForViewer > 0 || totalChatMsgs > 0) && (
+                        <div
+                          style={{
+                            marginTop: 6,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            padding: '2px 7px',
+                            borderRadius: 999,
+                            fontSize: 11,
+                            fontWeight: 800,
+                            background:
+                              unreadForViewer > 0
+                                ? 'var(--accent-volt)'
+                                : 'rgba(0, 0, 0, 0.34)',
+                            color: unreadForViewer > 0 ? '#050608' : '#ffffff',
+                          }}
+                        >
+                          <MessageSquare size={11} />
+                          <span>
+                            {unreadForViewer > 0
+                              ? `חדש (${unreadForViewer})`
+                              : `שיחה (${totalChatMsgs})`}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   </div>
                 );
@@ -1285,7 +1656,6 @@ export function SavedMealsLibraryTab({
               const preset = detailPreset;
               const isAdjusting = adjustingPresetId === preset.id;
               const isEditing = editingPresetId === preset.id;
-              const isAsking = askingPresetId === preset.id;
 
               return (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -1543,10 +1913,37 @@ export function SavedMealsLibraryTab({
                         : sel.has(it.id);
                       const childPartial =
                         isComp && !childAllSelected && it.components!.some((c) => sel.has(c.id));
+                      const itemRowKey = `pitem:${it.id}`;
+                      const itemSwipe = presetSwipeOffsets[itemRowKey] || 0;
+                      const isItemHighlighted = highlightedPresetItemId === it.id;
 
                       return (
                         <div key={it.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
+                          <div
+                            id={`spot-preset-item-${it.id}`}
+                            onPointerDown={(e) => handlePresetRowPointerDown(e, itemRowKey, preset, it)}
+                            onPointerMove={handlePresetRowPointerMove}
+                            onPointerUp={() => handlePresetRowPointerEnd(itemRowKey)}
+                            onPointerCancel={() => handlePresetRowPointerEnd(itemRowKey)}
+                            onContextMenu={(e) => {
+                              if (!onSendChatMessage || !traineeId) return;
+                              e.preventDefault();
+                              setPresetItemCtx({ preset, item: it });
+                            }}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 8,
+                              fontSize: 12.5,
+                              padding: '4px 6px',
+                              borderRadius: 10,
+                              touchAction: 'pan-y',
+                              transform: itemSwipe ? `translateX(${itemSwipe}px)` : undefined,
+                              transition: itemSwipe ? 'none' : 'transform 180ms ease-out, background 220ms ease',
+                              background: isItemHighlighted ? 'rgba(204, 255, 0, 0.14)' : undefined,
+                              boxShadow: isItemHighlighted ? 'inset 0 0 0 1px var(--accent-volt)' : undefined,
+                            }}
+                          >
                             <input
                               type="checkbox"
                               checked={childAllSelected}
@@ -1591,6 +1988,31 @@ export function SavedMealsLibraryTab({
                                 {isDishExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
                               </button>
                             )}
+                            {onSendChatMessage && traineeId && (
+                              <button
+                                type="button"
+                                aria-label={`אפשרויות עבור ${it.name}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPresetItemCtx({ preset, item: it });
+                                }}
+                                style={{
+                                  width: 24,
+                                  height: 24,
+                                  borderRadius: '50%',
+                                  border: 0,
+                                  background: 'transparent',
+                                  color: 'var(--text-3)',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  cursor: 'pointer',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <MoreVertical size={13} />
+                              </button>
+                            )}
                           </div>
                           {isComp && (
                             <Collapse in={isDishExpanded}>
@@ -1605,20 +2027,89 @@ export function SavedMealsLibraryTab({
                               >
                                 {it.components!.map((comp) => {
                                   const compChecked = sel.has(it.id) || sel.has(comp.id);
+                                  const compRowKey = `pcomp:${comp.id}`;
+                                  const compSwipe = presetSwipeOffsets[compRowKey] || 0;
+                                  const isCompHighlighted = highlightedPresetItemId === comp.id;
                                   return (
-                                    <label
+                                    <div
                                       key={comp.id}
-                                      style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text-secondary)', cursor: 'pointer' }}
+                                      id={`spot-preset-item-${comp.id}`}
+                                      onPointerDown={(e) =>
+                                        handlePresetRowPointerDown(e, compRowKey, preset, it, comp)
+                                      }
+                                      onPointerMove={handlePresetRowPointerMove}
+                                      onPointerUp={() => handlePresetRowPointerEnd(compRowKey)}
+                                      onPointerCancel={() => handlePresetRowPointerEnd(compRowKey)}
+                                      onContextMenu={(e) => {
+                                        if (!onSendChatMessage || !traineeId) return;
+                                        e.preventDefault();
+                                        setPresetItemCtx({ preset, item: it, component: comp });
+                                      }}
+                                      style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: 6,
+                                        fontSize: 12,
+                                        color: 'var(--text-secondary)',
+                                        padding: '3px 6px',
+                                        borderRadius: 8,
+                                        touchAction: 'pan-y',
+                                        transform: compSwipe ? `translateX(${compSwipe}px)` : undefined,
+                                        transition: compSwipe
+                                          ? 'none'
+                                          : 'transform 180ms ease-out, background 220ms ease',
+                                        background: isCompHighlighted
+                                          ? 'rgba(204, 255, 0, 0.14)'
+                                          : undefined,
+                                        boxShadow: isCompHighlighted
+                                          ? 'inset 0 0 0 1px var(--accent-volt)'
+                                          : undefined,
+                                      }}
                                     >
-                                      <input
-                                        type="checkbox"
-                                        checked={compChecked}
-                                        onChange={() => togglePickPresetComponent(preset, it, comp)}
-                                      />
-                                      <span>
-                                        {comp.name} ({comp.grams}g · {Math.round(comp.macros.calories)} קק״ל)
-                                      </span>
-                                    </label>
+                                      <label
+                                        style={{
+                                          display: 'flex',
+                                          alignItems: 'center',
+                                          gap: 6,
+                                          flex: 1,
+                                          cursor: 'pointer',
+                                        }}
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={compChecked}
+                                          onChange={() => togglePickPresetComponent(preset, it, comp)}
+                                        />
+                                        <span>
+                                          {comp.name} ({comp.grams}g · {Math.round(comp.macros.calories)} קק״ל)
+                                        </span>
+                                      </label>
+                                      {onSendChatMessage && traineeId && (
+                                        <button
+                                          type="button"
+                                          aria-label={`אפשרויות עבור ${comp.name}`}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setPresetItemCtx({ preset, item: it, component: comp });
+                                          }}
+                                          style={{
+                                            width: 22,
+                                            height: 22,
+                                            borderRadius: '50%',
+                                            border: 0,
+                                            background: 'transparent',
+                                            color: 'var(--text-3)',
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            justifyContent: 'center',
+                                            cursor: 'pointer',
+                                            flexShrink: 0,
+                                          }}
+                                        >
+                                          <MoreVertical size={12} />
+                                        </button>
+                                      )}
+                                    </div>
                                   );
                                 })}
                               </div>
@@ -1686,39 +2177,6 @@ export function SavedMealsLibraryTab({
                     );
                   })()}
 
-                  {/* סטטוס התייעצות מול המאמן */}
-                  {preset.coachQuestion && (
-                    <div
-                      style={{
-                        padding: '7px 10px',
-                        borderRadius: 16,
-                        background:
-                          preset.coachQuestion.status === 'answered'
-                            ? 'var(--fill-1)'
-                            : 'rgba(56, 189, 248, 0.08)',
-                        border:
-                          preset.coachQuestion.status === 'answered'
-                            ? '1px solid var(--line-2)'
-                            : '1px solid rgba(56, 189, 248, 0.25)',
-                        fontSize: 12,
-                      }}
-                    >
-                      <div>
-                        <b>השאלה שלך:</b> {preset.coachQuestion.question}
-                      </div>
-                      {preset.coachQuestion.reply ? (
-                        <div style={{ marginTop: 4, color: 'var(--accent-volt)' }}>
-                          <b>תשובת {preset.coachQuestion.repliedBy || 'המאמן'}:</b>{' '}
-                          {preset.coachQuestion.reply}
-                        </div>
-                      ) : (
-                        <div style={{ marginTop: 3, color: 'var(--info-text)', fontSize: 12 }}>
-                          ממתין למענה המאמן...
-                        </div>
-                      )}
-                    </div>
-                  )}
-
                   {/* כפתורי הפעולה המרכזיים למנה */}
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     <button
@@ -1781,26 +2239,53 @@ export function SavedMealsLibraryTab({
                       <span>התאם שינוי עם AI</span>
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAskingPresetId(isAsking ? null : preset.id);
-                        setQuestionText(preset.coachQuestion?.question || '');
-                      }}
-                      className="btn-surface"
-                      style={{
-                        padding: '6px 10px',
-                        fontSize: 12,
-                        fontWeight: 700,
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 4,
-                        cursor: 'pointer',
-                      }}
-                    >
-                      <MessageCircle size={12} color="var(--text-2)" />
-                      <span>שאל מאמן</span>
-                    </button>
+                    {onSendChatMessage && traineeId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targets = buildQuotedTargetsFromSelectedIds(
+                            preset.items,
+                            getSelectedIdsForPreset(preset)
+                          );
+                          if (targets.length > 0) {
+                            presetLastActivityRef.current = Date.now();
+                            setChatEditingMsg(null);
+                            setChatQuotedTargets((prev) => {
+                              const keys = new Set(
+                                prev.map((q) => `${q.itemId}:${q.componentId || ''}`)
+                              );
+                              const merged = [...prev];
+                              for (const qt of targets) {
+                                const k = `${qt.itemId}:${qt.componentId || ''}`;
+                                if (!keys.has(k)) {
+                                  keys.add(k);
+                                  merged.push(qt);
+                                }
+                              }
+                              return merged.slice(0, 20);
+                            });
+                          }
+                          const el = document.getElementById(`spot-preset-chat-${preset.id}`);
+                          el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                          setFocusChatNonce((n) => n + 1);
+                        }}
+                        className="btn-surface"
+                        style={{
+                          padding: '6px 10px',
+                          fontSize: 12,
+                          fontWeight: 700,
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          cursor: 'pointer',
+                          borderColor: 'var(--accent-volt)',
+                          color: 'var(--accent-volt)',
+                        }}
+                      >
+                        <MessageCircle size={12} />
+                        <span>שאל מאמן על נבחרים ({countSelectedTopForPreset(preset)})</span>
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -2063,36 +2548,125 @@ export function SavedMealsLibraryTab({
                     </div>
                   )}
 
-                  {/* פאנל שאלה למאמן */}
-                  {isAsking && (
+                  {/* צ׳אט מאוחד למנה שמורה */}
+                  {onSendChatMessage && traineeId && (
                     <div
+                      id={`spot-preset-chat-${preset.id}`}
                       style={{
-                        padding: 10,
-                        borderRadius: 16,
-                        background: 'rgba(56, 189, 248, 0.06)',
-                        border: '1px solid rgba(56, 189, 248, 0.25)',
                         display: 'flex',
                         flexDirection: 'column',
                         gap: 8,
+                        marginTop: 4,
                       }}
                     >
-                      <Textarea
-                        size="xs"
-                        label="כתוב שאלה ממוקדת למאמן על הארוחה"
-                        placeholder="למשל: האם הכמות הזו מתאימה ליום אימון או כדאי להוריד כף טחינה?"
-                        value={questionText}
-                        onChange={(e) => setQuestionText(e.currentTarget.value)}
-                        minRows={2}
+                      <MealChatSection
+                        messages={detailChatMessages}
+                        readState={detailChatReadState}
+                        currentUserId={currentUserId || traineeId}
+                        currentUserRole={effectiveViewerRole}
+                        isCoachPreview={Boolean(isCoachPreview)}
+                        emptyHint="אין הודעות עדיין — כתוב למאמן למטה כדי לשאול על מתכון זה."
+                        sectionId={`spot-preset-chat-list-${preset.id}`}
+                        onReplyToMessage={(msg) => {
+                          presetLastActivityRef.current = Date.now();
+                          setChatEditingMsg(null);
+                          setChatReplyToMsg(msg);
+                          setFocusChatNonce((n) => n + 1);
+                        }}
+                        onEditMessage={(msg) => {
+                          presetLastActivityRef.current = Date.now();
+                          setChatReplyToMsg(null);
+                          setChatEditingMsg(msg);
+                          setFocusChatNonce((n) => n + 1);
+                        }}
+                        onDeleteMessage={
+                          onDeleteChatMessage
+                            ? async (msg) =>
+                                onDeleteChatMessage({
+                                  traineeId,
+                                  targetKind: 'saved_preset',
+                                  presetId: preset.id,
+                                  messageId: msg.id,
+                                })
+                            : undefined
+                        }
+                        onJumpToQuotedTarget={(target) => {
+                          if (target.componentId) {
+                            setExpandedPresetDishIds((prev) => {
+                              const next = new Set(prev);
+                              next.add(target.itemId);
+                              return next;
+                            });
+                          }
+                          const targetDomId = target.componentId || target.itemId;
+                          setHighlightedPresetItemId(targetDomId);
+                          setTimeout(() => {
+                            const el = document.getElementById(
+                              `spot-preset-item-${targetDomId}`
+                            );
+                            el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                          }, 80);
+                          setTimeout(() => {
+                            setHighlightedPresetItemId((prev) =>
+                              prev === targetDomId ? null : prev
+                            );
+                          }, 2200);
+                        }}
+                        onOpenPhoto={(url, all) => {
+                          const list = all.length > 0 ? all : [url];
+                          const idx = list.indexOf(url);
+                          setPresetLightboxImages(list);
+                          setPresetLightboxIdx(idx >= 0 ? idx : 0);
+                        }}
                       />
-                      <button
-                        type="button"
-                        disabled={busyId === preset.id || !questionText.trim()}
-                        onClick={() => handleAskCoach(preset.id)}
-                        className="btn-volt"
-                        style={{ padding: '7px', fontSize: 12, fontWeight: 800, cursor: 'pointer' }}
-                      >
-                        שלח שאלה למאמן
-                      </button>
+
+                      <MealChatComposer
+                        traineeId={traineeId}
+                        senderId={currentUserId || traineeId}
+                        existingChat={detailChatMessages}
+                        replyToMessage={chatReplyToMsg}
+                        onClearReplyMessage={() => setChatReplyToMsg(null)}
+                        quotedTargets={chatQuotedTargets}
+                        onRemoveQuotedTarget={(i) =>
+                          setChatQuotedTargets((prev) => prev.filter((_, idx) => idx !== i))
+                        }
+                        onClearQuotedTargets={() => setChatQuotedTargets([])}
+                        editingMessage={chatEditingMsg}
+                        onCancelEdit={() => setChatEditingMsg(null)}
+                        isCoach={effectiveViewerRole !== 'trainee'}
+                        focusInputNonce={focusChatNonce}
+                        onInputFocusScroll={() => {
+                          presetLastActivityRef.current = Date.now();
+                        }}
+                        onSubmitSend={async (payload) => {
+                          presetLastActivityRef.current = Date.now();
+                          return onSendChatMessage({
+                            traineeId,
+                            targetKind: 'saved_preset',
+                            presetId: preset.id,
+                            text: payload.text,
+                            photoUrls: payload.photoUrls,
+                            quotedTargets: payload.quotedTargets,
+                            replyToMessageId: payload.replyToMessageId,
+                            clientMessageId: payload.clientMessageId,
+                            promoteToSlotId: payload.promoteToSlotId,
+                          });
+                        }}
+                        onSubmitEdit={
+                          onEditChatMessage
+                            ? async (payload) => {
+                                presetLastActivityRef.current = Date.now();
+                                return onEditChatMessage({
+                                  traineeId,
+                                  targetKind: 'saved_preset',
+                                  presetId: preset.id,
+                                  messageId: payload.messageId,
+                                  text: payload.text,
+                                });
+                              }
+                            : undefined
+                        }
+                      />
                     </div>
                   )}
                   </div>
@@ -2102,6 +2676,81 @@ export function SavedMealsLibraryTab({
           )}
         </div>
       )}
+
+      {presetItemCtx && (
+        <WhatsAppContextMenu
+          opened={Boolean(presetItemCtx)}
+          onClose={() => setPresetItemCtx(null)}
+          previewTitle={
+            presetItemCtx.component
+              ? presetItemCtx.component.name
+              : presetItemCtx.item.name
+          }
+          previewSubtitle={`${
+            presetItemCtx.component
+              ? presetItemCtx.component.grams
+              : presetItemCtx.item.grams
+          }g · ${Math.round(
+            (presetItemCtx.component
+              ? presetItemCtx.component.macros
+              : presetItemCtx.item.macros
+            ).calories
+          )} קק״ל`}
+          previewBadge={
+            presetItemCtx.component
+              ? `חלק מתוך ${presetItemCtx.item.name}`
+              : presetItemCtx.preset.title
+          }
+          items={((): WhatsAppContextMenuItem[] => {
+            const items: WhatsAppContextMenuItem[] = [];
+            if (onSendChatMessage && traineeId) {
+              items.push({
+                id: 'quote',
+                label: 'צטט בצ׳אט עם המאמן',
+                icon: <Reply size={16} />,
+                onSelect: () =>
+                  quotePresetTarget(presetItemCtx.item, presetItemCtx.component),
+              });
+            }
+            if (!presetItemCtx.component) {
+              items.push({
+                id: 'adjust-ai',
+                label: 'התאם שינוי עם AI',
+                icon: <Sparkles size={16} />,
+                onSelect: () => {
+                  setAdjustingPresetId(presetItemCtx.preset.id);
+                  setAdjustPrompt(`לשנות רק את "${presetItemCtx.item.name}" ל-`);
+                },
+              });
+            }
+            items.push({
+              id: 'copy',
+              label: 'העתק שם וערכים',
+              icon: <Copy size={16} />,
+              onSelect: () => {
+                const target = presetItemCtx.component || presetItemCtx.item;
+                const txt = `${target.name} (${target.grams}g · ${Math.round(
+                  target.macros.calories
+                )} קק״ל)`;
+                void navigator.clipboard?.writeText(txt).catch(() => {});
+              },
+            });
+            return items;
+          })()}
+        />
+      )}
+
+      <ImageLightbox
+        images={presetLightboxImages}
+        index={presetLightboxIdx}
+        onIndexChange={setPresetLightboxIdx}
+        onClose={() => {
+          setPresetLightboxIdx(null);
+          setPresetLightboxImages([]);
+        }}
+        zIndex={360}
+        alt="תמונה מצ׳אט מנה שמורה"
+      />
     </div>
   );
 }

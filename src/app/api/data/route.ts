@@ -86,6 +86,13 @@ import {
   resolveMealPhotos,
   stripTransientCoachBadges,
 } from '@/lib/mealHistory';
+import {
+  computeOlderUnreadChatAlerts,
+  getMealChatSummary,
+  getPresetChatSummary,
+  materializeLegacyMealChatOnWrite,
+  materializeLegacyPresetChatOnWrite,
+} from '@/lib/mealChat';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
 import { appendOverrideEvents, reconcileIncomingLogs } from '@/lib/staleLogsGuard';
 import { sortIsoWeighIns } from '@/lib/weightHistory';
@@ -119,6 +126,7 @@ import {
   MealCardShortcutId,
   MealHistoryEntry,
   NutritionTemplate,
+  OlderUnreadChatAlert,
   QuickChipCategory,
   QuickContextChip,
   ReferenceObjectKind,
@@ -207,6 +215,38 @@ function keepStoredCoachFeedback(prevMeal: LoggedMealEntry | undefined): Partial
   };
 }
 
+/** Server-stored chat threads and read states are edited strictly via /api/chat and never overwritten or injected via meal saves. */
+function keepStoredMealChat(prevMeal: LoggedMealEntry | undefined): Partial<LoggedMealEntry> {
+  if (!prevMeal) return {};
+  return {
+    ...(prevMeal.chat !== undefined ? { chat: prevMeal.chat } : {}),
+    ...(prevMeal.chatReadState !== undefined ? { chatReadState: prevMeal.chatReadState } : {}),
+  };
+}
+
+function preserveSavedMealsChat(
+  existingSaved: SavedMealPreset[] | undefined,
+  incomingSaved: SavedMealPreset[] | undefined
+): SavedMealPreset[] | undefined {
+  if (!Array.isArray(incomingSaved)) return existingSaved;
+  const prevById = new Map((existingSaved || []).map((m) => [m.id, m]));
+  return incomingSaved.slice(0, 120).map((preset) => {
+    if (!preset || typeof preset !== 'object') return preset;
+    const prev = prevById.get(preset.id);
+    const {
+      chat: _dropChat,
+      chatReadState: _dropRead,
+      chatSummary: _dropSum,
+      ...rest
+    } = preset;
+    return {
+      ...rest,
+      ...(prev?.chat !== undefined ? { chat: prev.chat } : {}),
+      ...(prev?.chatReadState !== undefined ? { chatReadState: prev.chatReadState } : {}),
+    };
+  });
+}
+
 function recordTraineeMealDiffsToHistory(
   existingLogs: Record<string, DailyLog>,
   nextLogs: Record<string, DailyLog>,
@@ -265,11 +305,24 @@ function recordTraineeMealDiffsToHistory(
           prevMeal?.photoDataUrl ||
           mergedMealPhotos[0];
 
-      const baseMeal: LoggedMealEntry = nextMeal
+      const cleanNextMeal = nextMeal
+        ? (() => {
+            const {
+              chat: _dropChat,
+              chatReadState: _dropReadState,
+              chatSummary: _dropSummary,
+              ...rest
+            } = nextMeal;
+            return rest;
+          })()
+        : undefined;
+
+      const baseMeal: LoggedMealEntry = cleanNextMeal
         ? {
-            ...nextMeal,
+            ...cleanNextMeal,
             items: finalNextItems,
             ...keepStoredCoachFeedback(prevMeal),
+            ...keepStoredMealChat(prevMeal),
             photoDataUrl: mergedPrimaryPhoto,
             photoDataUrls: explicitPhotoArrayProvided
               ? mergedMealPhotos
@@ -278,27 +331,28 @@ function recordTraineeMealDiffsToHistory(
               : undefined,
             photoStore: {
               ...(prevMeal?.photoStore || {}),
-              ...(nextMeal.photoStore || {}),
+              ...(cleanNextMeal.photoStore || {}),
             },
             photoMetas:
-              nextMeal.photoMetas && nextMeal.photoMetas.length > 0
-                ? nextMeal.photoMetas
+              cleanNextMeal.photoMetas && cleanNextMeal.photoMetas.length > 0
+                ? cleanNextMeal.photoMetas
                 : explicitPhotoArrayProvided && mergedMealPhotos.length === 0
                 ? []
                 : prevMeal?.photoMetas,
             coachEditState:
-              nextMeal.coachEditState !== undefined
-                ? nextMeal.coachEditState
+              cleanNextMeal.coachEditState !== undefined
+                ? cleanNextMeal.coachEditState
                 : prevMeal?.coachEditState,
             pendingCoachDeletedItems:
-              nextMeal.pendingCoachDeletedItems !== undefined
-                ? nextMeal.pendingCoachDeletedItems
+              cleanNextMeal.pendingCoachDeletedItems !== undefined
+                ? cleanNextMeal.pendingCoachDeletedItems
                 : prevMeal?.pendingCoachDeletedItems,
             history: mergedHist,
           }
         : {
             mealSlotId: slotId,
             items: [],
+            ...keepStoredMealChat(prevMeal),
             photoDataUrl: mergedPrimaryPhoto,
             photoDataUrls: explicitPhotoArrayProvided
               ? mergedMealPhotos
@@ -350,9 +404,9 @@ function recordTraineeMealDiffsToHistory(
         }
       }
 
-      if (nextMeal) {
+      if (nextMeal && cleanNextMeal) {
         // Legit saves are untouched (sanitizers return the same objects). Only when the client's meal
-        // contained something the server rejects/bounds is the cleaned meal stored instead of the raw one.
+        // contained something the server rejects/bounds or omitted stored chat fields is the cleaned meal stored.
         const rawHist = Array.isArray(nextMeal.history) ? nextMeal.history : undefined;
         const historyChanged =
           Array.isArray(rawHist) &&
@@ -365,11 +419,16 @@ function recordTraineeMealDiffsToHistory(
           ((nextMeal.coachFeedback ?? '') !== (prevMeal?.coachFeedback ?? '') ||
             (nextMeal.coachFeedbackAuthor ?? '') !== (prevMeal?.coachFeedbackAuthor ?? '') ||
             (nextMeal.coachFeedbackAt ?? '') !== (prevMeal?.coachFeedbackAt ?? ''));
-        if (historyChanged || itemsChanged || feedbackChanged) {
+        const chatTouchedOrMissing =
+          nextMeal.chat !== prevMeal?.chat ||
+          nextMeal.chatReadState !== prevMeal?.chatReadState ||
+          nextMeal.chatSummary !== undefined;
+        if (historyChanged || itemsChanged || feedbackChanged || chatTouchedOrMissing) {
           nextMeals[slotId] = {
-            ...nextMeal,
+            ...cleanNextMeal,
             items: finalNextItems,
             ...keepStoredCoachFeedback(prevMeal),
+            ...keepStoredMealChat(prevMeal),
             history: mergedHist,
           };
           dayMutated = true;
@@ -504,6 +563,10 @@ function mergeLogsPreservingPendingAi(
                 ? serverMeal.photoMetas
                 : clientMeal?.photoMetas,
             history: mergeHistoryLists(serverMeal.history, clientMeal?.history),
+            ...(serverMeal.chat !== undefined ? { chat: serverMeal.chat } : {}),
+            ...(serverMeal.chatReadState !== undefined
+              ? { chatReadState: serverMeal.chatReadState }
+              : {}),
           },
         },
       };
@@ -894,6 +957,10 @@ function buildSanitizedSavedPreset(
     createdAt: existing?.createdAt || raw.createdAt || nowIso,
     updatedAt: nowIso,
     coachQuestion: existing?.coachQuestion,
+    ...(existing?.chat !== undefined ? { chat: existing.chat } : {}),
+    ...(existing?.chatReadState !== undefined
+      ? { chatReadState: existing.chatReadState }
+      : {}),
   };
 }
 
@@ -1026,6 +1093,7 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       olderLogsCount: 0,
       cutoffDateIso: '',
     };
+    let olderUnreadChatAlerts: OlderUnreadChatAlert[] = [];
 
     if (effectiveWindowDays > 0) {
       const coachPastDays = Math.min(
@@ -1041,6 +1109,11 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
           .map((j) => j.date)
           .filter((d): d is string => Boolean(d)),
       ];
+      olderUnreadChatAlerts = computeOlderUnreadChatAlerts(
+        sanitizedFull,
+        cutoffDateIso,
+        preserveDates
+      );
       const trimmed = trimTraineeLogsToWindow(
         sanitizedFull,
         cutoffDateIso,
@@ -1094,6 +1167,7 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       sharedCoachCustomFoods,
       semanticSearchEnabled: bundle.semanticSearchEnabled,
       olderLogsInfo,
+      olderUnreadChatAlerts,
       syncVersion,
       role: 'trainee',
     });
@@ -1954,22 +2028,35 @@ async function handleDataPost(
               presetNotFound = true;
               return prevTr;
             }
-            const question = sanitizeText(body.question, 400);
+            const question = sanitizeText(body.question, 1200);
             const nowIso = new Date().toISOString();
-            nextMeals = currentMeals.map((m) =>
-              m.id === presetId
-                ? {
-                    ...m,
-                    updatedAt: nowIso,
-                    coachQuestion: {
-                      id: m.coachQuestion?.id || generateSecureId('q'),
-                      question,
-                      askedAt: nowIso,
-                      status: 'pending',
-                    },
-                  }
-                : m
-            );
+            nextMeals = currentMeals.map((m) => {
+              if (m.id !== presetId) return m;
+              const mat = materializeLegacyPresetChatOnWrite(m, prevTr);
+              const qMsg = {
+                id: generateSecureId('chatm'),
+                senderId: prevTr.id,
+                senderName: prevTr.name || 'מתאמן',
+                senderRole: 'trainee' as const,
+                text: question,
+                createdAt: nowIso,
+              };
+              return {
+                ...m,
+                updatedAt: nowIso,
+                chat: question ? [...mat.chat, qMsg].slice(-200) : mat.chat,
+                chatReadState: {
+                  ...(mat.chatReadState || {}),
+                  traineeLastReadAt: nowIso,
+                },
+                coachQuestion: {
+                  id: m.coachQuestion?.id || generateSecureId('q'),
+                  question: question.slice(0, 400),
+                  askedAt: nowIso,
+                  status: 'pending',
+                },
+              };
+            });
           } else {
             const rawPreset = (body.preset || {}) as Partial<SavedMealPreset>;
             const existing = rawPreset.id
@@ -2199,6 +2286,154 @@ async function handleDataPost(
           updated && dateKey && mealSlotId
             ? updated.logs?.[dateKey]?.meals?.[mealSlotId]
             : undefined,
+      });
+    }
+
+    if (action === 'mark-notifications-read') {
+      if (session.role !== 'trainee') {
+        return NextResponse.json(
+          { error: 'סימון קריאת התראות מתבצע אך ורק מצד המתאמן עצמו' },
+          { status: 403 }
+        );
+      }
+
+      const includeChats = body.includeChats !== false;
+      const targetPushIds = Array.isArray(body.pushHistoryIds)
+        ? new Set(body.pushHistoryIds.map((id: unknown) => sanitizeText(id, 80)).filter(Boolean))
+        : null;
+
+      let updatedChatsCount = 0;
+      let updatedPushCount = 0;
+      let updatedAlertsCount = 0;
+      const nowIso = new Date().toISOString();
+
+      await updateTraineeAtomic(session.id, (t) => {
+        if (t.status !== 'active') return null;
+        updatedChatsCount = 0;
+        updatedPushCount = 0;
+        updatedAlertsCount = 0;
+
+        let changed = false;
+
+        const nextPushHistory = Array.isArray(t.pushHistory)
+          ? t.pushHistory.map((entry) => {
+              if (!entry || entry.readAt) return entry;
+              if (targetPushIds && !targetPushIds.has(entry.id)) return entry;
+              changed = true;
+              updatedPushCount += 1;
+              return { ...entry, readAt: nowIso };
+            })
+          : t.pushHistory;
+
+        const nextAlerts = Array.isArray(t.coachMealAlerts)
+          ? t.coachMealAlerts.map((a) => {
+              if (!a || (a.dismissed && a.shownOnJournalVisit)) return a;
+              changed = true;
+              updatedAlertsCount += 1;
+              return { ...a, dismissed: true, shownOnJournalVisit: true };
+            })
+          : t.coachMealAlerts;
+
+        let nextLogs = t.logs;
+        if (t.logs) {
+          for (const [dKey, dVal] of Object.entries(t.logs)) {
+            if (!dVal?.meals) continue;
+            let dayChanged = false;
+            const nextMeals = { ...dVal.meals };
+            for (const [slotId, meal] of Object.entries(dVal.meals)) {
+              if (!meal) continue;
+              let nextMeal = meal;
+              let mealChanged = false;
+              if (meal.coachEditState?.unreadBanner) {
+                mealChanged = true;
+                nextMeal = {
+                  ...nextMeal,
+                  coachEditState: {
+                    ...meal.coachEditState,
+                    unreadBanner: false,
+                  },
+                };
+              }
+              if (includeChats) {
+                const summary = getMealChatSummary(meal, { date: dKey, trainee: t });
+                if (summary && summary.unreadForTrainee > 0) {
+                  const mat = materializeLegacyMealChatOnWrite(meal, {
+                    date: dKey,
+                    trainee: t,
+                  });
+                  const lastIso =
+                    mat.chat.length > 0 ? mat.chat[mat.chat.length - 1].createdAt : undefined;
+                  const readCutoff =
+                    lastIso && lastIso > nowIso ? lastIso : nowIso;
+                  nextMeal = {
+                    ...nextMeal,
+                    chat: mat.chat,
+                    chatReadState: {
+                      ...(mat.chatReadState || {}),
+                      traineeLastReadAt: readCutoff,
+                    },
+                  };
+                  mealChanged = true;
+                  updatedChatsCount += 1;
+                }
+              }
+              if (mealChanged) {
+                dayChanged = true;
+                nextMeals[slotId] = nextMeal;
+              }
+            }
+            if (dayChanged) {
+              changed = true;
+              if (nextLogs === t.logs) nextLogs = { ...t.logs };
+              nextLogs[dKey] = { ...dVal, meals: nextMeals };
+            }
+          }
+        }
+
+        let nextSavedMeals = t.savedMeals;
+        if (includeChats && Array.isArray(t.savedMeals)) {
+          let savedChanged = false;
+          const mappedSaved = t.savedMeals.map((preset) => {
+            if (!preset) return preset;
+            const summary = getPresetChatSummary(preset, t);
+            if (!summary || summary.unreadForTrainee <= 0) return preset;
+            const mat = materializeLegacyPresetChatOnWrite(preset, t);
+            const lastIso =
+              mat.chat.length > 0 ? mat.chat[mat.chat.length - 1].createdAt : undefined;
+            const readCutoff = lastIso && lastIso > nowIso ? lastIso : nowIso;
+            savedChanged = true;
+            updatedChatsCount += 1;
+            return {
+              ...preset,
+              chat: mat.chat,
+              chatReadState: {
+                ...(mat.chatReadState || {}),
+                traineeLastReadAt: readCutoff,
+              },
+            };
+          });
+          if (savedChanged) {
+            changed = true;
+            nextSavedMeals = mappedSaved;
+          }
+        }
+
+        if (!changed) return null;
+        return {
+          ...t,
+          pushHistory: nextPushHistory,
+          coachMealAlerts: nextAlerts,
+          logs: nextLogs,
+          savedMeals: nextSavedMeals,
+        };
+      });
+
+      return NextResponse.json({
+        ok: true,
+        readAt: nowIso,
+        updatedChatsCount,
+        updatedPushCount,
+        updatedAlertsCount,
       });
     }
 
@@ -2891,8 +3126,14 @@ async function handleDataPost(
           weightKg: t.currentWeight,
           meals: {},
         };
+        const {
+          chat: _dropUpsertChat,
+          chatReadState: _dropUpsertRead,
+          chatSummary: _dropUpsertSummary,
+          ...cleanRawMeal
+        } = rawMeal;
         const incomingMeal: LoggedMealEntry = {
-          ...rawMeal,
+          ...cleanRawMeal,
           mealSlotId,
         };
 
@@ -2974,7 +3215,7 @@ async function handleDataPost(
               ...curDay,
               meals: {
                 ...(curDay.meals || {}),
-                [mealSlotId]: diffRes.changed ? diffRes.meal : { ...incomingMeal, history: diffRes.meal.history },
+                [mealSlotId]: diffRes.meal,
               },
             },
           },
@@ -3180,9 +3421,10 @@ async function handleDataPost(
             traineeInput.mealCardShortcuts !== undefined
               ? sanitizeMealShortcuts(traineeInput.mealCardShortcuts)
               : existing.mealCardShortcuts,
-          savedMeals: Array.isArray(traineeInput.savedMeals)
-            ? traineeInput.savedMeals.slice(0, 120)
-            : existing.savedMeals,
+          savedMeals: preserveSavedMealsChat(
+            existing.savedMeals,
+            traineeInput.savedMeals
+          ),
           customServingTools: Array.isArray(traineeInput.customServingTools)
             ? sanitizeServingTools(traineeInput.customServingTools)
             : existing.customServingTools,
@@ -3937,9 +4179,7 @@ async function handleDataPost(
             traineeInput.mealCardShortcuts !== undefined
               ? sanitizeMealShortcuts(traineeInput.mealCardShortcuts)
               : t.mealCardShortcuts,
-          savedMeals: Array.isArray(traineeInput.savedMeals)
-            ? traineeInput.savedMeals.slice(0, 120)
-            : t.savedMeals,
+          savedMeals: preserveSavedMealsChat(t.savedMeals, traineeInput.savedMeals),
           customServingTools: Array.isArray(traineeInput.customServingTools)
             ? sanitizeServingTools(traineeInput.customServingTools)
             : t.customServingTools,
@@ -4034,9 +4274,26 @@ async function handleDataPost(
               m.totalCalories
             )} קק״ל · ${Math.round(m.totalProtein)}g חלבון)`;
           }
+          const mat = materializeLegacyPresetChatOnWrite(m, t);
+          const replyMsg = {
+            id: generateSecureId('chatm'),
+            senderId: session.id,
+            senderName: session.name,
+            senderRole: session.role,
+            text: reply,
+            createdAt: nowIso,
+            ...(promotedText ? { promotedOptionText: promotedText } : {}),
+          };
           return {
             ...m,
             updatedAt: nowIso,
+            chat: [...mat.chat, replyMsg].slice(-200),
+            chatReadState: {
+              ...(mat.chatReadState || {}),
+              coachLastReadAt: nowIso,
+              lastCoachReaderName: session.name,
+              lastCoachReaderId: session.id,
+            },
             coachQuestion: m.coachQuestion
               ? {
                   ...m.coachQuestion,
@@ -4156,6 +4413,25 @@ async function handleDataPost(
           nowIso,
           slotName,
         });
+        const matChat = materializeLegacyMealChatOnWrite(existingMeal, { date, trainee: t });
+        const feedbackChatMsg = {
+          id: generateSecureId('chatm'),
+          senderId: session.id,
+          senderName: session.name,
+          senderRole: session.role,
+          text: feedback,
+          createdAt: nowIso,
+        };
+        const syncedMealWithChat: LoggedMealEntry = {
+          ...diffRes.meal,
+          chat: [...matChat.chat, feedbackChatMsg].slice(-200),
+          chatReadState: {
+            ...(matChat.chatReadState || {}),
+            coachLastReadAt: nowIso,
+            lastCoachReaderName: session.name,
+            lastCoachReaderId: session.id,
+          },
+        };
         const newAlert: TraineeCoachMealAlert = {
           id: `calert-fb-${Date.now().toString(36)}`,
           coachId: session.id,
@@ -4182,7 +4458,7 @@ async function handleDataPost(
               ...currentLog,
               meals: {
                 ...currentLog.meals,
-                [mealSlotId]: diffRes.meal,
+                [mealSlotId]: syncedMealWithChat,
               },
             },
           },
