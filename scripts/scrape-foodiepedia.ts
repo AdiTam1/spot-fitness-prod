@@ -16,6 +16,8 @@
  * Options:
  *   --source=encyclopedia|prices   encyclopedia (default) = /product/<slug>/ nutrition pages; prices = /מחירים/ pages (little nutrition data)
  *   --retry-invalid   forget pages that were rejected earlier and visit them again (after a parser fix)
+ *   --retry-partial   forget pages that listed calories only and visit them again (the site fills in missing values over time;
+ *                     combine with --max=N to measure how many were completed before a full re-run)
  *   --sample=N   visit N pages spread evenly over the whole list (estimate the hit rate before a full run)
  *   --max=N  --max-minutes=M  --delay-ms=4000 (min 3000)  --recheck-days=90  --out=DIR
  *   --stop-after-timeouts=N   stop after N timeouts in a row (default 500; 0 = never; waits longer after each timeout)
@@ -164,6 +166,17 @@ async function main() {
       }
     }
     console.log(`--retry-invalid: ${n} previously rejected pages will be visited again.`);
+  }
+
+  if (process.argv.includes('--retry-partial')) {
+    let n = 0;
+    for (const [u, v] of Object.entries(state.visited)) {
+      if (v.result === 'partial' && (mode === 'encyclopedia' ? isFoodiepediaEncyclopediaUrl(u) : !isFoodiepediaEncyclopediaUrl(u))) {
+        delete state.visited[u];
+        n++;
+      }
+    }
+    console.log(`--retry-partial: ${n} calories-only pages will be visited again.`);
   }
 
   const summary = await runFoodiepediaCrawl({
