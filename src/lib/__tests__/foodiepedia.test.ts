@@ -52,6 +52,18 @@ describe('foodiepedia parser', () => {
     assert.match(out.item.name, /חטיף חלבון GO/);
   });
 
+  it('reads tiles whose label is split by a React comment or an inline tag (raw server HTML)', () => {
+    const withComment = productHtml.replaceAll(' (גרם)</div>', '<!-- --> (גרם)</div>').replaceAll('נתרן (מ״ג)', 'נתרן<!-- --> (מ״ג)');
+    assert.notEqual(withComment, productHtml);
+    for (const html of [withComment, productHtml.replaceAll(' (גרם)</div>', '<span> (גרם)</span></div>')]) {
+      const out = parseFoodiepediaProduct(html, PRODUCT_URL);
+      assert.equal(out.kind, 'item');
+      if (out.kind !== 'item') return;
+      assert.deepEqual(out.item.per100g, { calories: 374, protein: 34.1, carbs: 35.1, fat: 8.1 });
+      assert.equal(out.details.nutrients.sugar_g, 2.6);
+    }
+  });
+
   it('keeps every nutrient tile plus ingredients, allergens, kosher, storage, origin, size and category path', () => {
     const out = parseFoodiepediaProduct(productHtml, PRODUCT_URL);
     assert.equal(out.kind, 'item');
