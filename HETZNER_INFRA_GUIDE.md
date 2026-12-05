@@ -144,6 +144,7 @@ docker exec -it supabase-db-jfwl29eyeub8bbnui5xcknrb psql -U postgres -d postgre
 17. [supabase/migrations/20261203_food_catalog_details.sql](supabase/migrations/20261203_food_catalog_details.sql) *(1:1 side table with extra nutrients / ingredients / allergens / kosher / storage / origin / size / category path, `upsert_food_catalog_details` batch RPC; first feeder: Foodiepedia local pull; never read by search, the app works without it)*
 18. [supabase/migrations/20261204_catalog_review_queue.sql](supabase/migrations/20261204_catalog_review_queue.sql) *(admin review queue for scraped products whose nutrition values were rejected: approve with corrected per-100g macros or dismiss; `upsert_catalog_review_queue` never resets a reviewed row; the app works without it)*
 19. [supabase/migrations/20261206_catalog_merge_log.sql](supabase/migrations/20261206_catalog_merge_log.sql) *(log of Foodiepedia duplicate merges: both original rows are kept so an admin can review and undo a merge; without it the importer does not merge duplicates; the app works without it)*
+20. [supabase/migrations/20261207_catalog_merge_log_search.sql](supabase/migrations/20261207_catalog_merge_log_search.sql) *(search text column for the merge-review card; without it the card still lists merges, just without the search filter)*
 
 בנוסף הורצה ב-SQL Editor הגדלת Timeout ל-PostgREST:
 ```sql

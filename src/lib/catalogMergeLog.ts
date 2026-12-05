@@ -7,6 +7,7 @@
 import type { FoodCatalogItem, FoodUnit } from '@/types/nutrition';
 import type { FoodCatalogDetails } from '@/lib/scrapers/foodiepediaParser';
 import type { MergeRecord } from '@/lib/scrapers/foodiepediaDedupe';
+import { cleanSearchTerm } from './adminListShared';
 import { isMergeStatus, summarizeSide, type CatalogMergeSummary, type MergeStatus } from './catalogMergeShared';
 
 export type { CatalogMergeSummary, MergeStatus } from './catalogMergeShared';
@@ -78,27 +79,43 @@ export async function loadUndonePairs(): Promise<{ tableReady: boolean; pairs: S
   return { tableReady: true, pairs };
 }
 
-export async function listMerges(opts: { status?: string; limit?: number; offset?: number } = {}): Promise<{
+export async function listMerges(opts: { status?: string; limit?: number; offset?: number; q?: string } = {}): Promise<{
   tableReady: boolean;
+  /** false = the search migration (20261207) is not applied yet; the list is returned without the filter. */
+  searchReady: boolean;
   items: CatalogMergeSummary[];
+  /** Rows matching the current status (and search): drives the pager. */
+  total: number;
   counts: Record<MergeStatus, number>;
 }> {
   const empty = { applied: 0, confirmed: 0, undone: 0 } as Record<MergeStatus, number>;
   const { supabase } = await import('@/lib/supabase');
-  if (!supabase) return { tableReady: false, items: [], counts: empty };
+  if (!supabase) return { tableReady: false, searchReady: true, items: [], total: 0, counts: empty };
   const limit = Math.min(Math.max(opts.limit ?? 10, 1), 50);
   const offset = Math.max(opts.offset ?? 0, 0);
   const status: MergeStatus = isMergeStatus(opts.status) ? opts.status : 'applied';
+  const term = cleanSearchTerm(opts.q)?.toLowerCase();
   const countFor = (s: MergeStatus) =>
     supabase.from('catalog_merge_log').select('id', { count: 'exact', head: true }).eq('status', s);
-  const [rows, a, c, u] = await Promise.all([
-    supabase.from('catalog_merge_log').select(COLUMNS).eq('status', status).order('created_at', { ascending: true }).range(offset, offset + limit - 1),
-    countFor('applied'),
-    countFor('confirmed'),
-    countFor('undone'),
-  ]);
+  const run = (withSearch: boolean) => {
+    let list = supabase
+      .from('catalog_merge_log')
+      .select(COLUMNS, { count: 'exact' })
+      .eq('status', status)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + limit - 1);
+    if (withSearch && term) list = list.ilike('search_text', `%${term}%`);
+    return Promise.all([list, countFor('applied'), countFor('confirmed'), countFor('undone')]);
+  };
+  let searchReady = true;
+  let [rows, a, c, u] = await run(true);
+  if (rows.error && term && /search_text/i.test(String(rows.error.message))) {
+    searchReady = false;
+    [rows, a, c, u] = await run(false);
+  }
   if (rows.error) {
-    if (isMissingTable(String(rows.error.message))) return { tableReady: false, items: [], counts: empty };
+    if (isMissingTable(String(rows.error.message))) return { tableReady: false, searchReady, items: [], total: 0, counts: empty };
     throw new Error(rows.error.message);
   }
   const items = (rows.data || []).map((r) => {
@@ -107,7 +124,13 @@ export async function listMerges(opts: { status?: string; limit?: number; offset
     void _d;
     return summary;
   });
-  return { tableReady: true, items, counts: { applied: a.count ?? 0, confirmed: c.count ?? 0, undone: u.count ?? 0 } };
+  return {
+    tableReady: true,
+    searchReady,
+    items,
+    total: rows.count ?? items.length,
+    counts: { applied: a.count ?? 0, confirmed: c.count ?? 0, undone: u.count ?? 0 },
+  };
 }
 
 export async function getMerge(id: string): Promise<MergeLogEntry | null> {

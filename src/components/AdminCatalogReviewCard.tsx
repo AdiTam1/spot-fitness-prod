@@ -2,6 +2,8 @@
 
 import { useCallback, useState } from 'react';
 import { Check, ChevronDown, ChevronUp, ExternalLink, Loader2, RefreshCw, X } from 'lucide-react';
+import { AdminPager, AdminSearchBox } from './AdminListControls';
+import { ADMIN_PAGE_SIZE, pageCount } from '@/lib/adminListShared';
 import { REVIEW_REASONS, REVIEW_REASON_LABELS, classifyReviewFields, macroCalorieMismatch, type CatalogReviewEntry } from '@/lib/catalogReviewShared';
 
 type Draft = { calories: string; protein: string; carbs: string; fat: string };
@@ -27,16 +29,30 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
   const [items, setItems] = useState<CatalogReviewEntry[]>([]);
   const [pendingCount, setPendingCount] = useState<number | null>(null);
   const [reasonFilter, setReasonFilter] = useState<string>('');
+  const [query, setQuery] = useState('');
+  const [page, setPage] = useState(0);
+  const [total, setTotal] = useState(0);
   const [reasonCounts, setReasonCounts] = useState<Record<string, number>>({});
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const load = useCallback(async (reason: string = reasonFilter) => {
+  const load = useCallback(async (reason: string = reasonFilter, pageNo: number = page, q: string = query) => {
     setLoading(true);
     try {
-      const res = await fetch(`/api/admin/catalog-review?limit=10${reason ? `&reason=${encodeURIComponent(reason)}` : ''}`, { cache: 'no-store' });
+      const params = new URLSearchParams({ limit: String(ADMIN_PAGE_SIZE), offset: String(pageNo * ADMIN_PAGE_SIZE) });
+      if (reason) params.set('reason', reason);
+      if (q) params.set('q', q);
+      const res = await fetch(`/api/admin/catalog-review?${params}`, { cache: 'no-store' });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || 'טעינת תור הבדיקה נכשלה');
+      const totalNow = Number(data.total) || 0;
+      if (pageNo > 0 && (data.items || []).length === 0 && totalNow > 0) {
+        // The last item of the last page was just handled: go back to the new last page.
+        void load(reason, pageCount(totalNow) - 1, q);
+        return;
+      }
+      setPage(pageNo);
+      setTotal(totalNow);
       setTableReady(Boolean(data.tableReady));
       setItems(data.items || []);
       setPendingCount(data.pendingCount ?? 0);
@@ -63,7 +79,7 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
     } finally {
       setLoading(false);
     }
-  }, [onNotify, reasonFilter]);
+  }, [onNotify, reasonFilter, page, query]);
 
   const act = async (id: string, action: 'approve' | 'dismiss') => {
     setBusyId(id);
@@ -83,8 +99,7 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
             : 'המוצר אושר ונוסף לקטלוג'
           : 'המוצר נדחה'
       );
-      setItems((prev) => prev.filter((x) => x.id !== id));
-      setPendingCount((c) => (c === null ? c : Math.max(0, c - 1)));
+      void load(reasonFilter, page, query);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'הפעולה נכשלה', true);
     } finally {
@@ -135,7 +150,7 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
       {open && (
         <div style={{ marginTop: 12, display: 'grid', gap: 12 }}>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--text-muted)' }}>
-            <button type="button" className="btn-surface" onClick={() => void load()} disabled={loading} style={{ padding: '5px 10px', fontSize: 11.5, fontWeight: 700 }}>
+            <button type="button" className="btn-surface" onClick={() => void load(reasonFilter, page, query)} disabled={loading} style={{ padding: '5px 10px', fontSize: 11.5, fontWeight: 700 }}>
               {loading ? <Loader2 size={12} className="spot-spinner" /> : <RefreshCw size={12} />} רענן
             </button>
             <span>מוצר נכנס לקטלוג רק אחרי שתזין ערכים ל-100 גרם ותאשר.</span>
@@ -152,7 +167,7 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
                   disabled={loading}
                   onClick={() => {
                     setReasonFilter(t.id);
-                    void load(t.id);
+                    void load(t.id, 0, query);
                   }}
                   style={{
                     padding: '4px 10px',
@@ -168,13 +183,23 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
             })}
           </div>
 
+          <AdminSearchBox
+            applied={query}
+            placeholder="חיפוש לפי שם, מותג או ברקוד"
+            disabled={loading}
+            onSearch={(term) => {
+              setQuery(term);
+              void load(reasonFilter, 0, term);
+            }}
+          />
+
           {!tableReady && (
             <div style={{ color: 'var(--warn-text)', fontSize: 12.5 }}>
               הטבלה catalog_review_queue עדיין לא קיימת — הרץ את המיגרציה 20261204_catalog_review_queue.sql.
             </div>
           )}
           {tableReady && !loading && items.length === 0 && (
-            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>אין מוצרים ממתינים.</div>
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>{query ? 'לא נמצאו מוצרים לחיפוש הזה.' : 'אין מוצרים ממתינים.'}</div>
           )}
 
           {items.map((it) => {
@@ -252,6 +277,8 @@ export function AdminCatalogReviewCard({ onNotify }: Props) {
               </div>
             );
           })}
+
+          <AdminPager page={page} total={total} loading={loading} onPage={(n) => void load(reasonFilter, n, query)} />
         </div>
       )}
     </div>

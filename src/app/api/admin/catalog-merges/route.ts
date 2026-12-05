@@ -8,7 +8,7 @@ export const dynamic = 'force-dynamic';
 export const fetchCache = 'force-no-store';
 
 /**
- * GET /api/admin/catalog-merges?status=applied|confirmed|undone&offset=0&limit=10
+ * GET /api/admin/catalog-merges?status=applied|confirmed|undone&offset=0&limit=10[&q=search]
  * Admin only. Duplicate merges (a price-page product folded into its nutrition-page row) to review.
  */
 export const GET = withTelemetryHandler('/api/admin/catalog-merges', async (request: NextRequest, ctx) => {
@@ -23,6 +23,7 @@ export const GET = withTelemetryHandler('/api/admin/catalog-merges', async (requ
     status: sp.get('status') || undefined,
     limit: Number(sp.get('limit')) || 10,
     offset: Number(sp.get('offset')) || 0,
+    q: sp.get('q') || undefined,
   });
   return NextResponse.json(out);
 });
