@@ -1057,3 +1057,18 @@ describe('merge log: summaries and undo', () => {
     assert.deepEqual(MERGE_STATUSES, ['applied', 'confirmed', 'undone']);
   });
 });
+
+describe('admin list helpers (search term + paging)', () => {
+  it('cleanSearchTerm removes characters that are special inside a PostgREST filter', async () => {
+    const { cleanSearchTerm, pageCount } = await import('../adminListShared');
+    assert.equal(cleanSearchTerm('  חלב   עיזים  '), 'חלב עיזים');
+    assert.equal(cleanSearchTerm('a,b(c)"d\\e%f_g*h'), 'a b c d e f g h');
+    assert.equal(cleanSearchTerm('   '), undefined);
+    assert.equal(cleanSearchTerm(undefined), undefined);
+    assert.equal(cleanSearchTerm('x'.repeat(200))?.length, 60);
+    assert.equal(pageCount(0), 1);
+    assert.equal(pageCount(10), 1);
+    assert.equal(pageCount(11), 2);
+    assert.equal(pageCount(221), 23);
+  });
+});

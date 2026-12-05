@@ -2,6 +2,8 @@
 
 import { useCallback, useState } from 'react';
 import { Check, ChevronDown, ChevronUp, ExternalLink, Loader2, RefreshCw, Undo2 } from 'lucide-react';
+import { AdminPager, AdminSearchBox } from './AdminListControls';
+import { ADMIN_PAGE_SIZE, pageCount } from '@/lib/adminListShared';
 import {
   MERGE_STATUSES,
   MERGE_STATUS_LABELS,
@@ -45,14 +47,28 @@ export function AdminCatalogMergesCard({ onNotify }: Props) {
   const [items, setItems] = useState<CatalogMergeSummary[]>([]);
   const [counts, setCounts] = useState<Record<MergeStatus, number> | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const [page, setPage] = useState(0);
+  const [total, setTotal] = useState(0);
+  const [searchReady, setSearchReady] = useState(true);
 
   const load = useCallback(
-    async (s: MergeStatus) => {
+    async (s: MergeStatus, pageNo: number = 0, q: string = '') => {
       setLoading(true);
       try {
-        const res = await fetch(`/api/admin/catalog-merges?limit=10&status=${s}`, { cache: 'no-store' });
+        const params = new URLSearchParams({ limit: String(ADMIN_PAGE_SIZE), offset: String(pageNo * ADMIN_PAGE_SIZE), status: s });
+        if (q) params.set('q', q);
+        const res = await fetch(`/api/admin/catalog-merges?${params}`, { cache: 'no-store' });
         const data = await res.json();
         if (!res.ok) throw new Error(data?.error || 'טעינת האיחודים נכשלה');
+        const totalNow = Number(data.total) || 0;
+        if (pageNo > 0 && (data.items || []).length === 0 && totalNow > 0) {
+          void load(s, pageCount(totalNow) - 1, q);
+          return;
+        }
+        setPage(pageNo);
+        setTotal(totalNow);
+        setSearchReady(data.searchReady !== false);
         setTableReady(Boolean(data.tableReady));
         setItems(data.items || []);
         setCounts(data.counts || null);
@@ -77,7 +93,7 @@ export function AdminCatalogMergesCard({ onNotify }: Props) {
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || 'הפעולה נכשלה');
       onNotify(action === 'confirm' ? 'האיחוד אושר' : 'האיחוד בוטל והמוצרים הוחזרו כשורות נפרדות');
-      void load(status);
+      void load(status, page, query);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'הפעולה נכשלה', true);
     } finally {
@@ -94,7 +110,7 @@ export function AdminCatalogMergesCard({ onNotify }: Props) {
         onClick={() => {
           const next = !open;
           setOpen(next);
-          if (next && counts === null) void load(status);
+          if (next && counts === null) void load(status, 0, query);
         }}
         style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'none', border: 'none', color: 'var(--text-primary)', cursor: 'pointer', fontWeight: 800, fontSize: 14, padding: 0 }}
       >
@@ -108,7 +124,7 @@ export function AdminCatalogMergesCard({ onNotify }: Props) {
       {open && (
         <div style={{ marginTop: 12, display: 'grid', gap: 12 }}>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--text-muted)', flexWrap: 'wrap' }}>
-            <button type="button" className="btn-surface" onClick={() => void load(status)} disabled={loading} style={{ padding: '5px 10px', fontSize: 11.5, fontWeight: 700 }}>
+            <button type="button" className="btn-surface" onClick={() => void load(status, page, query)} disabled={loading} style={{ padding: '5px 10px', fontSize: 11.5, fontWeight: 700 }}>
               {loading ? <Loader2 size={12} className="spot-spinner" /> : <RefreshCw size={12} />} רענן
             </button>
             <span>מוצר מדף מחירים שזוהה כזהה למוצר קיים אוחד אליו (נוסף ברקוד) במקום ליצור שורה כפולה. אפשר לאשר או לבטל.</span>
@@ -123,7 +139,7 @@ export function AdminCatalogMergesCard({ onNotify }: Props) {
                 disabled={loading}
                 onClick={() => {
                   setStatus(s);
-                  void load(s);
+                  void load(s, 0, query);
                 }}
                 style={{ padding: '4px 10px', fontSize: 11.5, fontWeight: status === s ? 800 : 600, outline: status === s ? '2px solid var(--accent, #d4880f)' : 'none' }}
               >
@@ -132,13 +148,28 @@ export function AdminCatalogMergesCard({ onNotify }: Props) {
             ))}
           </div>
 
+          <AdminSearchBox
+            applied={query}
+            placeholder="חיפוש לפי שם, מותג או ברקוד (בשני הצדדים)"
+            disabled={loading}
+            onSearch={(term) => {
+              setQuery(term);
+              void load(status, 0, term);
+            }}
+          />
+          {!searchReady && query && (
+            <div style={{ color: 'var(--warn-text)', fontSize: 12.5 }}>
+              החיפוש דורש את המיגרציה 20261207_catalog_merge_log_search.sql — עד שתורץ מוצגת הרשימה בלי סינון.
+            </div>
+          )}
+
           {!tableReady && (
             <div style={{ color: 'var(--warn-text)', fontSize: 12.5 }}>
               הטבלה catalog_merge_log עדיין לא קיימת — הרץ את המיגרציה 20261206_catalog_merge_log.sql. עד אז הייבוא לא מאחד מוצרים.
             </div>
           )}
           {tableReady && !loading && items.length === 0 && (
-            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>אין איחודים בקטגוריה הזאת.</div>
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>{query ? 'לא נמצאו איחודים לחיפוש הזה.' : 'אין איחודים בקטגוריה הזאת.'}</div>
           )}
 
           {items.map((it) => {
@@ -164,6 +195,8 @@ export function AdminCatalogMergesCard({ onNotify }: Props) {
               </div>
             );
           })}
+
+          <AdminPager page={page} total={total} loading={loading} onPage={(n) => void load(status, n, query)} />
         </div>
       )}
     </div>
