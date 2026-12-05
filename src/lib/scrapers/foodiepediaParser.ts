@@ -80,12 +80,15 @@ function extractNutritionSection(html: string): string | null {
 }
 
 /** Tile = `<div class="num ...">374</div><div class="...">קלוריות</div>` */
-function readNutritionTiles(section: string): Map<string, number> {
+function readNutritionTiles(rawSection: string): Map<string, number> {
   const out = new Map<string, number>();
-  const rx = /<div[^>]*class="[^"]*\bnum\b[^"]*"[^>]*>([^<]*)<\/div>\s*<div[^>]*>([^<]*)<\/div>/g;
+  // The server HTML splits a label like "חלבון (גרם)" with a React comment (`חלבון<!-- --> (גרם)`) or an inline
+  // tag; the browser hides this after hydration, which is why pages saved from a browser looked fine.
+  const section = rawSection.replace(/<!--[\s\S]*?-->/g, '');
+  const rx = /<div[^>]*class="[^"]*\bnum\b[^"]*"[^>]*>([^<]*)<\/div>\s*<div[^>]*>((?:(?!<div)[\s\S])*?)<\/div>/g;
   let m: RegExpExecArray | null;
   while ((m = rx.exec(section))) {
-    const label = decodeHtmlEntities(m[2]).replace(/\s+/g, ' ').trim();
+    const label = decodeHtmlEntities(m[2].replace(/<[^>]*>/g, '')).replace(/\s+/g, ' ').trim();
     const raw = decodeHtmlEntities(m[1]).trim();
     if (!label || !/\d/.test(raw)) continue;
     out.set(label, parseMacroNumber(raw));

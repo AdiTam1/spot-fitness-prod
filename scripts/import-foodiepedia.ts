@@ -46,7 +46,10 @@ async function main() {
     logReady === false
       ? { lines: parsedLines, merged: [], ambiguous: 0 }
       : mergeBarcodeDuplicates(parsedLines, undone);
-  const { rows: partial } = parseFoodiepediaPartialJsonl(fs.existsSync(partialFile) ? fs.readFileSync(partialFile, 'utf8') : '');
+  const { rows: partialAll } = parseFoodiepediaPartialJsonl(fs.existsSync(partialFile) ? fs.readFileSync(partialFile, 'utf8') : '');
+  // A page that was calories-only earlier and has full values now is an item: drop its stale partial row.
+  const itemIds = new Set(dedupe.lines.map((l) => l.item.id));
+  const partial = partialAll.filter((p) => !itemIds.has(p.id));
   const attach = attachBarcodesFromPartials(dedupe.lines, partial);
   const lines = attach.lines;
   const { rows: rejectedAll, skipped: rejectedSkipped } = parseFoodiepediaRejectedJsonl(
