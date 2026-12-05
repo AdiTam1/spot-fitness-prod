@@ -75,13 +75,78 @@ export function recalculateParentDish(dish: LoggedFoodItem): LoggedFoodItem {
   const per100g = derivePer100gSafe(totalMacros, safeGrams);
   const count = cleanComponents.length;
 
+  const { per100g: _staleParentPer100g, ...dishWithoutPer100g } = dish;
+  void _staleParentPer100g;
   return {
-    ...dish,
+    ...dishWithoutPer100g,
     grams: safeGrams,
     macros: totalMacros,
     ...(per100g ? { per100g } : {}),
     unitLabel: `מנה (${Math.round(safeGrams)} גרם · ${count} מרכיבים)`,
     components: cleanComponents,
+  };
+}
+
+/**
+ * `per100g` is the source of truth when an item is rescaled, but only while it still
+ * describes the item's own macros. A manual edit of calories/protein/carbs/fat changes
+ * `macros`; if `per100g` were left behind, the next grams change would recompute from the
+ * old per-100g and silently throw the edit away. The tolerance only covers the rounding
+ * that `calculateMacrosForGrams` itself applies (0.1 g / 1 kcal, plus per-100g rounding).
+ */
+export function per100gMatchesMacros(
+  per100g: MacroTargets | undefined,
+  macros: MacroTargets,
+  grams: number
+): boolean {
+  if (!per100g) return false;
+  const g = Math.max(0.1, Number(grams) || 0);
+  const expected = calculateMacrosForGrams(per100g, g);
+  const macroTol = 0.06 + 0.0005 * g;
+  const calTol = 1 + 0.005 * g;
+  return (
+    Math.abs(expected.calories - (Number(macros.calories) || 0)) <= calTol &&
+    Math.abs(expected.protein - (Number(macros.protein) || 0)) <= macroTol &&
+    Math.abs(expected.carbs - (Number(macros.carbs) || 0)) <= macroTol &&
+    Math.abs(expected.fat - (Number(macros.fat) || 0)) <= macroTol
+  );
+}
+
+function per100gWithinBounds(p: MacroTargets): boolean {
+  return p.calories <= 950 && p.protein <= 100 && p.carbs <= 100 && p.fat <= 100;
+}
+
+/**
+ * Applies a manual edit of one macro and keeps `per100g` in step with it, so later
+ * grams changes (stepper, typed grams, x0.5/x2) scale the EDITED value instead of
+ * reverting to the catalog/AI per-100g.
+ */
+export function applyManualMacroEdit(
+  item: LoggedFoodItem,
+  field: 'calories' | 'protein' | 'carbs' | 'fat',
+  value: number
+): LoggedFoodItem {
+  const grams = Math.max(0.1, Number(item.grams) || 0);
+  const nextMacros: MacroTargets = { ...item.macros, [field]: value };
+
+  // Keep the precise per-100g of the untouched fields; heal it first if it was already stale.
+  const base = per100gMatchesMacros(item.per100g, item.macros, grams)
+    ? item.per100g
+    : derivePer100gSafe(item.macros, grams);
+  let per100g: MacroTargets | undefined = base
+    ? { ...base, [field]: round2((value * 100) / grams) }
+    : undefined;
+  if (!per100g || !per100gWithinBounds(per100g)) {
+    per100g = derivePer100gSafe(nextMacros, grams);
+  }
+
+  const { per100g: _old, ...rest } = item;
+  void _old;
+  return {
+    ...rest,
+    macros: nextMacros,
+    ...(per100g ? { per100g } : {}),
+    inputConfidence: 'reported',
   };
 }
 
@@ -107,10 +172,15 @@ export function scaleSimpleFoodItemGrams(
   targetGrams: number
 ): LoggedFoodItem {
   const grams = clampGrams(targetGrams, item.grams || 100);
-  const per100g = item.per100g || derivePer100gSafe(item.macros, item.grams);
-  const macros = scaleSimpleItemMacros({ ...item, per100g }, grams);
+  // A per100g that no longer matches the item's macros (manual edit, older saved data) is not trusted.
+  const per100g = per100gMatchesMacros(item.per100g, item.macros, item.grams)
+    ? item.per100g
+    : derivePer100gSafe(item.macros, item.grams);
+  const { per100g: _old, ...rest } = item;
+  void _old;
+  const macros = scaleSimpleItemMacros({ ...rest, ...(per100g ? { per100g } : {}) }, grams);
   return {
-    ...item,
+    ...rest,
     grams,
     ...(per100g ? { per100g } : {}),
     macros,
@@ -125,7 +195,13 @@ export function scaleCompositeDishByFactor(
   item: LoggedFoodItem,
   factor: number
 ): LoggedFoodItem {
-  const safeFactor = Math.max(0.05, Math.min(20, Number(factor) || 1));
+  return scaleDishByFactorUnbounded(item, Math.max(0.05, Math.min(20, Number(factor) || 1)));
+}
+
+function scaleDishByFactorUnbounded(
+  item: LoggedFoodItem,
+  safeFactor: number
+): LoggedFoodItem {
   if (!hasCompositeComponents(item)) {
     return scaleSimpleFoodItemGrams(item, clampGrams(item.grams * safeFactor, item.grams));
   }
@@ -148,7 +224,8 @@ export function scaleLoggedItemToGrams(
     return scaleSimpleFoodItemGrams(item, nextGrams);
   }
   const curGrams = Math.max(0.1, Number(item.grams) || nextGrams);
-  return scaleCompositeDishByFactor(item, nextGrams / curGrams);
+  // Typed/exact grams must be honoured, so the x0.05..x20 bound of the quick-scale buttons does not apply here.
+  return scaleDishByFactorUnbounded(item, Math.max(0.001, Math.min(1000, nextGrams / curGrams)));
 }
 
 /**
