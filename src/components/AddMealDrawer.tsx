@@ -8984,21 +8984,15 @@ export function AddMealDrawer({
                     return (
                       <div
                         id="spot-meal-chat-section"
+                        className={`spot-chat-card${
+                          unreadChatCount > 0 ? ' spot-chat-card-unread' : ''
+                        }`}
                         style={{
                           width: '100%',
-                          padding: '12px 14px',
-                          borderRadius: 18,
-                          background:
-                            unreadChatCount > 0
-                              ? 'rgba(204, 255, 0, 0.08)'
-                              : 'var(--surface-2)',
-                          border:
-                            unreadChatCount > 0
-                              ? '1px solid var(--accent-soft)'
-                              : '1px solid var(--line)',
+                          padding: '10px 12px',
                           display: 'flex',
                           flexDirection: 'column',
-                          gap: 10,
+                          gap: 9,
                         }}
                       >
                         <div
@@ -9022,7 +9016,7 @@ export function AddMealDrawer({
                             textAlign: 'right',
                             display: 'flex',
                             flexDirection: 'column',
-                            gap: 8,
+                            gap: 7,
                             cursor: 'pointer',
                           }}
                         >
@@ -9035,14 +9029,21 @@ export function AddMealDrawer({
                             }}
                           >
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                              <MessageSquare size={15} color="var(--accent-volt)" />
-                              <span style={{ fontSize: 13.5, fontWeight: 800, color: 'var(--text)' }}>
+                              <MessageSquare size={15} color="var(--accent)" />
+                              <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)' }}>
                                 שיחה מול מאמן
                               </span>
                               {activeMealChatMsgs.length > 0 && (
                                 <span
                                   className="num-mono"
-                                  style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-3)' }}
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: 700,
+                                    padding: '1px 7px',
+                                    borderRadius: 999,
+                                    background: 'var(--fill-1)',
+                                    color: 'var(--text-3)',
+                                  }}
                                 >
                                   {activeMealChatMsgs.length}
                                 </span>
@@ -9051,37 +9052,52 @@ export function AddMealDrawer({
                                 <span
                                   className="num-mono"
                                   style={{
-                                    fontSize: 11,
+                                    fontSize: 10.5,
                                     fontWeight: 800,
-                                    padding: '1px 8px',
+                                    padding: '1px 7px',
                                     borderRadius: 999,
                                     background: 'var(--accent)',
-                                    color: '#050608',
+                                    color: 'var(--on-accent)',
                                   }}
                                 >
                                   {unreadChatCount} חדשות
                                 </span>
                               )}
                             </div>
-                            <ChevronDown size={15} color="var(--text-3)" />
-                          </div>
-
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
                             <span
                               aria-hidden
                               style={{
                                 width: 26,
                                 height: 26,
                                 borderRadius: 999,
+                                background: 'var(--fill-1)',
+                                border: '1px solid var(--line)',
+                                color: 'var(--text-3)',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              }}
+                            >
+                              <ChevronDown size={14} />
+                            </span>
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <span
+                              aria-hidden
+                              style={{
+                                width: 24,
+                                height: 24,
+                                borderRadius: 999,
                                 background:
                                   latestMealChatMsg?.senderRole === 'trainee'
-                                    ? 'var(--surface-3, var(--fill-1))'
-                                    : 'rgba(204, 255, 0, 0.16)',
+                                    ? 'var(--fill-1)'
+                                    : 'var(--accent-soft)',
                                 color:
                                   latestMealChatMsg?.senderRole === 'trainee'
                                     ? 'var(--text-2)'
-                                    : 'var(--accent-volt)',
-                                fontSize: 11.5,
+                                    : 'var(--accent-orange-bright)',
+                                fontSize: 11,
                                 fontWeight: 800,
                                 display: 'inline-flex',
                                 alignItems: 'center',
@@ -9101,7 +9117,7 @@ export function AddMealDrawer({
                                 display: '-webkit-box',
                                 WebkitLineClamp: 2,
                                 WebkitBoxOrient: 'vertical',
-                                lineHeight: 1.4,
+                                lineHeight: 1.38,
                               }}
                             >
                               {latestMealChatMsg

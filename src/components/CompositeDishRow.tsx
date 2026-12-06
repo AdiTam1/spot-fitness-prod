@@ -39,6 +39,7 @@ import {
   type WhatsAppContextMenuAnchor,
   type WhatsAppContextMenuItem,
 } from './chat/WhatsAppContextMenu';
+import { useIsNativeOrHomeScreenApp } from '@/lib/appEnvironment';
 
 export interface ItemFieldDraft {
   grams?: string | number;
@@ -165,6 +166,7 @@ export function CompositeDishRow({
   onQuoteToChat,
   onRequestEditWithAi,
 }: CompositeDishRowProps) {
+  const hideMenuDots = useIsNativeOrHomeScreenApp();
   const isComposite = hasCompositeComponents(item);
   const [compEditingId, setCompEditingId] = useState<string | null>(null);
   const [compDrafts, setCompDrafts] = useState<Record<string, ItemFieldDraft>>({});
@@ -750,7 +752,7 @@ export function CompositeDishRow({
             <Plus size={15} strokeWidth={2.2} />
           </button>
         </span>
-        {(onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
+        {!hideMenuDots && (onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
           <button
             type="button"
             data-no-swipe="true"
@@ -1139,7 +1141,7 @@ export function CompositeDishRow({
                           <Plus size={13} />
                         </button>
                       </span>
-                      {(onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
+                      {!hideMenuDots && (onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
                         <button
                           type="button"
                           data-no-swipe="true"

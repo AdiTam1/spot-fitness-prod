@@ -77,6 +77,7 @@ import {
   type WhatsAppContextMenuAnchor,
   type WhatsAppContextMenuItem,
 } from './chat/WhatsAppContextMenu';
+import { useIsNativeOrHomeScreenApp } from '@/lib/appEnvironment';
 import {
   startUnifiedVoiceCapture,
   VoiceCaptureController,
@@ -190,6 +191,7 @@ export function SavedMealsLibraryTab({
   onOpenToolsModal,
   onSavedMealAction,
 }: SavedMealsLibraryTabProps) {
+  const hideMenuDots = useIsNativeOrHomeScreenApp();
   const [searchQuery, setSearchQuery] = useState(initialSearchQuery);
   const [filterMode, setFilterMode] = useState<
     'all' | 'history' | 'questions'
@@ -1992,6 +1994,7 @@ export function SavedMealsLibraryTab({
                                 anchor: { x: e.clientX, y: e.clientY },
                               });
                             }}
+                            className="spot-chat-longpress-row"
                             style={{
                               display: 'flex',
                               alignItems: 'center',
@@ -2000,10 +2003,12 @@ export function SavedMealsLibraryTab({
                               padding: '4px 6px',
                               borderRadius: 10,
                               touchAction: 'pan-y',
+                              WebkitTouchCallout: 'none',
+                              userSelect: 'none',
                               transform: itemSwipe ? `translateX(${itemSwipe}px)` : undefined,
                               transition: itemSwipe ? 'none' : 'transform 180ms ease-out, background 220ms ease',
-                              background: isItemHighlighted ? 'rgba(204, 255, 0, 0.14)' : undefined,
-                              boxShadow: isItemHighlighted ? 'inset 0 0 0 1px var(--accent-volt)' : undefined,
+                              background: isItemHighlighted ? 'var(--accent-soft)' : undefined,
+                              boxShadow: isItemHighlighted ? 'inset 0 0 0 1px var(--accent)' : undefined,
                             }}
                           >
                             <input
@@ -2051,7 +2056,7 @@ export function SavedMealsLibraryTab({
                                 {isDishExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
                               </button>
                             )}
-                            {onSendChatMessage && traineeId && (
+                            {!hideMenuDots && onSendChatMessage && traineeId && (
                               <button
                                 type="button"
                                 data-no-swipe="true"
@@ -2119,6 +2124,7 @@ export function SavedMealsLibraryTab({
                                           anchor: { x: e.clientX, y: e.clientY },
                                         });
                                       }}
+                                      className="spot-chat-longpress-row"
                                       style={{
                                         display: 'flex',
                                         alignItems: 'center',
@@ -2128,6 +2134,8 @@ export function SavedMealsLibraryTab({
                                         padding: '3px 6px',
                                         borderRadius: 8,
                                         touchAction: 'pan-y',
+                                        WebkitTouchCallout: 'none',
+                                        userSelect: 'none',
                                         transform: compSwipe ? `translateX(${compSwipe}px)` : undefined,
                                         transition: compSwipe
                                           ? 'none'
@@ -2164,7 +2172,7 @@ export function SavedMealsLibraryTab({
                                           {comp.name} ({comp.grams}g · {Math.round(comp.macros.calories)} קק״ל)
                                         </span>
                                       </label>
-                                      {onSendChatMessage && traineeId && (
+                                      {!hideMenuDots && onSendChatMessage && traineeId && (
                                         <button
                                           type="button"
                                           data-no-swipe="true"
@@ -2711,21 +2719,15 @@ export function SavedMealsLibraryTab({
                             .slice(0, 1);
                           return (
                             <div
+                              className={`spot-chat-card${
+                                detailUnreadCount > 0 ? ' spot-chat-card-unread' : ''
+                              }`}
                               style={{
                                 width: '100%',
                                 padding: '10px 12px',
-                                borderRadius: 16,
-                                background:
-                                  detailUnreadCount > 0
-                                    ? 'rgba(204, 255, 0, 0.08)'
-                                    : 'var(--surface-2)',
-                                border:
-                                  detailUnreadCount > 0
-                                    ? '1px solid var(--accent-soft)'
-                                    : '1px solid var(--line)',
                                 display: 'flex',
                                 flexDirection: 'column',
-                                gap: 10,
+                                gap: 9,
                               }}
                             >
                               <div
@@ -2749,7 +2751,7 @@ export function SavedMealsLibraryTab({
                                   textAlign: 'right',
                                   display: 'flex',
                                   flexDirection: 'column',
-                                  gap: 6,
+                                  gap: 7,
                                   cursor: 'pointer',
                                 }}
                               >
@@ -2762,14 +2764,21 @@ export function SavedMealsLibraryTab({
                                   }}
                                 >
                                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                                    <MessageCircle size={14} color="var(--accent-volt)" />
-                                    <span style={{ fontSize: 12.5, fontWeight: 800, color: 'var(--text)' }}>
+                                    <MessageSquare size={15} color="var(--accent)" />
+                                    <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)' }}>
                                       שיחה מול מאמן
                                     </span>
                                     {activePresetMsgs.length > 0 && (
                                       <span
                                         className="num-mono"
-                                        style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-3)' }}
+                                        style={{
+                                          fontSize: 11,
+                                          fontWeight: 700,
+                                          padding: '1px 7px',
+                                          borderRadius: 999,
+                                          background: 'var(--fill-1)',
+                                          color: 'var(--text-3)',
+                                        }}
                                       >
                                         {activePresetMsgs.length}
                                       </span>
@@ -2783,14 +2792,29 @@ export function SavedMealsLibraryTab({
                                           padding: '1px 7px',
                                           borderRadius: 999,
                                           background: 'var(--accent)',
-                                          color: '#050608',
+                                          color: 'var(--on-accent)',
                                         }}
                                       >
                                         {detailUnreadCount} חדשות
                                       </span>
                                     )}
                                   </div>
-                                  <ChevronDown size={14} color="var(--text-3)" />
+                                  <span
+                                    aria-hidden
+                                    style={{
+                                      width: 26,
+                                      height: 26,
+                                      borderRadius: 999,
+                                      background: 'var(--fill-1)',
+                                      border: '1px solid var(--line)',
+                                      color: 'var(--text-3)',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                    }}
+                                  >
+                                    <ChevronDown size={14} />
+                                  </span>
                                 </div>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                                   <span
@@ -2801,12 +2825,12 @@ export function SavedMealsLibraryTab({
                                       borderRadius: 999,
                                       background:
                                         latestPresetMsg?.senderRole === 'trainee'
-                                          ? 'var(--surface-3, var(--fill-1))'
-                                          : 'rgba(204, 255, 0, 0.16)',
+                                          ? 'var(--fill-1)'
+                                          : 'var(--accent-soft)',
                                       color:
                                         latestPresetMsg?.senderRole === 'trainee'
                                           ? 'var(--text-2)'
-                                          : 'var(--accent-volt)',
+                                          : 'var(--accent-orange-bright)',
                                       fontSize: 11,
                                       fontWeight: 800,
                                       display: 'inline-flex',
@@ -2820,14 +2844,14 @@ export function SavedMealsLibraryTab({
                                   <span
                                     style={{
                                       flex: 1,
-                                      fontSize: 12,
+                                      fontSize: 12.5,
                                       color: latestPresetMsg ? 'var(--text-2)' : 'var(--text-3)',
                                       overflow: 'hidden',
                                       textOverflow: 'ellipsis',
                                       display: '-webkit-box',
                                       WebkitLineClamp: 2,
                                       WebkitBoxOrient: 'vertical',
-                                      lineHeight: 1.35,
+                                      lineHeight: 1.38,
                                     }}
                                   >
                                     {latestPresetMsg
