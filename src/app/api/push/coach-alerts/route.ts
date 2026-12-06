@@ -12,6 +12,7 @@ import {
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import { BadJsonBodyError, withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 import {
+  authorizeTraineeAiTargetOnServer,
   canCoachAccessTrainee,
   canCoachManageGroup,
   createDefaultCoachPushSettings,
@@ -51,6 +52,10 @@ export const POST = withTelemetryHandler('/api/push/coach-alerts', async (reques
     const body = (await request.json()) as {
       op?: string;
       enabled?: boolean;
+      chatAlertsEnabled?: boolean;
+      mutedChatTraineeIds?: string[];
+      traineeId?: string;
+      muted?: boolean;
       traineeIds?: string[];
       groupIds?: string[];
       events?: {
@@ -201,6 +206,16 @@ export const POST = withTelemetryHandler('/api/push/coach-alerts', async (reques
           ).slice(0, 500)
         : undefined;
 
+      const safeMutedChatTraineeIds = Array.isArray(body.mutedChatTraineeIds)
+        ? Array.from(
+            new Set(
+              body.mutedChatTraineeIds
+                .map((id) => sanitizeText(id, 80))
+                .filter((id) => allowedTraineeIds.has(id))
+            )
+          ).slice(0, 500)
+        : undefined;
+
       const safeGroupIds = Array.isArray(body.groupIds)
         ? Array.from(
             new Set(
@@ -221,6 +236,14 @@ export const POST = withTelemetryHandler('/api/push/coach-alerts', async (reques
           coachId: session.id,
           enabled:
             typeof body.enabled === 'boolean' ? body.enabled : current.enabled,
+          chatAlertsEnabled:
+            typeof body.chatAlertsEnabled === 'boolean'
+              ? body.chatAlertsEnabled
+              : current.chatAlertsEnabled ?? true,
+          mutedChatTraineeIds:
+            safeMutedChatTraineeIds !== undefined
+              ? safeMutedChatTraineeIds
+              : current.mutedChatTraineeIds || [],
           traineeIds:
             safeTraineeIds !== undefined ? safeTraineeIds : current.traineeIds,
           groupIds:
@@ -257,6 +280,58 @@ export const POST = withTelemetryHandler('/api/push/coach-alerts', async (reques
 
       return NextResponse.json({
         ok: true,
+        coachPushSettings: sanitizeCoachPushSettingsForClient(
+          updatedState.coachPushSettings?.[session.id],
+          session.id
+        ),
+      });
+    }
+
+    if (op === 'toggle-mute-chat-trainee') {
+      const targetTraineeId = sanitizeText(body.traineeId, 80);
+      if (!targetTraineeId) {
+        return NextResponse.json({ error: 'חסר מזהה מתאמן' }, { status: 400 });
+      }
+      const authTarget = await authorizeTraineeAiTargetOnServer(session, targetTraineeId);
+      if (!authTarget.ok) {
+        return NextResponse.json(
+          { error: authTarget.error },
+          { status: authTarget.status }
+        );
+      }
+
+      const updatedState = await updateServerMetaState((prev) => {
+        const current =
+          prev.coachPushSettings?.[session.id] ||
+          createDefaultCoachPushSettings(session.id);
+        const existingMuted = new Set(current.mutedChatTraineeIds || []);
+        const nextMutedState =
+          typeof body.muted === 'boolean'
+            ? body.muted
+            : !existingMuted.has(targetTraineeId);
+        if (nextMutedState) {
+          existingMuted.add(targetTraineeId);
+        } else {
+          existingMuted.delete(targetTraineeId);
+        }
+        return {
+          ...prev,
+          coachPushSettings: {
+            ...(prev.coachPushSettings || {}),
+            [session.id]: {
+              ...current,
+              coachId: session.id,
+              chatAlertsEnabled: current.chatAlertsEnabled ?? true,
+              mutedChatTraineeIds: Array.from(existingMuted).slice(0, 500),
+              updatedAt: nowIso,
+            },
+          },
+        };
+      });
+
+      return NextResponse.json({
+        ok: true,
+        traineeId: targetTraineeId,
         coachPushSettings: sanitizeCoachPushSettingsForClient(
           updatedState.coachPushSettings?.[session.id],
           session.id

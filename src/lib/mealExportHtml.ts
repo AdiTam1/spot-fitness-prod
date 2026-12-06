@@ -51,6 +51,7 @@ h1{font-size:22px;margin:0 0 4px}h2{font-size:18px;margin:24px 0 8px;border-bott
 .meal{border-top:1px dashed var(--line);margin-top:8px;padding-top:8px}
 .mealhead{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px}
 .times{font-size:12px;color:var(--muted)}
+.chat{margin-top:8px;padding:6px 10px;background:var(--soft);border-radius:8px;font-size:13px}.chatline{margin:3px 0}.chatrole{font-weight:600}
 table{width:100%;border-collapse:collapse;margin-top:6px;font-size:13.5px}
 th,td{padding:4px 6px;text-align:right;border-bottom:1px solid var(--line);vertical-align:top}
 th{font-size:12px;color:var(--muted);font-weight:600}td.n,th.n{text-align:left;direction:ltr;white-space:nowrap}
@@ -83,12 +84,24 @@ function mealHtml(meal: ExportMeal): string {
     `תיעוד ראשון במערכת: ${fmtDateTime(meal.firstEventAt)}`,
     `עדכון אחרון: ${fmtDateTime(meal.lastUpdatedAt)}`,
   ].join(' · ');
+  const chatHtml =
+    meal.chatMessages && meal.chatMessages.length > 0
+      ? `<div class="chat"><div class="muted">שיחה בארוחה:</div>${meal.chatMessages
+          .map((m) => {
+            const roleLabel = m.role === 'trainee' ? 'מתאמן' : m.role === 'admin' ? 'אדמין' : 'מאמן';
+            const author = m.author ? `${escapeHtml(m.author)} (${roleLabel})` : roleLabel;
+            return `<div class="chatline"><span class="chatrole">${author}</span> <span class="muted">(${fmtDateTime(m.at)})</span>: ${escapeHtml(m.text)}</div>`;
+          })
+          .join('')}</div>`
+      : meal.coachFeedback
+        ? `<div class="muted">משוב מאמן: ${escapeHtml(meal.coachFeedback)}</div>`
+        : '';
   return `<div class="meal">
 <div class="mealhead"><h3>${escapeHtml(meal.slotName)}</h3><span class="totals">${nf(meal.totals.kcal)} קק"ל</span></div>
 <div class="times">${times}</div>
 <div class="tablewrap"><table><thead><tr><th>פריט</th><th class="n">גרם</th><th class="n">קק"ל</th><th class="n">חלבון</th><th class="n">פחמ'</th><th class="n">שומן</th></tr></thead>
 <tbody>${rows}<tr class="totals"><td>סה"כ ארוחה</td><td></td>${macroCells(meal.totals)}</tr></tbody></table></div>
-${meal.coachFeedback ? `<div class="muted">משוב מאמן: ${escapeHtml(meal.coachFeedback)}</div>` : ''}
+${chatHtml}
 </div>`;
 }
 

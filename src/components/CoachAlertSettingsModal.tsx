@@ -1,10 +1,11 @@
-﻿'use client';
+'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Checkbox, Modal, Switch, TextInput } from '@mantine/core';
 import {
   AlertTriangle,
   Bell,
+  BellOff,
   BellRing,
   Check,
   CheckCircle2,
@@ -12,6 +13,7 @@ import {
   Dumbbell,
   Globe,
   Loader2,
+  MessageSquare,
   PlusSquare,
   Scale,
   Search,
@@ -63,8 +65,10 @@ export function CoachAlertSettingsModal({
   onRefreshData,
 }: CoachAlertSettingsModalProps) {
   const [enabled, setEnabled] = useState(true);
+  const [chatAlertsEnabled, setChatAlertsEnabled] = useState(true);
   const [selectedTraineeIds, setSelectedTraineeIds] = useState<string[]>([]);
   const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([]);
+  const [mutedChatTraineeIds, setMutedChatTraineeIds] = useState<string[]>([]);
   const [events, setEvents] = useState<CoachAlertEventsConfig>(DEFAULT_EVENTS);
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -88,8 +92,12 @@ export function CoachAlertSettingsModal({
   useEffect(() => {
     if (opened && !wasOpenRef.current) {
       setEnabled(settings ? settings.enabled !== false : true);
+      setChatAlertsEnabled(
+        settings ? settings.chatAlertsEnabled !== false : true
+      );
       setSelectedTraineeIds(settings?.traineeIds || []);
       setSelectedGroupIds(settings?.groupIds || []);
+      setMutedChatTraineeIds(settings?.mutedChatTraineeIds || []);
       setEvents(settings?.events || DEFAULT_EVENTS);
       setFeedback(null);
       void ensurePushServiceWorkerRegistered().then(() => refreshDeviceStatus());
@@ -221,8 +229,10 @@ export function CoachAlertSettingsModal({
         body: JSON.stringify({
           op: 'save-preferences',
           enabled,
+          chatAlertsEnabled,
           traineeIds: selectedTraineeIds,
           groupIds: selectedGroupIds,
+          mutedChatTraineeIds,
           events,
         }),
       });
@@ -253,6 +263,12 @@ export function CoachAlertSettingsModal({
 
   const toggleTrainee = (id: string) => {
     setSelectedTraineeIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const toggleMuteTraineeChat = (id: string) => {
+    setMutedChatTraineeIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
     );
   };
@@ -443,7 +459,7 @@ export function CoachAlertSettingsModal({
           )}
         </div>
 
-        {/* 2. מתג הפעלה כללי + סוגי הזנות */}
+        {/* 2. מתג הפעלה כללי + התראות צ׳אט + סוגי הזנות */}
         <div
           style={{
             display: 'flex',
@@ -467,6 +483,33 @@ export function CoachAlertSettingsModal({
             checked={enabled}
             color="orange"
             onChange={(e) => setEnabled(e.currentTarget.checked)}
+          />
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            background: 'var(--surface-2)',
+            border: '1px solid var(--line)',
+            borderRadius: 18,
+            padding: '10px 12px',
+            gap: 10,
+          }}
+        >
+          <div>
+            <div style={{ fontSize: 13, fontWeight: 800 }}>
+              התראות צ׳אט ממתאמנים (ברירת מחדל: דלוק)
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+              קבל פוש כשהודעה חדשה נשלחת ממתאמן בצ׳אט ארוחה או מנות שמורות (ניתן להשתיק מתאמן ספציפי למטה)
+            </div>
+          </div>
+          <Switch
+            checked={chatAlertsEnabled}
+            color="lime"
+            onChange={(e) => setChatAlertsEnabled(e.currentTarget.checked)}
           />
         </div>
 
@@ -751,6 +794,7 @@ export function CoachAlertSettingsModal({
                   t.groupId && traineeGroupSet.has(t.groupId)
                 );
                 const grpName = t.groupId ? groupMap.get(t.groupId)?.name : '';
+                const isChatMuted = mutedChatTraineeIds.includes(t.id);
                 return (
                   <div
                     key={t.id}
@@ -798,6 +842,43 @@ export function CoachAlertSettingsModal({
                         )}
                       </div>
                     </div>
+                    <button
+                      type="button"
+                      title={
+                        isChatMuted
+                          ? 'התראות צ׳אט ממתאמן זה מושתקות — לחץ להפעלה'
+                          : 'התראות צ׳אט דלוקות — לחץ להשתיק ממתאמן זה'
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleMuteTraineeChat(t.id);
+                      }}
+                      style={{
+                        height: 28,
+                        padding: '0 9px',
+                        borderRadius: 999,
+                        border: isChatMuted
+                          ? '1px solid rgba(245, 158, 11, 0.45)'
+                          : '1px solid var(--line)',
+                        background: isChatMuted
+                          ? 'rgba(245, 158, 11, 0.14)'
+                          : 'var(--card)',
+                        color: isChatMuted
+                          ? 'var(--warn-text)'
+                          : 'var(--text-2)',
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        cursor: 'pointer',
+                        flexShrink: 0,
+                        fontFamily: 'inherit',
+                      }}
+                    >
+                      {isChatMuted ? <BellOff size={12} /> : <MessageSquare size={12} />}
+                      <span>{isChatMuted ? 'צ׳אט מושתק' : 'צ׳אט פעיל'}</span>
+                    </button>
                   </div>
                 );
               })

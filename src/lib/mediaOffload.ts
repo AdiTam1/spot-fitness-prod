@@ -61,6 +61,9 @@ export function collectTraineeInlineBase64Urls(
       if (meal.photoStore) {
         for (const v of Object.values(meal.photoStore)) add(v);
       }
+      for (const msg of meal.chat || []) {
+        for (const u of msg?.photoUrls || []) add(u);
+      }
       if (found.size >= limit) break;
     }
     if (found.size >= limit) break;
@@ -70,6 +73,9 @@ export function collectTraineeInlineBase64Urls(
     if (!preset) continue;
     add(preset.photoDataUrl);
     for (const u of preset.photoDataUrls || []) add(u);
+    for (const msg of preset.chat || []) {
+      for (const u of msg?.photoUrls || []) add(u);
+    }
     if (found.size >= limit) break;
   }
 
@@ -171,6 +177,21 @@ export function replaceInlineBase64InTrainee(
           if (storeChanged) nextStore = updatedStore;
         }
 
+        let nextChat = meal.chat;
+        if (Array.isArray(meal.chat) && meal.chat.length > 0) {
+          let chatChanged = false;
+          const mappedChat = meal.chat.map((msg) => {
+            if (!msg?.photoUrls?.length) return msg;
+            const cRes = replaceStringList(msg.photoUrls, replacedMap);
+            if (cRes.count === 0) return msg;
+            chatChanged = true;
+            mealChanged = true;
+            replacedCount += cRes.count;
+            return { ...msg, photoUrls: cRes.list };
+          });
+          if (chatChanged) nextChat = mappedChat;
+        }
+
         if (mealChanged) {
           dayChanged = true;
           nextMeals[slotId] = {
@@ -178,6 +199,7 @@ export function replaceInlineBase64InTrainee(
             ...(nextPrimary !== undefined ? { photoDataUrl: nextPrimary } : {}),
             ...(arrRes.list !== undefined ? { photoDataUrls: arrRes.list } : {}),
             ...(nextStore !== undefined ? { photoStore: nextStore } : {}),
+            ...(nextChat !== undefined ? { chat: nextChat } : {}),
           };
         }
       }
@@ -209,12 +231,27 @@ export function replaceInlineBase64InTrainee(
         changed = true;
         replacedCount += arrRes.count;
       }
+      let nextPresetChat = preset.chat;
+      if (Array.isArray(preset.chat) && preset.chat.length > 0) {
+        let chatChanged = false;
+        const mappedChat = preset.chat.map((msg) => {
+          if (!msg?.photoUrls?.length) return msg;
+          const cRes = replaceStringList(msg.photoUrls, replacedMap);
+          if (cRes.count === 0) return msg;
+          chatChanged = true;
+          changed = true;
+          replacedCount += cRes.count;
+          return { ...msg, photoUrls: cRes.list };
+        });
+        if (chatChanged) nextPresetChat = mappedChat;
+      }
       if (!changed) return preset;
       savedChanged = true;
       return {
         ...preset,
         ...(nextPrimary !== undefined ? { photoDataUrl: nextPrimary } : {}),
         ...(arrRes.list !== undefined ? { photoDataUrls: arrRes.list } : {}),
+        ...(nextPresetChat !== undefined ? { chat: nextPresetChat } : {}),
       };
     });
     if (savedChanged) nextSaved = mappedSaved;

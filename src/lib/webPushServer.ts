@@ -66,10 +66,12 @@ export interface WebPushSendPayload {
   title: string;
   body: string;
   kind: 'ai-meal' | 'coach' | 'coach-alert' | 'test' | 'app-update';
-  screen: 'meal' | 'journal' | 'metrics' | 'profile' | 'inspector' | 'app-update';
+  screen: 'meal' | 'journal' | 'saved-meals' | 'metrics' | 'profile' | 'inspector' | 'app-update';
   mealSlotId?: string;
   traineeId?: string;
   date?: string;
+  presetId?: string;
+  focusChat?: boolean;
   origin?: string;
 }
 
@@ -92,6 +94,8 @@ function buildAbsoluteDeepLinkUrl(payload: WebPushSendPayload): {
   if (payload.mealSlotId) url.searchParams.set('spotMealSlotId', payload.mealSlotId);
   if (payload.traineeId) url.searchParams.set('spotTraineeId', payload.traineeId);
   if (payload.date) url.searchParams.set('spotDate', payload.date);
+  if (payload.presetId) url.searchParams.set('spotPresetId', payload.presetId);
+  if (payload.focusChat) url.searchParams.set('spotFocusChat', '1');
   return { baseOrigin, navigateUrl: url.toString() };
 }
 
@@ -139,6 +143,8 @@ export async function sendWebPushToSubscriptions(
       spotMealSlotId: payload.mealSlotId,
       spotTraineeId: payload.traineeId,
       spotDate: payload.date,
+      spotPresetId: payload.presetId,
+      spotFocusChat: payload.focusChat ? '1' : undefined,
       url: navigateUrl,
     },
   });

@@ -1,6 +1,6 @@
-﻿'use client';
+'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { GlassDock } from './ui/GlassDock';
 import { SegmentedPill } from './ui/SegmentedPill';
 import {
@@ -20,6 +20,9 @@ import {
   Plus,
   Trash2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   MoreHorizontal,
   Check,
   Send,
@@ -41,7 +44,9 @@ import {
   AlertTriangle,
   Search,
   MessageCircle,
+  MessageSquare,
   Bell,
+  BellOff,
   BellRing,
   Globe,
   LayoutGrid,
@@ -50,6 +55,7 @@ import {
   Ban,
   Lock,
   LogOut,
+  Reply,
   RotateCcw,
   Smartphone,
   Activity,
@@ -66,6 +72,10 @@ import {
   CoachPushSubscriptionSettings,
   CustomFoodItem,
   DayType,
+  LoggedFoodItem,
+  MealChatMessage,
+  MealChatQuotedTarget,
+  MealChatTargetKind,
   MealTemplateSlot,
   NutritionTemplate,
   QuickContextChip,
@@ -93,6 +103,16 @@ import {
 } from '@/lib/dateUtils';
 import { cardioTotalsForLogs, formatKm, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
 import { parseOptionalDecimal, resolveNumericValue } from '@/lib/numericInput';
+import {
+  countUnreadChatMessages,
+  getEffectiveMealChat,
+  getEffectiveMealChatReadState,
+  getMealChatSummary,
+  getPresetChatSummary,
+} from '@/lib/mealChat';
+import { MealChatSection } from './chat/MealChatSection';
+import { MealChatComposer } from './chat/MealChatComposer';
+import { ImageLightbox } from './ui/ImageLightbox';
 import { QuickChipsAdminPanel } from './QuickChipsAdminPanel';
 import { CoachSavedMealsPanel } from './CoachSavedMealsPanel';
 import { CustomFoodsLibraryPanel } from './CustomFoodsLibraryPanel';
@@ -268,11 +288,60 @@ interface CoachDashboardViewProps {
     traineeId: string,
     payload: { presetId: string; reply: string; promoteToSlotId?: string }
   ) => Promise<{ error?: string }>;
+  onSendChatMessage?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+    text: string;
+    photoUrls: string[];
+    quotedTargets?: MealChatQuotedTarget[];
+    replyToMessageId?: string;
+    clientMessageId: string;
+    promoteToSlotId?: string;
+  }) => Promise<{ ok: boolean; error?: string; promotedOptionText?: string }>;
+  onEditChatMessage?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+    messageId: string;
+    text: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onDeleteChatMessage?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+    messageId: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onMarkChatRead?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+  }) => Promise<void> | void;
+  onSyncActiveChatThread?: (payload: {
+    traineeId: string;
+    targetKind: MealChatTargetKind;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+    since?: string;
+  }) => Promise<{ chatSyncStamp?: string }>;
   onRefreshData?: () => Promise<void> | void;
   coachPushSettings?: CoachPushSubscriptionSettings | null;
   onCoachPushSettingsUpdated?: (next: CoachPushSubscriptionSettings) => void;
   externalInspectTraineeRequest?: {
     traineeId: string;
+    date?: string;
+    mealSlotId?: string;
+    presetId?: string;
+    focusChat?: boolean;
     nonce: number;
   } | null;
   externalOpenCoachAlertsNonce?: number;
@@ -299,6 +368,24 @@ const WORKOUT_TYPE_PRESETS = [
   'Legs (רגליים)',
   'פילאטיס / ליבה',
 ];
+
+interface CoachInboxItem {
+  key: string;
+  traineeId: string;
+  traineeName: string;
+  traineeAvatar: string;
+  targetKind: MealChatTargetKind;
+  date?: string;
+  mealSlotId?: string;
+  presetId?: string;
+  targetLabel: string;
+  unreadCount: number;
+  totalCount: number;
+  lastSenderName?: string;
+  lastSenderRole?: string;
+  lastPreview?: string;
+  lastAt: string;
+}
 
 export function CoachDashboardView({
   currentUser,
@@ -351,6 +438,11 @@ export function CoachDashboardView({
   onManageToolsAndUnits,
   onManageQuickChips,
   onReplySavedMeal,
+  onSendChatMessage,
+  onEditChatMessage,
+  onDeleteChatMessage,
+  onMarkChatRead,
+  onSyncActiveChatThread,
   onRefreshData,
   coachPushSettings = null,
   onCoachPushSettingsUpdated,
@@ -359,13 +451,88 @@ export function CoachDashboardView({
 }: CoachDashboardViewProps) {
   const today = getTodayIso();
   const isSuperAdmin = currentUser.role === 'admin';
-  const totalPendingMealQuestions = trainees.reduce(
-    (sum, tr) =>
-      sum +
-      (tr.savedMeals || []).filter((m) => m.coachQuestion?.status === 'pending')
-        .length,
-    0
-  );
+
+  // Zero-FOT inbox built directly from roster chatSummary + hydrated logs/savedMeals
+  const { coachInboxItems, unreadCountByTraineeId, totalUnreadMessages } = useMemo(() => {
+    const items: CoachInboxItem[] = [];
+    const byTrainee: Record<string, number> = {};
+    let totalUnread = 0;
+
+    for (const tr of trainees) {
+      let trUnread = 0;
+      const allSlots = [
+        ...(tr.workoutTemplate?.meals || []),
+        ...(tr.restTemplate?.meals || []),
+      ];
+      for (const [dKey, dayLog] of Object.entries(tr.logs || {})) {
+        for (const [slotId, meal] of Object.entries(dayLog?.meals || {})) {
+          if (!meal) continue;
+          const summary = getMealChatSummary(meal, { date: dKey, trainee: tr });
+          if (!summary || summary.count <= 0) continue;
+          const unread = summary.unreadForCoach || 0;
+          trUnread += unread;
+          const slotName =
+            allSlots.find((s) => s.id === slotId)?.name || 'ארוחה';
+          items.push({
+            key: `meal:${tr.id}:${dKey}:${slotId}`,
+            traineeId: tr.id,
+            traineeName: tr.name,
+            traineeAvatar: tr.avatar,
+            targetKind: 'logged_meal',
+            date: dKey,
+            mealSlotId: slotId,
+            targetLabel: `${slotName} · ${dKey}`,
+            unreadCount: unread,
+            totalCount: summary.count,
+            lastSenderName: summary.lastSenderName,
+            lastSenderRole: summary.lastSenderRole,
+            lastPreview: summary.lastPreview,
+            lastAt: summary.lastAt || `${dKey}T12:00:00.000Z`,
+          });
+        }
+      }
+      for (const preset of tr.savedMeals || []) {
+        const summary = getPresetChatSummary(preset);
+        if (!summary || summary.count <= 0) continue;
+        const unread = summary.unreadForCoach || 0;
+        trUnread += unread;
+        items.push({
+          key: `preset:${tr.id}:${preset.id}`,
+          traineeId: tr.id,
+          traineeName: tr.name,
+          traineeAvatar: tr.avatar,
+          targetKind: 'saved_preset',
+          presetId: preset.id,
+          targetLabel: `מנה שמורה: ${preset.title}`,
+          unreadCount: unread,
+          totalCount: summary.count,
+          lastSenderName: summary.lastSenderName,
+          lastSenderRole: summary.lastSenderRole,
+          lastPreview: summary.lastPreview,
+          lastAt: summary.lastAt || preset.updatedAt || '',
+        });
+      }
+      if (trUnread > 0) {
+        byTrainee[tr.id] = trUnread;
+        totalUnread += trUnread;
+      }
+    }
+
+    items.sort((a, b) => {
+      if ((b.unreadCount > 0 ? 1 : 0) !== (a.unreadCount > 0 ? 1 : 0)) {
+        return b.unreadCount > 0 ? 1 : -1;
+      }
+      if (b.unreadCount !== a.unreadCount) return b.unreadCount - a.unreadCount;
+      return (b.lastAt || '').localeCompare(a.lastAt || '');
+    });
+
+    return {
+      coachInboxItems: items,
+      unreadCountByTraineeId: byTrainee,
+      totalUnreadMessages: totalUnread,
+    };
+  }, [trainees]);
+  const totalPendingMealQuestions = totalUnreadMessages;
 
   const [activeSection, setActiveSection] = useState<
     'roster' | 'templates' | 'inspector' | 'users' | 'coaches' | 'scrapers' | 'monitoring'
@@ -502,11 +669,64 @@ export function CoachDashboardView({
     return { label: `נראה לפני ${days} ימים`, isOnline: false };
   };
 
+  const [inboxExpanded, setInboxExpanded] = useState(true);
+  const [inboxUnreadOnly, setInboxUnreadOnly] = useState(false);
+  const [coachJournalDate, setCoachJournalDate] = useState<string>(today);
+  const [focusedPresetChat, setFocusedPresetChat] = useState<{
+    traineeId: string;
+    presetId: string;
+    nonce: number;
+  } | null>(null);
+  const [coachMealChatTarget, setCoachMealChatTarget] = useState<{
+    traineeId: string;
+    date: string;
+    mealSlotId: string;
+  } | null>(null);
+  const [coachChatQuotedTargets, setCoachChatQuotedTargets] = useState<MealChatQuotedTarget[]>([]);
+  const [coachChatReplyTo, setCoachChatReplyTo] = useState<MealChatMessage | null>(null);
+  const [coachChatEditing, setCoachChatEditing] = useState<MealChatMessage | null>(null);
+  const [coachChatFocusNonce, setCoachChatFocusNonce] = useState(0);
+  const [coachHighlightedItemId, setCoachHighlightedItemId] = useState<string | null>(null);
+  const [coachChatLightboxImages, setCoachChatLightboxImages] = useState<string[]>([]);
+  const [coachChatLightboxIdx, setCoachChatLightboxIdx] = useState<number | null>(null);
+  const [mutingChatTraineeId, setMutingChatTraineeId] = useState<string | null>(null);
+
+  const coachMealSyncStampRef = useRef<string | undefined>(undefined);
+  const coachMealLastActivityRef = useRef<number>(Date.now());
+  const coachMealLastMarkedSigRef = useRef<string>('');
+
+  const [inspTab, setInspTab] = useState<'data' | 'plan' | 'journal'>('data');
+
   useEffect(() => {
     if (!externalInspectTraineeRequest?.traineeId) return;
     setSelectedTraineeId(externalInspectTraineeRequest.traineeId);
     setActiveSection('inspector');
-  }, [externalInspectTraineeRequest]);
+    void onInspectTraineeDetails?.(externalInspectTraineeRequest.traineeId);
+    if (externalInspectTraineeRequest.presetId) {
+      setInspTab('data');
+      setCoachMealChatTarget(null);
+      setFocusedPresetChat({
+        traineeId: externalInspectTraineeRequest.traineeId,
+        presetId: externalInspectTraineeRequest.presetId,
+        nonce: externalInspectTraineeRequest.nonce,
+      });
+    } else if (
+      externalInspectTraineeRequest.date ||
+      externalInspectTraineeRequest.mealSlotId
+    ) {
+      const targetDate = externalInspectTraineeRequest.date || today;
+      setInspTab('journal');
+      setCoachJournalDate(targetDate);
+      if (externalInspectTraineeRequest.mealSlotId && externalInspectTraineeRequest.focusChat) {
+        setCoachMealChatTarget({
+          traineeId: externalInspectTraineeRequest.traineeId,
+          date: targetDate,
+          mealSlotId: externalInspectTraineeRequest.mealSlotId,
+        });
+        setCoachChatFocusNonce((n) => n + 1);
+      }
+    }
+  }, [externalInspectTraineeRequest, onInspectTraineeDetails, today]);
 
   useEffect(() => {
     if (externalOpenCoachAlertsNonce > 0) {
@@ -555,6 +775,172 @@ export function CoachDashboardView({
     if (activeSection !== 'inspector' || !selectedTrainee?.id) return;
     onInspectTraineeDetails?.(selectedTrainee.id);
   }, [activeSection, selectedTrainee?.id, onInspectTraineeDetails]);
+
+  useEffect(() => {
+    setCoachChatQuotedTargets([]);
+    setCoachChatReplyTo(null);
+    setCoachChatEditing(null);
+    coachMealSyncStampRef.current = undefined;
+  }, [coachMealChatTarget?.traineeId, coachMealChatTarget?.date, coachMealChatTarget?.mealSlotId]);
+
+  const coachModalTrainee = coachMealChatTarget
+    ? trainees.find((t) => t.id === coachMealChatTarget.traineeId) || null
+    : null;
+  const coachModalEntry =
+    coachModalTrainee && coachMealChatTarget
+      ? coachModalTrainee.logs?.[coachMealChatTarget.date]?.meals?.[
+          coachMealChatTarget.mealSlotId
+        ]
+      : undefined;
+  const coachModalMessages = useMemo(
+    () =>
+      coachMealChatTarget && coachModalTrainee
+        ? getEffectiveMealChat(coachModalEntry, {
+            date: coachMealChatTarget.date,
+            trainee: coachModalTrainee,
+          })
+        : [],
+    [coachMealChatTarget, coachModalTrainee, coachModalEntry]
+  );
+  const coachModalReadState = useMemo(
+    () =>
+      coachMealChatTarget
+        ? getEffectiveMealChatReadState(coachModalEntry, coachModalMessages)
+        : undefined,
+    [coachMealChatTarget, coachModalEntry, coachModalMessages]
+  );
+  const coachModalUnreadCount = useMemo(
+    () =>
+      countUnreadChatMessages(
+        coachModalMessages,
+        coachModalReadState,
+        currentUser.role === 'admin' ? 'admin' : 'coach'
+      ),
+    [coachModalMessages, coachModalReadState, currentUser.role]
+  );
+
+  // Mark chat read when opening the Coach Meal Chat modal
+  useEffect(() => {
+    if (
+      !coachMealChatTarget ||
+      !onMarkChatRead ||
+      coachModalUnreadCount <= 0
+    ) {
+      return;
+    }
+    const latestId = coachModalMessages[coachModalMessages.length - 1]?.id || 'empty';
+    const sig = `${coachMealChatTarget.traineeId}:${coachMealChatTarget.date}:${coachMealChatTarget.mealSlotId}:${latestId}`;
+    if (coachMealLastMarkedSigRef.current === sig) return;
+    coachMealLastMarkedSigRef.current = sig;
+    void onMarkChatRead({
+      traineeId: coachMealChatTarget.traineeId,
+      targetKind: 'logged_meal',
+      date: coachMealChatTarget.date,
+      mealSlotId: coachMealChatTarget.mealSlotId,
+    });
+  }, [coachMealChatTarget, coachModalMessages, coachModalUnreadCount, onMarkChatRead]);
+
+  // 8-second ?since= Active-Chat Poll ONLY while Coach Meal Chat modal is open
+  useEffect(() => {
+    if (!coachMealChatTarget || !onSyncActiveChatThread) return;
+    coachMealLastActivityRef.current = Date.now();
+    const bump = () => {
+      coachMealLastActivityRef.current = Date.now();
+    };
+    window.addEventListener('pointerdown', bump, { passive: true });
+    window.addEventListener('keydown', bump, { passive: true });
+
+    let cancelled = false;
+    const runSync = async () => {
+      if (cancelled || document.visibilityState !== 'visible' || !window.navigator.onLine) {
+        return;
+      }
+      if (Date.now() - coachMealLastActivityRef.current > 180_000) return;
+      const res = await onSyncActiveChatThread({
+        traineeId: coachMealChatTarget.traineeId,
+        targetKind: 'logged_meal',
+        date: coachMealChatTarget.date,
+        mealSlotId: coachMealChatTarget.mealSlotId,
+        since: coachMealSyncStampRef.current,
+      });
+      if (!cancelled && res?.chatSyncStamp) {
+        coachMealSyncStampRef.current = res.chatSyncStamp;
+      }
+    };
+
+    void runSync();
+    const timer = setInterval(() => {
+      void runSync();
+    }, 8000);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('pointerdown', bump);
+      window.removeEventListener('keydown', bump);
+      clearInterval(timer);
+    };
+  }, [coachMealChatTarget, onSyncActiveChatThread]);
+
+  const handleToggleMuteChatTrainee = async (traineeId: string, currentlyMuted: boolean) => {
+    if (mutingChatTraineeId) return;
+    setMutingChatTraineeId(traineeId);
+    try {
+      const res = await fetch('/api/push/coach-alerts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          op: 'toggle-mute-chat-trainee',
+          traineeId,
+          muted: !currentlyMuted,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        error?: string;
+        coachPushSettings?: CoachPushSubscriptionSettings;
+      } | null;
+      if (!res.ok || !json?.coachPushSettings) {
+        showToast(json?.error || 'עדכון השתקת התראות צ׳אט נכשל', true);
+        return;
+      }
+      onCoachPushSettingsUpdated?.(json.coachPushSettings);
+      showToast(
+        !currentlyMuted
+          ? 'התראות צ׳אט ממתאמן זה הושתקו'
+          : 'התראות צ׳אט ממתאמן זה הופעלו ✓'
+      );
+    } catch {
+      showToast('שגיאת תקשורת בעדכון השתקת התראות', true);
+    } finally {
+      setMutingChatTraineeId(null);
+    }
+  };
+
+  const openInboxConversation = (item: CoachInboxItem) => {
+    setSelectedTraineeId(item.traineeId);
+    setActiveSection('inspector');
+    void onInspectTraineeDetails?.(item.traineeId);
+    if (item.targetKind === 'saved_preset' && item.presetId) {
+      setInspTab('data');
+      setCoachMealChatTarget(null);
+      setFocusedPresetChat({
+        traineeId: item.traineeId,
+        presetId: item.presetId,
+        nonce: Date.now(),
+      });
+      return;
+    }
+    const targetDate = item.date || today;
+    setInspTab('journal');
+    setCoachJournalDate(targetDate);
+    if (item.mealSlotId) {
+      setCoachMealChatTarget({
+        traineeId: item.traineeId,
+        date: targetDate,
+        mealSlotId: item.mealSlotId,
+      });
+      setCoachChatFocusNonce((n) => n + 1);
+    }
+  };
   const [editingDayType, setEditingDayType] = useState<DayType>('workout');
   const [feedbackDrafts, setFeedbackDrafts] = useState<Record<string, string>>(
     {}
@@ -647,7 +1033,6 @@ export function CoachDashboardView({
   const [openMealIds, setOpenMealIds] = useState<Record<string, boolean>>({});
   const [accountsFilter, setAccountsFilter] = useState<'all' | 'pending' | 'active' | 'paused'>('all');
   const [expandedAccountId, setExpandedAccountId] = useState<string | null>(null);
-  const [inspTab, setInspTab] = useState<'data' | 'plan' | 'journal'>('data');
   const [tplScope, setTplScope] = useState<'all' | 'system' | 'mine' | 'foods'>('all');
   const coachAndGlobalFoods = React.useMemo(() => {
     const map = new Map<string, CustomFoodItem>();
@@ -1752,6 +2137,224 @@ export function CoachDashboardView({
             </span>
             <h1 style={{ margin: 0, fontSize: 28, fontWeight: 700, lineHeight: 1.2 }}>המתאמנים שלי</h1>
           </header>
+
+          {/* שיחות ממתאמנים — אינבוקס מרכזי מאוחד על בסיס chatSummary מהרוסטר (0 קריאות נוספות) */}
+          {(coachInboxItems.length > 0 || totalUnreadMessages > 0) && (() => {
+            const visibleInbox = inboxUnreadOnly
+              ? coachInboxItems.filter((it) => it.unreadCount > 0)
+              : coachInboxItems;
+            return (
+              <section
+                aria-label="שיחות ממתאמנים"
+                className="pro-card"
+                style={{
+                  padding: '14px 16px',
+                  borderRadius: 24,
+                  border:
+                    totalUnreadMessages > 0
+                      ? '1.5px solid var(--accent-soft)'
+                      : '1px solid var(--line)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setInboxExpanded((v) => !v)}
+                    style={{
+                      border: 0,
+                      background: 'transparent',
+                      padding: 0,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      color: 'var(--text)',
+                      cursor: 'pointer',
+                      fontFamily: 'inherit',
+                    }}
+                  >
+                    <MessageSquare
+                      size={17}
+                      color={totalUnreadMessages > 0 ? 'var(--accent-volt)' : 'currentColor'}
+                    />
+                    <span style={{ fontSize: 15.5, fontWeight: 800 }}>
+                      שיחות ממתאמנים ({coachInboxItems.length})
+                    </span>
+                    {totalUnreadMessages > 0 && (
+                      <span
+                        className="num-mono"
+                        style={{
+                          padding: '2px 8px',
+                          borderRadius: 999,
+                          fontSize: 11.5,
+                          fontWeight: 800,
+                          background: 'var(--accent-volt)',
+                          color: '#050608',
+                        }}
+                      >
+                        {totalUnreadMessages} חדשות
+                      </span>
+                    )}
+                    {inboxExpanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                  </button>
+
+                  {inboxExpanded && totalUnreadMessages > 0 && (
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        onClick={() => setInboxUnreadOnly(false)}
+                        style={{
+                          padding: '4px 10px',
+                          borderRadius: 999,
+                          fontSize: 12,
+                          fontWeight: 700,
+                          border: !inboxUnreadOnly ? '1px solid var(--sel-border)' : '1px solid var(--line)',
+                          background: !inboxUnreadOnly ? 'var(--sel-bg)' : 'transparent',
+                          color: !inboxUnreadOnly ? 'var(--sel-text)' : 'var(--text-2)',
+                          cursor: 'pointer',
+                          fontFamily: 'inherit',
+                        }}
+                      >
+                        הכל ({coachInboxItems.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setInboxUnreadOnly(true)}
+                        style={{
+                          padding: '4px 10px',
+                          borderRadius: 999,
+                          fontSize: 12,
+                          fontWeight: 700,
+                          border: inboxUnreadOnly ? '1px solid var(--sel-border)' : '1px solid var(--line)',
+                          background: inboxUnreadOnly ? 'var(--sel-bg)' : 'transparent',
+                          color: inboxUnreadOnly ? 'var(--sel-text)' : 'var(--text-2)',
+                          cursor: 'pointer',
+                          fontFamily: 'inherit',
+                        }}
+                      >
+                        לא נקראו ({coachInboxItems.filter((x) => x.unreadCount > 0).length})
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {inboxExpanded && (
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(270px, 1fr))',
+                      gap: 8,
+                      maxHeight: 260,
+                      overflowY: 'auto',
+                    }}
+                  >
+                    {visibleInbox.slice(0, 18).map((item) => (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => openInboxConversation(item)}
+                        style={{
+                          textAlign: 'right',
+                          background: item.unreadCount > 0 ? 'var(--surface-2)' : 'var(--card)',
+                          border:
+                            item.unreadCount > 0
+                              ? '1px solid var(--accent-soft)'
+                              : '1px solid var(--line)',
+                          borderRadius: 16,
+                          padding: '10px 12px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 10,
+                          cursor: 'pointer',
+                          fontFamily: 'inherit',
+                        }}
+                      >
+                        <span
+                          aria-hidden
+                          style={{
+                            width: 34,
+                            height: 34,
+                            borderRadius: 999,
+                            background: 'var(--surface-3)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            fontWeight: 800,
+                            fontSize: 12.5,
+                            flexShrink: 0,
+                          }}
+                        >
+                          {item.traineeAvatar}
+                        </span>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 6,
+                            }}
+                          >
+                            <span style={{ fontSize: 13.5, fontWeight: 800, color: 'var(--text)' }}>
+                              {item.traineeName}
+                            </span>
+                            {item.unreadCount > 0 ? (
+                              <span
+                                className="num-mono"
+                                style={{
+                                  padding: '1px 7px',
+                                  borderRadius: 999,
+                                  fontSize: 11,
+                                  fontWeight: 800,
+                                  background: 'var(--accent-volt)',
+                                  color: '#050608',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                חדש ({item.unreadCount})
+                              </span>
+                            ) : (
+                              <span style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                                {item.totalCount} הודעות
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ fontSize: 12, color: 'var(--text-2)', marginTop: 1 }}>
+                            {item.targetLabel}
+                          </div>
+                          {item.lastPreview && (
+                            <div
+                              style={{
+                                fontSize: 12,
+                                color: 'var(--text-3)',
+                                marginTop: 2,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {item.lastSenderName ? `${item.lastSenderName}: ` : ''}
+                              {item.lastPreview}
+                            </div>
+                          )}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </section>
+            );
+          })()}
           <div
             className="pro-card coach-filter-card"
             style={{
@@ -2194,9 +2797,7 @@ export function CoachDashboardView({
                   );
                   const isOwner = isOwnerOfTrainee(t);
                   const groupObj = groups.find((g) => g.id === t.groupId);
-                  const pendingQ = (t.savedMeals || []).filter(
-                    (m) => m.coachQuestion?.status === 'pending'
-                  ).length;
+                  const pendingQ = unreadCountByTraineeId[t.id] || 0;
 
                   const iconBtn: React.CSSProperties = {
                     width: 44,
@@ -2255,10 +2856,17 @@ export function CoachDashboardView({
                           <button
                             type="button"
                             onClick={() => {
-                              setSelectedTraineeId(t.id);
-                              setActiveSection('inspector');
+                              const firstUnread = coachInboxItems.find(
+                                (it) => it.traineeId === t.id && it.unreadCount > 0
+                              );
+                              if (firstUnread) {
+                                openInboxConversation(firstUnread);
+                              } else {
+                                setSelectedTraineeId(t.id);
+                                setActiveSection('inspector');
+                              }
                             }}
-                            aria-label={`${pendingQ} שאלות ממתינות`}
+                            aria-label={`${pendingQ} הודעות חדשות בצ׳אט`}
                             style={{
                               height: 28,
                               padding: '0 10px',
@@ -2277,7 +2885,7 @@ export function CoachDashboardView({
                             }}
                           >
                             <MessageCircle size={12} />
-                            <bdi className="ltr-num">{pendingQ}</bdi> שאלות
+                            <bdi className="ltr-num">{pendingQ}</bdi> הודעות
                           </button>
                         ) : (
                           <span
@@ -2488,16 +3096,21 @@ export function CoachDashboardView({
                                   {t.email}
                                 </div>
                                 {(() => {
-                                  const pendingQ = (t.savedMeals || []).filter(
-                                    (m) => m.coachQuestion?.status === 'pending'
-                                  ).length;
+                                  const pendingQ = unreadCountByTraineeId[t.id] || 0;
                                   if (pendingQ === 0) return null;
                                   return (
                                     <button
                                       type="button"
                                       onClick={() => {
-                                        setSelectedTraineeId(t.id);
-                                        setActiveSection('inspector');
+                                        const firstUnread = coachInboxItems.find(
+                                          (it) => it.traineeId === t.id && it.unreadCount > 0
+                                        );
+                                        if (firstUnread) {
+                                          openInboxConversation(firstUnread);
+                                        } else {
+                                          setSelectedTraineeId(t.id);
+                                          setActiveSection('inspector');
+                                        }
                                       }}
                                       style={{
                                         marginTop: 4,
@@ -2505,7 +3118,7 @@ export function CoachDashboardView({
                                         borderRadius: 999,
                                         background: 'var(--surface-2)',
                                         border: '1px solid var(--line-2)',
-                                        color: 'var(--info-text)',
+                                        color: 'var(--accent-volt)',
                                         fontSize: 13,
                                         fontWeight: 700,
                                         display: 'inline-flex',
@@ -2515,7 +3128,7 @@ export function CoachDashboardView({
                                       }}
                                     >
                                       <MessageCircle size={10} />
-                                      <span>{pendingQ} שאלות ארוחה</span>
+                                      <span>{pendingQ} הודעות חדשות</span>
                                     </button>
                                   );
                                 })()}
@@ -2824,15 +3437,68 @@ export function CoachDashboardView({
                 {groups.find((g) => g.id === selectedTrainee.groupId)?.name || 'ללא קבוצה'}
               </span>
             </span>
-            <button
-              type="button"
-              className="glass"
-              aria-label="שלח פוש אישי למתאמן"
-              onClick={() => openPushModalForTrainee(selectedTrainee.id)}
-              style={{ width: 44, height: 44, borderRadius: 999, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', flex: 'none' }}
-            >
-              <Bell size={18} />
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 'none' }}>
+              {(() => {
+                const isMuted = Boolean(
+                  coachPushSettings?.mutedChatTraineeIds?.includes(selectedTrainee.id)
+                );
+                const busyMute = mutingChatTraineeId === selectedTrainee.id;
+                return (
+                  <button
+                    type="button"
+                    disabled={busyMute}
+                    aria-label={
+                      isMuted
+                        ? `הפעל התראות צ׳אט מ-${selectedTrainee.name}`
+                        : `השתק התראות צ׳אט מ-${selectedTrainee.name}`
+                    }
+                    title={
+                      isMuted
+                        ? 'התראות צ׳אט ממתאמן זה מושתקות — לחץ להפעלה'
+                        : 'התראות צ׳אט ממתאמן זה דלוקות — לחץ להשתקה'
+                    }
+                    onClick={() =>
+                      void handleToggleMuteChatTrainee(selectedTrainee.id, isMuted)
+                    }
+                    className="glass"
+                    style={{
+                      height: 44,
+                      padding: '0 12px',
+                      borderRadius: 999,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      cursor: busyMute ? 'wait' : 'pointer',
+                      borderColor: isMuted
+                        ? 'rgba(245, 158, 11, 0.55)'
+                        : undefined,
+                      color: isMuted ? 'var(--warn-text)' : 'var(--text)',
+                      fontSize: 12.5,
+                      fontWeight: 700,
+                      fontFamily: 'inherit',
+                    }}
+                  >
+                    {busyMute ? (
+                      <Loader2 size={15} className="spot-spinner" />
+                    ) : isMuted ? (
+                      <BellOff size={16} />
+                    ) : (
+                      <MessageSquare size={16} />
+                    )}
+                    <span>{isMuted ? 'צ׳אט מושתק' : 'התראות צ׳אט'}</span>
+                  </button>
+                );
+              })()}
+              <button
+                type="button"
+                className="glass"
+                aria-label="שלח פוש אישי למתאמן"
+                onClick={() => openPushModalForTrainee(selectedTrainee.id)}
+                style={{ width: 44, height: 44, borderRadius: 999, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', flex: 'none' }}
+              >
+                <Bell size={18} />
+              </button>
+            </div>
           </header>
           <SegmentedPill
             ariaLabel="אזור בפרופיל המתאמן"
@@ -4846,11 +5512,27 @@ export function CoachDashboardView({
                 </div>
               </div>
 
-              {/* פאנל ספריית ארוחות שמורות, שאלות מתאמן וניהול כלים מוגדרים */}
+              {/* פאנל ספריית ארוחות שמורות, שיחות מתאמן וניהול כלים מוגדרים */}
               <CoachSavedMealsPanel
                 trainee={selectedTrainee}
+                currentUserId={currentUser.id}
                 actorRole={currentUser.role}
+                initialExpandedPresetId={
+                  focusedPresetChat?.traineeId === selectedTrainee.id
+                    ? focusedPresetChat.presetId
+                    : null
+                }
+                focusChatNonce={
+                  focusedPresetChat?.traineeId === selectedTrainee.id
+                    ? focusedPresetChat.nonce
+                    : 0
+                }
                 onReplySavedMeal={onReplySavedMeal}
+                onSendChatMessage={onSendChatMessage}
+                onEditChatMessage={onEditChatMessage}
+                onDeleteChatMessage={onDeleteChatMessage}
+                onMarkChatRead={onMarkChatRead}
+                onSyncActiveChatThread={onSyncActiveChatThread}
                 onManageToolsAndUnits={onManageToolsAndUnits}
                 onCustomFoodsUpdated={onCustomFoodsUpdated}
               />
@@ -5425,46 +6107,164 @@ export function CoachDashboardView({
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
-                marginBottom: 18,
+                flexWrap: 'wrap',
+                gap: 10,
+                marginBottom: 14,
               }}
             >
               <div>
                 <div style={{ fontSize: 16, fontWeight: 800 }}>
-                  יומן אכילה ופידבק — {selectedTrainee.name}
+                  יומן אכילה וצ׳אט — {selectedTrainee.name}
                 </div>
                 <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                  הפידבק יישלח חתום על שמך ({currentUser.name})
+                  הודעות הצ׳אט נשלחות חתומות על שמך ({currentUser.name}) בזמן אמת
                 </div>
               </div>
-              <span
-                className="num-mono"
-                style={{
-                  fontSize: 13,
-                  padding: '4px 10px',
-                  borderRadius: 999,
-                  background: 'var(--surface-2)',
-                  color: 'var(--text-secondary)',
-                }}
-              >
-                {today}
-              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  aria-label="יום קודם"
+                  className="btn-surface"
+                  onClick={() => setCoachJournalDate((d) => addDaysIso(d, -1))}
+                  style={{ width: 32, height: 32, padding: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
+                >
+                  <ChevronRight size={15} />
+                </button>
+                <input
+                  type="date"
+                  aria-label="בחר תאריך ביומן המתאמן"
+                  value={coachJournalDate}
+                  onChange={(e) => {
+                    if (e.target.value) setCoachJournalDate(e.target.value);
+                  }}
+                  style={{
+                    height: 32,
+                    borderRadius: 10,
+                    border: '1px solid var(--line)',
+                    background: 'var(--surface-2)',
+                    color: 'var(--text)',
+                    padding: '0 8px',
+                    fontSize: 13,
+                    colorScheme: 'dark',
+                  }}
+                />
+                <button
+                  type="button"
+                  aria-label="יום הבא"
+                  className="btn-surface"
+                  onClick={() => setCoachJournalDate((d) => addDaysIso(d, 1))}
+                  style={{ width: 32, height: 32, padding: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
+                >
+                  <ChevronLeft size={15} />
+                </button>
+                {coachJournalDate !== today && (
+                  <button
+                    type="button"
+                    className="btn-surface"
+                    onClick={() => setCoachJournalDate(today)}
+                    style={{ height: 32, padding: '0 10px', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
+                  >
+                    היום
+                  </button>
+                )}
+              </div>
             </div>
 
+            {(() => {
+              const unreadDates = coachInboxItems
+                .filter(
+                  (it) =>
+                    it.traineeId === selectedTrainee.id &&
+                    it.targetKind === 'logged_meal' &&
+                    it.unreadCount > 0 &&
+                    it.date &&
+                    it.date !== coachJournalDate
+                )
+                .slice(0, 5);
+              if (unreadDates.length === 0) return null;
+              return (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
+                  {unreadDates.map((ud) => (
+                    <button
+                      key={ud.key}
+                      type="button"
+                      onClick={() => openInboxConversation(ud)}
+                      style={{
+                        padding: '4px 10px',
+                        borderRadius: 999,
+                        border: '1px solid var(--accent-soft)',
+                        background: 'rgba(204, 255, 0, 0.1)',
+                        color: 'var(--accent-volt)',
+                        fontSize: 12,
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        fontFamily: 'inherit',
+                      }}
+                    >
+                      <MessageSquare size={12} />
+                      <span>
+                        {ud.targetLabel} ({ud.unreadCount} חדש)
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              );
+            })()}
+
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              {selectedTrainee.workoutTemplate.meals.map((slot) => {
-                const entry = selectedTrainee.logs[today]?.meals[slot.id];
+              {((selectedTrainee.enableWorkoutRestSplit &&
+                selectedTrainee.logs?.[coachJournalDate]?.dayType === 'rest')
+                ? selectedTrainee.restTemplate.meals
+                : selectedTrainee.workoutTemplate.meals
+              ).map((slot) => {
+                const entry = selectedTrainee.logs?.[coachJournalDate]?.meals?.[slot.id];
                 const items = entry?.items || [];
                 const mealTotals = sumMacros(items.map((i) => i.macros));
-                const draftKey = `${selectedTrainee.id}-${slot.id}`;
+                const draftKey = `${selectedTrainee.id}-${coachJournalDate}-${slot.id}`;
                 const draftVal =
                   feedbackDrafts[draftKey] ?? entry?.coachFeedback ?? '';
+                const chatSummary = getMealChatSummary(entry, {
+                  date: coachJournalDate,
+                  trainee: selectedTrainee,
+                });
+                const unreadChat = chatSummary?.unreadForCoach || 0;
+                const totalChat = chatSummary?.count || 0;
+                const openSlotChatModal = (quoteTarget?: MealChatQuotedTarget) => {
+                  setCoachMealChatTarget({
+                    traineeId: selectedTrainee.id,
+                    date: coachJournalDate,
+                    mealSlotId: slot.id,
+                  });
+                  if (quoteTarget) {
+                    setTimeout(() => {
+                      setCoachChatQuotedTargets((prev) => {
+                        const key = `${quoteTarget.itemId}:${quoteTarget.componentId || ''}`;
+                        if (
+                          prev.some(
+                            (q) => `${q.itemId}:${q.componentId || ''}` === key
+                          )
+                        ) {
+                          return prev;
+                        }
+                        return [...prev, quoteTarget].slice(0, 20);
+                      });
+                    }, 30);
+                  }
+                  setCoachChatFocusNonce((n) => n + 1);
+                };
 
                 return (
                   <div
                     key={slot.id}
                     style={{
                       background: 'var(--surface-2)',
-                      border: '1px solid var(--line)',
+                      border:
+                        unreadChat > 0
+                          ? '1.5px solid var(--accent-soft)'
+                          : '1px solid var(--line)',
                       borderRadius: 20,
                       padding: 14,
                     }}
@@ -5583,9 +6383,41 @@ export function CoachDashboardView({
                                 </button>
                               )}
                             </span>
-                            <span className="num-mono" style={{ fontWeight: 700, flexShrink: 0 }}>
-                              {it.macros.calories} קק״ל
-                            </span>
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                              <span className="num-mono" style={{ fontWeight: 700 }}>
+                                {it.macros.calories} קק״ל
+                              </span>
+                              {onSendChatMessage && (
+                                <button
+                                  type="button"
+                                  title={`צטט את ${it.name} בצ׳אט`}
+                                  onClick={() =>
+                                    openSlotChatModal({
+                                      itemId: it.id,
+                                      name: it.name,
+                                      grams: Math.round(it.grams),
+                                      calories: Math.round(it.macros.calories),
+                                    })
+                                  }
+                                  className="btn-surface"
+                                  style={{
+                                    height: 24,
+                                    padding: '0 8px',
+                                    borderRadius: 999,
+                                    fontSize: 11,
+                                    fontWeight: 700,
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 3,
+                                    cursor: 'pointer',
+                                    color: 'var(--accent)',
+                                  }}
+                                >
+                                  <Reply size={11} />
+                                  <span>הגב</span>
+                                </button>
+                              )}
+                            </div>
                           </div>
                           {isComposite && isExpanded && (
                             <div
@@ -5594,21 +6426,52 @@ export function CoachDashboardView({
                                 borderInlineStart: '2px solid var(--line-2)',
                                 display: 'flex',
                                 flexDirection: 'column',
-                                gap: 2,
+                                gap: 3,
                                 fontSize: 11.5,
                                 color: 'var(--text-2)',
                               }}
                             >
                               {it.components!.map((comp) => (
-                                <div key={comp.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                                <div key={comp.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                                   <span>
                                     {comp.name} ({comp.grams % 1 === 0 ? Math.round(comp.grams) : comp.grams}g)
                                     {comp.inputConfidence === 'visual-estimate' ? ' · הערכת AI' : ''}
                                     {comp.spiceDetails && comp.spiceDetails.length > 0 ? ` · ${comp.spiceDetails.join(', ')}` : ''}
                                   </span>
-                                  <span className="num-mono">
-                                    {comp.macros.calories} קק״ל (ח׳ {comp.macros.protein} · פ׳ {comp.macros.carbs} · ש׳ {comp.macros.fat})
-                                  </span>
+                                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                                    <span className="num-mono">
+                                      {comp.macros.calories} קק״ל
+                                    </span>
+                                    {onSendChatMessage && (
+                                      <button
+                                        type="button"
+                                        title={`צטט את ${comp.name} בצ׳אט`}
+                                        onClick={() =>
+                                          openSlotChatModal({
+                                            itemId: it.id,
+                                            componentId: comp.id,
+                                            name: comp.name,
+                                            parentDishName: it.name,
+                                            grams: Math.round(comp.grams),
+                                            calories: Math.round(comp.macros.calories),
+                                          })
+                                        }
+                                        style={{
+                                          border: '1px solid var(--line)',
+                                          background: 'transparent',
+                                          color: 'var(--accent)',
+                                          borderRadius: 999,
+                                          padding: '1px 6px',
+                                          fontSize: 10.5,
+                                          fontWeight: 700,
+                                          cursor: 'pointer',
+                                          fontFamily: 'inherit',
+                                        }}
+                                      >
+                                        צטט
+                                      </button>
+                                    )}
+                                  </div>
                                 </div>
                               ))}
                             </div>
@@ -5619,6 +6482,85 @@ export function CoachDashboardView({
                       </div>
                     )}
 
+                        {onSendChatMessage ? (
+                          <button
+                            type="button"
+                            onClick={() => openSlotChatModal()}
+                            style={{
+                              width: '100%',
+                              textAlign: 'right',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 10,
+                              padding: '10px 12px',
+                              borderRadius: 14,
+                              background:
+                                unreadChat > 0 ? 'rgba(204, 255, 0, 0.08)' : 'var(--card)',
+                              border:
+                                unreadChat > 0
+                                  ? '1px solid var(--accent-soft)'
+                                  : '1px solid var(--line)',
+                              cursor: 'pointer',
+                              fontFamily: 'inherit',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
+                              <MessageSquare
+                                size={15}
+                                color={unreadChat > 0 ? 'var(--accent-volt)' : 'var(--accent)'}
+                                style={{ flexShrink: 0 }}
+                              />
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                  <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)' }}>
+                                    {totalChat > 0 ? `צ׳אט ארוחה (${totalChat} הודעות)` : 'פתח צ׳אט ארוחה עם המתאמן'}
+                                  </span>
+                                  {unreadChat > 0 && (
+                                    <span
+                                      className="num-mono"
+                                      style={{
+                                        padding: '1px 7px',
+                                        borderRadius: 999,
+                                        fontSize: 11,
+                                        fontWeight: 800,
+                                        background: 'var(--accent-volt)',
+                                        color: '#050608',
+                                      }}
+                                    >
+                                      חדש ({unreadChat})
+                                    </span>
+                                  )}
+                                </div>
+                                {chatSummary?.lastPreview && (
+                                  <div
+                                    style={{
+                                      fontSize: 12,
+                                      color: 'var(--text-2)',
+                                      marginTop: 2,
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                  >
+                                    {chatSummary.lastSenderName ? `${chatSummary.lastSenderName}: ` : ''}
+                                    {chatSummary.lastPreview}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <span
+                              style={{
+                                fontSize: 12,
+                                fontWeight: 700,
+                                color: 'var(--accent)',
+                                flexShrink: 0,
+                              }}
+                            >
+                              פתח צ׳אט
+                            </span>
+                          </button>
+                        ) : (
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
@@ -5627,7 +6569,7 @@ export function CoachDashboardView({
                           () =>
                             onAddCoachFeedback(
                               selectedTrainee.id,
-                              today,
+                              coachJournalDate,
                               slot.id,
                               draftVal
                             ),
@@ -5682,6 +6624,7 @@ export function CoachDashboardView({
                         </span>
                       </button>
                     </form>
+                        )}
                   </div>
                 );
               })}
@@ -8088,6 +9031,262 @@ export function CoachDashboardView({
         settings={coachPushSettings}
         onSettingsUpdated={(next) => onCoachPushSettingsUpdated?.(next)}
         onRefreshData={onRefreshData}
+      />
+
+      {coachMealChatTarget && coachModalTrainee && onSendChatMessage && (() => {
+        const allModalSlots: MealTemplateSlot[] = [
+          ...(coachModalTrainee.workoutTemplate?.meals || []),
+          ...(coachModalTrainee.restTemplate?.meals || []),
+        ];
+        const modalSlotName =
+          allModalSlots.find((s) => s.id === coachMealChatTarget.mealSlotId)?.name ||
+          'ארוחה';
+        const modalItems: LoggedFoodItem[] = coachModalEntry?.items || [];
+        return (
+          <Modal
+            opened={Boolean(coachMealChatTarget)}
+            onClose={() => setCoachMealChatTarget(null)}
+            centered
+            size="md"
+            radius="lg"
+            zIndex={310}
+            overlayProps={{ backgroundOpacity: 0.72, blur: 5 }}
+            styles={{
+              content: {
+                maxWidth: 'calc(100vw - 24px)',
+                maxHeight: '88dvh',
+                display: 'flex',
+                flexDirection: 'column',
+                borderRadius: 24,
+              },
+              body: {
+                flex: 1,
+                minHeight: 0,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+                paddingTop: 4,
+              },
+            }}
+            title={
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <MessageSquare size={17} color="var(--accent)" />
+                <div style={{ display: 'flex', flexDirection: 'column' }}>
+                  <span style={{ fontWeight: 800, fontSize: 15 }}>
+                    צ׳אט · {coachModalTrainee.name} · {modalSlotName}
+                  </span>
+                  <span className="num-mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                    {coachMealChatTarget.date}
+                  </span>
+                </div>
+              </div>
+            }
+          >
+            <div
+              dir="rtl"
+              style={{
+                flex: 1,
+                minHeight: 0,
+                overflowY: 'auto',
+                overscrollBehavior: 'contain',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              {modalItems.length > 0 && (
+                <div
+                  style={{
+                    background: 'var(--surface-2)',
+                    border: '1px solid var(--line)',
+                    borderRadius: 16,
+                    padding: '8px 10px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-3)' }}>
+                    לחץ על פריט כדי לצטט בהודעה:
+                  </span>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                    {modalItems.map((it) => {
+                      const isHil = coachHighlightedItemId === it.id;
+                      return (
+                        <button
+                          key={it.id}
+                          id={`spot-coach-chat-item-${it.id}`}
+                          type="button"
+                          onClick={() => {
+                            coachMealLastActivityRef.current = Date.now();
+                            setCoachChatEditing(null);
+                            setCoachChatQuotedTargets((prev) => {
+                              if (
+                                prev.some(
+                                  (q) => q.itemId === it.id && !q.componentId
+                                )
+                              ) {
+                                return prev;
+                              }
+                              return [
+                                ...prev,
+                                {
+                                  itemId: it.id,
+                                  name: it.name,
+                                  grams: Math.round(it.grams),
+                                  calories: Math.round(it.macros.calories),
+                                },
+                              ].slice(0, 20);
+                            });
+                            setCoachChatFocusNonce((n) => n + 1);
+                          }}
+                          style={{
+                            padding: '4px 9px',
+                            borderRadius: 999,
+                            border: isHil
+                              ? '1.5px solid var(--accent-volt)'
+                              : '1px solid var(--line)',
+                            background: isHil ? 'rgba(204,255,0,0.14)' : 'var(--card)',
+                            color: 'var(--text)',
+                            fontSize: 12,
+                            fontWeight: 600,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            cursor: 'pointer',
+                            fontFamily: 'inherit',
+                          }}
+                        >
+                          <Reply size={11} color="var(--accent)" />
+                          <span>
+                            {it.name} ({it.unitLabel} · {it.macros.calories} קק״ל)
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <MealChatSection
+                messages={coachModalMessages}
+                readState={coachModalReadState}
+                currentUserId={currentUser.id}
+                currentUserRole={currentUser.role}
+                emptyHint="אין הודעות בארוחה זו עדיין — כתוב פידבק למתאמן למטה."
+                sectionId={`spot-coach-meal-chat-${coachMealChatTarget.mealSlotId}`}
+                onReplyToMessage={(msg) => {
+                  coachMealLastActivityRef.current = Date.now();
+                  setCoachChatEditing(null);
+                  setCoachChatReplyTo(msg);
+                  setCoachChatFocusNonce((n) => n + 1);
+                }}
+                onEditMessage={(msg) => {
+                  coachMealLastActivityRef.current = Date.now();
+                  setCoachChatReplyTo(null);
+                  setCoachChatEditing(msg);
+                  setCoachChatFocusNonce((n) => n + 1);
+                }}
+                onDeleteMessage={
+                  onDeleteChatMessage
+                    ? async (msg) =>
+                        onDeleteChatMessage({
+                          traineeId: coachMealChatTarget.traineeId,
+                          targetKind: 'logged_meal',
+                          date: coachMealChatTarget.date,
+                          mealSlotId: coachMealChatTarget.mealSlotId,
+                          messageId: msg.id,
+                        })
+                    : undefined
+                }
+                onJumpToQuotedTarget={(target) => {
+                  const targetId = target.itemId;
+                  setCoachHighlightedItemId(targetId);
+                  const el = document.getElementById(`spot-coach-chat-item-${targetId}`);
+                  el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  setTimeout(() => {
+                    setCoachHighlightedItemId((prev) =>
+                      prev === targetId ? null : prev
+                    );
+                  }, 2000);
+                }}
+                onOpenPhoto={(url, all) => {
+                  const list = all.length > 0 ? all : [url];
+                  const idx = list.indexOf(url);
+                  setCoachChatLightboxImages(list);
+                  setCoachChatLightboxIdx(idx >= 0 ? idx : 0);
+                }}
+              />
+            </div>
+
+            <div style={{ flexShrink: 0, borderTop: '1px solid var(--line)', paddingTop: 8 }}>
+              <MealChatComposer
+                traineeId={coachMealChatTarget.traineeId}
+                senderId={currentUser.id}
+                existingChat={coachModalMessages}
+                replyToMessage={coachChatReplyTo}
+                onClearReplyMessage={() => setCoachChatReplyTo(null)}
+                quotedTargets={coachChatQuotedTargets}
+                onRemoveQuotedTarget={(i) =>
+                  setCoachChatQuotedTargets((prev) =>
+                    prev.filter((_, idx) => idx !== i)
+                  )
+                }
+                onClearQuotedTargets={() => setCoachChatQuotedTargets([])}
+                editingMessage={coachChatEditing}
+                onCancelEdit={() => setCoachChatEditing(null)}
+                isCoach
+                focusInputNonce={coachChatFocusNonce}
+                placeholder={`כתוב הודעה בשם ${currentUser.name}...`}
+                onInputFocusScroll={() => {
+                  coachMealLastActivityRef.current = Date.now();
+                }}
+                onSubmitSend={async (payload) => {
+                  coachMealLastActivityRef.current = Date.now();
+                  return onSendChatMessage({
+                    traineeId: coachMealChatTarget.traineeId,
+                    targetKind: 'logged_meal',
+                    date: coachMealChatTarget.date,
+                    mealSlotId: coachMealChatTarget.mealSlotId,
+                    text: payload.text,
+                    photoUrls: payload.photoUrls,
+                    quotedTargets: payload.quotedTargets,
+                    replyToMessageId: payload.replyToMessageId,
+                    clientMessageId: payload.clientMessageId,
+                    promoteToSlotId: payload.promoteToSlotId,
+                  });
+                }}
+                onSubmitEdit={
+                  onEditChatMessage
+                    ? async (payload) => {
+                        coachMealLastActivityRef.current = Date.now();
+                        return onEditChatMessage({
+                          traineeId: coachMealChatTarget.traineeId,
+                          targetKind: 'logged_meal',
+                          date: coachMealChatTarget.date,
+                          mealSlotId: coachMealChatTarget.mealSlotId,
+                          messageId: payload.messageId,
+                          text: payload.text,
+                        });
+                      }
+                    : undefined
+                }
+              />
+            </div>
+          </Modal>
+        );
+      })()}
+
+      <ImageLightbox
+        images={coachChatLightboxImages}
+        index={coachChatLightboxIdx}
+        onIndexChange={setCoachChatLightboxIdx}
+        onClose={() => {
+          setCoachChatLightboxIdx(null);
+          setCoachChatLightboxImages([]);
+        }}
+        zIndex={360}
+        alt="תמונה מצ׳אט ארוחת מתאמן"
       />
     </div>
   );

@@ -375,9 +375,10 @@ export function applyCoachDiffToMeal(params: {
       : preservedPhotos.length > 0
       ? preservedPhotos
       : resolveMealPhotos(prevMeal);
+    const { chatSummary: _omitSummary, ...restNextMeal } = nextMeal;
     return {
       meal: {
-        ...nextMeal,
+        ...restNextMeal,
         ...(fallbackPhotos.length > 0
           ? {
               photoDataUrl: nextMeal.photoDataUrl || fallbackPhotos[0],
@@ -394,6 +395,11 @@ export function applyCoachDiffToMeal(params: {
         coachEditState: nextMeal.coachEditState ?? prevMeal?.coachEditState,
         pendingCoachDeletedItems:
           nextMeal.pendingCoachDeletedItems ?? prevMeal?.pendingCoachDeletedItems,
+        chat: prevMeal?.chat !== undefined ? prevMeal.chat : nextMeal.chat,
+        chatReadState:
+          prevMeal?.chatReadState !== undefined
+            ? prevMeal.chatReadState
+            : nextMeal.chatReadState,
       },
       changed: false,
       addedOrUpdatedCount: 0,
@@ -470,9 +476,10 @@ export function applyCoachDiffToMeal(params: {
     ? preservedAfterEdit
     : resolveMealPhotos(prevMeal);
 
+  const { chatSummary: _omitSummaryAfter, ...restNextMealAfter } = nextMeal;
   return {
     meal: {
-      ...nextMeal,
+      ...restNextMealAfter,
       ...(fallbackAfterEdit.length > 0
         ? {
             photoDataUrl: nextMeal.photoDataUrl || fallbackAfterEdit[0],
@@ -487,6 +494,11 @@ export function applyCoachDiffToMeal(params: {
       photoMetas: nextMeal.photoMetas || prevMeal?.photoMetas,
       history: histRes.history,
       pendingCoachDeletedItems: [...newDeleted, ...existingDeleted].slice(0, 15),
+      chat: prevMeal?.chat !== undefined ? prevMeal.chat : nextMeal.chat,
+      chatReadState:
+        prevMeal?.chatReadState !== undefined
+          ? prevMeal.chatReadState
+          : nextMeal.chatReadState,
       coachEditState: {
         unreadBanner: true,
         unreadBadges: true,

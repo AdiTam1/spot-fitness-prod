@@ -54,6 +54,7 @@ import {
   deleteTraineeFromSupabase,
   findTraineeLoginCandidateInSupabase,
   getRosterSyncStampFromSupabase,
+  getTraineeChatSyncStampFromSupabase,
   getTraineeSyncStampFromSupabase,
   isSupabaseConfigured,
   LiveAuthRecord,
@@ -126,6 +127,14 @@ declare global {
   var __spotSemanticFlagCache: { value: boolean; expiresAt: number } | undefined;
   // eslint-disable-next-line no-var
   var __spotTraineeWriteLocks: Map<string, Promise<unknown>> | undefined;
+  // eslint-disable-next-line no-var
+  var __spotLocalTraineeChatVersions: Map<string, number> | undefined;
+}
+
+function bumpLocalTraineeChatVersion(traineeId: string): void {
+  if (!traineeId) return;
+  const map = (global.__spotLocalTraineeChatVersions ||= new Map());
+  map.set(traineeId, (map.get(traineeId) || 1) + 1);
 }
 
 async function runWithTraineeLock<T>(
@@ -710,6 +719,17 @@ export async function getTraineeSyncStampOnServer(
   return { stamp: null };
 }
 
+export async function getTraineeChatSyncStampOnServer(
+  traineeId: string
+): Promise<{ stamp: string | null; status?: AccountStatus }> {
+  if (!traineeId) return { stamp: null };
+  if (isSupabaseConfigured) {
+    return await getTraineeChatSyncStampFromSupabase(traineeId);
+  }
+  const ver = global.__spotLocalTraineeChatVersions?.get(traineeId) ?? 1;
+  return { stamp: `chat:local:${traineeId}:${ver}` };
+}
+
 export async function getRosterSyncStampOnServer(
   previewTraineeId?: string
 ): Promise<string | null> {
@@ -986,6 +1006,7 @@ export async function updateTraineeAtomic(
       trainees: current.trainees.map((t) => (t.id === traineeId ? updated : t)),
     };
     saveLocalServerFile(nextState);
+    bumpLocalTraineeChatVersion(traineeId);
     return { prev: existing, next: updated };
   });
 }

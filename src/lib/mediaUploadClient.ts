@@ -3,7 +3,8 @@ export type MealMediaUploadKind =
   | 'preset'
   | 'custom_food'
   | 'ai_job'
-  | 'tool';
+  | 'tool'
+  | 'meal_chat';
 
 function decodeDataUrlToBlob(dataUrl: string): {
   blob: Blob;
@@ -72,6 +73,88 @@ function uploadBlobDirectViaXhr(
     formData.append('', fileObj);
     xhr.send(formData);
   });
+}
+
+/**
+ * Uploads a compressed chat image Blob directly to R2 / private storage.
+ * Strictly never falls back to inline Base64 to protect Vercel FOT and JSONB row size.
+ */
+export async function uploadChatImageBlobToStorage(
+  blob: Blob,
+  opts: {
+    traineeId: string;
+    timeoutMs?: number;
+  }
+): Promise<{ ok: true; mediaUrl: string; mimeType: string } | { ok: false; error: string }> {
+  if (!opts.traineeId) {
+    return { ok: false, error: 'חסר מזהה מתאמן להעלאת תמונה' };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { ok: false, error: 'אין חיבור לרשת — התמונה נשמרה בטיוטה ותוכל לנסות שוב' };
+  }
+
+  const rawType = (blob.type || 'image/jpeg').toLowerCase().trim();
+  const mimeType = rawType === 'image/jpg' ? 'image/jpeg' : rawType;
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+
+  try {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 8_500) : null;
+
+    let signRes: Response;
+    try {
+      signRes = await fetch('/api/media/sign-upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        signal: ctrl?.signal,
+        body: JSON.stringify({
+          kind: 'meal_chat',
+          traineeId: opts.traineeId,
+          contentType: mimeType,
+          byteSize: blob.size,
+        }),
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    const signJson = (await signRes.json().catch(() => null)) as {
+      ok?: boolean;
+      error?: string;
+      signedUrl?: string;
+      mediaUrl?: string;
+      uploadMode?: 'r2-raw' | 'supabase-form';
+      mimeType?: string;
+    } | null;
+
+    if (!signRes.ok || !signJson?.ok || !signJson.signedUrl || !signJson.mediaUrl) {
+      return {
+        ok: false,
+        error: signJson?.error || 'אחסון התמונות אינו זמין כרגע — ניתן לנסות שוב בעוד רגע',
+      };
+    }
+
+    const effectiveMime = signJson.mimeType || mimeType;
+    const uploaded = await uploadBlobDirectViaXhr(
+      signJson.signedUrl,
+      blob,
+      effectiveMime,
+      timeoutMs,
+      signJson.uploadMode === 'r2-raw' ? 'r2-raw' : 'supabase-form'
+    );
+
+    if (!uploaded) {
+      return {
+        ok: false,
+        error: 'העלאת התמונה לאחסון נכשלה — לחץ לניסיון חוזר',
+      };
+    }
+
+    return { ok: true, mediaUrl: signJson.mediaUrl, mimeType: effectiveMime };
+  } catch {
+    return { ok: false, error: 'שגיאת תקשורת בהעלאת התמונה' };
+  }
 }
 
 /**

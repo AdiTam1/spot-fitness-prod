@@ -1,4 +1,4 @@
-﻿'use client';
+'use client';
 
 import { clearStepsHistoryCache } from '@/lib/stepsHistoryClient';
 import { applyWeighIn } from '@/lib/weightHistory';
@@ -65,7 +65,12 @@ import {
   LoggedFoodItem,
   LoggedMealEntry,
   MealCardShortcutId,
+  MealChatMessage,
+  MealChatQuotedTarget,
+  MealChatReadState,
+  MealChatTargetKind,
   NutritionTemplate,
+  OlderUnreadChatAlert,
   PendingAiMealJob,
   PhotoAngleKind,
   QuickContextChip,
@@ -98,6 +103,13 @@ import {
   isAiJobActivelyProcessing,
   normalizePendingAiJobs,
 } from '@/lib/aiJobs';
+import {
+  buildMealChatSummary,
+  getEffectiveMealChat,
+  getEffectiveMealChatReadState,
+  getEffectivePresetChat,
+  getEffectivePresetChatReadState,
+} from '@/lib/mealChat';
 import {
   clearFailedAiDraft,
   loadFailedAiDraft,
@@ -206,6 +218,14 @@ export default function HomePage() {
     olderLogsCount: number;
     cutoffDateIso: string;
   } | null>(null);
+  const [olderUnreadChatAlerts, setOlderUnreadChatAlerts] = useState<
+    OlderUnreadChatAlert[]
+  >([]);
+  const loadedIncludeDatesRef = useRef<Set<string>>(new Set());
+  const pendingDeepLinkRef = useRef<{
+    target: import('@/lib/capacitorPush').PushDeepLinkTarget;
+    traineeId: string;
+  } | null>(null);
   const [loadingOlderLogs, setLoadingOlderLogs] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [isOffline, setIsOffline] = useState(false);
@@ -214,7 +234,7 @@ export default function HomePage() {
   const outboxCountRef = useRef(0);
   const outboxRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fetchAuthorizedDataRef = useRef<
-    ((opts?: { force?: boolean }) => Promise<void>) | null
+    ((opts?: { force?: boolean; includeDate?: string }) => Promise<void>) | null
   >(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [manualSyncing, setManualSyncing] = useState(false);
@@ -248,6 +268,8 @@ export default function HomePage() {
     initialTab?: string;
     openAdjustWithDraft?: boolean;
     openClarificationJobId?: string;
+    focusChat?: boolean;
+    highlightMessageId?: string;
     nonce: number;
   } | null>(null);
   const [coachPushSettings, setCoachPushSettings] =
@@ -255,14 +277,20 @@ export default function HomePage() {
   const [externalInspectTraineeRequest, setExternalInspectTraineeRequest] =
     useState<{
       traineeId: string;
+      date?: string;
+      mealSlotId?: string;
+      presetId?: string;
+      focusChat?: boolean;
       nonce: number;
     } | null>(null);
   const [externalOpenCoachAlertsNonce, setExternalOpenCoachAlertsNonce] =
     useState(0);
   const [externalSectionRequest, setExternalSectionRequest] = useState<{
     traineeId: string;
-    section: 'journal' | 'metrics' | 'profile';
+    section: 'journal' | 'saved-meals' | 'metrics' | 'profile';
     date?: string;
+    presetId?: string;
+    focusChat?: boolean;
     nonce: number;
   } | null>(null);
   const [pushPromptOpen, setPushPromptOpen] = useState(false);
@@ -348,7 +376,10 @@ export default function HomePage() {
       lastSyncVersionRef.current = null;
       lastSyncUserKeyRef.current = null;
       traineeFullHistoryLoadedRef.current = false;
+      loadedIncludeDatesRef.current.clear();
+      pendingDeepLinkRef.current = null;
       setOlderLogsInfo(null);
+      setOlderUnreadChatAlerts([]);
       setSyncError(null);
       if (outboxRetryTimerRef.current) {
         clearTimeout(outboxRetryTimerRef.current);
@@ -651,8 +682,15 @@ export default function HomePage() {
     };
   }, [refreshOutboxCount, flushPendingOutboxNow]);
 
-  const fetchAuthorizedData = useCallback(async (opts?: { force?: boolean }): Promise<void> => {
-    if (!opts?.force && syncingCountRef.current > 0) {
+  const fetchAuthorizedData = useCallback(async (opts?: { force?: boolean; includeDate?: string }): Promise<void> => {
+    const includeDateParam =
+      opts?.includeDate && /^\d{4}-\d{2}-\d{2}$/.test(opts.includeDate)
+        ? opts.includeDate
+        : '';
+    if (includeDateParam) {
+      loadedIncludeDatesRef.current.add(includeDateParam);
+    }
+    if (!opts?.force && !includeDateParam && syncingCountRef.current > 0) {
       lastDataFetchDiagRef.current = { ok: true, status: 200, durationMs: 0, payloadKB: 0 };
       return;
     }
@@ -673,7 +711,7 @@ export default function HomePage() {
         await flushPendingOutboxNow({ refreshAfter: false });
       }
     }
-    if (!opts?.force && inFlightDataFetchRef.current) {
+    if (!opts?.force && !includeDateParam && inFlightDataFetchRef.current) {
       return inFlightDataFetchRef.current;
     }
     const runFetch = (async () => {
@@ -694,6 +732,10 @@ export default function HomePage() {
             ? '&windowDays=14'
             : '&fullHistory=1'
           : '';
+        const includeDateQuery =
+          isTraineeRole && includeDateParam
+            ? `&includeDate=${encodeURIComponent(includeDateParam)}`
+            : '';
         const historyScope = isTraineeRole
           ? useWindowed
             ? 'w14'
@@ -704,6 +746,7 @@ export default function HomePage() {
           : '';
         const canUseSince =
           !opts?.force &&
+          !includeDateParam &&
           Boolean(lastSyncVersionRef.current) &&
           Boolean(curUserKey) &&
           lastSyncUserKeyRef.current === curUserKey;
@@ -711,7 +754,7 @@ export default function HomePage() {
           ? `&since=${encodeURIComponent(lastSyncVersionRef.current!)}`
           : '';
         const dataRes = await fetch(
-          `/api/data?t=${Date.now()}${previewQuery}${windowQuery}${sinceQuery}`,
+          `/api/data?t=${Date.now()}${previewQuery}${windowQuery}${includeDateQuery}${sinceQuery}`,
           {
             cache: 'no-store',
             headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
@@ -776,6 +819,7 @@ export default function HomePage() {
           // אם בוצעה בינתיים שמירה מקומית חדשה בזמן שהמשיכה הייתה באוויר — אל תדרוס state טרי
           if (
             !opts?.force &&
+            !includeDateParam &&
             (syncingCountRef.current > 0 || mutationEpochRef.current !== startEpoch)
           ) {
             lastDataFetchDiagRef.current = { ok: true, status: dataRes.status, durationMs, payloadKB: resolvedPayloadKB };
@@ -789,10 +833,25 @@ export default function HomePage() {
                 })
               : [];
             setTrainees((prev) => {
-              const mergedRoster = mergeHydratedTraineeFieldsForRoster(
+              let mergedRoster = mergeHydratedTraineeFieldsForRoster(
                 remoteData.trainees,
                 prev
               );
+              if (isTraineeRole && loadedIncludeDatesRef.current.size > 0) {
+                const prevById = new Map(prev.map((p) => [p.id, p]));
+                mergedRoster = mergedRoster.map((rt) => {
+                  const pt = prevById.get(rt.id);
+                  if (!pt) return rt;
+                  let augmentedLogs: Record<string, typeof rt.logs[string]> | undefined;
+                  for (const d of loadedIncludeDatesRef.current) {
+                    if (!rt.logs?.[d] && pt.logs?.[d]) {
+                      if (!augmentedLogs) augmentedLogs = { ...(rt.logs || {}) };
+                      augmentedLogs[d] = pt.logs[d];
+                    }
+                  }
+                  return augmentedLogs ? { ...rt, logs: augmentedLogs } : rt;
+                });
+              }
               return freshPending.length > 0 && actorIdAtFetch
                 ? applyPendingOutboxOverlayToTrainees(
                     mergedRoster,
@@ -859,14 +918,22 @@ export default function HomePage() {
                 ? remoteData.olderLogsInfo
                 : { hasOlderLogs: false, olderLogsCount: 0, cutoffDateIso: '' }
             );
+            if (Array.isArray(remoteData.olderUnreadChatAlerts)) {
+              setOlderUnreadChatAlerts(remoteData.olderUnreadChatAlerts);
+            } else if (!includeDateParam) {
+              setOlderUnreadChatAlerts([]);
+            }
           } else {
             setOlderLogsInfo(null);
+            setOlderUnreadChatAlerts([]);
           }
-          if (typeof remoteData.syncVersion === 'string' && curUserKey) {
-            lastSyncVersionRef.current = remoteData.syncVersion;
-            lastSyncUserKeyRef.current = curUserKey;
-          } else {
-            lastSyncVersionRef.current = null;
+          if (!includeDateParam) {
+            if (typeof remoteData.syncVersion === 'string' && curUserKey) {
+              lastSyncVersionRef.current = remoteData.syncVersion;
+              lastSyncUserKeyRef.current = curUserKey;
+            } else {
+              lastSyncVersionRef.current = null;
+            }
           }
           lastDataFetchDiagRef.current = { ok: true, status: dataRes.status, durationMs, payloadKB: resolvedPayloadKB };
           return;
@@ -885,7 +952,9 @@ export default function HomePage() {
       }
     })();
 
-    inFlightDataFetchRef.current = runFetch;
+    if (!includeDateParam) {
+      inFlightDataFetchRef.current = runFetch;
+    }
     try {
       await runFetch;
     } finally {
@@ -1507,30 +1576,71 @@ export default function HomePage() {
         return;
       }
       if (!traineeId) return;
-      void fetchAuthorizedData({ force: true });
+      const matchedTrainee = traineesRef.current.find((t) => t.id === traineeId);
+      if (!matchedTrainee) {
+        pendingDeepLinkRef.current = { target, traineeId };
+        return;
+      }
+
       const targetDate = target.date || getLocalDateOffsetIso(0);
       if (target.screen === 'meal' && target.mealSlotId) {
-        setExternalOpenMealRequest({
-          traineeId,
-          date: targetDate,
-          mealSlotId: target.mealSlotId,
-          initialTab: target.kind === 'ai-meal' ? 'meal-items' : undefined,
-          nonce: Date.now(),
-        });
-      } else {
+        const dispatchMealOpen = () => {
+          setExternalOpenMealRequest({
+            traineeId,
+            date: targetDate,
+            mealSlotId: target.mealSlotId!,
+            initialTab:
+              target.kind === 'ai-meal' || target.focusChat ? 'meal-items' : undefined,
+            ...(target.focusChat ? { focusChat: true } : {}),
+            nonce: Date.now(),
+          });
+        };
+        if (target.date && !matchedTrainee.logs?.[targetDate]) {
+          void fetchAuthorizedData({ includeDate: targetDate }).finally(dispatchMealOpen);
+        } else {
+          dispatchMealOpen();
+        }
+        return;
+      }
+
+      if (target.screen === 'saved-meals') {
         setExternalSectionRequest({
           traineeId,
-          section:
-            target.screen === 'meal' || target.screen === 'inspector'
-              ? 'journal'
-              : target.screen,
+          section: 'saved-meals',
+          ...(target.presetId ? { presetId: target.presetId } : {}),
+          ...(target.focusChat ? { focusChat: true } : {}),
+          nonce: Date.now(),
+        });
+        return;
+      }
+
+      const nextSection =
+        target.screen === 'meal' || target.screen === 'inspector'
+          ? 'journal'
+          : target.screen;
+      const dispatchSectionOpen = () => {
+        setExternalSectionRequest({
+          traineeId,
+          section: nextSection,
           date: target.date,
           nonce: Date.now(),
         });
+      };
+      if (target.date && !matchedTrainee.logs?.[targetDate]) {
+        void fetchAuthorizedData({ includeDate: targetDate }).finally(dispatchSectionOpen);
+      } else {
+        dispatchSectionOpen();
       }
     },
     [fetchAuthorizedData, handleAppUpdatePushSignal]
   );
+
+  useEffect(() => {
+    if (!hydrated || trainees.length === 0 || !pendingDeepLinkRef.current) return;
+    const queued = pendingDeepLinkRef.current;
+    pendingDeepLinkRef.current = null;
+    applyPushDeepLinkTarget(queued.target, queued.traineeId);
+  }, [hydrated, trainees.length, applyPushDeepLinkTarget]);
 
   const handleConsumeExternalMealRequest = useCallback((nonce: number) => {
     setExternalOpenMealRequest((prev) =>
@@ -1688,13 +1798,24 @@ export default function HomePage() {
           void handleAppUpdatePushSignal();
           return;
         }
-        void fetchAuthorizedData({ force: true });
         if (target.traineeId) {
           setCoachPreviewTraineeId(null);
+          const inRoster = traineesRef.current.some((t) => t.id === target.traineeId);
+          if (inRoster) {
+            void fetchAndMergeSingleTrainee(target.traineeId);
+          } else {
+            void fetchAuthorizedData({ force: true });
+          }
           setExternalInspectTraineeRequest({
             traineeId: target.traineeId,
+            ...(target.date ? { date: target.date } : {}),
+            ...(target.mealSlotId ? { mealSlotId: target.mealSlotId } : {}),
+            ...(target.presetId ? { presetId: target.presetId } : {}),
+            ...(target.focusChat ? { focusChat: true } : {}),
             nonce: Date.now(),
           });
+        } else {
+          void fetchAuthorizedData({ force: true });
         }
       },
     });
@@ -1703,7 +1824,7 @@ export default function HomePage() {
       cancelled = true;
       unsubCoachPush();
     };
-  }, [activeCoachWebId, fetchAuthorizedData, handleAppUpdatePushSignal]);
+  }, [activeCoachWebId, fetchAndMergeSingleTrainee, fetchAuthorizedData, handleAppUpdatePushSignal]);
 
   const handleRenameTraineeProfile = useCallback(
     async (newName: string): Promise<{ error?: string }> => {
@@ -2990,6 +3111,472 @@ export default function HomePage() {
     await fetchAuthorizedData();
     return {};
   };
+
+  const patchTraineeChatThread = useCallback(
+    (
+      traineeId: string,
+      target:
+        | { targetKind: 'logged_meal'; date: string; mealSlotId: string }
+        | { targetKind: 'saved_preset'; presetId: string },
+      nextChat: MealChatMessage[],
+      nextReadState?: MealChatReadState,
+      opts?: { promotedOptionText?: string; promoteToSlotId?: string; viewerRole?: 'trainee' | 'coach' | 'admin' }
+    ) => {
+      const nowIso = new Date().toISOString();
+      const actorIsTrainee = opts?.viewerRole === 'trainee' && !coachPreviewTraineeIdRef.current;
+
+      const applyPatch = (list: TraineeProfile[]): TraineeProfile[] =>
+        list.map((t) => {
+          if (t.id !== traineeId) return t;
+          if (target.targetKind === 'saved_preset') {
+            const nextSummary = buildMealChatSummary(nextChat, nextReadState);
+            const nextSaved = (t.savedMeals || []).map((p) =>
+              p.id === target.presetId
+                ? {
+                    ...p,
+                    chat: nextChat,
+                    ...(nextReadState ? { chatReadState: nextReadState } : {}),
+                    ...(nextSummary ? { chatSummary: nextSummary } : { chatSummary: undefined }),
+                  }
+                : p
+            );
+            const addPromo = (tpl?: NutritionTemplate): NutritionTemplate | undefined => {
+              if (!tpl || !opts?.promotedOptionText || !opts?.promoteToSlotId) return tpl;
+              return {
+                ...tpl,
+                meals: tpl.meals.map((s) =>
+                  s.id === opts.promoteToSlotId &&
+                  !(s.recommendedOptions || []).includes(opts.promotedOptionText!)
+                    ? {
+                        ...s,
+                        recommendedOptions: [
+                          ...(s.recommendedOptions || []),
+                          opts.promotedOptionText!,
+                        ],
+                      }
+                    : s
+                ),
+              };
+            };
+            const nextPushHistory =
+              actorIsTrainee && Array.isArray(t.pushHistory)
+                ? t.pushHistory.map((e) =>
+                    (e.presetId === target.presetId || e.sourceChatKey === `preset:${target.presetId}`) &&
+                    !e.readAt
+                      ? { ...e, readAt: nowIso }
+                      : e
+                  )
+                : t.pushHistory;
+            return {
+              ...t,
+              savedMeals: nextSaved,
+              ...(opts?.promotedOptionText && opts?.promoteToSlotId
+                ? {
+                    workoutTemplate: addPromo(t.workoutTemplate) || t.workoutTemplate,
+                    restTemplate: addPromo(t.restTemplate) || t.restTemplate,
+                  }
+                : {}),
+              ...(nextPushHistory ? { pushHistory: nextPushHistory } : {}),
+            };
+          }
+
+          const day = t.logs?.[target.date] || {
+            date: target.date,
+            dayType: 'workout' as const,
+            waterCups: 0,
+            waterGoal: 12,
+            weightKg: t.currentWeight,
+            meals: {},
+          };
+          const existingMeal = day.meals?.[target.mealSlotId] || {
+            mealSlotId: target.mealSlotId,
+            items: [],
+            updatedAt: nowIso,
+          };
+          const nextSummary = buildMealChatSummary(nextChat, nextReadState);
+          const updatedMeal: LoggedMealEntry = {
+            ...existingMeal,
+            chat: nextChat,
+            ...(nextReadState ? { chatReadState: nextReadState } : {}),
+            ...(nextSummary ? { chatSummary: nextSummary } : { chatSummary: undefined }),
+            ...(actorIsTrainee && existingMeal.coachEditState
+              ? { coachEditState: { ...existingMeal.coachEditState, unreadBanner: false } }
+              : {}),
+          };
+          const nextAlerts =
+            actorIsTrainee && Array.isArray(t.coachMealAlerts)
+              ? t.coachMealAlerts.map((a) =>
+                  a.date === target.date && a.mealSlotId === target.mealSlotId
+                    ? { ...a, dismissed: true, shownOnJournalVisit: true }
+                    : a
+                )
+              : t.coachMealAlerts;
+          const nextPushHistory =
+            actorIsTrainee && Array.isArray(t.pushHistory)
+              ? t.pushHistory.map((e) =>
+                  (e.sourceChatKey === `meal:${target.date}:${target.mealSlotId}` ||
+                    (e.targetMealSlotId === target.mealSlotId &&
+                      (!e.targetDate || e.targetDate === target.date))) &&
+                  !e.readAt
+                    ? { ...e, readAt: nowIso }
+                    : e
+                )
+              : t.pushHistory;
+          return {
+            ...t,
+            ...(nextAlerts ? { coachMealAlerts: nextAlerts } : {}),
+            ...(nextPushHistory ? { pushHistory: nextPushHistory } : {}),
+            logs: {
+              ...(t.logs || {}),
+              [target.date]: {
+                ...day,
+                meals: {
+                  ...(day.meals || {}),
+                  [target.mealSlotId]: updatedMeal,
+                },
+              },
+            },
+          };
+        });
+
+      traineesRef.current = applyPatch(traineesRef.current);
+      setTrainees(applyPatch);
+
+      if (actorIsTrainee && target.targetKind === 'logged_meal') {
+        setOlderUnreadChatAlerts((prev) =>
+          prev.filter(
+            (a) => !(a.date === target.date && a.mealSlotId === target.mealSlotId)
+          )
+        );
+      }
+    },
+    []
+  );
+
+  const handleSendChatMessage = useCallback(
+    async (params: {
+      traineeId: string;
+      targetKind: MealChatTargetKind;
+      date?: string;
+      mealSlotId?: string;
+      presetId?: string;
+      text: string;
+      photoUrls: string[];
+      quotedTargets?: MealChatQuotedTarget[];
+      replyToMessageId?: string;
+      clientMessageId: string;
+      promoteToSlotId?: string;
+    }): Promise<{ ok: boolean; error?: string; promotedOptionText?: string }> => {
+      try {
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'send', ...params }),
+        });
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+          chat?: MealChatMessage[];
+          chatReadState?: MealChatReadState;
+          promotedOptionText?: string;
+        } | null;
+        if (!res.ok || !json?.ok || !Array.isArray(json.chat)) {
+          return {
+            ok: false,
+            error: json?.error || 'שליחת ההודעה נכשלה — נסה שוב',
+          };
+        }
+        const target =
+          params.targetKind === 'saved_preset'
+            ? { targetKind: 'saved_preset' as const, presetId: params.presetId || '' }
+            : {
+                targetKind: 'logged_meal' as const,
+                date: params.date || '',
+                mealSlotId: params.mealSlotId || '',
+              };
+        patchTraineeChatThread(params.traineeId, target, json.chat, json.chatReadState, {
+          promotedOptionText: json.promotedOptionText,
+          promoteToSlotId: params.promoteToSlotId,
+          viewerRole: currentUserRef.current?.role,
+        });
+        return { ok: true, promotedOptionText: json.promotedOptionText };
+      } catch {
+        return { ok: false, error: 'שגיאת תקשורת בשליחת ההודעה' };
+      }
+    },
+    [patchTraineeChatThread]
+  );
+
+  const handleEditChatMessage = useCallback(
+    async (params: {
+      traineeId: string;
+      targetKind: MealChatTargetKind;
+      date?: string;
+      mealSlotId?: string;
+      presetId?: string;
+      messageId: string;
+      text: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'edit', ...params }),
+        });
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+          chat?: MealChatMessage[];
+          chatReadState?: MealChatReadState;
+        } | null;
+        if (!res.ok || !json?.ok || !Array.isArray(json.chat)) {
+          return { ok: false, error: json?.error || 'עריכת ההודעה נכשלה' };
+        }
+        const target =
+          params.targetKind === 'saved_preset'
+            ? { targetKind: 'saved_preset' as const, presetId: params.presetId || '' }
+            : {
+                targetKind: 'logged_meal' as const,
+                date: params.date || '',
+                mealSlotId: params.mealSlotId || '',
+              };
+        patchTraineeChatThread(params.traineeId, target, json.chat, json.chatReadState, {
+          viewerRole: currentUserRef.current?.role,
+        });
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'שגיאת תקשורת בעריכת ההודעה' };
+      }
+    },
+    [patchTraineeChatThread]
+  );
+
+  const handleDeleteChatMessage = useCallback(
+    async (params: {
+      traineeId: string;
+      targetKind: MealChatTargetKind;
+      date?: string;
+      mealSlotId?: string;
+      presetId?: string;
+      messageId: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'delete', ...params }),
+        });
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+          chat?: MealChatMessage[];
+          chatReadState?: MealChatReadState;
+        } | null;
+        if (!res.ok || !json?.ok || !Array.isArray(json.chat)) {
+          return { ok: false, error: json?.error || 'מחיקת ההודעה נכשלה' };
+        }
+        const target =
+          params.targetKind === 'saved_preset'
+            ? { targetKind: 'saved_preset' as const, presetId: params.presetId || '' }
+            : {
+                targetKind: 'logged_meal' as const,
+                date: params.date || '',
+                mealSlotId: params.mealSlotId || '',
+              };
+        patchTraineeChatThread(params.traineeId, target, json.chat, json.chatReadState, {
+          viewerRole: currentUserRef.current?.role,
+        });
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'שגיאת תקשורת במחיקת ההודעה' };
+      }
+    },
+    [patchTraineeChatThread]
+  );
+
+  const handleMarkChatRead = useCallback(
+    async (params: {
+      traineeId: string;
+      targetKind: MealChatTargetKind;
+      date?: string;
+      mealSlotId?: string;
+      presetId?: string;
+    }) => {
+      try {
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'mark-read', ...params }),
+        });
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          chat?: MealChatMessage[];
+          chatReadState?: MealChatReadState;
+        } | null;
+        if (res.ok && json?.ok && Array.isArray(json.chat)) {
+          const target =
+            params.targetKind === 'saved_preset'
+              ? { targetKind: 'saved_preset' as const, presetId: params.presetId || '' }
+              : {
+                  targetKind: 'logged_meal' as const,
+                  date: params.date || '',
+                  mealSlotId: params.mealSlotId || '',
+                };
+          patchTraineeChatThread(params.traineeId, target, json.chat, json.chatReadState, {
+            viewerRole: currentUserRef.current?.role,
+          });
+        }
+      } catch {
+        // quiet background mark-read
+      }
+    },
+    [patchTraineeChatThread]
+  );
+
+  const handleSyncActiveChatThread = useCallback(
+    async (params: {
+      traineeId: string;
+      targetKind: MealChatTargetKind;
+      date?: string;
+      mealSlotId?: string;
+      presetId?: string;
+      since?: string;
+    }): Promise<{ chatSyncStamp?: string }> => {
+      try {
+        const qs = new URLSearchParams({
+          traineeId: params.traineeId,
+          targetKind: params.targetKind,
+        });
+        if (params.date) qs.set('date', params.date);
+        if (params.mealSlotId) qs.set('mealSlotId', params.mealSlotId);
+        if (params.presetId) qs.set('presetId', params.presetId);
+        if (params.since) qs.set('since', params.since);
+
+        const res = await fetch(`/api/chat?${qs.toString()}`, { cache: 'no-store' });
+        if (!res.ok) return {};
+        const json = (await res.json().catch(() => null)) as {
+          notModified?: boolean;
+          chatSyncStamp?: string;
+          chat?: MealChatMessage[];
+          chatReadState?: MealChatReadState;
+        } | null;
+        if (!json) return {};
+        if (!json.notModified && Array.isArray(json.chat)) {
+          const target =
+            params.targetKind === 'saved_preset'
+              ? { targetKind: 'saved_preset' as const, presetId: params.presetId || '' }
+              : {
+                  targetKind: 'logged_meal' as const,
+                  date: params.date || '',
+                  mealSlotId: params.mealSlotId || '',
+                };
+          patchTraineeChatThread(params.traineeId, target, json.chat, json.chatReadState, {
+            viewerRole: currentUserRef.current?.role,
+          });
+        }
+        return { chatSyncStamp: json.chatSyncStamp };
+      } catch {
+        return {};
+      }
+    },
+    [patchTraineeChatThread]
+  );
+
+  const handleMarkAllNotificationsRead = useCallback(async () => {
+    const actor = currentUserRef.current;
+    if (!actor || actor.role !== 'trainee' || coachPreviewTraineeIdRef.current) return;
+    const prevTrainees = traineesRef.current;
+    const prevOlder = olderUnreadChatAlerts;
+    const localIso = new Date().toISOString();
+
+    const applyReadAll = (list: TraineeProfile[]): TraineeProfile[] =>
+      list.map((t) => {
+        if (t.id !== actor.id) return t;
+        const nextLogs: TraineeProfile['logs'] = { ...(t.logs || {}) };
+        for (const [dKey, dayLog] of Object.entries(nextLogs)) {
+          if (!dayLog?.meals) continue;
+          const nextMeals = { ...dayLog.meals };
+          let dayChanged = false;
+          for (const [sId, m] of Object.entries(nextMeals)) {
+            if (!m) continue;
+            const effChat = getEffectiveMealChat(m, { date: dKey, trainee: t });
+            const effRead = getEffectiveMealChatReadState(m, effChat);
+            const hasChat = effChat.length > 0;
+            const hasBanner = Boolean(m.coachEditState?.unreadBanner);
+            if (hasChat || hasBanner) {
+              nextMeals[sId] = {
+                ...m,
+                ...(hasChat
+                  ? {
+                      chat: effChat,
+                      chatReadState: { ...(effRead || {}), traineeLastReadAt: localIso },
+                    }
+                  : {}),
+                ...(hasBanner && m.coachEditState
+                  ? { coachEditState: { ...m.coachEditState, unreadBanner: false } }
+                  : {}),
+              };
+              dayChanged = true;
+            }
+          }
+          if (dayChanged) {
+            nextLogs[dKey] = { ...dayLog, meals: nextMeals };
+          }
+        }
+        const nextSaved = (t.savedMeals || []).map((p) => {
+          const effChat = getEffectivePresetChat(p, t);
+          if (effChat.length === 0) return p;
+          const effRead = getEffectivePresetChatReadState(p, effChat);
+          return {
+            ...p,
+            chat: effChat,
+            chatReadState: { ...(effRead || {}), traineeLastReadAt: localIso },
+          };
+        });
+        const nextAlerts = (t.coachMealAlerts || []).map((a) =>
+          a.dismissed ? a : { ...a, dismissed: true, shownOnJournalVisit: true }
+        );
+        const nextPush = (t.pushHistory || []).map((e) =>
+          e.readAt ? e : { ...e, readAt: localIso }
+        );
+        return {
+          ...t,
+          logs: nextLogs,
+          savedMeals: nextSaved,
+          coachMealAlerts: nextAlerts,
+          pushHistory: nextPush,
+        };
+      });
+
+    traineesRef.current = applyReadAll(traineesRef.current);
+    setTrainees(applyReadAll);
+    setOlderUnreadChatAlerts([]);
+
+    try {
+      const res = await fetch('/api/data', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'mark-notifications-read', includeChats: true }),
+      });
+      if (!res.ok) {
+        traineesRef.current = prevTrainees;
+        setTrainees(prevTrainees);
+        setOlderUnreadChatAlerts(prevOlder);
+      }
+    } catch {
+      traineesRef.current = prevTrainees;
+      setTrainees(prevTrainees);
+      setOlderUnreadChatAlerts(prevOlder);
+    }
+  }, [olderUnreadChatAlerts]);
+
+  const handleLoadSpecificDate = useCallback(
+    async (dateIso: string) => {
+      if (!dateIso || !/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return;
+      await fetchAuthorizedData({ includeDate: dateIso });
+    },
+    [fetchAuthorizedData]
+  );
 
   // סנכרון משימות AI פתוחות ב-localStorage וניקוי אוטומטי כשמשימות הסתיימו בשרת
   useEffect(() => {
@@ -5273,6 +5860,15 @@ export default function HomePage() {
             olderLogsInfo={olderLogsInfo}
             loadingOlderLogs={loadingOlderLogs}
             onLoadOlderLogs={handleLoadOlderTraineeLogs}
+            currentUserId={currentUser.id}
+            olderUnreadChatAlerts={olderUnreadChatAlerts}
+            onSendChatMessage={handleSendChatMessage}
+            onEditChatMessage={handleEditChatMessage}
+            onDeleteChatMessage={handleDeleteChatMessage}
+            onMarkChatRead={handleMarkChatRead}
+            onSyncActiveChatThread={handleSyncActiveChatThread}
+            onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
+            onLoadSpecificDate={handleLoadSpecificDate}
           />
         ) : (currentUser.role === 'admin' || currentUser.role === 'coach') &&
           coachPreviewTraineeId &&
@@ -5329,6 +5925,15 @@ export default function HomePage() {
               currentUser.role === 'admin' && adminShowScraperSources
             }
             semanticSearchEnabled={semanticSearchEnabled}
+            currentUserId={currentUser.id}
+            olderUnreadChatAlerts={olderUnreadChatAlerts}
+            onSendChatMessage={handleSendChatMessage}
+            onEditChatMessage={handleEditChatMessage}
+            onDeleteChatMessage={handleDeleteChatMessage}
+            onMarkChatRead={handleMarkChatRead}
+            onSyncActiveChatThread={handleSyncActiveChatThread}
+            onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
+            onLoadSpecificDate={handleLoadSpecificDate}
           />
         ) : (
           <CoachDashboardView
@@ -5351,6 +5956,11 @@ export default function HomePage() {
             onManageToolsAndUnits={handleManageToolsAndUnits}
             onManageQuickChips={handleManageQuickChips}
             onReplySavedMeal={handleReplySavedMeal}
+            onSendChatMessage={handleSendChatMessage}
+            onEditChatMessage={handleEditChatMessage}
+            onDeleteChatMessage={handleDeleteChatMessage}
+            onMarkChatRead={handleMarkChatRead}
+            onSyncActiveChatThread={handleSyncActiveChatThread}
             onRefreshData={() => fetchAuthorizedData({ force: true })}
             coachPushSettings={coachPushSettings}
             onCoachPushSettingsUpdated={setCoachPushSettings}

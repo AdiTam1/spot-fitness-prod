@@ -60,6 +60,8 @@ self.addEventListener('push', (event) => {
         spotMealSlotId: spotData.spotMealSlotId,
         spotTraineeId: spotData.spotTraineeId,
         spotDate: spotData.spotDate,
+        spotPresetId: spotData.spotPresetId,
+        spotFocusChat: spotData.spotFocusChat,
         spotPushId: spotData.spotPushId,
         spotKind: spotData.spotKind,
       },
@@ -93,6 +95,8 @@ self.addEventListener('notificationclick', (event) => {
   let parsedParams = {};
   try {
     const u = new URL(absoluteTargetUrl);
+    const focusParam =
+      data.spotFocusChat ?? u.searchParams.get('spotFocusChat') ?? undefined;
     parsedParams = {
       spotPushId:
         data.spotPushId || u.searchParams.get('spotPushId') || `sw-${Date.now()}`,
@@ -103,15 +107,27 @@ self.addEventListener('notificationclick', (event) => {
       spotTraineeId:
         data.spotTraineeId || u.searchParams.get('spotTraineeId') || undefined,
       spotDate: data.spotDate || u.searchParams.get('spotDate') || undefined,
+      spotPresetId:
+        data.spotPresetId || u.searchParams.get('spotPresetId') || undefined,
+      spotFocusChat:
+        focusParam === true || focusParam === 'true' || focusParam === '1'
+          ? '1'
+          : undefined,
       spotKind: data.spotKind || u.searchParams.get('spotKind') || undefined,
     };
   } catch {
+    const focusParam = data.spotFocusChat;
     parsedParams = {
       spotPushId: data.spotPushId || `sw-${Date.now()}`,
       spotScreen: data.spotScreen || 'journal',
       spotMealSlotId: data.spotMealSlotId,
       spotTraineeId: data.spotTraineeId,
       spotDate: data.spotDate,
+      spotPresetId: data.spotPresetId,
+      spotFocusChat:
+        focusParam === true || focusParam === 'true' || focusParam === '1'
+          ? '1'
+          : undefined,
       spotKind: data.spotKind,
     };
   }

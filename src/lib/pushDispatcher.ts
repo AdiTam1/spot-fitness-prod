@@ -19,10 +19,12 @@ export interface UnifiedPushMessage {
   title: string;
   body: string;
   kind: 'ai-meal' | 'coach' | 'coach-alert' | 'test' | 'app-update';
-  screen: 'meal' | 'journal' | 'metrics' | 'profile' | 'inspector' | 'app-update';
+  screen: 'meal' | 'journal' | 'saved-meals' | 'metrics' | 'profile' | 'inspector' | 'app-update';
   mealSlotId?: string;
   traineeId?: string;
   date?: string;
+  presetId?: string;
+  focusChat?: boolean;
   origin?: string;
 }
 
@@ -75,6 +77,26 @@ export function shouldNotifyTraineeCoachMealChange(
   return true;
 }
 
+/**
+ * Approves sending a push notification for an incoming coach chat message unless the trainee
+ * turned off coachMessages or is actively using the app in foreground within the last 20 seconds.
+ */
+export function shouldNotifyTraineeChatMessage(
+  trainee: TraineeProfile
+): boolean {
+  if (!hasAnyRegisteredPushTarget(trainee)) return false;
+  if (trainee.pushPreferences?.coachMessages === false) return false;
+
+  const fg = trainee.lastForegroundState;
+  if (fg?.isInForeground) {
+    const updatedMs = Date.parse(fg.updatedAt || '');
+    if (Number.isFinite(updatedMs) && Date.now() - updatedMs <= 20_000) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function dispatchPushToTargets(params: {
   fcmTokens?: TraineeFcmTokenEntry[];
   webPushSubscriptions?: TraineeWebPushSubscriptionEntry[];
@@ -105,6 +127,8 @@ export async function dispatchPushToTargets(params: {
             spotMealSlotId: message.mealSlotId,
             spotTraineeId: message.traineeId,
             spotDate: message.date,
+            spotPresetId: message.presetId,
+            spotFocusChat: message.focusChat ? '1' : undefined,
           },
         })
       : Promise.resolve(null),
@@ -118,6 +142,8 @@ export async function dispatchPushToTargets(params: {
           mealSlotId: message.mealSlotId,
           traineeId: message.traineeId,
           date: message.date,
+          presetId: message.presetId,
+          focusChat: message.focusChat,
           origin: message.origin,
         })
       : Promise.resolve(null),

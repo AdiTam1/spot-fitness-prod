@@ -1,9 +1,31 @@
 import type {
+  MealChatSummary,
   TraineeFcmTokenEntry,
   TraineeProfile,
   TraineeWebPushSubscriptionEntry,
 } from '../types/nutrition';
 import { normalizePendingAiJobs } from './aiJobs';
+import {
+  buildMealChatSummary,
+  getMealChatSummary,
+  getPresetChatSummary,
+} from './mealChat';
+
+function isSameChatSummary(
+  a?: MealChatSummary,
+  b?: MealChatSummary
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.count === b.count &&
+    a.unreadForCoach === b.unreadForCoach &&
+    a.unreadForTrainee === b.unreadForTrainee &&
+    a.lastMessageId === b.lastMessageId &&
+    a.lastAt === b.lastAt &&
+    a.lastPreview === b.lastPreview
+  );
+}
 
 export function redactFcmTokens(
   tokens?: TraineeFcmTokenEntry[]
@@ -41,7 +63,7 @@ export function sanitizeTraineeForClient(
 
 /**
  * גרסה קלת-משקל לדאשבורד מאמן/מנהל: שומרת את כל מדדי התזונה, הפריטים, התפריטים והפעילות,
- * ומשמיטה Base64 כבדים (photoStore, photoDataUrls, history, retryPayload) שאינם בשימוש בטבלת הרוסטר.
+ * ומשמיטה Base64 כבדים (photoStore, photoDataUrls, history, retryPayload) ואת מערכי הצ׳אט המלאים (משאירה chatSummary זעיר בלבד).
  * כשמאמן נכנס ל-Preview על מתאמן מסוים נטען המתאמן המלא ישירות עם ?traineeId=...
  */
 export function sanitizeTraineeForRosterList(
@@ -57,15 +79,21 @@ export function sanitizeTraineeForRosterList(
     const slimMeals: typeof rawMeals = {};
     for (const [slotId, meal] of Object.entries(rawMeals)) {
       if (!meal || typeof meal !== 'object') continue;
+      const summary = getMealChatSummary(meal, { date: dateKey, trainee: base });
       const {
         photoDataUrl: _photoDataUrl,
         photoDataUrls: _photoDataUrls,
         photoMetas: _photoMetas,
         photoStore: _photoStore,
         history: _history,
+        chat: _chat,
+        chatReadState: _chatReadState,
+        chatSummary: _oldSummary,
         ...restMeal
       } = meal;
-      slimMeals[slotId] = restMeal;
+      slimMeals[slotId] = summary
+        ? { ...restMeal, chatSummary: summary }
+        : restMeal;
     }
     slimLogs[dateKey] = {
       ...dayLog,
@@ -76,16 +104,26 @@ export function sanitizeTraineeForRosterList(
   const slimSavedMeals = Array.isArray(base.savedMeals)
     ? base.savedMeals.map((preset) => {
         if (!preset || typeof preset !== 'object') return preset;
-        const { photoDataUrl, photoDataUrls, ...restPreset } = preset;
+        const summary = getPresetChatSummary(preset, base);
+        const {
+          photoDataUrl,
+          photoDataUrls,
+          chat: _chat,
+          chatReadState: _chatReadState,
+          chatSummary: _oldSummary,
+          ...restPreset
+        } = preset;
         // השמטת תמונות Base64 כבדות מרשימת הרוסטר (נשלפות לפי דרישה בכניסה למתאמן) תוך שמירת קישורי HTTPS/Storage קצרים
         const singleRemoteUrl = [photoDataUrl, ...(photoDataUrls || [])].find(
           (u) =>
             typeof u === 'string' &&
             (/^https?:\/\//i.test(u.trim()) || u.trim().startsWith('/api/media/view?path='))
         );
-        return singleRemoteUrl
-          ? { ...restPreset, photoDataUrl: singleRemoteUrl }
-          : restPreset;
+        return {
+          ...restPreset,
+          ...(singleRemoteUrl ? { photoDataUrl: singleRemoteUrl } : {}),
+          ...(summary ? { chatSummary: summary } : {}),
+        };
       })
     : base.savedMeals;
 
@@ -209,20 +247,28 @@ export function mergeHydratedTraineeFieldsForRoster(
     if (Array.isArray(incoming.savedMeals) && Array.isArray(prev.savedMeals)) {
       const prevMealById = new Map(prev.savedMeals.map((m) => [m.id, m]));
       const mergedSavedMeals = incoming.savedMeals.map((meal) => {
-        if (meal.photoDataUrl || (meal.photoDataUrls && meal.photoDataUrls.length > 0)) {
-          return meal;
-        }
         const prevMeal = prevMealById.get(meal.id);
-        if (
-          prevMeal &&
+        if (!prevMeal) return meal;
+        const restoreMedia =
+          !meal.photoDataUrl &&
+          !(meal.photoDataUrls && meal.photoDataUrls.length > 0) &&
           prevMeal.updatedAt === meal.updatedAt &&
-          (prevMeal.photoDataUrl || (prevMeal.photoDataUrls && prevMeal.photoDataUrls.length > 0))
-        ) {
+          Boolean(prevMeal.photoDataUrl || (prevMeal.photoDataUrls && prevMeal.photoDataUrls.length > 0));
+        const prevChatSum = Array.isArray(prevMeal.chat)
+          ? buildMealChatSummary(prevMeal.chat, prevMeal.chatReadState)
+          : undefined;
+        const restoreChat =
+          !Array.isArray(meal.chat) &&
+          Array.isArray(prevMeal.chat) &&
+          isSameChatSummary(meal.chatSummary, prevChatSum);
+        if (restoreMedia || restoreChat) {
           savedRestored = true;
           return {
             ...meal,
-            ...(prevMeal.photoDataUrl ? { photoDataUrl: prevMeal.photoDataUrl } : {}),
-            ...(prevMeal.photoDataUrls ? { photoDataUrls: prevMeal.photoDataUrls } : {}),
+            ...(restoreMedia && prevMeal.photoDataUrl ? { photoDataUrl: prevMeal.photoDataUrl } : {}),
+            ...(restoreMedia && prevMeal.photoDataUrls ? { photoDataUrls: prevMeal.photoDataUrls } : {}),
+            ...(restoreChat && prevMeal.chat ? { chat: prevMeal.chat } : {}),
+            ...(restoreChat && prevMeal.chatReadState ? { chatReadState: prevMeal.chatReadState } : {}),
           };
         }
         return meal;
@@ -253,20 +299,43 @@ export function mergeHydratedTraineeFieldsForRoster(
               prevMeal.photoStore ||
               (prevMeal.history && prevMeal.history.length > 0)
           );
-          if (
+          const canRestoreMediaOrHistory =
             incomingWasStripped &&
             prevHasHydratedMediaOrHistory &&
             prevMeal.updatedAt === incMeal.updatedAt &&
-            (prevMeal.items?.length || 0) === (incMeal.items?.length || 0)
-          ) {
+            (prevMeal.items?.length || 0) === (incMeal.items?.length || 0);
+
+          const prevChatSum = Array.isArray(prevMeal.chat)
+            ? buildMealChatSummary(prevMeal.chat, prevMeal.chatReadState)
+            : undefined;
+          const canRestoreChat =
+            !Array.isArray(incMeal.chat) &&
+            Array.isArray(prevMeal.chat) &&
+            isSameChatSummary(incMeal.chatSummary, prevChatSum);
+
+          if (canRestoreMediaOrHistory || canRestoreChat) {
             dayChanged = true;
             mergedMeals[slotId] = {
               ...incMeal,
-              ...(prevMeal.photoDataUrl ? { photoDataUrl: prevMeal.photoDataUrl } : {}),
-              ...(prevMeal.photoDataUrls ? { photoDataUrls: prevMeal.photoDataUrls } : {}),
-              ...(prevMeal.photoMetas ? { photoMetas: prevMeal.photoMetas } : {}),
-              ...(prevMeal.photoStore ? { photoStore: prevMeal.photoStore } : {}),
-              ...(prevMeal.history ? { history: prevMeal.history } : {}),
+              ...(canRestoreMediaOrHistory && prevMeal.photoDataUrl
+                ? { photoDataUrl: prevMeal.photoDataUrl }
+                : {}),
+              ...(canRestoreMediaOrHistory && prevMeal.photoDataUrls
+                ? { photoDataUrls: prevMeal.photoDataUrls }
+                : {}),
+              ...(canRestoreMediaOrHistory && prevMeal.photoMetas
+                ? { photoMetas: prevMeal.photoMetas }
+                : {}),
+              ...(canRestoreMediaOrHistory && prevMeal.photoStore
+                ? { photoStore: prevMeal.photoStore }
+                : {}),
+              ...(canRestoreMediaOrHistory && prevMeal.history
+                ? { history: prevMeal.history }
+                : {}),
+              ...(canRestoreChat && prevMeal.chat ? { chat: prevMeal.chat } : {}),
+              ...(canRestoreChat && prevMeal.chatReadState
+                ? { chatReadState: prevMeal.chatReadState }
+                : {}),
             };
           }
         }
@@ -544,6 +613,13 @@ export function extractGranularTraineeMutation(
         if (prevMeal && nextMeal.history === prevMeal.history) {
           delete compactMeal.history;
         }
+        if (prevMeal && nextMeal.chat === prevMeal.chat) {
+          delete compactMeal.chat;
+        }
+        if (prevMeal && nextMeal.chatReadState === prevMeal.chatReadState) {
+          delete compactMeal.chatReadState;
+        }
+        delete compactMeal.chatSummary;
         return {
           kind: 'upsert-meal-slot',
           traineeId: next.id,
