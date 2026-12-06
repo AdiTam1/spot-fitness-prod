@@ -161,18 +161,26 @@ export function InteractionLayer() {
     })();
 
     // ---------- 3. Keep focused inputs above the keyboard ----------
+    const ensureFocusedInputVisible = (el: HTMLElement | null) => {
+      if (!el || !/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;
+      const v = window.visualViewport;
+      const visibleH = v ? v.height : window.innerHeight;
+      const rect = el.getBoundingClientRect();
+      // Fixed-header inputs (e.g. search) are already above the keyboard; skipping
+      // scrollIntoView prevents iOS Safari from panning the viewport behind fixed sheets.
+      if (rect.top >= 8 && rect.bottom <= visibleH - 10) return;
+      el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    };
     const onFocusIn = (e: FocusEvent) => {
       const el = e.target as HTMLElement | null;
       if (!el || !/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;
-      window.setTimeout(() => el.scrollIntoView({ block: 'center', behavior: 'smooth' }), 300);
+      window.setTimeout(() => ensureFocusedInputVisible(el), 300);
     };
     document.addEventListener('focusin', onFocusIn);
     const vv = window.visualViewport;
     const onViewport = () => {
       const el = document.activeElement as HTMLElement | null;
-      if (el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) {
-        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      }
+      window.requestAnimationFrame(() => ensureFocusedInputVisible(el));
     };
     vv?.addEventListener('resize', onViewport);
 

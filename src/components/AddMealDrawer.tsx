@@ -573,7 +573,7 @@ export function AddMealDrawer({
   const [highlightedMealItemId, setHighlightedMealItemId] = useState<string | null>(null);
   const [chatLightboxImages, setChatLightboxImages] = useState<string[]>([]);
   const [chatLightboxIdx, setChatLightboxIdx] = useState<number | null>(null);
-  const [vvHeight, setVvHeight] = useState<number | null>(null);
+  const [vvRect, setVvRect] = useState<{ offsetTop: number; height: number } | null>(null);
   const [detailPresetActive, setDetailPresetActive] = useState(false);
   const scrollBodyRef = useRef<HTMLDivElement | null>(null);
   const lastChatActivityRef = useRef<number>(Date.now());
@@ -613,19 +613,26 @@ export function AddMealDrawer({
     [effectiveChatMessages, effectiveChatReadState, effectiveViewerRole]
   );
 
-  // iOS Safari virtual keyboard handling — active strictly while Drawer is opened
+  // iOS Safari virtual keyboard handling — frame Drawer.inner to visible visualViewport above keyboard
   useEffect(() => {
     if (!opened || typeof window === 'undefined' || !window.visualViewport) {
-      setVvHeight(null);
+      setVvRect(null);
       return;
     }
     const vv = window.visualViewport;
     const updateVv = () => {
+      const layoutH = window.innerHeight || document.documentElement.clientHeight;
       const h = Math.round(vv.height);
-      if (h > 200 && h < window.innerHeight - 20) {
-        setVvHeight(h);
+      const scale = vv.scale || 1;
+      if (scale < 1.1 && h > 180 && h < layoutH - 80) {
+        const offsetTop = Math.max(0, Math.round(vv.offsetTop));
+        setVvRect((prev) =>
+          prev && prev.offsetTop === offsetTop && prev.height === h
+            ? prev
+            : { offsetTop, height: h }
+        );
       } else {
-        setVvHeight(null);
+        setVvRect((prev) => (prev === null ? prev : null));
       }
     };
     updateVv();
@@ -5026,6 +5033,15 @@ export function AddMealDrawer({
         overlayProps={{ backgroundOpacity: 0.55, blur: 3 }}
         withCloseButton={false}
         styles={{
+          ...(vvRect
+            ? {
+                inner: {
+                  top: `${vvRect.offsetTop}px`,
+                  bottom: 'auto',
+                  height: `${vvRect.height}px`,
+                },
+              }
+            : {}),
           content: {
             maxWidth: 560,
             margin: '0 auto',
@@ -5034,8 +5050,13 @@ export function AddMealDrawer({
             display: 'flex',
             flexDirection: 'column',
             overflow: 'hidden',
-            height: vvHeight ? `${vvHeight}px` : undefined,
-            maxHeight: vvHeight ? `${vvHeight}px` : fullScreen ? '100dvh' : '94dvh',
+            maxHeight: vvRect
+              ? fullScreen
+                ? '100%'
+                : 'calc(100% - max(var(--sa-top, 0px), 10px))'
+              : fullScreen
+              ? '100dvh'
+              : '94dvh',
           },
           body: {
             padding: 0,
