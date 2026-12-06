@@ -3,7 +3,11 @@
  * - Native app (Capacitor): @capacitor/haptics. If the installed APK predates the plugin the call
  *   is rejected and silently ignored, so the web bundle can ship before the next APK build.
  * - Android browsers / PWA: navigator.vibrate with short patterns.
- * - iOS PWA: not supported by the platform (no Vibration API), so this is a no-op there.
+ * - iOS (Safari / home-screen PWA): there is no Vibration API. Safari 18 plays a haptic when an
+ *   <input type="checkbox" switch> is toggled, including by a script-triggered label.click(), so a
+ *   single hidden switch is toggled on user gestures. This is undocumented, unstandardised behaviour:
+ *   it is a best-effort enhancement that silently does nothing where WebKit does not support or
+ *   later removes it. Patterns are approximated with 1-3 taps; intensity cannot be controlled.
  * Users can opt out with localStorage 'spot_haptics' = '0'.
  */
 export type HapticKind = 'selection' | 'light' | 'medium' | 'heavy' | 'success' | 'warning' | 'error';
@@ -78,10 +82,69 @@ async function nativeHaptic(kind: HapticKind): Promise<void> {
   }
 }
 
+// ---- iOS: hidden <input type="checkbox" switch> ----
+// Taps (delay in ms from the call) per kind; each tap is one toggle of the switch.
+const IOS_TAPS: Record<HapticKind, number[]> = {
+  selection: [0],
+  light: [0],
+  medium: [0],
+  heavy: [0, 45],
+  success: [0, 80],
+  warning: [0, 90],
+  error: [0, 70, 140],
+};
+const IOS_MIN_GAP_MS = 35; // toggles closer than this are dropped (feels like one buzz and wastes work)
+let iosLabel: HTMLLabelElement | null = null;
+let iosLastTap = 0;
+
+function isIos(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  // iPadOS 13+ reports as a Mac but has touch points.
+  return /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+}
+
+function iosTap(): void {
+  const now = Date.now();
+  if (now - iosLastTap < IOS_MIN_GAP_MS) return;
+  iosLastTap = now;
+  try {
+    if (!iosLabel || !iosLabel.isConnected) {
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.setAttribute('switch', '');
+      input.tabIndex = -1;
+      input.setAttribute('aria-hidden', 'true');
+      label.setAttribute('aria-hidden', 'true');
+      // Out of layout and out of reach: never focusable, never hit-testable, no scroll or reflow.
+      label.style.cssText =
+        'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;overflow:hidden;';
+      label.appendChild(input);
+      document.body.appendChild(label);
+      iosLabel = label;
+    }
+    iosLabel.click();
+  } catch {
+    // unsupported: no haptic
+  }
+}
+
+function iosHaptic(kind: HapticKind): void {
+  IOS_TAPS[kind].forEach((delay) => {
+    if (delay === 0) iosTap();
+    else window.setTimeout(iosTap, delay);
+  });
+}
+
 export function haptic(kind: HapticKind = 'light'): void {
   if (!enabled()) return;
   if (detectNative()) {
     void nativeHaptic(kind);
+    return;
+  }
+  if (isIos()) {
+    iosHaptic(kind);
     return;
   }
   try {
