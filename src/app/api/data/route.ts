@@ -2297,10 +2297,30 @@ async function handleDataPost(
         );
       }
 
-      const includeChats = body.includeChats !== false;
       const targetPushIds = Array.isArray(body.pushHistoryIds)
         ? new Set(body.pushHistoryIds.map((id: unknown) => sanitizeText(id, 80)).filter(Boolean))
         : null;
+      const targetChatKeys = Array.isArray(body.chatKeys)
+        ? new Set(body.chatKeys.map((k: unknown) => sanitizeText(k, 120)).filter(Boolean))
+        : null;
+      const targetAlertIds = Array.isArray(body.alertIds)
+        ? new Set(body.alertIds.map((id: unknown) => sanitizeText(id, 80)).filter(Boolean))
+        : null;
+      const targetMealEdits = Array.isArray(body.mealEdits)
+        ? new Set(
+            body.mealEdits
+              .map((m: unknown) => {
+                if (!m || typeof m !== 'object') return '';
+                const rec = m as Record<string, unknown>;
+                const d = sanitizeText(rec.date, 20);
+                const s = sanitizeText(rec.mealSlotId, 60);
+                return d && s ? `${d}:${s}` : '';
+              })
+              .filter(Boolean)
+          )
+        : null;
+      const isScoped = Boolean(targetPushIds || targetChatKeys || targetAlertIds || targetMealEdits);
+      const includeChats = body.includeChats !== false && (!isScoped || Boolean(targetChatKeys));
 
       let updatedChatsCount = 0;
       let updatedPushCount = 0;
@@ -2318,7 +2338,21 @@ async function handleDataPost(
         const nextPushHistory = Array.isArray(t.pushHistory)
           ? t.pushHistory.map((entry) => {
               if (!entry || entry.readAt) return entry;
-              if (targetPushIds && !targetPushIds.has(entry.id)) return entry;
+              if (isScoped) {
+                const matchesId = Boolean(targetPushIds && targetPushIds.has(entry.id));
+                const matchesChat = Boolean(
+                  targetChatKeys &&
+                    ((entry.sourceChatKey && targetChatKeys.has(entry.sourceChatKey)) ||
+                      (entry.presetId && targetChatKeys.has(`preset:${entry.presetId}`)) ||
+                      (entry.targetDate &&
+                        entry.targetMealSlotId &&
+                        targetChatKeys.has(`meal:${entry.targetDate}:${entry.targetMealSlotId}`)))
+                );
+                const matchesAlert = Boolean(
+                  targetAlertIds && entry.sourceAlertId && targetAlertIds.has(entry.sourceAlertId)
+                );
+                if (!matchesId && !matchesChat && !matchesAlert) return entry;
+              }
               changed = true;
               updatedPushCount += 1;
               return { ...entry, readAt: nowIso };
@@ -2328,6 +2362,13 @@ async function handleDataPost(
         const nextAlerts = Array.isArray(t.coachMealAlerts)
           ? t.coachMealAlerts.map((a) => {
               if (!a || (a.dismissed && a.shownOnJournalVisit)) return a;
+              if (isScoped) {
+                const matchesAlert = Boolean(targetAlertIds && targetAlertIds.has(a.id));
+                const matchesEdit = Boolean(
+                  targetMealEdits && targetMealEdits.has(`${a.date}:${a.mealSlotId}`)
+                );
+                if (!matchesAlert && !matchesEdit) return a;
+              }
               changed = true;
               updatedAlertsCount += 1;
               return { ...a, dismissed: true, shownOnJournalVisit: true };
@@ -2335,7 +2376,7 @@ async function handleDataPost(
           : t.coachMealAlerts;
 
         let nextLogs = t.logs;
-        if (t.logs) {
+        if (t.logs && (!isScoped || includeChats || Boolean(targetMealEdits))) {
           for (const [dKey, dVal] of Object.entries(t.logs)) {
             if (!dVal?.meals) continue;
             let dayChanged = false;
@@ -2344,7 +2385,11 @@ async function handleDataPost(
               if (!meal) continue;
               let nextMeal = meal;
               let mealChanged = false;
-              if (meal.coachEditState?.unreadBanner) {
+              const matchesEdit = !isScoped || Boolean(targetMealEdits?.has(`${dKey}:${slotId}`));
+              const matchesChat =
+                includeChats &&
+                (!isScoped || Boolean(targetChatKeys?.has(`meal:${dKey}:${slotId}`)));
+              if (matchesEdit && meal.coachEditState?.unreadBanner) {
                 mealChanged = true;
                 nextMeal = {
                   ...nextMeal,
@@ -2354,7 +2399,7 @@ async function handleDataPost(
                   },
                 };
               }
-              if (includeChats) {
+              if (matchesChat) {
                 const summary = getMealChatSummary(meal, { date: dKey, trainee: t });
                 if (summary && summary.unreadForTrainee > 0) {
                   const mat = materializeLegacyMealChatOnWrite(meal, {
@@ -2395,6 +2440,7 @@ async function handleDataPost(
           let savedChanged = false;
           const mappedSaved = t.savedMeals.map((preset) => {
             if (!preset) return preset;
+            if (isScoped && !targetChatKeys?.has(`preset:${preset.id}`)) return preset;
             const summary = getPresetChatSummary(preset, t);
             if (!summary || summary.unreadForTrainee <= 0) return preset;
             const mat = materializeLegacyPresetChatOnWrite(preset, t);

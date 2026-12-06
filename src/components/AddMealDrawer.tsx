@@ -158,6 +158,7 @@ import {
 import {
   buildQuotedTargetsFromSelectedIds,
   countUnreadChatMessages,
+  formatChatMessagePreview,
   getEffectiveMealChat,
   getEffectiveMealChatReadState,
 } from '@/lib/mealChat';
@@ -177,6 +178,154 @@ import {
 } from '@/lib/telemetry/clientTracker';
 import { barcodesEqual, isGtinLength, normalizeBarcodeInput } from '@/lib/barcode';
 import { aiBadgeFor, aiOriginOf, sourceHost } from '@/lib/aiBadge';
+
+function areMacrosEquivalent(
+  a: MacroTargets | undefined,
+  b: MacroTargets | undefined
+): boolean {
+  const ma = a || { calories: 0, protein: 0, carbs: 0, fat: 0 };
+  const mb = b || { calories: 0, protein: 0, carbs: 0, fat: 0 };
+  return (
+    Math.round(ma.calories || 0) === Math.round(mb.calories || 0) &&
+    Math.round((ma.protein || 0) * 10) === Math.round((mb.protein || 0) * 10) &&
+    Math.round((ma.carbs || 0) * 10) === Math.round((mb.carbs || 0) * 10) &&
+    Math.round((ma.fat || 0) * 10) === Math.round((mb.fat || 0) * 10)
+  );
+}
+
+function areLoggedItemsEquivalent(a: LoggedFoodItem, b: LoggedFoodItem): boolean {
+  if (a.id !== b.id) return false;
+  if (a.name.trim() !== b.name.trim()) return false;
+  if (Math.round((a.grams || 0) * 10) !== Math.round((b.grams || 0) * 10)) return false;
+  if (
+    (normalizeHhMmTime(a.itemTime || '') || '') !==
+    (normalizeHhMmTime(b.itemTime || '') || '')
+  ) {
+    return false;
+  }
+  if (!areMacrosEquivalent(a.macros, b.macros)) return false;
+
+  const ac = a.components || [];
+  const bc = b.components || [];
+  if (ac.length !== bc.length) return false;
+  if (ac.length === 0) {
+    // Allow automatic `"150 גרם"` reformatting back to original unitLabel when grams & macros already reverted
+    const aUnit = (a.unitLabel || '').trim();
+    const bUnit = (b.unitLabel || '').trim();
+    if (aUnit !== bUnit) {
+      const aAutoGrams = /^\d+(?:\.\d+)?\s*גרם$/.test(aUnit);
+      const bAutoGrams = /^\d+(?:\.\d+)?\s*גרם$/.test(bUnit);
+      if (!aAutoGrams && !bAutoGrams && aUnit && bUnit) {
+        return false;
+      }
+    }
+    return true;
+  }
+  for (let i = 0; i < ac.length; i++) {
+    if (!areLoggedItemsEquivalent(ac[i], bc[i])) return false;
+  }
+  return true;
+}
+
+function withinRoundingDrift(a: MacroTargets, b: MacroTargets): boolean {
+  return (
+    Math.abs((a.calories || 0) - (b.calories || 0)) <= 6 &&
+    Math.abs((a.protein || 0) - (b.protein || 0)) <= 1.2 &&
+    Math.abs((a.carbs || 0) - (b.carbs || 0)) <= 1.2 &&
+    Math.abs((a.fat || 0) - (b.fat || 0)) <= 1.2
+  );
+}
+
+function snapBackToBaseItemIfReverted(
+  nextItem: LoggedFoodItem,
+  prevItem: LoggedFoodItem | undefined,
+  baseItem: LoggedFoodItem | undefined
+): LoggedFoodItem {
+  if (!baseItem || nextItem.id !== baseItem.id) return nextItem;
+  const sameTime =
+    (normalizeHhMmTime(nextItem.itemTime || '') || '') ===
+    (normalizeHhMmTime(baseItem.itemTime || '') || '');
+  const nextComps = nextItem.components || [];
+  const baseComps = baseItem.components || [];
+  const prevComps = prevItem?.components || [];
+
+  if (nextComps.length === 0 && baseComps.length === 0) {
+    const gramsChangedThisStep =
+      !prevItem ||
+      Math.round((prevItem.grams || 0) * 10) !== Math.round((nextItem.grams || 0) * 10);
+    if (
+      gramsChangedThisStep &&
+      nextItem.name.trim() === baseItem.name.trim() &&
+      Math.round((nextItem.grams || 0) * 10) === Math.round((baseItem.grams || 0) * 10) &&
+      withinRoundingDrift(nextItem.macros, baseItem.macros)
+    ) {
+      return {
+        ...baseItem,
+        ...(sameTime ? {} : { itemTime: nextItem.itemTime }),
+      };
+    }
+    return nextItem;
+  }
+
+  if (nextComps.length > 0 && nextComps.length === baseComps.length) {
+    let anySnapped = false;
+    const snappedComps = nextComps.map((nc, idx) => {
+      const bc = baseComps[idx];
+      const pc = prevComps[idx];
+      if (!bc || nc.id !== bc.id) return nc;
+      const compGramsChanged =
+        !pc || Math.round((pc.grams || 0) * 10) !== Math.round((nc.grams || 0) * 10);
+      if (
+        compGramsChanged &&
+        nc.name.trim() === bc.name.trim() &&
+        Math.round((nc.grams || 0) * 10) === Math.round((bc.grams || 0) * 10) &&
+        withinRoundingDrift(nc.macros, bc.macros)
+      ) {
+        anySnapped = true;
+        return {
+          ...bc,
+          ...(
+            (normalizeHhMmTime(nc.itemTime || '') || '') ===
+            (normalizeHhMmTime(bc.itemTime || '') || '')
+              ? {}
+              : { itemTime: nc.itemTime }
+          ),
+        };
+      }
+      return nc;
+    });
+
+    if (
+      anySnapped &&
+      nextItem.name.trim() === baseItem.name.trim() &&
+      snappedComps.every((c, idx) => areLoggedItemsEquivalent(c, baseComps[idx]))
+    ) {
+      return {
+        ...baseItem,
+        ...(sameTime ? {} : { itemTime: nextItem.itemTime }),
+      };
+    }
+    if (anySnapped) {
+      return recalculateParentDish({ ...nextItem, components: snappedComps });
+    }
+  }
+  return nextItem;
+}
+
+function scrollElementIntoViewWhenReady(elementId: string, expandWait: boolean) {
+  if (typeof document === 'undefined') return;
+  const delays = expandWait ? [35, 160, 280, 410] : [20, 120];
+  delays.forEach((ms, idx) => {
+    setTimeout(() => {
+      const el = document.getElementById(elementId);
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.height > 0 || idx === delays.length - 1) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, ms);
+  });
+}
 
 function formatDrawerDateLabel(selectedDate?: string): { dayTag: string; shortDate: string } | null {
   if (!selectedDate || !/^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) return null;
@@ -297,6 +446,7 @@ interface AddMealDrawerProps {
   onCancelAiJob?: (jobId: string, traineeId?: string) => void | Promise<void>;
   currentUserId?: string;
   focusChat?: boolean;
+  focusCoachEdits?: boolean;
   highlightMessageId?: string | null;
   externalSavedPresetId?: string | null;
   externalFocusSavedPresetChat?: boolean;
@@ -395,6 +545,7 @@ export function AddMealDrawer({
   onCancelAiJob,
   currentUserId = traineeId || '',
   focusChat = false,
+  focusCoachEdits = false,
   highlightMessageId = null,
   externalSavedPresetId = null,
   externalFocusSavedPresetChat = false,
@@ -412,6 +563,7 @@ export function AddMealDrawer({
   const [items, setItems] = useState<LoggedFoodItem[]>([]);
 
   // Meal chat & VisualViewport keyboard state
+  const [chatModuleOpen, setChatModuleOpen] = useState(false);
   const [chatReplyToMsg, setChatReplyToMsg] = useState<MealChatMessage | null>(null);
   const [chatQuotedTargets, setChatQuotedTargets] = useState<MealChatQuotedTarget[]>([]);
   const [chatEditingMsg, setChatEditingMsg] = useState<MealChatMessage | null>(null);
@@ -484,10 +636,11 @@ export function AddMealDrawer({
     };
   }, [opened]);
 
-  // Mark thread read when viewing meal-items and there are unread messages
+  // Mark thread read strictly when chat module is opened & visible (!isCoachPreview)
   useEffect(() => {
     if (
       !opened ||
+      !chatModuleOpen ||
       isCoachPreview ||
       activeTab !== 'meal-items' ||
       !traineeId ||
@@ -510,6 +663,8 @@ export function AddMealDrawer({
     });
   }, [
     opened,
+    chatModuleOpen,
+    isCoachPreview,
     activeTab,
     traineeId,
     selectedDate,
@@ -520,10 +675,11 @@ export function AddMealDrawer({
     onMarkChatRead,
   ]);
 
-  // 8-second ?since= Active-Chat Poll ONLY while viewing meal-items chat, tab visible, online, idle < 3min
+  // 8-second ?since= Active-Chat Poll ONLY while chat module is open, tab visible, online, idle < 3min
   useEffect(() => {
     if (
       !opened ||
+      !chatModuleOpen ||
       activeTab !== 'meal-items' ||
       !traineeId ||
       !selectedDate ||
@@ -573,19 +729,72 @@ export function AddMealDrawer({
         chatPollTimerRef.current = null;
       }
     };
-  }, [opened, activeTab, traineeId, selectedDate, mealSlot?.id, onSyncActiveChatThread]);
+  }, [opened, chatModuleOpen, activeTab, traineeId, selectedDate, mealSlot?.id, onSyncActiveChatThread]);
 
-  // Auto-scroll to chat section when opened from a chat notification/push
+  // Auto-open/scroll to chat (or highlight edited/quoted item) when launched from notification
   useEffect(() => {
-    if (!opened || !focusChat || activeTab !== 'meal-items') return;
-    const timer = setTimeout(() => {
-      const targetEl = highlightMessageId
-        ? document.getElementById(`spot-chat-msg-${highlightMessageId}`)
-        : document.getElementById('spot-meal-chat-section');
-      targetEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }, 180);
-    return () => clearTimeout(timer);
-  }, [opened, focusChat, activeTab, highlightMessageId]);
+    if (!opened || activeTab !== 'meal-items') return;
+    if (focusChat) {
+      setChatModuleOpen(true);
+      setChatComposerExpanded(true);
+      if (highlightMessageId) {
+        const msg = effectiveChatMessages.find((m) => m.id === highlightMessageId);
+        const qt = msg?.quotedTargets?.[0];
+        if (qt) {
+          const qtDomId = qt.componentId || qt.itemId;
+          if (qt.componentId) setEditingItemId(qt.itemId);
+          setHighlightedMealItemId(qtDomId);
+          setTimeout(() => {
+            setHighlightedMealItemId((prev) => (prev === qtDomId ? null : prev));
+          }, 3000);
+        }
+      }
+      const targetElId = highlightMessageId
+        ? `spot-chat-msg-${highlightMessageId}`
+        : 'spot-meal-chat-section';
+      scrollElementIntoViewWhenReady(targetElId, true);
+      return;
+    }
+
+    if (focusCoachEdits && items.length > 0) {
+      let targetItemId: string | null = null;
+      let parentExpandId: string | null = null;
+      for (const it of items) {
+        if (it.coachBadge === 'new' || it.coachBadge === 'edited') {
+          targetItemId = it.id;
+          break;
+        }
+        const compMatch = (it.components || []).find(
+          (c) => c.coachBadge === 'new' || c.coachBadge === 'edited'
+        );
+        if (compMatch) {
+          parentExpandId = it.id;
+          targetItemId = compMatch.id;
+          break;
+        }
+      }
+      if (targetItemId) {
+        if (parentExpandId) setEditingItemId(parentExpandId);
+        setHighlightedMealItemId(targetItemId);
+        scrollElementIntoViewWhenReady(
+          `spot-meal-item-${targetItemId}`,
+          Boolean(parentExpandId)
+        );
+        const timer = setTimeout(() => {
+          setHighlightedMealItemId((prev) => (prev === targetItemId ? null : prev));
+        }, 3200);
+        return () => clearTimeout(timer);
+      }
+    }
+  }, [
+    opened,
+    focusChat,
+    focusCoachEdits,
+    activeTab,
+    highlightMessageId,
+    effectiveChatMessages,
+    items,
+  ]);
 
   const handleQuoteItemToChat = (qt: MealChatQuotedTarget) => {
     lastChatActivityRef.current = Date.now();
@@ -596,23 +805,23 @@ export function AddMealDrawer({
       );
       return dup ? prev : [...prev, qt].slice(0, 20);
     });
+    setChatModuleOpen(true);
     setChatComposerExpanded(true);
     setFocusChatNonce((n) => n + 1);
+    scrollElementIntoViewWhenReady('spot-meal-chat-section', true);
   };
 
   const handleJumpToQuotedTarget = (qt: MealChatQuotedTarget) => {
     const targetDomId = qt.componentId || qt.itemId;
+    const needsExpand = Boolean(qt.componentId && editingItemId !== qt.itemId);
     if (qt.componentId) {
       setEditingItemId(qt.itemId);
     }
     setHighlightedMealItemId(targetDomId);
-    setTimeout(() => {
-      const el = document.getElementById(`spot-meal-item-${targetDomId}`);
-      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }, qt.componentId ? 140 : 20);
+    scrollElementIntoViewWhenReady(`spot-meal-item-${targetDomId}`, needsExpand);
     setTimeout(() => {
       setHighlightedMealItemId((prev) => (prev === targetDomId ? null : prev));
-    }, 1800);
+    }, 2200);
   };
   const [photoDataUrl, setPhotoDataUrl] = useState<string | undefined>(
     undefined
@@ -764,17 +973,21 @@ export function AddMealDrawer({
   const [savingSelectedPreset, setSavingSelectedPreset] = useState(false);
   const [fsZoomScale, setFsZoomScale] = useState(1);
   const [fsPanOffset, setFsPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [fsDismissY, setFsDismissY] = useState(0);
+  const [fsSwipingDown, setFsSwipingDown] = useState(false);
   const [fsGestureActive, setFsGestureActive] = useState(false);
   const fsStageRef = useRef<HTMLDivElement | null>(null);
   const fsLastTapTsRef = useRef<number>(0);
   const fsGestureRef = useRef<{
-    mode: 'none' | 'pinch' | 'pan' | 'swipe';
+    mode: 'none' | 'pinch' | 'pan' | 'swipe' | 'dismiss';
     startDist: number;
     startScale: number;
     startX: number;
     startY: number;
     startPanX: number;
     startPanY: number;
+    startTime: number;
+    eligibleDismiss: boolean;
   }>({
     mode: 'none',
     startDist: 0,
@@ -783,6 +996,8 @@ export function AddMealDrawer({
     startY: 0,
     startPanX: 0,
     startPanY: 0,
+    startTime: 0,
+    eligibleDismiss: false,
   });
   const [mealTime, setMealTime] = useState<string>('');
   const [toolsInitialSection, setToolsInitialSection] = useState<'tools' | 'units'>('units');
@@ -1042,6 +1257,8 @@ export function AddMealDrawer({
         setActiveHeroPhotoIdx(0);
         setFsZoomScale(1);
         setFsPanOffset({ x: 0, y: 0 });
+        setFsDismissY(0);
+        setFsSwipingDown(false);
         setSaveSelectedPresetOpen(false);
         pendingBgAdjustDraftRef.current = null;
         setMealTime(existingEntry?.mealTime || mealSlot.timeHint || '');
@@ -1058,6 +1275,7 @@ export function AddMealDrawer({
         setChatReplyToMsg(null);
         setChatQuotedTargets([]);
         setChatEditingMsg(null);
+        setChatModuleOpen(Boolean(focusChat));
         setChatComposerExpanded(Boolean(focusChat));
         setHighlightedMealItemId(null);
         chatSyncStampRef.current = undefined;
@@ -1089,6 +1307,27 @@ export function AddMealDrawer({
         }
         stopVoiceRecording(false);
       } else {
+        if (
+          !hadInitialItemsRef.current &&
+          itemsRef.current.length === 0 &&
+          deletedLocalIdsRef.current.size === 0 &&
+          (existingEntry?.items?.length ||
+            existingEntry?.photoDataUrl ||
+            existingEntry?.photoDataUrls?.length ||
+            existingEntry?.photoStore?.length)
+        ) {
+          hadInitialItemsRef.current = Boolean(existingEntry.items?.length);
+          const delayedPhotos = resolveMealPhotos(existingEntry);
+          setItems(existingEntry.items ? [...existingEntry.items] : []);
+          setMealTime(existingEntry.mealTime || mealSlot.timeHint || '');
+          setPhotoDataUrl(delayedPhotos[0] || existingEntry.photoDataUrl);
+          setSuggestedExtras(
+            filterUnacceptedSuggestedExtras(
+              existingEntry.aiSuggestedExtras,
+              existingEntry.items
+            )
+          );
+        }
         // A rollback that arrives through the server data (whatever the timing of the awaited
         // call in the history tab) replaces the local draft once; never merge it into stale items.
         const rollbackHead = existingEntry?.history?.[0];
@@ -3140,7 +3379,13 @@ export function AddMealDrawer({
   };
 
   const updateLoggedItemFull = (nextItem: LoggedFoodItem) => {
-    setItems((prev) => prev.map((it) => (it.id === nextItem.id ? nextItem : it)));
+    const baseItem = existingEntryRef.current?.items?.find((b) => b.id === nextItem.id);
+    setItems((prev) =>
+      prev.map((it) => {
+        if (it.id !== nextItem.id) return it;
+        return snapBackToBaseItemIfReverted(nextItem, it, baseItem);
+      })
+    );
   };
 
   const handleToggleSelectTop = (item: LoggedFoodItem) => {
@@ -3360,7 +3605,7 @@ export function AddMealDrawer({
           if (
             parsedG === undefined ||
             parsedG <= 0 ||
-            Math.round(parsedG * 10) / 10 !== Math.round(it.grams * 10) / 10
+            Math.round(parsedG * 10) !== Math.round((it.grams || 0) * 10)
           ) {
             return true;
           }
@@ -3370,8 +3615,10 @@ export function AddMealDrawer({
           if (d[k] === undefined) return false;
           const p = parseOptionalDecimal(d[k]);
           if (p === undefined || p < 0) return true;
-          const norm = k === 'calories' ? Math.round(p) : Math.round(p * 10) / 10;
-          return norm !== it.macros[k];
+          if (k === 'calories') {
+            return Math.round(p) !== Math.round(it.macros.calories || 0);
+          }
+          return Math.round(p * 10) !== Math.round((it.macros[k] || 0) * 10);
         });
       }),
     [items, itemFieldDrafts]
@@ -3404,19 +3651,7 @@ export function AddMealDrawer({
       const cur = items[idx];
       const base = initialItems[idx];
       if (!cur || !base) return true;
-      if (
-        cur.id !== base.id ||
-        cur.name.trim() !== base.name.trim() ||
-        Math.round(cur.grams * 10) / 10 !== Math.round(base.grams * 10) / 10 ||
-        (cur.unitLabel || '') !== (base.unitLabel || '') ||
-        (normalizeHhMmTime(cur.itemTime || '') || '') !==
-          (normalizeHhMmTime(base.itemTime || '') || '') ||
-        Math.round(cur.macros.calories) !== Math.round(base.macros.calories) ||
-        Math.round(cur.macros.protein * 10) !== Math.round(base.macros.protein * 10) ||
-        Math.round(cur.macros.carbs * 10) !== Math.round(base.macros.carbs * 10) ||
-        Math.round(cur.macros.fat * 10) !== Math.round(base.macros.fat * 10) ||
-        JSON.stringify(cur.components || []) !== JSON.stringify(base.components || [])
-      ) {
+      if (!areLoggedItemsEquivalent(cur, base)) {
         return true;
       }
     }
@@ -8589,47 +8824,211 @@ export function AddMealDrawer({
                   </div>
                 )}
 
-                {traineeId && selectedDate && (onSendChatMessage || effectiveChatMessages.length > 0) && (
-                  <MealChatSection
-                    messages={effectiveChatMessages}
-                    readState={effectiveChatReadState}
-                    currentUserId={currentUserId}
-                    currentUserRole={actorRole}
-                    isCoachPreview={isCoachPreview}
-                    highlightMessageId={highlightMessageId}
-                    onReplyToMessage={(msg) => {
-                      lastChatActivityRef.current = Date.now();
-                      setChatEditingMsg(null);
-                      setChatReplyToMsg(msg);
-                      setChatComposerExpanded(true);
-                      setFocusChatNonce((n) => n + 1);
-                    }}
-                    onEditMessage={(msg) => {
-                      lastChatActivityRef.current = Date.now();
-                      setChatReplyToMsg(null);
-                      setChatQuotedTargets([]);
-                      setChatEditingMsg(msg);
-                      setChatComposerExpanded(true);
-                      setFocusChatNonce((n) => n + 1);
-                    }}
-                    onDeleteMessage={async (msg) => {
-                      if (!onDeleteChatMessage) return { ok: false, error: 'מחיקה אינה זמינה' };
-                      return await onDeleteChatMessage({
-                        traineeId,
-                        targetKind: 'logged_meal',
-                        date: selectedDate,
-                        mealSlotId: mealSlot.id,
-                        messageId: msg.id,
-                      });
-                    }}
-                    onJumpToQuotedTarget={handleJumpToQuotedTarget}
-                    onOpenPhoto={(url, all) => {
-                      setChatLightboxImages(all);
-                      const idx = all.indexOf(url);
-                      setChatLightboxIdx(idx >= 0 ? idx : 0);
-                    }}
-                  />
-                )}
+                {traineeId && selectedDate && (onSendChatMessage || effectiveChatMessages.length > 0) && (() => {
+                  const activeMealChatMsgs = effectiveChatMessages.filter((m) => !m.deleted);
+                  const latestMealChatMsg = activeMealChatMsgs[activeMealChatMsgs.length - 1];
+                  const senderInitial = (
+                    latestMealChatMsg?.senderName ||
+                    (latestMealChatMsg?.senderRole === 'trainee' ? 'א' : 'מ')
+                  )
+                    .trim()
+                    .slice(0, 1);
+
+                  if (!chatModuleOpen) {
+                    return (
+                      <button
+                        type="button"
+                        id="spot-meal-chat-section"
+                        onClick={() => {
+                          lastChatActivityRef.current = Date.now();
+                          setChatModuleOpen(true);
+                          setChatComposerExpanded(true);
+                          setFocusChatNonce((n) => n + 1);
+                          scrollElementIntoViewWhenReady('spot-meal-chat-section', true);
+                        }}
+                        style={{
+                          width: '100%',
+                          textAlign: 'right',
+                          padding: '12px 14px',
+                          borderRadius: 18,
+                          background:
+                            unreadChatCount > 0
+                              ? 'rgba(204, 255, 0, 0.08)'
+                              : 'var(--surface-2)',
+                          border:
+                            unreadChatCount > 0
+                              ? '1px solid var(--accent-soft)'
+                              : '1px solid var(--line)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8,
+                          cursor: 'pointer',
+                          fontFamily: 'inherit',
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <MessageSquare size={15} color="var(--accent-volt)" />
+                            <span style={{ fontSize: 13.5, fontWeight: 800, color: 'var(--text)' }}>
+                              שיחה מול מאמן
+                            </span>
+                            {activeMealChatMsgs.length > 0 && (
+                              <span
+                                className="num-mono"
+                                style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-3)' }}
+                              >
+                                {activeMealChatMsgs.length}
+                              </span>
+                            )}
+                            {unreadChatCount > 0 && (
+                              <span
+                                className="num-mono"
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: 800,
+                                  padding: '1px 8px',
+                                  borderRadius: 999,
+                                  background: 'var(--accent)',
+                                  color: '#050608',
+                                }}
+                              >
+                                {unreadChatCount} חדשות
+                              </span>
+                            )}
+                          </div>
+                          <ChevronDown size={15} color="var(--text-3)" />
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                          <span
+                            aria-hidden
+                            style={{
+                              width: 26,
+                              height: 26,
+                              borderRadius: 999,
+                              background:
+                                latestMealChatMsg?.senderRole === 'trainee'
+                                  ? 'var(--surface-3, var(--fill-1))'
+                                  : 'rgba(204, 255, 0, 0.16)',
+                              color:
+                                latestMealChatMsg?.senderRole === 'trainee'
+                                  ? 'var(--text-2)'
+                                  : 'var(--accent-volt)',
+                              fontSize: 11.5,
+                              fontWeight: 800,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              flexShrink: 0,
+                            }}
+                          >
+                            {latestMealChatMsg ? senderInitial : '?'}
+                          </span>
+                          <span
+                            style={{
+                              flex: 1,
+                              fontSize: 12.5,
+                              color: latestMealChatMsg ? 'var(--text-2)' : 'var(--text-3)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              display: '-webkit-box',
+                              WebkitLineClamp: 2,
+                              WebkitBoxOrient: 'vertical',
+                              lineHeight: 1.4,
+                            }}
+                          >
+                            {latestMealChatMsg
+                              ? `${latestMealChatMsg.senderName || ''}: ${formatChatMessagePreview(
+                                  latestMealChatMsg,
+                                  110
+                                )}`
+                              : 'יש שאלה על הארוחה? לחץ לפתיחת שיחה מול המאמן...'}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  }
+
+                  return (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setChatModuleOpen(false);
+                            setChatComposerExpanded(false);
+                          }}
+                          style={{
+                            height: 26,
+                            padding: '0 10px',
+                            borderRadius: 999,
+                            border: '1px solid var(--line)',
+                            background: 'var(--surface-2)',
+                            color: 'var(--text-3)',
+                            fontSize: 11,
+                            fontWeight: 700,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            cursor: 'pointer',
+                            fontFamily: 'inherit',
+                          }}
+                        >
+                          <X size={12} />
+                          <span>כווץ שיחה</span>
+                        </button>
+                      </div>
+                      <MealChatSection
+                        messages={effectiveChatMessages}
+                        readState={effectiveChatReadState}
+                        currentUserId={currentUserId}
+                        currentUserRole={actorRole}
+                        isCoachPreview={isCoachPreview}
+                        highlightMessageId={highlightMessageId}
+                        onReplyToMessage={(msg) => {
+                          lastChatActivityRef.current = Date.now();
+                          setChatEditingMsg(null);
+                          setChatReplyToMsg(msg);
+                          setChatModuleOpen(true);
+                          setChatComposerExpanded(true);
+                          setFocusChatNonce((n) => n + 1);
+                        }}
+                        onEditMessage={(msg) => {
+                          lastChatActivityRef.current = Date.now();
+                          setChatReplyToMsg(null);
+                          setChatQuotedTargets([]);
+                          setChatEditingMsg(msg);
+                          setChatModuleOpen(true);
+                          setChatComposerExpanded(true);
+                          setFocusChatNonce((n) => n + 1);
+                        }}
+                        onDeleteMessage={async (msg) => {
+                          if (!onDeleteChatMessage) return { ok: false, error: 'מחיקה אינה זמינה' };
+                          return await onDeleteChatMessage({
+                            traineeId,
+                            targetKind: 'logged_meal',
+                            date: selectedDate,
+                            mealSlotId: mealSlot.id,
+                            messageId: msg.id,
+                          });
+                        }}
+                        onJumpToQuotedTarget={handleJumpToQuotedTarget}
+                        onOpenPhoto={(url, all) => {
+                          setChatLightboxImages(all);
+                          const idx = all.indexOf(url);
+                          setChatLightboxIdx(idx >= 0 ? idx : 0);
+                        }}
+                      />
+                    </div>
+                  );
+                })()}
 
                 {!selectionMode && items.length > 0 && onSavedMealAction && (
                   <div
@@ -8889,8 +9288,10 @@ export function AddMealDrawer({
                       });
                       setSelectionMode(false);
                       setSelectedIds(new Set());
+                      setChatModuleOpen(true);
                       setChatComposerExpanded(true);
                       setFocusChatNonce((n) => n + 1);
+                      scrollElementIntoViewWhenReady('spot-meal-chat-section', true);
                     }}
                     className="glass"
                     style={{
@@ -8935,6 +9336,7 @@ export function AddMealDrawer({
             ) : (onSendChatMessage &&
                 traineeId &&
                 selectedDate &&
+                chatModuleOpen &&
                 (!hasMealChanges || chatComposerExpanded)) ? (
               <MealChatComposer
                 traineeId={traineeId}
@@ -9073,7 +9475,7 @@ export function AddMealDrawer({
                     </>
                   )}
                 </button>
-                {onSendChatMessage && traineeId && selectedDate && (
+                {onSendChatMessage && traineeId && selectedDate && chatModuleOpen && (
                   <button
                     type="button"
                     className="glass"
@@ -10046,12 +10448,20 @@ export function AddMealDrawer({
           setHeroLightboxOpen(false);
           setFsZoomScale(1);
           setFsPanOffset({ x: 0, y: 0 });
+          setFsDismissY(0);
+          setFsSwipingDown(false);
         }}
         fullScreen
         withCloseButton={false}
         zIndex={310}
         styles={{
-          content: { background: '#050608', color: '#fff', display: 'flex', flexDirection: 'column' },
+          content: {
+            background: `rgba(5, 6, 8, ${Math.max(0.25, 1 - fsDismissY / 360)})`,
+            color: '#fff',
+            display: 'flex',
+            flexDirection: 'column',
+            transition: fsSwipingDown ? 'none' : 'background 0.18s ease',
+          },
           body: { padding: 0, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' },
         }}
       >
@@ -10072,6 +10482,8 @@ export function AddMealDrawer({
               setHeroLightboxOpen(false);
               setFsZoomScale(1);
               setFsPanOffset({ x: 0, y: 0 });
+              setFsDismissY(0);
+              setFsSwipingDown(false);
             }}
           >
             <X size={20} strokeWidth={2.3} />
@@ -10139,7 +10551,11 @@ export function AddMealDrawer({
                 startY: (t1.clientY + t2.clientY) / 2,
                 startPanX: fsPanOffset.x,
                 startPanY: fsPanOffset.y,
+                startTime: Date.now(),
+                eligibleDismiss: false,
               };
+              setFsDismissY(0);
+              setFsSwipingDown(false);
               setFsGestureActive(true);
               return;
             }
@@ -10156,6 +10572,8 @@ export function AddMealDrawer({
                   setFsPanOffset({ x: 0, y: 0 });
                 }
                 fsGestureRef.current.mode = 'none';
+                setFsDismissY(0);
+                setFsSwipingDown(false);
                 return;
               }
               fsLastTapTsRef.current = now;
@@ -10168,9 +10586,12 @@ export function AddMealDrawer({
                   startY: t.clientY,
                   startPanX: fsPanOffset.x,
                   startPanY: fsPanOffset.y,
+                  startTime: now,
+                  eligibleDismiss: false,
                 };
                 setFsGestureActive(true);
               } else {
+                const winH = typeof window !== 'undefined' ? window.innerHeight : 800;
                 fsGestureRef.current = {
                   mode: 'swipe',
                   startDist: 1,
@@ -10179,6 +10600,8 @@ export function AddMealDrawer({
                   startY: t.clientY,
                   startPanX: 0,
                   startPanY: 0,
+                  startTime: now,
+                  eligibleDismiss: t.clientY <= winH * 0.78,
                 };
               }
             }
@@ -10217,12 +10640,38 @@ export function AddMealDrawer({
                 x: Math.max(-mx, Math.min(mx, g.startPanX + (t.clientX - g.startX))),
                 y: Math.max(-my, Math.min(my, g.startPanY + (t.clientY - g.startY))),
               });
+              return;
+            }
+            if (e.touches.length === 1 && (g.mode === 'swipe' || g.mode === 'dismiss') && fsZoomScale <= 1.05) {
+              const t = e.touches[0];
+              const dx = t.clientX - g.startX;
+              const dy = t.clientY - g.startY;
+              if (g.mode === 'swipe' && g.eligibleDismiss && dy > 10 && dy > Math.abs(dx) * 1.1) {
+                g.mode = 'dismiss';
+                setFsSwipingDown(true);
+              }
+              if (g.mode === 'dismiss') {
+                setFsDismissY(Math.max(0, dy));
+              }
             }
           }}
           onTouchEnd={(e) => {
             const g = fsGestureRef.current;
             setFsGestureActive(false);
-            if (g.mode === 'swipe' && fsZoomScale <= 1.05 && allMealPhotos.length > 1) {
+            setFsSwipingDown(false);
+            if (g.mode === 'dismiss' && fsZoomScale <= 1.05) {
+              const t = e.changedTouches[0];
+              const dy = t ? t.clientY - g.startY : 0;
+              const elapsed = Date.now() - g.startTime;
+              fsGestureRef.current.mode = 'none';
+              setFsDismissY(0);
+              if (dy >= 72 || (dy >= 42 && elapsed < 260)) {
+                setHeroLightboxOpen(false);
+                setFsZoomScale(1);
+                setFsPanOffset({ x: 0, y: 0 });
+                return;
+              }
+            } else if (g.mode === 'swipe' && fsZoomScale <= 1.05 && allMealPhotos.length > 1) {
               const t = e.changedTouches[0];
               if (t) {
                 const dx = t.clientX - g.startX;
@@ -10237,6 +10686,13 @@ export function AddMealDrawer({
               setFsZoomScale(1);
               setFsPanOffset({ x: 0, y: 0 });
             }
+            setFsDismissY(0);
+            fsGestureRef.current.mode = 'none';
+          }}
+          onTouchCancel={() => {
+            setFsGestureActive(false);
+            setFsSwipingDown(false);
+            setFsDismissY(0);
             fsGestureRef.current.mode = 'none';
           }}
           style={{
@@ -10286,10 +10742,10 @@ export function AddMealDrawer({
                       objectFit: 'contain',
                       borderRadius: 12,
                       transform: isActiveSlide
-                        ? `translate3d(${fsPanOffset.x}px, ${fsPanOffset.y}px, 0) scale(${fsZoomScale})`
+                        ? `translate3d(${fsPanOffset.x}px, ${fsPanOffset.y + fsDismissY}px, 0) scale(${fsZoomScale})`
                         : undefined,
                       transformOrigin: 'center center',
-                      transition: fsGestureActive ? 'none' : 'transform 160ms ease-out',
+                      transition: fsGestureActive || fsSwipingDown ? 'none' : 'transform 160ms ease-out',
                     }}
                   />
                 </div>

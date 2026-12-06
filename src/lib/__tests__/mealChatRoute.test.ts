@@ -186,6 +186,22 @@ function makeSeedTrainee(): TraineeProfile {
             coachFeedback: 'שימי לב לחלבון ביום ישן',
             coachFeedbackAuthor: COACH_USER.name,
             coachFeedbackAt: '14:00',
+            coachEditState: {
+              unreadBanner: true,
+              unreadBadges: false,
+              lastCoachName: COACH_USER.name,
+              lastCoachId: COACH_USER.id,
+              lastEditedAt: `${OLD_DATE}T14:00:00.000Z`,
+              summaryText: 'משוב מאמן',
+            },
+          },
+          dinner: {
+            mealSlotId: 'dinner',
+            items: [],
+            updatedAt: `${OLD_DATE}T20:00:00.000Z`,
+            coachFeedback: 'משוב היסטורי ללא מצב אי-קריאה',
+            coachFeedbackAuthor: COACH_USER.name,
+            coachFeedbackAt: '20:00',
           },
         },
       },
@@ -588,6 +604,11 @@ describe('Phase 1 & 2 chat routes, push gating, and FOT bounds', () => {
         (a) => a.date === OLD_DATE && a.mealSlotId === 'lunch'
       )
     );
+    assert.ok(
+      !(windowJson.olderUnreadChatAlerts || []).some(
+        (a) => a.date === OLD_DATE && a.mealSlotId === 'dinner'
+      )
+    );
 
     // mark-notifications-read returns tiny payload & clears unread across chats/older alerts
     const markAllRes = await dataPost(
@@ -669,5 +690,73 @@ describe('Phase 1 & 2 chat routes, push gating, and FOT bounds', () => {
       },
     };
     assert.equal(shouldNotifyTraineeChatMessage(staleFgTrainee), true);
+
+    // Scoped single-notification read marks only target chat without clearing unrelated unread threads
+    const beforeDb = await getServerDbState();
+    const beforeTrainee = beforeDb.trainees.find((t) => t.id === TRAINEE_USER.id);
+    const beforeLunchRead =
+      beforeTrainee?.logs[TEST_DATE]?.meals?.lunch?.chatReadState?.traineeLastReadAt;
+    const beforePresetRead = beforeTrainee?.savedMeals?.find((p) => p.id === 'preset-chat-1')
+      ?.chatReadState?.traineeLastReadAt;
+
+    await new Promise((r) => setTimeout(r, 10));
+
+    const sendRes1 = await chatPost(
+      makeAuthedRequest('/api/chat', 'POST', COACH_USER, {
+        action: 'send',
+        traineeId: TRAINEE_USER.id,
+        targetKind: 'logged_meal',
+        date: TEST_DATE,
+        mealSlotId: 'lunch',
+        clientMessageId: 'c-msg-scoped-1',
+        text: 'הודעה ראשונה לסימון נקודתי',
+        photoUrls: [],
+      })
+    );
+    assert.equal(sendRes1.status, 200);
+
+    const sendRes2 = await chatPost(
+      makeAuthedRequest('/api/chat', 'POST', COACH_USER, {
+        action: 'send',
+        traineeId: TRAINEE_USER.id,
+        targetKind: 'saved_preset',
+        presetId: 'preset-chat-1',
+        clientMessageId: 'c-msg-scoped-2',
+        text: 'הודעה שניה שאמורה להישאר לא נקראה',
+        photoUrls: [],
+      })
+    );
+    assert.equal(sendRes2.status, 200);
+
+    await new Promise((r) => setTimeout(r, 10));
+
+    const scopedReadRes = await dataPost(
+      makeAuthedRequest('/api/data', 'POST', TRAINEE_USER, {
+        action: 'mark-notifications-read',
+        chatKeys: [`meal:${TEST_DATE}:lunch`],
+      })
+    );
+    assert.equal(scopedReadRes.status, 200);
+    const scopedJson = (await scopedReadRes.json()) as {
+      ok: boolean;
+      updatedChatsCount: number;
+    };
+    assert.equal(scopedJson.ok, true);
+    assert.equal(scopedJson.updatedChatsCount, 1);
+
+    const afterDb = await getServerDbState();
+    const afterTrainee = afterDb.trainees.find((t) => t.id === TRAINEE_USER.id);
+    const afterLunch = afterTrainee?.logs[TEST_DATE]?.meals?.lunch;
+    assert.ok(afterLunch?.chatReadState?.traineeLastReadAt);
+    if (beforeLunchRead) {
+      assert.notEqual(afterLunch.chatReadState.traineeLastReadAt, beforeLunchRead);
+    }
+    const afterPreset = afterTrainee?.savedMeals?.find((p) => p.id === 'preset-chat-1');
+    assert.equal(afterPreset?.chatReadState?.traineeLastReadAt, beforePresetRead);
+    assert.ok(
+      (afterPreset?.chat ?? []).some(
+        (m) => m.id && (!beforePresetRead || m.createdAt > beforePresetRead)
+      )
+    );
   });
 });

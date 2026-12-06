@@ -139,6 +139,37 @@ describe('mealChat core helpers (Phase 0)', () => {
     });
     assert.equal(viewedSummary?.unreadForTrainee, 0);
 
+    // Legacy feedback without coachEditState (very old meals) or with cleared unreadBanner stays read
+    const ancientLegacyNoState: LoggedMealEntry = {
+      mealSlotId: 'lunch',
+      items: [],
+      coachFeedback: 'משוב ישן לפני עדכון ההתראות',
+      coachFeedbackAuthor: 'מאמן איתי',
+      coachFeedbackAt: '10:00',
+      updatedAt: '10:05',
+    };
+    assert.equal(
+      getMealChatSummary(ancientLegacyNoState, { date: '2026-12-05', trainee: baseTrainee() })
+        ?.unreadForTrainee,
+      0
+    );
+
+    const legacyBannerClearedBadgesLeft: LoggedMealEntry = {
+      ...unreadLegacyMeal,
+      coachEditState: {
+        ...unreadLegacyMeal.coachEditState!,
+        unreadBanner: false,
+        unreadBadges: true,
+      },
+    };
+    assert.equal(
+      getMealChatSummary(legacyBannerClearedBadgesLeft, {
+        date: '2026-12-05',
+        trainee: baseTrainee(),
+      })?.unreadForTrainee,
+      0
+    );
+
     // Explicit materialized empty chat array takes precedence over legacy coachFeedback
     const materialized = materializeLegacyMealChatOnWrite(alreadyViewedLegacyMeal, {
       date: '2026-12-05',

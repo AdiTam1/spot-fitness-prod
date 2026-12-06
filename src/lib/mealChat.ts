@@ -18,6 +18,7 @@ export const MAX_CHAT_MESSAGES_PER_THREAD = 200;
 export const MAX_CHAT_QUOTED_TARGETS = 20;
 export const MAX_CHAT_PREVIEW_LENGTH = 80;
 export const DELETED_CHAT_MESSAGE_PLACEHOLDER = 'הודעה זו נמחקה';
+export const LEGACY_NOTIFICATION_BASELINE_ISO = '2026-12-06T00:00:00.000Z';
 
 const ISRAEL_TZ = 'Asia/Jerusalem';
 
@@ -170,12 +171,9 @@ export function getEffectiveMealChatReadState(
   if (meal.chatReadState) return meal.chatReadState;
 
   if (!Array.isArray(meal.chat) && effectiveChat && effectiveChat.length > 0) {
-    // Preserve prior read state when migrating legacy coachFeedback so already-viewed meals do not re-alert.
-    if (
-      meal.coachEditState &&
-      !meal.coachEditState.unreadBanner &&
-      !meal.coachEditState.unreadBadges
-    ) {
+    // Preserve prior read state when migrating legacy coachFeedback so already-viewed or
+    // pre-notification-center feedback does not resurface as unread for existing trainees.
+    if (!meal.coachEditState || !meal.coachEditState.unreadBanner) {
       return {
         traineeLastReadAt: effectiveChat[effectiveChat.length - 1].createdAt,
       };

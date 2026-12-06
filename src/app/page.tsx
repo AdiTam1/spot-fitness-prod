@@ -3570,6 +3570,189 @@ export default function HomePage() {
     }
   }, [olderUnreadChatAlerts]);
 
+  const handleMarkSingleNotificationRead = useCallback(
+    async (item: {
+      kind?: string;
+      focusChat?: boolean;
+      sourceChatKey?: string;
+      sourceAlertId?: string;
+      pushHistoryId?: string;
+      mealEditKey?: { date: string; mealSlotId: string };
+      presetId?: string;
+      date?: string;
+      mealSlotId?: string;
+    }) => {
+      const actor = currentUserRef.current;
+      if (!actor || actor.role !== 'trainee' || coachPreviewTraineeIdRef.current) return;
+
+      const isChatRelated = Boolean(
+        item.sourceChatKey ||
+          item.kind === 'meal_chat' ||
+          item.kind === 'preset_chat' ||
+          item.focusChat
+      );
+      const resolvedChatKey = isChatRelated
+        ? item.sourceChatKey ||
+          (item.presetId
+            ? `preset:${item.presetId}`
+            : item.date && item.mealSlotId
+            ? `meal:${item.date}:${item.mealSlotId}`
+            : undefined)
+        : undefined;
+      const localIso = new Date().toISOString();
+      const prevTrainees = traineesRef.current;
+      const prevOlder = olderUnreadChatAlerts;
+
+      const applySingleRead = (list: TraineeProfile[]): TraineeProfile[] =>
+        list.map((t) => {
+          if (t.id !== actor.id) return t;
+          let nextLogs = t.logs;
+          let nextSaved = t.savedMeals;
+
+          if (resolvedChatKey?.startsWith('meal:')) {
+            const parts = resolvedChatKey.slice(5).split(':');
+            const dKey = parts[0];
+            const sId = parts.slice(1).join(':');
+            const dayLog = t.logs?.[dKey];
+            const meal = dayLog?.meals?.[sId];
+            if (dayLog && meal) {
+              const effChat = getEffectiveMealChat(meal, { date: dKey, trainee: t });
+              const effRead = getEffectiveMealChatReadState(meal, effChat);
+              const lastMsgIso = effChat.length > 0 ? effChat[effChat.length - 1].createdAt : undefined;
+              const cutoff = lastMsgIso && lastMsgIso > localIso ? lastMsgIso : localIso;
+              nextLogs = {
+                ...(t.logs || {}),
+                [dKey]: {
+                  ...dayLog,
+                  meals: {
+                    ...dayLog.meals,
+                    [sId]: {
+                      ...meal,
+                      chat: effChat,
+                      chatReadState: { ...(effRead || {}), traineeLastReadAt: cutoff },
+                      ...(item.mealEditKey &&
+                      item.mealEditKey.date === dKey &&
+                      item.mealEditKey.mealSlotId === sId &&
+                      meal.coachEditState
+                        ? {
+                            coachEditState: {
+                              ...meal.coachEditState,
+                              unreadBanner: false,
+                            },
+                          }
+                        : {}),
+                    },
+                  },
+                },
+              };
+            }
+          } else if (resolvedChatKey?.startsWith('preset:')) {
+            const pId = resolvedChatKey.slice('preset:'.length);
+            nextSaved = (t.savedMeals || []).map((p) => {
+              if (p.id !== pId) return p;
+              const effChat = getEffectivePresetChat(p, t);
+              const effRead = getEffectivePresetChatReadState(p, effChat);
+              const lastMsgIso = effChat.length > 0 ? effChat[effChat.length - 1].createdAt : undefined;
+              const cutoff = lastMsgIso && lastMsgIso > localIso ? lastMsgIso : localIso;
+              return {
+                ...p,
+                chat: effChat,
+                chatReadState: { ...(effRead || {}), traineeLastReadAt: cutoff },
+              };
+            });
+          } else if (item.mealEditKey) {
+            const { date: dKey, mealSlotId: sId } = item.mealEditKey;
+            const dayLog = t.logs?.[dKey];
+            const meal = dayLog?.meals?.[sId];
+            if (dayLog && meal?.coachEditState?.unreadBanner) {
+              nextLogs = {
+                ...(t.logs || {}),
+                [dKey]: {
+                  ...dayLog,
+                  meals: {
+                    ...dayLog.meals,
+                    [sId]: {
+                      ...meal,
+                      coachEditState: { ...meal.coachEditState, unreadBanner: false },
+                    },
+                  },
+                },
+              };
+            }
+          }
+
+          const nextAlerts = (t.coachMealAlerts || []).map((a) => {
+            if (!a || (a.dismissed && a.shownOnJournalVisit)) return a;
+            const matchAlert = item.sourceAlertId && a.id === item.sourceAlertId;
+            const matchEdit =
+              item.mealEditKey &&
+              a.date === item.mealEditKey.date &&
+              a.mealSlotId === item.mealEditKey.mealSlotId;
+            if (!matchAlert && !matchEdit) return a;
+            return { ...a, dismissed: true, shownOnJournalVisit: true };
+          });
+
+          const nextPush = (t.pushHistory || []).map((e) => {
+            if (!e || e.readAt) return e;
+            const matchId = item.pushHistoryId && e.id === item.pushHistoryId;
+            const matchChat =
+              resolvedChatKey &&
+              (e.sourceChatKey === resolvedChatKey ||
+                (e.presetId && resolvedChatKey === `preset:${e.presetId}`) ||
+                (e.targetDate &&
+                  e.targetMealSlotId &&
+                  resolvedChatKey === `meal:${e.targetDate}:${e.targetMealSlotId}`));
+            const matchAlert = item.sourceAlertId && e.sourceAlertId === item.sourceAlertId;
+            if (!matchId && !matchChat && !matchAlert) return e;
+            return { ...e, readAt: localIso };
+          });
+
+          return {
+            ...t,
+            logs: nextLogs,
+            savedMeals: nextSaved,
+            coachMealAlerts: nextAlerts,
+            pushHistory: nextPush,
+          };
+        });
+
+      traineesRef.current = applySingleRead(traineesRef.current);
+      setTrainees(applySingleRead);
+      if (resolvedChatKey?.startsWith('meal:')) {
+        const parts = resolvedChatKey.slice(5).split(':');
+        const dKey = parts[0];
+        const sId = parts.slice(1).join(':');
+        setOlderUnreadChatAlerts((prev) =>
+          prev.filter((o) => !(o.date === dKey && o.mealSlotId === sId))
+        );
+      }
+
+      try {
+        const res = await fetch('/api/data', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'mark-notifications-read',
+            ...(item.pushHistoryId ? { pushHistoryIds: [item.pushHistoryId] } : {}),
+            ...(resolvedChatKey ? { chatKeys: [resolvedChatKey] } : {}),
+            ...(item.sourceAlertId ? { alertIds: [item.sourceAlertId] } : {}),
+            ...(item.mealEditKey ? { mealEdits: [item.mealEditKey] } : {}),
+          }),
+        });
+        if (!res.ok) {
+          traineesRef.current = prevTrainees;
+          setTrainees(prevTrainees);
+          setOlderUnreadChatAlerts(prevOlder);
+        }
+      } catch {
+        traineesRef.current = prevTrainees;
+        setTrainees(prevTrainees);
+        setOlderUnreadChatAlerts(prevOlder);
+      }
+    },
+    [olderUnreadChatAlerts]
+  );
+
   const handleLoadSpecificDate = useCallback(
     async (dateIso: string) => {
       if (!dateIso || !/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return;
@@ -5868,6 +6051,7 @@ export default function HomePage() {
             onMarkChatRead={handleMarkChatRead}
             onSyncActiveChatThread={handleSyncActiveChatThread}
             onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
+            onMarkSingleNotificationRead={handleMarkSingleNotificationRead}
             onLoadSpecificDate={handleLoadSpecificDate}
           />
         ) : (currentUser.role === 'admin' || currentUser.role === 'coach') &&
@@ -5933,6 +6117,7 @@ export default function HomePage() {
             onMarkChatRead={handleMarkChatRead}
             onSyncActiveChatThread={handleSyncActiveChatThread}
             onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
+            onMarkSingleNotificationRead={handleMarkSingleNotificationRead}
             onLoadSpecificDate={handleLoadSpecificDate}
           />
         ) : (

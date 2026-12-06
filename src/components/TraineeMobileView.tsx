@@ -65,10 +65,7 @@ import {
 import type { CustomFoodsMutationResult } from '@/components/CustomFoodModal';
 import { getTodayIso, sumMacros } from '@/data/israeliFoodCatalog';
 import { hasCompositeComponents } from '@/lib/compositeDishes';
-import {
-  countSavedPresetsUnreadForTrainee,
-  getMealChatSummary,
-} from '@/lib/mealChat';
+import { getMealChatSummary } from '@/lib/mealChat';
 import { resolveMealPhotos } from '@/lib/mealHistory';
 import {
   ALL_MEAL_SHORTCUT_OPTIONS,
@@ -94,6 +91,7 @@ import { parseOptionalDecimal, sanitizeDecimalInput, normalizeHhMmTime } from '@
 import { AddMealDrawer } from './AddMealDrawer';
 import {
   buildTraineeNotificationFeed,
+  type NormalizedTraineeNotification,
   TraineeNotificationsSheet,
 } from './TraineeNotificationsSheet';
 import { ItemTimePill } from './ui/ItemTimePill';
@@ -305,6 +303,7 @@ interface TraineeMobileViewProps {
     since?: string;
   }) => Promise<{ chatSyncStamp?: string }>;
   onMarkAllNotificationsRead?: () => Promise<void> | void;
+  onMarkSingleNotificationRead?: (item: NormalizedTraineeNotification) => Promise<void> | void;
   onLoadSpecificDate?: (dateIso: string) => Promise<void>;
   externalOpenMealRequest?: {
     traineeId: string;
@@ -314,6 +313,7 @@ interface TraineeMobileViewProps {
     openAdjustWithDraft?: boolean;
     openClarificationJobId?: string;
     focusChat?: boolean;
+    focusCoachEdits?: boolean;
     highlightMessageId?: string;
     nonce: number;
   } | null;
@@ -425,6 +425,7 @@ export function TraineeMobileView({
   onMarkChatRead,
   onSyncActiveChatThread,
   onMarkAllNotificationsRead,
+  onMarkSingleNotificationRead,
   onLoadSpecificDate,
   externalOpenMealRequest,
   externalSectionRequest,
@@ -465,6 +466,7 @@ export function TraineeMobileView({
   ]);
   const [notificationsSheetOpen, setNotificationsSheetOpen] = useState(false);
   const [drawerFocusChat, setDrawerFocusChat] = useState(false);
+  const [drawerFocusCoachEdits, setDrawerFocusCoachEdits] = useState(false);
   const [drawerHighlightMsgId, setDrawerHighlightMsgId] = useState<string | null>(null);
   const [externalSavedPresetId, setExternalSavedPresetId] = useState<string | null>(null);
   const [externalFocusSavedPresetChat, setExternalFocusSavedPresetChat] = useState(false);
@@ -586,7 +588,12 @@ export function TraineeMobileView({
     lastHandledMealNonceRef.current = externalOpenMealRequest.nonce;
     setDrawerReturnTarget(null);
     setMobileSection('journal');
+    setJournalSubTab('meals');
     setSelectedDate(externalOpenMealRequest.date);
+    const [cy, cm] = externalOpenMealRequest.date.split('-').map(Number);
+    if (Number.isFinite(cy) && Number.isFinite(cm)) {
+      setCalendarCursor({ year: cy, month: cm - 1 });
+    }
     const targetSlot =
       findTraineeMealSlotById(
         latestTraineeRef.current,
@@ -599,6 +606,7 @@ export function TraineeMobileView({
     setExternalSavedPresetId(null);
     setExternalFocusSavedPresetChat(false);
     setDrawerFocusChat(Boolean(externalOpenMealRequest.focusChat));
+    setDrawerFocusCoachEdits(Boolean(externalOpenMealRequest.focusCoachEdits));
     setDrawerHighlightMsgId(externalOpenMealRequest.highlightMessageId || null);
     setActiveMealSlot(targetSlot);
     setDrawerTab(
@@ -629,11 +637,13 @@ export function TraineeMobileView({
     if (externalSectionRequest.section === 'saved-meals') {
       setDrawerReturnTarget(null);
       setMobileSection('journal');
+      setJournalSubTab('meals');
       const fallbackSlot =
         latestTraineeRef.current.workoutTemplate?.meals?.[0] ||
         latestTraineeRef.current.restTemplate?.meals?.[0];
       if (fallbackSlot) {
         setDrawerFocusChat(false);
+        setDrawerFocusCoachEdits(false);
         setDrawerHighlightMsgId(null);
         setExternalSavedPresetId(externalSectionRequest.presetId || null);
         setExternalFocusSavedPresetChat(Boolean(externalSectionRequest.focusChat));
@@ -644,8 +654,15 @@ export function TraineeMobileView({
       return;
     }
     setMobileSection(externalSectionRequest.section);
+    if (externalSectionRequest.section === 'journal') {
+      setJournalSubTab('meals');
+    }
     if (externalSectionRequest.date) {
       setSelectedDate(externalSectionRequest.date);
+      const [cy, cm] = externalSectionRequest.date.split('-').map(Number);
+      if (Number.isFinite(cy) && Number.isFinite(cm)) {
+        setCalendarCursor({ year: cy, month: cm - 1 });
+      }
     }
     onConsumeExternalSectionRequest?.(externalSectionRequest.nonce);
   }, [externalSectionRequest, trainee.id, onConsumeExternalSectionRequest]);
@@ -858,7 +875,7 @@ export function TraineeMobileView({
     return best?.slot || firstUnlogged;
   };
 
-  const { unreadCount: bellUnreadCount } = useMemo(
+  const { items: notificationFeedItems, unreadCount: bellUnreadCount } = useMemo(
     () => buildTraineeNotificationFeed(trainee, olderUnreadChatAlerts),
     [trainee, olderUnreadChatAlerts]
   );
@@ -868,14 +885,16 @@ export function TraineeMobileView({
     tab = 'hub',
     opts?: {
       focusChat?: boolean;
+      focusCoachEdits?: boolean;
       highlightMessageId?: string | null;
       savedPresetId?: string | null;
       focusPresetChat?: boolean;
     }
   ) => {
-    if (isBlockedDay && !opts?.focusChat) return;
+    if (isBlockedDay && !opts?.focusChat && !opts?.focusCoachEdits) return;
     setDrawerReturnTarget(null);
     setDrawerFocusChat(Boolean(opts?.focusChat));
+    setDrawerFocusCoachEdits(Boolean(opts?.focusCoachEdits));
     setDrawerHighlightMsgId(opts?.highlightMessageId || null);
     setExternalSavedPresetId(opts?.savedPresetId ?? null);
     setExternalFocusSavedPresetChat(Boolean(opts?.focusPresetChat));
@@ -2133,7 +2152,11 @@ export function TraineeMobileView({
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                     <h2 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>ציר זמן ארוחות</h2>
                     {activeTemplate.meals.length > 0 && (() => {
-                      const unreadSavedCount = countSavedPresetsUnreadForTrainee(trainee);
+                      const unreadSavedCount = notificationFeedItems.filter(
+                        (n) =>
+                          n.unread &&
+                          (n.kind === 'preset_chat' || (n.kind === 'push' && Boolean(n.presetId)))
+                      ).length;
                       const savedCount = trainee.savedMeals?.length || 0;
                       return (
                         <button
@@ -3625,6 +3648,7 @@ export function TraineeMobileView({
           date,
           mealSlotId,
           focusChat,
+          focusCoachEdits,
           highlightMessageId,
           alertId,
         }) => {
@@ -3641,7 +3665,14 @@ export function TraineeMobileView({
           }
           setDrawerReturnTarget(null);
           setMobileSection('journal');
-          setSelectedDate(date);
+          setJournalSubTab('meals');
+          if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+            setSelectedDate(date);
+            const [cy, cm] = date.split('-').map(Number);
+            if (Number.isFinite(cy) && Number.isFinite(cm)) {
+              setCalendarCursor({ year: cy, month: cm - 1 });
+            }
+          }
           const targetSlot =
             findTraineeMealSlotById(latestTraineeRef.current, mealSlotId) || {
               id: mealSlotId,
@@ -3650,7 +3681,8 @@ export function TraineeMobileView({
             };
           setExternalSavedPresetId(null);
           setExternalFocusSavedPresetChat(false);
-          setDrawerFocusChat(focusChat ?? true);
+          setDrawerFocusChat(Boolean(focusChat));
+          setDrawerFocusCoachEdits(Boolean(focusCoachEdits ?? !focusChat));
           setDrawerHighlightMsgId(highlightMessageId || null);
           setActiveMealSlot(targetSlot);
           setDrawerTab('meal-items');
@@ -3658,6 +3690,7 @@ export function TraineeMobileView({
         onOpenSavedPresetChat={({ presetId, focusChat }) => {
           setDrawerReturnTarget(null);
           setMobileSection('journal');
+          setJournalSubTab('meals');
           const fallbackSlot =
             latestTraineeRef.current.workoutTemplate?.meals?.[0] ||
             latestTraineeRef.current.restTemplate?.meals?.[0] || {
@@ -3666,17 +3699,31 @@ export function TraineeMobileView({
               targets: { calories: 0, protein: 0, carbs: 0, fat: 0 },
             };
           setDrawerFocusChat(false);
+          setDrawerFocusCoachEdits(false);
           setDrawerHighlightMsgId(null);
           setExternalSavedPresetId(presetId || null);
-          setExternalFocusSavedPresetChat(focusChat ?? true);
+          setExternalFocusSavedPresetChat(Boolean(focusChat));
           setActiveMealSlot(fallbackSlot);
           setDrawerTab('saved-meals');
         }}
-        onOpenSection={(section, date) => {
+        onOpenSection={async (section, date) => {
+          if (date && !latestTraineeRef.current.logs[date] && onLoadSpecificDate) {
+            await onLoadSpecificDate(date);
+          }
           setMobileSection(section);
-          if (date) setSelectedDate(date);
+          if (section === 'journal') {
+            setJournalSubTab('meals');
+          }
+          if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+            setSelectedDate(date);
+            const [cy, cm] = date.split('-').map(Number);
+            if (Number.isFinite(cy) && Number.isFinite(cm)) {
+              setCalendarCursor({ year: cy, month: cm - 1 });
+            }
+          }
         }}
         onMarkAllRead={onMarkAllNotificationsRead}
+        onMarkSingleRead={onMarkSingleNotificationRead}
       />
 
       <AddMealDrawer
@@ -3684,6 +3731,7 @@ export function TraineeMobileView({
         onClose={() => {
           setActiveMealSlot(null);
           setDrawerFocusChat(false);
+          setDrawerFocusCoachEdits(false);
           setDrawerHighlightMsgId(null);
           setExternalSavedPresetId(null);
           setExternalFocusSavedPresetChat(false);
@@ -3792,6 +3840,7 @@ export function TraineeMobileView({
         onCancelAiJob={onCancelAiJob}
         currentUserId={currentUserId || trainee.id}
         focusChat={drawerFocusChat}
+        focusCoachEdits={drawerFocusCoachEdits}
         highlightMessageId={drawerHighlightMsgId}
         externalSavedPresetId={externalSavedPresetId}
         externalFocusSavedPresetChat={externalFocusSavedPresetChat}

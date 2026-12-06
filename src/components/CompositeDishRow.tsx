@@ -72,6 +72,7 @@ function PrepStateToggle({ item, onSwap }: { item: LoggedFoodItem; onSwap: (next
   return (
     <button
       type="button"
+      data-no-swipe="true"
       aria-label={`החלף מצב ${item.name} מ${item.prepState} ל${item.prepAlternative.stateLabel}`}
       onClick={(e) => {
         e.stopPropagation();
@@ -113,6 +114,7 @@ function CheckboxPill({
   return (
     <button
       type="button"
+      data-no-swipe="true"
       role="checkbox"
       aria-checked={indeterminate ? 'mixed' : checked}
       aria-label={ariaLabel}
@@ -170,6 +172,7 @@ export function CompositeDishRow({
   } | null>(null);
 
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressNextTapUntilRef = useRef<number>(0);
   const gestureRef = useRef<{
     rowKey: string;
     target: LoggedFoodItem;
@@ -199,7 +202,7 @@ export function CompositeDishRow({
       const el = e.target;
       if (
         el instanceof HTMLElement &&
-        el.closest('button, input, textarea, select, a, label')
+        el.closest('input, textarea, select, [data-no-swipe="true"]')
       ) {
         return;
       }
@@ -220,6 +223,7 @@ export function CompositeDishRow({
         longPressTimerRef.current = setTimeout(() => {
           if (gestureRef.current && gestureRef.current.rowKey === rowKey) {
             gestureRef.current.lockedAxis = 'y';
+            suppressNextTapUntilRef.current = Date.now() + 450;
             setContextTarget({ target, parent });
           }
         }, 480);
@@ -239,6 +243,7 @@ export function CompositeDishRow({
         }
         if (onQuoteToChat && Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.5) {
           g.lockedAxis = 'x';
+          suppressNextTapUntilRef.current = Date.now() + 450;
           try {
             e.currentTarget.setPointerCapture(e.pointerId);
           } catch {
@@ -247,6 +252,7 @@ export function CompositeDishRow({
         }
       }
       if (g.lockedAxis === 'x') {
+        suppressNextTapUntilRef.current = Date.now() + 450;
         const clamped = Math.max(-56, Math.min(56, dx));
         setSwipeOffsets((prev) => ({ ...prev, [rowKey]: clamped }));
         if (Math.abs(clamped) >= 42) g.triggeredReply = true;
@@ -257,6 +263,9 @@ export function CompositeDishRow({
       const g = gestureRef.current;
       if (!g || g.pointerId !== e.pointerId || g.rowKey !== rowKey) return;
       if (parent) e.stopPropagation();
+      if (g.lockedAxis === 'x') {
+        suppressNextTapUntilRef.current = Date.now() + 400;
+      }
       gestureRef.current = null;
       setSwipeOffsets((prev) => {
         if (!(rowKey in prev)) return prev;
@@ -519,7 +528,10 @@ export function CompositeDishRow({
             type="button"
             aria-label={isExpanded ? `סגור ${item.name}` : `פתח ${item.name}`}
             aria-expanded={isExpanded}
-            onClick={onToggleExpand}
+            onClick={() => {
+              if (Date.now() < suppressNextTapUntilRef.current) return;
+              onToggleExpand();
+            }}
             style={{
               minWidth: 0,
               background: 'transparent',
@@ -612,7 +624,10 @@ export function CompositeDishRow({
           </button>
 
           <div
-            onClick={onToggleExpand}
+            onClick={() => {
+              if (Date.now() < suppressNextTapUntilRef.current) return;
+              onToggleExpand();
+            }}
             style={{
               fontSize: 12.5,
               color: 'var(--text-2)',
@@ -663,6 +678,7 @@ export function CompositeDishRow({
         >
           <button
             type="button"
+            data-no-swipe="true"
             aria-label={`הפחת כמות ${item.name}`}
             onClick={() => {
               onDraftChange?.(item.id, null);
@@ -697,6 +713,7 @@ export function CompositeDishRow({
           </bdi>
           <button
             type="button"
+            data-no-swipe="true"
             aria-label={`הוסף כמות ${item.name}`}
             onClick={() => {
               onDraftChange?.(item.id, null);
@@ -726,6 +743,7 @@ export function CompositeDishRow({
         {(onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
           <button
             type="button"
+            data-no-swipe="true"
             aria-label={`אפשרויות עבור ${item.name}`}
             onClick={(e) => {
               e.stopPropagation();
@@ -908,9 +926,10 @@ export function CompositeDishRow({
                       )}
 
                       <div
-                        onClick={() =>
-                          setCompEditingId(isCompEditing ? null : comp.id)
-                        }
+                        onClick={() => {
+                          if (Date.now() < suppressNextTapUntilRef.current) return;
+                          setCompEditingId(isCompEditing ? null : comp.id);
+                        }}
                         style={{ minWidth: 0, flex: 1, cursor: 'pointer' }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
@@ -1002,6 +1021,7 @@ export function CompositeDishRow({
                       >
                         <button
                           type="button"
+                          data-no-swipe="true"
                           aria-label={`הפחת ${comp.name}`}
                           onClick={() => {
                             const nextG = clampGrams(comp.grams - cStep, 0.5);
@@ -1042,6 +1062,7 @@ export function CompositeDishRow({
                         </bdi>
                         <button
                           type="button"
+                          data-no-swipe="true"
                           aria-label={`הוסף ${comp.name}`}
                           onClick={() => {
                             const nextG = clampGrams(comp.grams + cStep, comp.grams);
@@ -1077,6 +1098,7 @@ export function CompositeDishRow({
                       {(onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
                         <button
                           type="button"
+                          data-no-swipe="true"
                           aria-label={`אפשרויות עבור ${comp.name}`}
                           onClick={(e) => {
                             e.stopPropagation();

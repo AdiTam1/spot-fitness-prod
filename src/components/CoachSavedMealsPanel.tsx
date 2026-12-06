@@ -642,10 +642,10 @@ export function CoachSavedMealsPanel({
                             : undefined
                         }
                         onJumpToQuotedTarget={(target) => {
-                          const targetId = target.componentId || target.itemId;
+                          const targetId = target.itemId;
                           setHighlightedItemId(targetId);
                           const el = document.getElementById(
-                            `spot-coach-preset-item-${target.itemId}`
+                            `spot-coach-preset-item-${targetId}`
                           );
                           el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
                           setTimeout(() => {

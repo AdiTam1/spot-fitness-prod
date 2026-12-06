@@ -5,6 +5,7 @@ import { Modal } from '@mantine/core';
 import {
   Bell,
   Bookmark,
+  Check,
   CheckCheck,
   ChevronLeft,
   Loader2,
@@ -24,6 +25,7 @@ import {
   getEffectiveMealChatReadState,
   getEffectivePresetChat,
   getEffectivePresetChatReadState,
+  LEGACY_NOTIFICATION_BASELINE_ISO,
 } from '@/lib/mealChat';
 
 export interface NormalizedTraineeNotification {
@@ -39,8 +41,11 @@ export interface NormalizedTraineeNotification {
   targetScreen?: TraineePushHistoryEntry['targetScreen'];
   sourceChatKey?: string;
   sourceAlertId?: string;
+  pushHistoryId?: string;
+  mealEditKey?: { date: string; mealSlotId: string };
   highlightMessageId?: string;
   focusChat?: boolean;
+  focusCoachEdits?: boolean;
 }
 
 function findSlotName(trainee: TraineeProfile, slotId?: string): string {
@@ -50,6 +55,17 @@ function findSlotName(trainee: TraineeProfile, slotId?: string): string {
     ...(trainee.restTemplate?.meals || []),
   ];
   return allSlots.find((s) => s.id === slotId)?.name || 'ארוחה';
+}
+
+function toIsraelDateFromIso(iso?: string): string | undefined {
+  if (!iso) return undefined;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return undefined;
+  try {
+    return new Date(ts).toLocaleDateString('en-CA', { timeZone: 'Asia/Jerusalem' });
+  } catch {
+    return undefined;
+  }
 }
 
 function formatNotifTimestamp(iso: string): string {
@@ -95,8 +111,8 @@ export function buildTraineeNotificationFeed(
   for (const [date, day] of Object.entries(trainee.logs || {})) {
     for (const [slotId, meal] of Object.entries(day?.meals || {})) {
       if (!meal) continue;
-      const chatMsgs = getEffectiveMealChat(meal);
-      const readState = getEffectiveMealChatReadState(meal);
+      const chatMsgs = getEffectiveMealChat(meal, { date, trainee });
+      const readState = getEffectiveMealChatReadState(meal, chatMsgs);
       const unread = countUnreadChatMessages(chatMsgs, readState, 'trainee');
       const chatKey = `meal:${date}:${slotId}`;
 
@@ -107,6 +123,10 @@ export function buildTraineeNotificationFeed(
             .reverse()
             .find((m) => m.senderRole !== 'trainee') ||
           activeMsgs[activeMsgs.length - 1];
+        const isPreBaselineLegacyOnly =
+          !Array.isArray(meal.chat) &&
+          (!latestCoachMsg?.createdAt ||
+            latestCoachMsg.createdAt < LEGACY_NOTIFICATION_BASELINE_ISO);
         if (latestCoachMsg) {
           activeChatKeys.add(chatKey);
           const slotName = findSlotName(trainee, slotId);
@@ -115,11 +135,11 @@ export function buildTraineeNotificationFeed(
             kind: 'meal_chat',
             title: `${latestCoachMsg.senderName || 'המאמן'} · ${slotName} (${date})`,
             body:
-              unread > 1
+              !isPreBaselineLegacyOnly && unread > 1
                 ? `${unread} הודעות חדשות: ${formatChatMessagePreview(latestCoachMsg, 80)}`
                 : formatChatMessagePreview(latestCoachMsg, 95),
             timestampIso: latestCoachMsg.createdAt,
-            unread: true,
+            unread: !isPreBaselineLegacyOnly,
             date,
             mealSlotId: slotId,
             sourceChatKey: chatKey,
@@ -131,23 +151,29 @@ export function buildTraineeNotificationFeed(
 
       if (meal.coachEditState?.unreadBanner) {
         const slotName = findSlotName(trainee, slotId);
-        const editTs = meal.coachEditState.lastEditedAt || meal.updatedAt || `${date}T12:00:00.000Z`;
-        feed.push({
-          id: `edit:${date}:${slotId}`,
-          kind: 'meal_edit',
-          title: `המאמן ${meal.coachEditState.lastCoachName || ''} עדכן את ${slotName}`.trim(),
-          body: meal.coachEditState.summaryText || `עודכנו פרטי הארוחה בתאריך ${date}`,
-          timestampIso: editTs,
-          unread: true,
-          date,
-          mealSlotId: slotId,
-          focusChat: false,
-        });
+        const editTs =
+          meal.coachEditState.lastEditedAt || meal.updatedAt || `${date}T12:00:00.000Z`;
+        const isNewEdit = !editTs || editTs >= LEGACY_NOTIFICATION_BASELINE_ISO;
+        if (isNewEdit) {
+          feed.push({
+            id: `edit:${date}:${slotId}`,
+            kind: 'meal_edit',
+            title: `המאמן ${meal.coachEditState.lastCoachName || ''} עדכן את ${slotName}`.trim(),
+            body: meal.coachEditState.summaryText || `עודכנו פרטי הארוחה בתאריך ${date}`,
+            timestampIso: editTs,
+            unread: true,
+            date,
+            mealSlotId: slotId,
+            mealEditKey: { date, mealSlotId: slotId },
+            focusChat: false,
+            focusCoachEdits: true,
+          });
+        }
       }
     }
   }
 
-  // 2. Legacy/stored coachMealAlerts (ensuring older coach edits aren't lost after banner removal)
+  // 2. Legacy/stored coachMealAlerts (preserve visible history, do not mark pre-baseline/shown alerts unread)
   for (const alert of trainee.coachMealAlerts || []) {
     if (!alert || alert.dismissed) continue;
     activeAlertIds.add(alert.id);
@@ -158,24 +184,32 @@ export function buildTraineeNotificationFeed(
         f.mealSlotId === alert.mealSlotId
     );
     if (alreadyInLogsEdit) continue;
+    const isPreBaselineOrShown =
+      Boolean(alert.shownOnJournalVisit) ||
+      Boolean(alert.editedAt && alert.editedAt < LEGACY_NOTIFICATION_BASELINE_ISO);
     feed.push({
       id: `alert:${alert.id}`,
       kind: 'meal_edit',
       title: `המאמן ${alert.coachName} ערך את ${alert.mealSlotName}`,
       body: alert.summaryText || `בתאריך ${alert.date}`,
       timestampIso: alert.editedAt,
-      unread: true,
+      unread: !isPreBaselineOrShown,
       date: alert.date,
       mealSlotId: alert.mealSlotId,
       sourceAlertId: alert.id,
+      mealEditKey:
+        alert.date && alert.mealSlotId
+          ? { date: alert.date, mealSlotId: alert.mealSlotId }
+          : undefined,
       focusChat: false,
+      focusCoachEdits: true,
     });
   }
 
   // 3. Unread chat threads on Saved Meal Presets
   for (const preset of trainee.savedMeals || []) {
-    const msgs = getEffectivePresetChat(preset);
-    const readState = getEffectivePresetChatReadState(preset);
+    const msgs = getEffectivePresetChat(preset, trainee);
+    const readState = getEffectivePresetChatReadState(preset, msgs);
     const unread = countUnreadChatMessages(msgs, readState, 'trainee');
     if (unread <= 0) continue;
     const chatKey = `preset:${preset.id}`;
@@ -184,17 +218,23 @@ export function buildTraineeNotificationFeed(
       [...activeMsgs].reverse().find((m) => m.senderRole !== 'trainee') ||
       activeMsgs[activeMsgs.length - 1];
     if (!latestCoachMsg) continue;
+    const isPreBaselineLegacyReply =
+      !Array.isArray(preset.chat) &&
+      Boolean(
+        latestCoachMsg.createdAt &&
+          latestCoachMsg.createdAt < LEGACY_NOTIFICATION_BASELINE_ISO
+      );
     activeChatKeys.add(chatKey);
     feed.push({
       id: `chat:${chatKey}`,
       kind: 'preset_chat',
       title: `${latestCoachMsg.senderName || 'המאמן'} · ${preset.title}`,
       body:
-        unread > 1
+        !isPreBaselineLegacyReply && unread > 1
           ? `${unread} הודעות חדשות: ${formatChatMessagePreview(latestCoachMsg, 80)}`
           : formatChatMessagePreview(latestCoachMsg, 95),
       timestampIso: latestCoachMsg.createdAt,
-      unread: true,
+      unread: !isPreBaselineLegacyReply,
       presetId: preset.id,
       targetScreen: 'saved-meals',
       sourceChatKey: chatKey,
@@ -220,11 +260,12 @@ export function buildTraineeNotificationFeed(
       date: older.date,
       mealSlotId: older.mealSlotId,
       sourceChatKey: chatKey,
+      highlightMessageId: older.lastMessageId,
       focusChat: true,
     });
   }
 
-  // 5. Push history (deduped against live unread chats & alerts so there are zero double rows)
+  // 5. Push history (deduped against live unread chats & alerts; legacy pushes before rollout stay visible as read)
   for (const entry of trainee.pushHistory || []) {
     if (!entry) continue;
     if (entry.sourceChatKey && activeChatKeys.has(entry.sourceChatKey) && !entry.readAt) {
@@ -249,20 +290,39 @@ export function buildTraineeNotificationFeed(
       continue;
     }
 
+    const isPreBaselineLegacyPush =
+      !entry.readAt &&
+      Boolean(entry.sentAt && entry.sentAt < LEGACY_NOTIFICATION_BASELINE_ISO);
+    const isUnread = Boolean(!entry.readAt && !isPreBaselineLegacyPush);
+    const resolvedDate =
+      entry.targetDate ||
+      (entry.targetMealSlotId || entry.targetScreen === 'meal' || entry.targetScreen === 'journal'
+        ? toIsraelDateFromIso(entry.sentAt)
+        : undefined);
+    const isMealChatPush = Boolean(entry.sourceChatKey || entry.focusChat);
+
     feed.push({
       id: `push:${entry.id}`,
       kind: 'push',
       title: entry.title || 'התראה חדשה',
       body: entry.body || '',
       timestampIso: entry.sentAt,
-      unread: !entry.readAt,
-      date: entry.targetDate,
+      unread: isUnread,
+      date: resolvedDate,
       mealSlotId: entry.targetMealSlotId,
       presetId: entry.presetId,
       targetScreen: entry.targetScreen,
       sourceChatKey: entry.sourceChatKey,
       sourceAlertId: entry.sourceAlertId,
-      focusChat: entry.targetScreen === 'saved-meals' || Boolean(entry.sourceChatKey),
+      pushHistoryId: entry.id,
+      mealEditKey:
+        !isMealChatPush && resolvedDate && entry.targetMealSlotId
+          ? { date: resolvedDate, mealSlotId: entry.targetMealSlotId }
+          : undefined,
+      focusChat: entry.targetScreen === 'saved-meals' || isMealChatPush,
+      focusCoachEdits: Boolean(
+        !isMealChatPush && (entry.targetScreen === 'meal' || entry.targetMealSlotId || entry.sourceAlertId)
+      ),
     });
   }
 
@@ -286,18 +346,21 @@ interface TraineeNotificationsSheetProps {
     date: string;
     mealSlotId: string;
     focusChat?: boolean;
+    focusCoachEdits?: boolean;
     highlightMessageId?: string;
     alertId?: string;
   }) => Promise<void> | void;
   onOpenSavedPresetChat: (params: {
     presetId: string;
     focusChat?: boolean;
+    highlightMessageId?: string;
   }) => void;
   onOpenSection?: (
     section: 'journal' | 'metrics' | 'profile',
     date?: string
-  ) => void;
+  ) => Promise<void> | void;
   onMarkAllRead?: () => Promise<void> | void;
+  onMarkSingleRead?: (item: NormalizedTraineeNotification) => Promise<void> | void;
 }
 
 export function TraineeNotificationsSheet({
@@ -310,8 +373,10 @@ export function TraineeNotificationsSheet({
   onOpenSavedPresetChat,
   onOpenSection,
   onMarkAllRead,
+  onMarkSingleRead,
 }: TraineeNotificationsSheetProps) {
   const [markingAll, setMarkingAll] = useState(false);
+  const [markingItemId, setMarkingItemId] = useState<string | null>(null);
   const [openingItemId, setOpeningItemId] = useState<string | null>(null);
 
   const { items, unreadCount } = useMemo(
@@ -319,22 +384,42 @@ export function TraineeNotificationsSheet({
     [trainee, olderUnreadChatAlerts]
   );
 
+  const handleMarkSingle = async (item: NormalizedTraineeNotification) => {
+    if (isCoachPreview || !item.unread || !onMarkSingleRead || markingItemId) return;
+    setMarkingItemId(item.id);
+    try {
+      await onMarkSingleRead(item);
+    } finally {
+      setMarkingItemId(null);
+    }
+  };
+
   const handleItemClick = async (item: NormalizedTraineeNotification) => {
+    if (openingItemId) return;
     setOpeningItemId(item.id);
     try {
+      if (!isCoachPreview && item.unread && onMarkSingleRead) {
+        void onMarkSingleRead(item);
+      }
       if (item.presetId || item.targetScreen === 'saved-meals') {
         onClose();
         onOpenSavedPresetChat({
           presetId: item.presetId || '',
           focusChat: item.focusChat ?? true,
+          highlightMessageId: item.highlightMessageId,
         });
         return;
       }
-      if (item.date && item.mealSlotId) {
+      if (item.mealSlotId) {
+        const targetDate =
+          item.date ||
+          toIsraelDateFromIso(item.timestampIso) ||
+          new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jerusalem' });
         await onOpenMealChat({
-          date: item.date,
+          date: targetDate,
           mealSlotId: item.mealSlotId,
-          focusChat: item.focusChat ?? true,
+          focusChat: item.focusChat ?? false,
+          focusCoachEdits: item.focusCoachEdits ?? !item.focusChat,
           highlightMessageId: item.highlightMessageId,
           alertId: item.sourceAlertId,
         });
@@ -346,8 +431,13 @@ export function TraineeNotificationsSheet({
         item.targetScreen === 'profile' ||
         item.targetScreen === 'journal'
       ) {
+        await onOpenSection?.(item.targetScreen, item.date);
         onClose();
-        onOpenSection?.(item.targetScreen, item.date);
+        return;
+      }
+      if (item.date) {
+        await onOpenSection?.('journal', item.date);
+        onClose();
         return;
       }
       onClose();
@@ -462,6 +552,7 @@ export function TraineeNotificationsSheet({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {items.map((item) => {
               const isBusy = openingItemId === item.id;
+              const isMarkingThis = markingItemId === item.id;
               const IconComp =
                 item.kind === 'meal_chat'
                   ? MessageSquare
@@ -471,11 +562,18 @@ export function TraineeNotificationsSheet({
                   ? Utensils
                   : Sparkles;
               return (
-                <button
+                <div
                   key={item.id}
-                  type="button"
-                  disabled={Boolean(openingItemId)}
+                  role="button"
+                  tabIndex={0}
+                  aria-disabled={Boolean(openingItemId)}
                   onClick={() => void handleItemClick(item)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void handleItemClick(item);
+                    }
+                  }}
                   style={{
                     width: '100%',
                     textAlign: 'right',
@@ -490,6 +588,7 @@ export function TraineeNotificationsSheet({
                     gap: 10,
                     cursor: openingItemId ? 'wait' : 'pointer',
                     fontFamily: 'inherit',
+                    opacity: openingItemId && !isBusy ? 0.65 : 1,
                   }}
                 >
                   <span
@@ -564,14 +663,61 @@ export function TraineeNotificationsSheet({
                         {item.body}
                       </div>
                     )}
-                    {item.timestampIso && (
-                      <div style={{ fontSize: 11, color: 'var(--text-3)', marginTop: 4 }}>
-                        {formatNotifTimestamp(item.timestampIso)}
-                      </div>
-                    )}
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        marginTop: 5,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      {item.timestampIso ? (
+                        <span style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                          {formatNotifTimestamp(item.timestampIso)}
+                        </span>
+                      ) : (
+                        <span />
+                      )}
+                      {item.unread && !isCoachPreview && onMarkSingleRead && (
+                        <button
+                          type="button"
+                          disabled={Boolean(markingItemId)}
+                          aria-label={`סמן כנקרא: ${item.title}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleMarkSingle(item);
+                          }}
+                          style={{
+                            height: 24,
+                            padding: '0 8px',
+                            borderRadius: 999,
+                            border: '1px solid var(--line-2)',
+                            background: 'var(--card)',
+                            color: 'var(--accent-volt)',
+                            fontSize: 11,
+                            fontWeight: 700,
+                            fontFamily: 'inherit',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            cursor: markingItemId ? 'wait' : 'pointer',
+                            flexShrink: 0,
+                          }}
+                        >
+                          {isMarkingThis ? (
+                            <Loader2 size={11} className="spot-spinner" />
+                          ) : (
+                            <Check size={11} />
+                          )}
+                          <span>סמן כנקרא</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <ChevronLeft size={16} color="var(--text-3)" style={{ flexShrink: 0 }} />
-                </button>
+                </div>
               );
             })}
           </div>
