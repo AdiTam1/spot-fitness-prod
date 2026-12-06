@@ -841,36 +841,6 @@ export function CompositeDishRow({
               </div>
             </div>
 
-            {/* גרמים למנה כולה: הקלדה ישירה (במקום רק +/- ו-x0.5/x2) */}
-            <NumberInput
-              size="xs"
-              label="גרם (כל המנה)"
-              placeholder="100"
-              value={itemDraft?.grams !== undefined ? itemDraft.grams : item.grams}
-              min={0.1}
-              max={10000}
-              decimalScale={1}
-              clampBehavior="none"
-              onFocus={() => {
-                dishGramsBaseline.current = item;
-              }}
-              onBlur={() => {
-                dishGramsBaseline.current = null;
-                if (itemDraft?.grams === undefined) return;
-                const { grams: _g, ...rest } = itemDraft;
-                void _g;
-                onDraftChange?.(item.id, Object.keys(rest).length ? rest : null);
-              }}
-              onChange={(val) => {
-                onDraftChange?.(item.id, { grams: val });
-                const parsed = parseOptionalDecimal(val);
-                if (parsed === undefined || parsed <= 0) return;
-                const base = dishGramsBaseline.current ?? item;
-                const target = clampGrams(parsed, base.grams);
-                if (Math.round(target * 10) === Math.round(item.grams * 10)) return;
-                onUpdateItem(scaleLoggedItemToGrams(base, target));
-              }}
-            />
 
             {/* סקיילינג לכל המנה בלחיצה + עדכון Preset אם שונתה */}
             {renderScaleControls(
