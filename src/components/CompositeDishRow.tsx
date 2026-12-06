@@ -2,6 +2,7 @@
 
 import React, { useMemo, useRef, useState } from 'react';
 import InlineGramsInput from './ui/InlineGramsInput';
+import StepButton from './ui/StepButton';
 import { Collapse, NumberInput, TextInput } from '@mantine/core';
 import {
   Bookmark,
@@ -376,7 +377,6 @@ export function CompositeDishRow({
   ]);
 
   // Finer steps for small amounts (a flat 10 g is +50% on a 20 g item); exact values are typed in the grams field.
-  const stepForGrams = (g: number) => (g < 30 ? 1 : g < 100 ? 5 : 10);
 
   // Whole-dish grams typing rescales from the dish as it was when the field got focus. Rescaling
   // the already-rescaled dish on every keystroke ("1", "12", "120") would compound the 0.1 g
@@ -458,12 +458,49 @@ export function CompositeDishRow({
     isComposite && !isParentFullySelected && selectedChildrenCount > 0;
 
   const confidenceBadge = resolveConfidenceLabelHe(item.inputConfidence);
-  const topStep = stepForGrams(item.grams);
 
   const applyTopItemScale = (factor: number) => {
     onDraftChange?.(item.id, null);
     onUpdateItem(scaleCompositeDishByFactor(item, factor));
   };
+
+  // +/- steppers: exactly 1 g per tap; holding repeats/accelerates (see StepButton). Refs keep the
+  // running total correct between React renders while a hold is repeating.
+  const stepAcc = useRef<{ id: string; from: number; to: number } | null>(null);
+  const stepTop = (delta: number) => {
+    const acc = stepAcc.current;
+    const base = acc && acc.id === item.id && acc.from === item.grams ? acc.to : item.grams;
+    const next = clampGrams(Math.round((base + delta) * 10) / 10, base);
+    if (next === base) return;
+    stepAcc.current = { id: item.id, from: item.grams, to: next };
+    onDraftChange?.(item.id, null);
+    onUpdateItem(scaleLoggedItemToGrams(item, next));
+  };
+  const stepComp = (comp: LoggedFoodItem, delta: number) => {
+    const acc = stepAcc.current;
+    const base = acc && acc.id === comp.id && acc.from === comp.grams ? acc.to : comp.grams;
+    const next = clampGrams(Math.round((base + delta) * 10) / 10, base);
+    if (next === base) return;
+    stepAcc.current = { id: comp.id, from: comp.grams, to: next };
+    const scaled = scaleSimpleFoodItemGrams({ ...comp, inputConfidence: 'reported' }, next);
+    onUpdateItem(
+      recalculateParentDish({
+        ...item,
+        components: item.components!.map((c) => (c.id === comp.id ? stripNestedComponents(scaled) : c)),
+      })
+    );
+  };
+  const stepBtnStyle = (w: number, h: number): React.CSSProperties => ({
+    width: w,
+    height: h,
+    borderRadius: 999,
+    border: 0,
+    background: 'transparent',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+  });
 
   const renderScaleControls = (label: string, extraRight?: React.ReactNode) => (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -713,35 +750,14 @@ export function CompositeDishRow({
             flex: 'none',
           }}
         >
-          <button
-            type="button"
-            data-no-swipe="true"
-            aria-label={`הפחת כמות ${item.name}`}
-            data-haptic="light"
-            onClick={() => {
-              onDraftChange?.(item.id, null);
-              onUpdateItem(
-                scaleLoggedItemToGrams(
-                  item,
-                  clampGrams(item.grams - topStep, 0.5)
-                )
-              );
-            }}
-            style={{
-              width: 38,
-              height: 36,
-              borderRadius: 999,
-              border: 0,
-              background: 'transparent',
-              color: 'var(--text-2)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              cursor: 'pointer',
-            }}
+          <StepButton
+            dir={-1}
+            ariaLabel={`הפחת כמות ${item.name}`}
+            onStep={stepTop}
+            style={{ ...stepBtnStyle(38, 36), color: 'var(--text-2)' }}
           >
             <Minus size={15} strokeWidth={2.2} />
-          </button>
+          </StepButton>
           <InlineGramsInput
             value={item.grams}
             ariaLabel={`גרמים ${item.name}`}
@@ -759,35 +775,14 @@ export function CompositeDishRow({
               onUpdateItem(scaleLoggedItemToGrams(base, target));
             }}
           />
-          <button
-            type="button"
-            data-no-swipe="true"
-            aria-label={`הוסף כמות ${item.name}`}
-            data-haptic="light"
-            onClick={() => {
-              onDraftChange?.(item.id, null);
-              onUpdateItem(
-                scaleLoggedItemToGrams(
-                  item,
-                  clampGrams(item.grams + topStep, item.grams)
-                )
-              );
-            }}
-            style={{
-              width: 38,
-              height: 36,
-              borderRadius: 999,
-              border: 0,
-              background: 'transparent',
-              color: 'var(--text)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              cursor: 'pointer',
-            }}
+          <StepButton
+            dir={1}
+            ariaLabel={`הוסף כמות ${item.name}`}
+            onStep={stepTop}
+            style={{ ...stepBtnStyle(38, 36), color: 'var(--text)' }}
           >
             <Plus size={15} strokeWidth={2.2} />
-          </button>
+          </StepButton>
         </span>
         {!hideMenuDots && (onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
           <button
@@ -908,7 +903,6 @@ export function CompositeDishRow({
                 const isCompEditing = compEditingId === comp.id;
                 const cDraft = compDrafts[comp.id];
                 const cConf = resolveConfidenceLabelHe(comp.inputConfidence);
-                const cStep = stepForGrams(comp.grams);
                 const compSwipeOffset = swipeOffsets[comp.id] || 0;
                 const isCompHighlighted = highlightedItemId === comp.id;
 
@@ -1070,81 +1064,27 @@ export function CompositeDishRow({
                           flexShrink: 0,
                         }}
                       >
-                        <button
-                          type="button"
-                          data-no-swipe="true"
-                          aria-label={`הפחת ${comp.name}`}
-            data-haptic="light"
-                          onClick={() => {
-                            const nextG = clampGrams(comp.grams - cStep, 0.5);
-                            const scaled = scaleSimpleFoodItemGrams(
-                              { ...comp, inputConfidence: 'reported' },
-                              nextG
-                            );
-                            onUpdateItem(
-                              recalculateParentDish({
-                                ...item,
-                                components: item.components!.map((c) =>
-                                  c.id === comp.id ? stripNestedComponents(scaled) : c
-                                ),
-                              })
-                            );
-                          }}
-                          style={{
-                            width: 30,
-                            height: 28,
-                            borderRadius: 999,
-                            border: 0,
-                            background: 'transparent',
-                            color: 'var(--text-2)',
-                            cursor: 'pointer',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                          }}
+                        <StepButton
+                          dir={-1}
+                          ariaLabel={`הפחת ${comp.name}`}
+                          onStep={(d) => stepComp(comp, d)}
+                          style={{ ...stepBtnStyle(30, 28), color: 'var(--text-2)' }}
                         >
                           <Minus size={13} />
-                        </button>
+                        </StepButton>
                         <InlineGramsInput
                           value={comp.grams}
                           ariaLabel={`גרמים ${comp.name}`}
                           onCommit={(parsed) => applyComponentGramsChange(comp, parsed)}
                         />
-                        <button
-                          type="button"
-                          data-no-swipe="true"
-                          aria-label={`הוסף ${comp.name}`}
-            data-haptic="light"
-                          onClick={() => {
-                            const nextG = clampGrams(comp.grams + cStep, comp.grams);
-                            const scaled = scaleSimpleFoodItemGrams(
-                              { ...comp, inputConfidence: 'reported' },
-                              nextG
-                            );
-                            onUpdateItem(
-                              recalculateParentDish({
-                                ...item,
-                                components: item.components!.map((c) =>
-                                  c.id === comp.id ? stripNestedComponents(scaled) : c
-                                ),
-                              })
-                            );
-                          }}
-                          style={{
-                            width: 30,
-                            height: 28,
-                            borderRadius: 999,
-                            border: 0,
-                            background: 'transparent',
-                            color: 'var(--text)',
-                            cursor: 'pointer',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                          }}
+                        <StepButton
+                          dir={1}
+                          ariaLabel={`הוסף ${comp.name}`}
+                          onStep={(d) => stepComp(comp, d)}
+                          style={{ ...stepBtnStyle(30, 28), color: 'var(--text)' }}
                         >
                           <Plus size={13} />
-                        </button>
+                        </StepButton>
                       </span>
                       {!hideMenuDots && (onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
                         <button

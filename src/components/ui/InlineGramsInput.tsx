@@ -13,6 +13,7 @@ type Props = {
   unit?: string;
 };
 
+const VISUAL = 13.5;
 const fmt = (n: number) => (n % 1 === 0 ? String(Math.round(n)) : String(n));
 
 /**
@@ -72,16 +73,23 @@ export default function InlineGramsInput({ value, ariaLabel, onCommit, onFocus, 
           if (e.key === 'Enter') e.currentTarget.blur();
         }}
         style={{
+          // iOS Safari zooms the page when a focused input has a font-size under 16px (and then
+          // pans the page oddly). So the field is 16px and scaled down to the pill's visual 13.5px;
+          // the negative margin gives back the layout space the unscaled box would take.
+          fontSize: 16,
+          transform: `scale(${VISUAL / 16})`,
           width: `${chars + 0.6}ch`,
           minWidth: '2.4ch',
           maxWidth: '7ch',
+          marginInline: `calc(${chars + 0.6}ch * ${-(1 - VISUAL / 16) / 2})`,
           padding: 0,
-          margin: 0,
+          marginBlock: 0,
           border: 0,
           outline: 0,
           background: 'transparent',
           color: 'inherit',
-          font: 'inherit',
+          fontFamily: 'inherit',
+          fontWeight: 'inherit',
           textAlign: 'center',
         }}
       />
