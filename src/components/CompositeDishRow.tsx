@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useMemo, useRef, useState } from 'react';
+import InlineGramsInput from './ui/InlineGramsInput';
 import { Collapse, NumberInput, TextInput } from '@mantine/core';
 import {
   Check,
@@ -710,13 +711,23 @@ export function CompositeDishRow({
           >
             <Minus size={15} strokeWidth={2.2} />
           </button>
-          <bdi
-            dir="ltr"
-            className="num-mono ltr-num"
-            style={{ minWidth: 52, textAlign: 'center', fontSize: 13.5, fontWeight: 600 }}
-          >
-            {item.grams % 1 === 0 ? Math.round(item.grams) : item.grams} ג׳
-          </bdi>
+          <InlineGramsInput
+            value={item.grams}
+            ariaLabel={`גרמים ${item.name}`}
+            onFocus={() => {
+              dishGramsBaseline.current = item;
+            }}
+            onBlur={() => {
+              dishGramsBaseline.current = null;
+            }}
+            onCommit={(parsed) => {
+              onDraftChange?.(item.id, null);
+              const base = dishGramsBaseline.current ?? item;
+              const target = clampGrams(parsed, base.grams);
+              if (Math.round(target * 10) === Math.round(item.grams * 10)) return;
+              onUpdateItem(scaleLoggedItemToGrams(base, target));
+            }}
+          />
           <button
             type="button"
             data-no-swipe="true"
@@ -1093,13 +1104,11 @@ export function CompositeDishRow({
                         >
                           <Minus size={13} />
                         </button>
-                        <bdi
-                          dir="ltr"
-                          className="num-mono ltr-num"
-                          style={{ minWidth: 42, textAlign: 'center', fontSize: 12.5, fontWeight: 700 }}
-                        >
-                          {comp.grams % 1 === 0 ? Math.round(comp.grams) : comp.grams}g
-                        </bdi>
+                        <InlineGramsInput
+                          value={comp.grams}
+                          ariaLabel={`גרמים ${comp.name}`}
+                          onCommit={(parsed) => applyComponentGramsChange(comp, parsed)}
+                        />
                         <button
                           type="button"
                           data-no-swipe="true"

@@ -65,8 +65,10 @@ export function NumericSelectOnFocus() {
       if (!el || !shouldSelectOnFocus(el) || !el.value) return;
       focusedAt = Date.now();
 
+      const initialValue = el.value;
       const selectAll = () => {
-        if (document.activeElement !== el) return;
+        // Never re-select after the user already started typing (value changed).
+        if (document.activeElement !== el || el.value !== initialValue) return;
         try {
           el.select();
         } catch {

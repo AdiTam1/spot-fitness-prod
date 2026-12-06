@@ -6930,7 +6930,7 @@ export function AddMealDrawer({
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
                       gap: 8,
                     }}
                   >
@@ -7063,7 +7063,7 @@ export function AddMealDrawer({
                       aria-label="תוצאות חיפוש מזון"
                       style={{
                         display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
                         gap: 8,
                       }}
                     >
