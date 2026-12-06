@@ -1108,7 +1108,7 @@ export function SavedMealsLibraryTab({
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12, overflowX: 'clip' }}>
       {/* שורת חיפוש מעוגלת בסגנון גלריית קיצורים + כפתור כלים מהיר */}
       <div
         style={{
@@ -1934,6 +1934,7 @@ export function SavedMealsLibraryTab({
                       borderRadius: 14,
                       background: 'var(--card)',
                       border: '1px solid var(--line)',
+                      overflowX: 'clip',
                     }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, color: 'var(--text-secondary)', fontWeight: 700 }}>
@@ -1970,7 +1971,7 @@ export function SavedMealsLibraryTab({
                       const isItemHighlighted = highlightedPresetItemId === it.id;
 
                       return (
-                        <div key={it.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <div key={it.id} style={{ display: 'flex', flexDirection: 'column', gap: 4, overflowX: 'clip' }}>
                           <div
                             id={`spot-preset-item-${it.id}`}
                             onPointerDown={(e) => handlePresetRowPointerDown(e, itemRowKey, preset, it)}
@@ -2077,6 +2078,7 @@ export function SavedMealsLibraryTab({
                                   flexDirection: 'column',
                                   gap: 4,
                                   paddingTop: 2,
+                                  overflowX: 'clip',
                                 }}
                               >
                                 {it.components!.map((comp) => {

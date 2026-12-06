@@ -5452,6 +5452,7 @@ export function AddMealDrawer({
               flex: 1,
               minHeight: 0,
               overflowY: 'auto',
+              overflowX: 'clip',
               overscrollBehavior: 'contain',
               padding: heroScreen ? '0 16px 20px' : '14px 16px 20px',
             display: 'flex',
@@ -8776,7 +8777,7 @@ export function AddMealDrawer({
                     טרם נוספו פריטים לארוחה זו.
                   </div>
                 ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 0, overflowX: 'clip' }}>
                     {items.map((item) => (
                       <CompositeDishRow
                         key={item.id}

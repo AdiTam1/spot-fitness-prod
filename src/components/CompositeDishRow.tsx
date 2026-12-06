@@ -475,6 +475,7 @@ export function CompositeDishRow({
         borderBottom: '1px solid var(--line)',
         padding: '10px 2px',
         position: 'relative',
+        overflowX: 'clip',
         borderRadius: isTopHighlighted ? 14 : undefined,
         background: isTopHighlighted ? 'rgba(214, 125, 9, 0.12)' : undefined,
         boxShadow: isTopHighlighted ? '0 0 0 1.5px var(--accent)' : undefined,
@@ -868,6 +869,7 @@ export function CompositeDishRow({
                     id={`spot-meal-item-${comp.id}`}
                     style={{
                       position: 'relative',
+                      overflowX: 'clip',
                       padding: '8px 10px',
                       borderRadius: 12,
                       background: isCompHighlighted

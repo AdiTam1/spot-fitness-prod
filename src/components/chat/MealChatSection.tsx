@@ -275,6 +275,7 @@ export function MealChatSection({
         borderRadius: 20,
         background: 'var(--surface-2)',
         border: '1px solid var(--line)',
+        overflowX: 'clip',
       }}
     >
       <div
@@ -335,6 +336,7 @@ export function MealChatSection({
                   display: 'flex',
                   flexDirection: 'column',
                   alignItems: isMine ? 'flex-start' : 'flex-end',
+                  overflowX: 'clip',
                 }}
               >
                 {Math.abs(offset) > 10 && (
