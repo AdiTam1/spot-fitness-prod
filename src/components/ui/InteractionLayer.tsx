@@ -160,7 +160,30 @@ export function InteractionLayer() {
       }
     })();
 
-    // ---------- 3. Keep focused inputs above the keyboard ----------
+    // ---------- 3. Keep focused inputs & bottom sheets above the keyboard ----------
+    const rootEl = document.documentElement;
+    const syncKeyboardViewport = () => {
+      const vvCur = window.visualViewport;
+      if (!vvCur || !isPhone()) {
+        rootEl.removeAttribute('data-spot-kb-open');
+        rootEl.style.removeProperty('--spot-vv-top');
+        rootEl.style.removeProperty('--spot-vv-height');
+        return;
+      }
+      const layoutH = window.innerHeight || rootEl.clientHeight;
+      const h = Math.round(vvCur.height);
+      const scale = vvCur.scale || 1;
+      if (scale < 1.1 && h > 180 && h < layoutH - 80) {
+        const offsetTop = Math.max(0, Math.round(vvCur.offsetTop));
+        rootEl.setAttribute('data-spot-kb-open', '1');
+        rootEl.style.setProperty('--spot-vv-top', `${offsetTop}px`);
+        rootEl.style.setProperty('--spot-vv-height', `${h}px`);
+      } else {
+        rootEl.removeAttribute('data-spot-kb-open');
+        rootEl.style.removeProperty('--spot-vv-top');
+        rootEl.style.removeProperty('--spot-vv-height');
+      }
+    };
     const ensureFocusedInputVisible = (el: HTMLElement | null) => {
       if (!el || !/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;
       const v = window.visualViewport;
@@ -174,15 +197,23 @@ export function InteractionLayer() {
     const onFocusIn = (e: FocusEvent) => {
       const el = e.target as HTMLElement | null;
       if (!el || !/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;
-      window.setTimeout(() => ensureFocusedInputVisible(el), 300);
+      syncKeyboardViewport();
+      window.setTimeout(() => {
+        syncKeyboardViewport();
+        ensureFocusedInputVisible(el);
+      }, 300);
     };
     document.addEventListener('focusin', onFocusIn);
     const vv = window.visualViewport;
     const onViewport = () => {
+      syncKeyboardViewport();
       const el = document.activeElement as HTMLElement | null;
       window.requestAnimationFrame(() => ensureFocusedInputVisible(el));
     };
+    syncKeyboardViewport();
     vv?.addEventListener('resize', onViewport);
+    vv?.addEventListener('scroll', syncKeyboardViewport);
+    window.addEventListener('resize', syncKeyboardViewport);
 
     // ---------- 4. Hit areas: every small control gets an invisible >=44px target ----------
     const MIN = 44;
@@ -246,6 +277,11 @@ export function InteractionLayer() {
       window.removeEventListener('spot:android-back', onSyntheticBack);
       document.removeEventListener('focusin', onFocusIn);
       vv?.removeEventListener('resize', onViewport);
+      vv?.removeEventListener('scroll', syncKeyboardViewport);
+      window.removeEventListener('resize', syncKeyboardViewport);
+      rootEl.removeAttribute('data-spot-kb-open');
+      rootEl.style.removeProperty('--spot-vv-top');
+      rootEl.style.removeProperty('--spot-vv-height');
       removeNative?.();
     };
   }, []);

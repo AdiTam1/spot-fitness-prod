@@ -872,6 +872,22 @@ input, textarea, select {
     height: 44px !important;
     min-width: 44px !important;
   }
+  :root[data-spot-kb-open='1'] .mantine-Modal-inner,
+  :root[data-spot-kb-open='1'] .mantine-Drawer-inner {
+    top: var(--spot-vv-top, 0px) !important;
+    bottom: auto !important;
+    height: var(--spot-vv-height, 100%) !important;
+  }
+  :root[data-spot-kb-open='1'] .mantine-Modal-content:not([data-full-screen]) {
+    max-height: calc(100% - max(var(--sa-top), 12px)) !important;
+    padding-bottom: 10px !important;
+  }
+  :root[data-spot-kb-open='1'] .mantine-Drawer-content:not(.add-meal-full) {
+    max-height: calc(100% - max(var(--sa-top), 12px)) !important;
+  }
+  :root[data-spot-kb-open='1'] .mantine-Drawer-content:not(.add-meal-full):not(.add-meal-sheet) .mantine-Drawer-body {
+    padding-bottom: 12px !important;
+  }
 }
 
 /* ---------- Selection controls are neutral, never orange ---------- */
@@ -1237,7 +1253,8 @@ a.glass {
   background-color: var(--card) !important;
 }
 
-.mantine-Drawer-content.add-meal-full .mantine-Drawer-body {
+.mantine-Drawer-content.add-meal-full .mantine-Drawer-body,
+.mantine-Drawer-content.add-meal-sheet .mantine-Drawer-body {
   padding-bottom: 0 !important;
 }
 

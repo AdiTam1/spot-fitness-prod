@@ -9088,6 +9088,7 @@ export function CoachDashboardView({
                 flex: 1,
                 minHeight: 0,
                 overflowY: 'auto',
+                overflowX: 'clip',
                 overscrollBehavior: 'contain',
                 display: 'flex',
                 flexDirection: 'column',

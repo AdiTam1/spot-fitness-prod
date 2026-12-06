@@ -5029,7 +5029,7 @@ export function AddMealDrawer({
         position="bottom"
         size={fullScreen ? '100%' : '93%'}
         zIndex={200}
-        classNames={{ content: fullScreen ? (heroScreen ? 'add-meal-full add-meal-hero' : 'add-meal-full') : undefined }}
+        classNames={{ content: fullScreen ? (heroScreen ? 'add-meal-full add-meal-hero' : 'add-meal-full') : 'add-meal-sheet' }}
         overlayProps={{ backgroundOpacity: 0.55, blur: 3 }}
         withCloseButton={false}
         styles={{
@@ -9286,7 +9286,7 @@ export function AddMealDrawer({
               flexShrink: 0,
               background: heroScreen ? 'var(--card)' : 'var(--bg)',
               borderTop: '1px solid var(--line)',
-              padding: '10px 16px calc(var(--sa-bottom) + 12px)',
+              padding: vvRect ? '10px 16px 10px' : '10px 16px calc(var(--sa-bottom) + 12px)',
               display: 'flex',
               alignItems: 'center',
               gap: 8,
@@ -9662,7 +9662,7 @@ export function AddMealDrawer({
             style={{
               flexShrink: 0,
               background: fullScreen ? 'var(--bg)' : 'var(--card)',
-              padding: '10px 16px calc(var(--sa-bottom) + 12px)',
+              padding: vvRect ? '10px 16px 10px' : '10px 16px calc(var(--sa-bottom) + 12px)',
               display: 'flex',
               alignItems: 'center',
               gap: 10,

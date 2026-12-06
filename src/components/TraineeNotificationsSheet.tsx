@@ -475,6 +475,7 @@ export function TraineeNotificationsSheet({
         },
         body: {
           overflowY: 'auto',
+          overflowX: 'clip',
           overscrollBehavior: 'contain',
           paddingTop: 4,
         },
