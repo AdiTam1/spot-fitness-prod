@@ -873,9 +873,6 @@ export function AddMealDrawer({
   const [learnedRuleHint, setLearnedRuleHint] = useState<string | null>(null);
   const [savingRuleHint, setSavingRuleHint] = useState(false);
   const [targetDishIdForAdd, setTargetDishIdForAdd] = useState<string | null>(null);
-  const [saveAsPreset, setSaveAsPreset] = useState(false);
-  const [savePresetAsSingleDish, setSavePresetAsSingleDish] = useState(false);
-  const [presetTitleInput, setPresetTitleInput] = useState('');
   const [voiceState, setVoiceState] = useState<VoiceCaptureState>('idle');
   const [dismissedFailedJobId, setDismissedFailedJobId] = useState<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
@@ -976,7 +973,6 @@ export function AddMealDrawer({
   const [saveSelectedPresetTitle, setSaveSelectedPresetTitle] = useState('');
   const [saveSelectedAsSingleDish, setSaveSelectedAsSingleDish] = useState(false);
   const [savingSelectedPreset, setSavingSelectedPreset] = useState(false);
-  const [savingPresetNow, setSavingPresetNow] = useState(false);
   const [fsZoomScale, setFsZoomScale] = useState(1);
   const [fsPanOffset, setFsPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [fsDismissY, setFsDismissY] = useState(0);
@@ -1243,9 +1239,6 @@ export function AddMealDrawer({
         setProgressFloatingCollapsed(false);
         prefilledFailedSectionsRef.current = new Set();
         setContextParams({ customUnits: customFoodUnits });
-        setSaveAsPreset(false);
-        setSavePresetAsSingleDish(false);
-        setPresetTitleInput('');
         setSearchQuery('');
         setSourceGroup('all');
         setRetailSubSite('all');
@@ -3647,10 +3640,6 @@ export function AddMealDrawer({
 
     if (hasPendingItemFieldEdits) return true;
 
-    if (saveAsPreset && items.length > 0 && Boolean(onSavedMealAction)) {
-      return true;
-    }
-
     if (items.length !== initialItems.length) return true;
     for (let idx = 0; idx < items.length; idx++) {
       const cur = items[idx];
@@ -3685,8 +3674,6 @@ export function AddMealDrawer({
     photoNote,
     mealDescription,
     hasPendingItemFieldEdits,
-    saveAsPreset,
-    onSavedMealAction,
     mealTime,
     mealSlot?.timeHint,
   ]);
@@ -3742,76 +3729,6 @@ export function AddMealDrawer({
       };
     });
 
-  /** Saves the current items as a reusable preset right now, without saving/closing the meal. */
-  const handleSavePresetNow = async () => {
-    if (!mealSlot || !onSavedMealAction || items.length === 0 || savingPresetNow) return;
-    const invalidItem = items.find((it) => {
-      const gDraft = itemFieldDrafts[it.id]?.grams;
-      if (gDraft === undefined) return false;
-      const parsed = parseOptionalDecimal(gDraft);
-      return parsed === undefined || parsed <= 0;
-    });
-    if (invalidItem) {
-      setEditingItemId(invalidItem.id);
-      notifications.show({
-        color: 'red',
-        title: 'שמירת הארוחה השמורה נכשלה',
-        message: `נא להזין משקל בגרם גדול מ-0 עבור "${invalidItem.name}"`,
-      });
-      return;
-    }
-    const resolved = resolveItemsWithDrafts();
-    const title =
-      presetTitleInput.trim() ||
-      resolved
-        .slice(0, 2)
-        .map((i) => i.name)
-        .join(' + ');
-    if (!title) return;
-    setSavingPresetNow(true);
-    try {
-      const asDish = savePresetAsSingleDish && resolved.length > 1;
-      const aiItem = resolved.find((it) => it.aiEngine || it.isAiFallback !== undefined);
-      const res = await onSavedMealAction({
-        op: 'upsert',
-        preset: {
-          title,
-          mealSlotId: mealSlot.id,
-          presetKind: asDish || (resolved.length === 1 && hasCompositeComponents(resolved[0])) ? 'dish' : 'meal',
-          items: asDish ? [groupItemsAsCompositeDish(resolved, title)] : resolved,
-          photoDataUrls: allMealPhotos.length > 0 ? allMealPhotos : undefined,
-          photoDataUrl: allMealPhotos[0],
-          contextParams,
-          aiEngine: aiItem?.aiEngine,
-          isAiFallback: aiItem?.isAiFallback,
-          fallbackReason: aiItem?.fallbackReason,
-          useCount: 1,
-        },
-      });
-      if (res?.error) {
-        notifications.show({ color: 'red', title: 'שמירת הארוחה השמורה נכשלה', message: res.error });
-        return;
-      }
-      notifications.show({
-        color: 'teal',
-        title: 'נשמר בארוחות שמורות ✨',
-        message: `"${title}" זמינה כעת לשימוש חוזר.`,
-      });
-      // Switch off so the regular "save meal" does not create the same preset a second time.
-      setSaveAsPreset(false);
-      setSavePresetAsSingleDish(false);
-      setPresetTitleInput('');
-    } catch {
-      notifications.show({
-        color: 'red',
-        title: 'שמירת הארוחה השמורה נכשלה',
-        message: 'תקלת תקשורת בשמירה — נסה שוב.',
-      });
-    } finally {
-      setSavingPresetNow(false);
-    }
-  };
-
   const handleSaveMealAndClose = async () => {
     if (saveLockRef.current || !hasMealChanges) return;
     const invalidItem = items.find((it) => {
@@ -3852,39 +3769,6 @@ export function AddMealDrawer({
         mealTime || undefined,
         remainingSuggestedExtras
       );
-      if (saveAsPreset && finalItems.length > 0 && onSavedMealAction) {
-        const autoTitle =
-          presetTitleInput.trim() ||
-          finalItems
-            .slice(0, 2)
-            .map((i) => i.name)
-            .join(' + ');
-        const aiItem = finalItems.find(
-          (it) => it.aiEngine || it.isAiFallback !== undefined
-        );
-        const presetItemsToSave = savePresetAsSingleDish
-          ? [groupItemsAsCompositeDish(finalItems, autoTitle)]
-          : finalItems;
-        const presetRes = await onSavedMealAction({
-          op: 'upsert',
-          preset: {
-            title: autoTitle,
-            mealSlotId: mealSlot.id,
-            presetKind: savePresetAsSingleDish ? 'dish' : 'meal',
-            items: presetItemsToSave,
-            photoDataUrls: allMealPhotos.length > 0 ? allMealPhotos : undefined,
-            photoDataUrl: primaryPhoto,
-            contextParams,
-            aiEngine: aiItem?.aiEngine,
-            isAiFallback: aiItem?.isAiFallback,
-            fallbackReason: aiItem?.fallbackReason,
-            useCount: 1,
-          },
-        });
-        if (presetRes?.error) {
-          throw new Error(presetRes.error);
-        }
-      }
       setSuggestedExtras([]);
       setPreCorrectionItems(null);
       setItemFieldDrafts({});
@@ -8914,6 +8798,26 @@ export function AddMealDrawer({
                           setCorrectionError(null);
                           setCorrectionOpen(true);
                         }}
+                        onSaveAsSavedMeal={
+                          onSavedMealAction
+                            ? (targetId) => {
+                                const extracted = extractSelectedItemsForPreset(
+                                  items,
+                                  new Set([targetId])
+                                );
+                                if (extracted.length === 0) return;
+                                setSelectedIds(new Set([targetId]));
+                                setSaveSelectedPresetTitle(
+                                  extracted
+                                    .slice(0, 2)
+                                    .map((x) => x.name)
+                                    .join(' + ')
+                                );
+                                setSaveSelectedAsSingleDish(false);
+                                setSaveSelectedPresetOpen(true);
+                              }
+                            : undefined
+                        }
                       />
                     ))}
                   </div>
@@ -9183,80 +9087,6 @@ export function AddMealDrawer({
                     />
                   );
                 })()}
-
-                {!selectionMode && items.length > 0 && onSavedMealAction && (
-                  <div
-                    style={{
-                      background: 'var(--bg-surface-2)',
-                      border: '1px solid var(--border-subtle)',
-                      borderRadius: 20,
-                      padding: 12,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 8,
-                    }}
-                  >
-                    <Switch
-                      size="xs"
-                      color="orange"
-                      checked={saveAsPreset}
-                      onChange={(e) => setSaveAsPreset(e.currentTarget.checked)}
-                      label={
-                        <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--text-secondary)' }}>
-                          שמור מנה זו גם ב&quot;ארוחות שמורות&quot; לשימוש חוזר
-                        </span>
-                      }
-                    />
-                    {saveAsPreset && (
-                      <>
-                        <TextInput
-                          size="xs"
-                          placeholder={
-                            items
-                              .slice(0, 2)
-                              .map((i) => i.name)
-                              .join(' + ') || 'שם למנה השמורה'
-                          }
-                          value={presetTitleInput}
-                          onChange={(e) => setPresetTitleInput(e.currentTarget.value)}
-                        />
-                        {items.length > 1 && (
-                          <Switch
-                            size="xs"
-                            color="teal"
-                            checked={savePresetAsSingleDish}
-                            onChange={(e) =>
-                              setSavePresetAsSingleDish(e.currentTarget.checked)
-                            }
-                            label={
-                              <span style={{ fontSize: 12, color: 'var(--text-2)' }}>
-                                שמור כמנה אחת מקופלת (כגון &quot;קפה&quot; המכילה את חומרי הגלם)
-                              </span>
-                            }
-                          />
-                        )}
-                        <button
-                          type="button"
-                          disabled={savingPresetNow || savingMeal}
-                          onClick={() => void handleSavePresetNow()}
-                          className="btn-volt"
-                          style={{
-                            height: 44,
-                            fontSize: 14,
-                            fontWeight: 700,
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            gap: 6,
-                            opacity: savingPresetNow || savingMeal ? 0.6 : 1,
-                          }}
-                        >
-                          {savingPresetNow ? 'שומר...' : 'שמור בארוחות שמורות'}
-                        </button>
-                      </>
-                    )}
-                  </div>
-                )}
 
               </div>
             )}
@@ -10907,7 +10737,13 @@ export function AddMealDrawer({
       {/* שמירת פריטים/מנות נבחרים ממצב בחירה לתוך "ארוחות שמורות" */}
       <Modal
         opened={saveSelectedPresetOpen}
-        onClose={() => !savingSelectedPreset && setSaveSelectedPresetOpen(false)}
+        onClose={() => {
+          if (savingSelectedPreset) return;
+          setSaveSelectedPresetOpen(false);
+          if (!selectionMode) {
+            setSelectedIds(new Set());
+          }
+        }}
         title="שמירה בארוחות שמורות"
         centered
         size="sm"

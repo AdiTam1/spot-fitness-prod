@@ -20,10 +20,8 @@ import {
   UserRole,
 } from '@/types/nutrition';
 import {
-  countActiveChatPhotosBySender,
   DELETED_CHAT_MESSAGE_PLACEHOLDER,
   formatChatMessagePreview,
-  MAX_CHAT_PHOTOS_PER_USER_PER_THREAD,
 } from '@/lib/mealChat';
 import {
   anchorFromPointerEvent,
@@ -111,11 +109,6 @@ export function MealChatSection({
     lockedAxis: 'x' | 'y' | null;
     triggeredReply: boolean;
   } | null>(null);
-
-  const myUsedPhotos = useMemo(
-    () => countActiveChatPhotosBySender(messages, currentUserId),
-    [messages, currentUserId]
-  );
 
   useEffect(() => {
     if (highlightMessageId) return;
@@ -335,18 +328,6 @@ export function MealChatSection({
           )}
         </div>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-          {myUsedPhotos > 0 && (
-            <span
-              className="num-mono"
-              style={{
-                fontSize: 11,
-                fontWeight: 600,
-                color: 'var(--text-3)',
-              }}
-            >
-              תמונות: {myUsedPhotos}/{MAX_CHAT_PHOTOS_PER_USER_PER_THREAD}
-            </span>
-          )}
           {onCollapse && (
             <button
               type="button"

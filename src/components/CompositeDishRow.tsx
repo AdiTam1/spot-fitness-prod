@@ -3,6 +3,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { Collapse, NumberInput, TextInput } from '@mantine/core';
 import {
+  Bookmark,
   Check,
   ChevronDown,
   ChevronUp,
@@ -68,6 +69,7 @@ interface CompositeDishRowProps {
   highlightedItemId?: string | null;
   onQuoteToChat?: (target: MealChatQuotedTarget) => void;
   onRequestEditWithAi?: (targetId: string) => void;
+  onSaveAsSavedMeal?: (targetId: string) => void;
 }
 
 /** Shows the serving state the AI chose and swaps to the other one (e.g. מבושל <-> יבש) with one tap. */
@@ -165,6 +167,7 @@ export function CompositeDishRow({
   highlightedItemId,
   onQuoteToChat,
   onRequestEditWithAi,
+  onSaveAsSavedMeal,
 }: CompositeDishRowProps) {
   const hideMenuDots = useIsNativeOrHomeScreenApp();
   const isComposite = hasCompositeComponents(item);
@@ -324,6 +327,14 @@ export function CompositeDishRow({
         onSelect: () => onRequestEditWithAi(target.id),
       });
     }
+    if (onSaveAsSavedMeal) {
+      out.push({
+        id: 'save-as-meal',
+        label: 'שמירה כארוחה',
+        icon: <Bookmark size={16} />,
+        onSelect: () => onSaveAsSavedMeal(target.id),
+      });
+    }
     out.push({
       id: 'copy-name',
       label: 'העתק',
@@ -352,7 +363,16 @@ export function CompositeDishRow({
       },
     });
     return out;
-  }, [contextTarget, isComposite, item, onQuoteToChat, onRemoveItem, onRequestEditWithAi, onUpdateItem]);
+  }, [
+    contextTarget,
+    isComposite,
+    item,
+    onQuoteToChat,
+    onRemoveItem,
+    onRequestEditWithAi,
+    onSaveAsSavedMeal,
+    onUpdateItem,
+  ]);
 
   // Finer steps for small amounts (a flat 10 g is +50% on a 20 g item); exact values are typed in the grams field.
   const stepForGrams = (g: number) => (g < 30 ? 1 : g < 100 ? 5 : 10);

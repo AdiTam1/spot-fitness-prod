@@ -226,17 +226,13 @@ export function MealChatComposer({
       MAX_CHAT_PHOTOS_PER_USER_PER_THREAD - (activeExistingPhotos + stagedPhotos.length)
     );
     if (avail <= 0) {
-      setErrorMsg(
-        `הגעת למכסה של ${MAX_CHAT_PHOTOS_PER_USER_PER_THREAD} תמונות פעילות בשיחה זו. מחיקת הודעה עם תמונה מפנה מקום.`
-      );
+      setErrorMsg('לא ניתן לצרף תמונות נוספות בשיחה זו. מחיקת הודעה עם תמונה מפנה מקום.');
       return;
     }
 
     const picked = fileList.slice(0, avail);
     if (picked.length < fileList.length) {
-      setErrorMsg(
-        `ניתן לצרף עוד ${avail} תמונות בלבד בשיחה זו (מכסה של ${MAX_CHAT_PHOTOS_PER_USER_PER_THREAD} למשתמש).`
-      );
+      setErrorMsg('לא ניתן לצרף את כל התמונות שנבחרו עקב מגבלת תמונות בשיחה.');
     } else {
       setErrorMsg(null);
     }
@@ -787,13 +783,13 @@ export function MealChatComposer({
               />
               <button
                 type="button"
-                aria-label={`צרף תמונה לצ׳אט (${usedPhotoCount}/${MAX_CHAT_PHOTOS_PER_USER_PER_THREAD})`}
-                title={`תמונות בצ׳אט (${usedPhotoCount}/${MAX_CHAT_PHOTOS_PER_USER_PER_THREAD})`}
+                aria-label="צרף תמונה לצ׳אט"
+                title="צרף תמונה"
                 disabled={disabled || submitting}
                 onClick={() => {
                   if (remainingPhotos <= 0) {
                     setErrorMsg(
-                      `הגעת למכסה של ${MAX_CHAT_PHOTOS_PER_USER_PER_THREAD} תמונות פעילות בשיחה זו. מחיקת הודעה עם תמונה מפנה מקום.`
+                      'לא ניתן לצרף תמונות נוספות בשיחה זו. מחיקת הודעה עם תמונה מפנה מקום.'
                     );
                     return;
                   }
@@ -815,26 +811,6 @@ export function MealChatComposer({
                 }}
               >
                 <Camera size={17} />
-                {usedPhotoCount > 0 && (
-                  <span
-                    className="num-mono"
-                    style={{
-                      position: 'absolute',
-                      top: -2,
-                      right: -3,
-                      fontSize: 9.5,
-                      fontWeight: 800,
-                      padding: '0 4px',
-                      borderRadius: 999,
-                      background:
-                        remainingPhotos === 0 ? 'var(--danger-text)' : 'var(--accent)',
-                      color: '#fff',
-                      lineHeight: 1.35,
-                    }}
-                  >
-                    {usedPhotoCount}/{MAX_CHAT_PHOTOS_PER_USER_PER_THREAD}
-                  </span>
-                )}
               </button>
             </>
           )}

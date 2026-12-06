@@ -202,6 +202,7 @@ export function WhatsAppContextMenu({
       aria-label={previewTitle ? `אפשרויות עבור ${previewTitle}` : 'תפריט אפשרויות'}
       dir="rtl"
       onContextMenu={(e) => e.preventDefault()}
+      className="spot-wa-menu-bubble"
       style={{
         position: 'fixed',
         top: pos.top,
@@ -210,11 +211,6 @@ export function WhatsAppContextMenu({
         maxWidth: 'min(264px, calc(100vw - 24px))',
         zIndex,
         borderRadius: 16,
-        background: 'color-mix(in srgb, var(--card) 92%, transparent)',
-        backdropFilter: 'blur(24px) saturate(1.4)',
-        WebkitBackdropFilter: 'blur(24px) saturate(1.4)',
-        border: '1px solid var(--line-2)',
-        boxShadow: '0 16px 42px rgba(0, 0, 0, 0.38), 0 2px 10px rgba(0, 0, 0, 0.2)',
         overflow: 'hidden',
         opacity: pos.ready ? 1 : 0,
         transformOrigin: `${pos.originY} ${pos.originX}`,
@@ -235,7 +231,7 @@ export function WhatsAppContextMenu({
           }
         }
       `}</style>
-      {items.map((item, idx) => (
+      {items.map((item) => (
         <button
           key={item.id}
           type="button"
@@ -246,12 +242,14 @@ export function WhatsAppContextMenu({
             onClose();
             void item.onSelect();
           }}
+          className="spot-wa-menu-item"
           style={{
             width: '100%',
             minHeight: 44,
             padding: '10px 14px',
-            border: 0,
-            borderTop: idx > 0 ? '1px solid var(--line)' : 'none',
+            borderLeft: 0,
+            borderRight: 0,
+            borderBottom: 0,
             background: 'transparent',
             color: item.disabled
               ? 'var(--text-3)'
