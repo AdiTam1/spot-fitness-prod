@@ -2,6 +2,7 @@
 
 import { useEffect } from 'react';
 import { isBackLocked } from '@/lib/backGuard';
+import { haptic, type HapticKind } from '@/lib/haptics';
 import { closeTopDialog, getDialogOverlay, getTopDialog } from '@/lib/sheetDismiss';
 
 const DRAG_ZONE_PX = 44; // top strip of a sheet (grabber + title row) that starts a drag
@@ -124,6 +125,15 @@ export function InteractionLayer() {
     document.addEventListener('pointerup', finish, { passive: true });
     document.addEventListener('pointercancel', finish, { passive: true });
 
+    // ---------- 1b. Haptics on primary buttons (.btn-volt) and elements marked data-haptic="light|selection|..." ----------
+    const onHapticDown = (e: PointerEvent) => {
+      const el = (e.target as Element | null)?.closest?.<HTMLElement>('[data-haptic], .btn-volt');
+      if (!el || (el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') return;
+      // Primary (.btn-volt) actions get a firmer tick than small controls.
+      haptic((el.dataset.haptic as HapticKind) || 'medium');
+    };
+    document.addEventListener('pointerdown', onHapticDown, { passive: true });
+
     // ---------- 2. Android back button ----------
     let removeNative: (() => void) | null = null;
     const handleBack = (canGoBack: boolean) => {
@@ -221,6 +231,7 @@ export function InteractionLayer() {
       mo.disconnect();
       if (raf) window.cancelAnimationFrame(raf);
       document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('pointerdown', onHapticDown);
       document.removeEventListener('pointermove', onMove);
       document.removeEventListener('pointerup', finish);
       document.removeEventListener('pointercancel', finish);

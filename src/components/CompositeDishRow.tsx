@@ -666,6 +666,7 @@ export function CompositeDishRow({
           <button
             type="button"
             aria-label={`הפחת כמות ${item.name}`}
+            data-haptic="light"
             onClick={() => {
               onDraftChange?.(item.id, null);
               onUpdateItem(
@@ -700,6 +701,7 @@ export function CompositeDishRow({
           <button
             type="button"
             aria-label={`הוסף כמות ${item.name}`}
+            data-haptic="light"
             onClick={() => {
               onDraftChange?.(item.id, null);
               onUpdateItem(
@@ -1036,6 +1038,7 @@ export function CompositeDishRow({
                         <button
                           type="button"
                           aria-label={`הפחת ${comp.name}`}
+            data-haptic="light"
                           onClick={() => {
                             const nextG = clampGrams(comp.grams - cStep, 0.5);
                             const scaled = scaleSimpleFoodItemGrams(
@@ -1076,6 +1079,7 @@ export function CompositeDishRow({
                         <button
                           type="button"
                           aria-label={`הוסף ${comp.name}`}
+            data-haptic="light"
                           onClick={() => {
                             const nextG = clampGrams(comp.grams + cStep, comp.grams);
                             const scaled = scaleSimpleFoodItemGrams(

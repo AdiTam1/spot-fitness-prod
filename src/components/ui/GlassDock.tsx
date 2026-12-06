@@ -58,6 +58,7 @@ export function GlassDock<T extends string = string>({
                 key={t.id}
                 type="button"
                 aria-current={on ? 'page' : undefined}
+                data-haptic="selection"
                 onClick={() => onChange(t.id)}
                 style={{
                   border: 'none',

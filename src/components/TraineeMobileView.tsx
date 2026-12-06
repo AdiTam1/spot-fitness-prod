@@ -3021,6 +3021,7 @@ export function TraineeMobileView({
                   <button
                     type="button"
                     aria-label="הוסף כוס מים"
+                    data-haptic="light"
                     disabled={isBlockedDay}
                     title="לחיצה: כוס אחת · לחיצה ארוכה: בחירת כמות במ״ל"
                     onPointerDown={() => {
@@ -3052,6 +3053,7 @@ export function TraineeMobileView({
                   <button
                     type="button"
                     aria-label="הורד כוס מים"
+                    data-haptic="light"
                     disabled={isBlockedDay || dailyLog.waterCups <= 0}
                     title="לחיצה: להוריד כוס · לחיצה ארוכה: הורדת כמות במ״ל"
                     onPointerDown={() => {

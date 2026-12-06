@@ -135,6 +135,7 @@ import { SavedMealsLibraryTab } from './SavedMealsLibraryTab';
 import { AiQuickContextPanel } from './AiQuickContextPanel';
 import { AiClarificationCard } from './AiClarificationCard';
 import { MealHistoryPanel } from './MealHistoryPanel';
+import { haptic } from '@/lib/haptics';
 import { CompositeDishRow, type ItemFieldDraft } from './CompositeDishRow';
 import { MealChatSection } from './chat/MealChatSection';
 import { MealChatComposer } from './chat/MealChatComposer';
@@ -3650,6 +3651,7 @@ export function AddMealDrawer({
       setPreCorrectionItems(null);
       setItemFieldDrafts({});
       itemScaleBaseRef.current = {};
+      haptic('success');
       onClose();
     } catch (err) {
       const msg =
@@ -3658,6 +3660,7 @@ export function AddMealDrawer({
           : 'שגיאה בשמירת הארוחה בשרת — השינויים לא נשמרו';
       setSaveErrorMsg(msg);
       setAiSummary({ msg, isError: true });
+      haptic('error');
     } finally {
       saveLockRef.current = false;
       setSavingMeal(false);
