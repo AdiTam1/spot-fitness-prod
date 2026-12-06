@@ -8,6 +8,7 @@ import {
   sanitizeDecimalInput,
   sanitizeIntegerInput,
   shouldSelectOnFocus,
+  caretIndexFromX,
 } from '../numericInput';
 import {
   addDaysIso,
@@ -127,5 +128,21 @@ describe('shouldSelectOnFocus', () => {
     assert.equal(shouldSelectOnFocus(input({ inputMode: 'decimal', hasAttribute: () => true })), false);
     assert.equal(shouldSelectOnFocus({ tagName: 'TEXTAREA', inputMode: 'decimal' }), false);
     assert.equal(shouldSelectOnFocus(null), false);
+  });
+});
+
+describe('caretIndexFromX', () => {
+  // "350": every digit 10px wide, text starts at x=100
+  const widths = [0, 10, 20, 30];
+  it('places the caret by the half of the character that was tapped', () => {
+    assert.equal(caretIndexFromX(widths, 100, 90), 0);
+    assert.equal(caretIndexFromX(widths, 100, 104), 0);
+    assert.equal(caretIndexFromX(widths, 100, 106), 1);
+    assert.equal(caretIndexFromX(widths, 100, 116), 2);
+    assert.equal(caretIndexFromX(widths, 100, 126), 3);
+    assert.equal(caretIndexFromX(widths, 100, 400), 3);
+  });
+  it('handles empty text', () => {
+    assert.equal(caretIndexFromX([0], 0, 50), 0);
   });
 });

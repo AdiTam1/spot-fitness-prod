@@ -251,6 +251,26 @@ a:focus-visible {
   animation: spot-spin 0.75s linear infinite;
 }
 
+/* ResilientImage: skeleton while a photo loads / is being retried. */
+@keyframes spot-img-shimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
+}
+img.spot-img-loading {
+  background: linear-gradient(90deg, var(--surface-2) 25%, var(--surface-3, var(--line)) 50%, var(--surface-2) 75%);
+  background-size: 200% 100%;
+  animation: spot-img-shimmer 1.3s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  img.spot-img-loading {
+    animation: none;
+  }
+}
+
 /* Placeholder card shown in the food results while a search is still fetching. */
 @keyframes spot-skeleton-pulse {
   0%,

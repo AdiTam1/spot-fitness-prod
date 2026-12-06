@@ -1,5 +1,6 @@
 'use client';
 
+import { ResilientImage } from '../ui/ResilientImage';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCheck,
@@ -578,7 +579,7 @@ export function MealChatSection({
                               }}
                             >
                               {/* eslint-disable-next-line @next/next/no-img-element */}
-                              <img
+                              <ResilientImage
                                 src={url}
                                 alt={`תמונה בצ׳אט ${pIdx + 1}`}
                                 loading="lazy"

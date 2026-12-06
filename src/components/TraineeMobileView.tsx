@@ -1,7 +1,9 @@
 'use client';
 
+import { ResilientImage } from './ui/ResilientImage';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { readViewState, writeViewState } from '@/lib/viewState';
+import { titleClampStyle } from './ui/titleClamp';
 import { Modal } from '@mantine/core';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -2279,7 +2281,7 @@ export function TraineeMobileView({
                         >
                           {photoThumb ? (
                             // eslint-disable-next-line @next/next/no-img-element
-                            <img
+                            <ResilientImage
                               src={photoThumb}
                               alt={`תמונת ${slot.name}`}
                               style={{
@@ -2511,9 +2513,7 @@ export function TraineeMobileView({
                                               fontSize: 13,
                                               fontWeight: 600,
                                               color: 'var(--text)',
-                                              whiteSpace: 'nowrap',
-                                              overflow: 'hidden',
-                                              textOverflow: 'ellipsis',
+                                              ...titleClampStyle(2),
                                             }}
                                           >
                                             {item.name

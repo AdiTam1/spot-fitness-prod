@@ -161,18 +161,78 @@ export function InteractionLayer() {
     })();
 
     // ---------- 3. Keep focused inputs above the keyboard ----------
+    // The visual viewport (not the layout viewport) is what the keyboard shrinks, so the target
+    // position is computed from it. The nearest scrollable ancestor is scrolled, and if the content
+    // ends too early to bring the field up (a field at the bottom of a sheet), that container gets
+    // temporary bottom padding while the field is focused. iOS also draws a ~44px accessory bar
+    // (prev / next / done) over the bottom of the visible area, which the field must stay clear of.
+    const IS_IOS =
+      /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+      (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+    const BOTTOM_CLEARANCE = IS_IOS ? 64 : 24;
+    const TOP_CLEARANCE = 16;
+    const isField = (el: Element | null): el is HTMLElement =>
+      !!el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName);
+    const scrollParent = (el: HTMLElement): HTMLElement | null => {
+      for (let p = el.parentElement; p; p = p.parentElement) {
+        const oy = getComputedStyle(p).overflowY;
+        if ((oy === 'auto' || oy === 'scroll') && p.scrollHeight > p.clientHeight + 1) return p;
+      }
+      return null;
+    };
+    let paddedEl: HTMLElement | null = null;
+    let paddedOriginal = '';
+    const restorePadding = () => {
+      if (paddedEl) paddedEl.style.paddingBottom = paddedOriginal;
+      paddedEl = null;
+    };
+    const reveal = () => {
+      const el = document.activeElement;
+      if (!isField(el)) return;
+      const vv = window.visualViewport;
+      const visTop = (vv?.offsetTop ?? 0) + TOP_CLEARANCE;
+      const visBottom = (vv ? vv.offsetTop + vv.height : window.innerHeight) - BOTTOM_CLEARANCE;
+      const r = el.getBoundingClientRect();
+      if (r.top >= visTop && r.bottom <= visBottom) return; // already comfortably visible
+      // Aim for the upper third of the free area so the field and what follows it stay visible.
+      const target = visTop + (visBottom - visTop) * 0.35;
+      const delta = r.top + r.height / 2 - target;
+      const sp = scrollParent(el);
+      if (!sp) {
+        window.scrollBy({ top: delta, behavior: 'smooth' });
+        return;
+      }
+      const room = sp.scrollHeight - sp.clientHeight - sp.scrollTop;
+      if (delta > room) {
+        if (paddedEl !== sp) {
+          restorePadding();
+          paddedEl = sp;
+          paddedOriginal = sp.style.paddingBottom;
+        }
+        const current = parseFloat(getComputedStyle(sp).paddingBottom) || 0;
+        sp.style.paddingBottom = `${current + (delta - room) + 8}px`;
+      }
+      sp.scrollBy({ top: delta, behavior: 'smooth' });
+    };
+    let revealTimers: number[] = [];
+    const scheduleReveal = () => {
+      revealTimers.forEach((t) => window.clearTimeout(t));
+      // The keyboard animates for ~300-500 ms; check once early and once after it settled.
+      revealTimers = [window.setTimeout(reveal, 280), window.setTimeout(reveal, 650)];
+    };
     const onFocusIn = (e: FocusEvent) => {
-      const el = e.target as HTMLElement | null;
-      if (!el || !/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;
-      window.setTimeout(() => el.scrollIntoView({ block: 'center', behavior: 'smooth' }), 300);
+      if (isField(e.target as Element | null)) scheduleReveal();
+    };
+    const onFocusOut = () => {
+      window.setTimeout(() => {
+        if (!isField(document.activeElement)) restorePadding();
+      }, 200);
     };
     document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('focusout', onFocusOut);
     const vv = window.visualViewport;
     const onViewport = () => {
-      const el = document.activeElement as HTMLElement | null;
-      if (el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) {
-        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      }
+      if (isField(document.activeElement)) scheduleReveal();
     };
     vv?.addEventListener('resize', onViewport);
 
@@ -237,6 +297,9 @@ export function InteractionLayer() {
       document.removeEventListener('pointercancel', finish);
       window.removeEventListener('spot:android-back', onSyntheticBack);
       document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('focusout', onFocusOut);
+      revealTimers.forEach((t) => window.clearTimeout(t));
+      restorePadding();
       vv?.removeEventListener('resize', onViewport);
       removeNative?.();
     };

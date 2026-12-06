@@ -1,5 +1,6 @@
 'use client';
 
+import { ResilientImage } from './ui/ResilientImage';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   Drawer,
@@ -136,6 +137,7 @@ import { AiQuickContextPanel } from './AiQuickContextPanel';
 import { AiClarificationCard } from './AiClarificationCard';
 import { MealHistoryPanel } from './MealHistoryPanel';
 import { haptic } from '@/lib/haptics';
+import { titleClampStyle } from './ui/titleClamp';
 import { CompositeDishRow, type ItemFieldDraft } from './CompositeDishRow';
 import { MealChatSection } from './chat/MealChatSection';
 import { MealChatComposer } from './chat/MealChatComposer';
@@ -4965,7 +4967,7 @@ export function AddMealDrawer({
           {allMealPhotos.map((url, idx) => (
             <div key={`${url.slice(0, 24)}-${idx}`} style={{ position: 'relative', flex: '0 0 auto' }}>
               {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
+              <ResilientImage
                 src={url}
                 alt={`תמונת הארוחה ${idx + 1}`}
                 style={{ width: 64, height: 64, objectFit: 'cover', borderRadius: 12, display: 'block' }}
@@ -5825,12 +5827,11 @@ export function AddMealDrawer({
                       >
                         <span style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
                           <span
+                            title={preset.title}
                             style={{
                               fontSize: 15,
                               fontWeight: 600,
-                              whiteSpace: 'nowrap',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
+                              ...titleClampStyle(2),
                             }}
                           >
                             {preset.title}
@@ -5888,12 +5889,11 @@ export function AddMealDrawer({
                             }}
                           >
                             <span
+                              title={histMeal.title}
                               style={{
                                 fontSize: 14.5,
                                 fontWeight: 600,
-                                whiteSpace: 'nowrap',
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
+                                ...titleClampStyle(2),
                               }}
                             >
                               {histMeal.title}
@@ -5998,12 +5998,11 @@ export function AddMealDrawer({
                           <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
                             {hist.actionKind === 'barcode' && <Barcode size={12} color="var(--accent-orange-bright)" />}
                             <span
+                              title={hist.name}
                               style={{
                                 fontSize: 13,
                                 fontWeight: 700,
-                                whiteSpace: 'nowrap',
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
+                                ...titleClampStyle(2),
                               }}
                             >
                               {hist.name}
@@ -7186,12 +7185,11 @@ export function AddMealDrawer({
                               )}
                               <div style={{ minWidth: 0, flex: 1 }}>
                               <div
+                                title={food.name}
                                 style={{
                                   fontSize: 13,
                                   fontWeight: 700,
-                                  whiteSpace: 'nowrap',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
+                                  ...titleClampStyle(3),
                                 }}
                               >
                                 {highlightParts
@@ -8327,7 +8325,7 @@ export function AddMealDrawer({
                     >
                       {allMealPhotos.map((photoUrl, idx) => (
                         // eslint-disable-next-line @next/next/no-img-element
-                        <img
+                        <ResilientImage
                           key={`${photoUrl.slice(0, 32)}-${idx}`}
                           src={photoUrl}
                           alt={`תמונת הארוחה ${idx + 1} מתוך ${allMealPhotos.length}`}

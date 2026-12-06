@@ -1,5 +1,6 @@
 'use client';
 
+import { ResilientImage } from './ui/ResilientImage';
 import React, { useState } from 'react';
 import { ImageLightbox } from './ui/ImageLightbox';
 import {
@@ -378,7 +379,7 @@ export function MealHistoryPanel({
                     }}
                   >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
+                    <ResilientImage
                       src={p.url}
                       alt={p.caption}
                       style={{

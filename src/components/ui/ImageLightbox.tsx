@@ -1,5 +1,6 @@
 'use client';
 
+import { ResilientImage } from './ResilientImage';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Modal } from '@mantine/core';
 import { Minus, Plus, X } from 'lucide-react';
@@ -266,7 +267,7 @@ export function ImageLightbox({ images, index, onIndexChange, onClose, zIndex = 
         }}
       >
         {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img
+        <ResilientImage
           src={src}
           alt={alt}
           draggable={false}

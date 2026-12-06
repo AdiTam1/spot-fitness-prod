@@ -91,3 +91,19 @@ export function shouldSelectOnFocus(el: {
   const mode = String(el.inputMode || el.getAttribute?.('inputmode') || '').toLowerCase();
   return mode === 'decimal' || mode === 'numeric';
 }
+
+/**
+ * Caret index for a tap at `tapX` inside a single line of text.
+ * `prefixWidths[i]` is the rendered width of the first `i` characters (length = text.length + 1)
+ * and `textStartX` the x of the text's left edge. A tap in the left half of a character puts the
+ * caret before it, in the right half after it (what a native text field does).
+ */
+export function caretIndexFromX(prefixWidths: number[], textStartX: number, tapX: number): number {
+  const n = prefixWidths.length - 1;
+  if (n <= 0) return 0;
+  for (let i = 0; i < n; i++) {
+    const mid = textStartX + (prefixWidths[i] + prefixWidths[i + 1]) / 2;
+    if (tapX < mid) return i;
+  }
+  return n;
+}
