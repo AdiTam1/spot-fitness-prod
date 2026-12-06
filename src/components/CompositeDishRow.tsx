@@ -4,6 +4,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import InlineGramsInput from './ui/InlineGramsInput';
 import { Collapse, NumberInput, TextInput } from '@mantine/core';
 import {
+  Bookmark,
   Check,
   ChevronDown,
   ChevronUp,
@@ -35,9 +36,12 @@ import { buildQuotedTargetFromItem } from '@/lib/mealChat';
 import { parseOptionalDecimal } from '@/lib/numericInput';
 import { hasPrepAlternative, swapPrepState } from '@/lib/prepState';
 import {
+  anchorFromPointerEvent,
   WhatsAppContextMenu,
+  type WhatsAppContextMenuAnchor,
   type WhatsAppContextMenuItem,
 } from './chat/WhatsAppContextMenu';
+import { useIsNativeOrHomeScreenApp } from '@/lib/appEnvironment';
 
 export interface ItemFieldDraft {
   grams?: string | number;
@@ -66,6 +70,7 @@ interface CompositeDishRowProps {
   highlightedItemId?: string | null;
   onQuoteToChat?: (target: MealChatQuotedTarget) => void;
   onRequestEditWithAi?: (targetId: string) => void;
+  onSaveAsSavedMeal?: (targetId: string) => void;
 }
 
 /** Shows the serving state the AI chose and swaps to the other one (e.g. מבושל <-> יבש) with one tap. */
@@ -163,7 +168,9 @@ export function CompositeDishRow({
   highlightedItemId,
   onQuoteToChat,
   onRequestEditWithAi,
+  onSaveAsSavedMeal,
 }: CompositeDishRowProps) {
+  const hideMenuDots = useIsNativeOrHomeScreenApp();
   const isComposite = hasCompositeComponents(item);
   const [compEditingId, setCompEditingId] = useState<string | null>(null);
   const [compDrafts, setCompDrafts] = useState<Record<string, ItemFieldDraft>>({});
@@ -171,6 +178,7 @@ export function CompositeDishRow({
   const [contextTarget, setContextTarget] = useState<{
     target: LoggedFoodItem;
     parent?: LoggedFoodItem;
+    anchor?: WhatsAppContextMenuAnchor;
   } | null>(null);
 
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -210,13 +218,15 @@ export function CompositeDishRow({
       }
       const winW = typeof window !== 'undefined' ? window.innerWidth : 400;
       const nearEdge = e.clientX < 24 || e.clientX > winW - 24;
+      const startX = e.clientX;
+      const startY = e.clientY;
       gestureRef.current = {
         rowKey,
         target,
         parent,
         pointerId: e.pointerId,
-        startX: e.clientX,
-        startY: e.clientY,
+        startX,
+        startY,
         lockedAxis: nearEdge ? 'y' : null,
         triggeredReply: false,
       };
@@ -226,7 +236,7 @@ export function CompositeDishRow({
           if (gestureRef.current && gestureRef.current.rowKey === rowKey) {
             gestureRef.current.lockedAxis = 'y';
             suppressNextTapUntilRef.current = Date.now() + 450;
-            setContextTarget({ target, parent });
+            setContextTarget({ target, parent, anchor: { x: startX, y: startY } });
           }
         }, 480);
       }
@@ -294,7 +304,7 @@ export function CompositeDishRow({
     onContextMenu: (e: React.MouseEvent<HTMLDivElement>) => {
       if (parent) e.stopPropagation();
       e.preventDefault();
-      setContextTarget({ target, parent });
+      setContextTarget({ target, parent, anchor: { x: e.clientX, y: e.clientY } });
     },
   });
 
@@ -316,6 +326,14 @@ export function CompositeDishRow({
         label: 'תקן עם AI',
         icon: <Wand2 size={16} />,
         onSelect: () => onRequestEditWithAi(target.id),
+      });
+    }
+    if (onSaveAsSavedMeal) {
+      out.push({
+        id: 'save-as-meal',
+        label: 'שמירה כארוחה',
+        icon: <Bookmark size={16} />,
+        onSelect: () => onSaveAsSavedMeal(target.id),
       });
     }
     out.push({
@@ -346,7 +364,16 @@ export function CompositeDishRow({
       },
     });
     return out;
-  }, [contextTarget, isComposite, item, onQuoteToChat, onRemoveItem, onRequestEditWithAi, onUpdateItem]);
+  }, [
+    contextTarget,
+    isComposite,
+    item,
+    onQuoteToChat,
+    onRemoveItem,
+    onRequestEditWithAi,
+    onSaveAsSavedMeal,
+    onUpdateItem,
+  ]);
 
   // Finer steps for small amounts (a flat 10 g is +50% on a 20 g item); exact values are typed in the grams field.
   const stepForGrams = (g: number) => (g < 30 ? 1 : g < 100 ? 5 : 10);
@@ -762,14 +789,14 @@ export function CompositeDishRow({
             <Plus size={15} strokeWidth={2.2} />
           </button>
         </span>
-        {(onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
+        {!hideMenuDots && (onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
           <button
             type="button"
             data-no-swipe="true"
             aria-label={`אפשרויות עבור ${item.name}`}
             onClick={(e) => {
               e.stopPropagation();
-              setContextTarget({ target: item });
+              setContextTarget({ target: item, anchor: anchorFromPointerEvent(e) });
             }}
             style={{
               width: 30,
@@ -1119,14 +1146,18 @@ export function CompositeDishRow({
                           <Plus size={13} />
                         </button>
                       </span>
-                      {(onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
+                      {!hideMenuDots && (onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
                         <button
                           type="button"
                           data-no-swipe="true"
                           aria-label={`אפשרויות עבור ${comp.name}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            setContextTarget({ target: comp, parent: item });
+                            setContextTarget({
+                              target: comp,
+                              parent: item,
+                              anchor: anchorFromPointerEvent(e),
+                            });
                           }}
                           style={{
                             width: 26,
@@ -1445,6 +1476,7 @@ export function CompositeDishRow({
       </Collapse>
       <WhatsAppContextMenu
         opened={Boolean(contextTarget)}
+        anchor={contextTarget?.anchor}
         onClose={() => setContextTarget(null)}
         previewTitle={contextTarget?.target.name}
         previewBadge={

@@ -10,7 +10,7 @@ import {
   recentCoachConflictChoice,
   rememberCoachConflictChoice,
 } from '@/lib/coachConflictDecision';
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Modal } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import {
@@ -88,6 +88,7 @@ import {
   WeeklyCheckInEntry,
 } from '@/types/nutrition';
 import { TraineeMobileView } from '@/components/TraineeMobileView';
+import { buildTraineeNotificationFeed } from '@/components/TraineeNotificationsSheet';
 import { PendingApprovalView } from '@/components/PendingApprovalView';
 import { CoachDashboardView } from '@/components/CoachDashboardView';
 import { AuthGateView } from '@/components/AuthGateView';
@@ -297,6 +298,7 @@ export default function HomePage() {
   const [webPushPromptOpen, setWebPushPromptOpen] = useState(false);
   const [showIosA2hsBanner, setShowIosA2hsBanner] = useState(false);
   const [pushPromptBusy, setPushPromptBusy] = useState(false);
+  const [headerOpenNotificationsNonce, setHeaderOpenNotificationsNonce] = useState(0);
 
   const currentUserRef = useRef<AuthSessionUser | null>(null);
   const coachPreviewTraineeIdRef = useRef<string | null>(null);
@@ -5430,6 +5432,25 @@ export default function HomePage() {
     return {};
   };
 
+  const activeTraineeForHeader =
+    currentUser?.role === 'trainee'
+      ? trainees.find((t) => t.id === currentUser.id)
+      : (currentUser?.role === 'admin' || currentUser?.role === 'coach') && coachPreviewTraineeId
+      ? trainees.find((t) => t.id === coachPreviewTraineeId)
+      : undefined;
+  const headerBellUnreadCount = useMemo(() => {
+    if (!activeTraineeForHeader) return 0;
+    return buildTraineeNotificationFeed(activeTraineeForHeader, olderUnreadChatAlerts).unreadCount;
+  }, [activeTraineeForHeader, olderUnreadChatAlerts]);
+  const handleHeaderManualRefresh = useCallback(async () => {
+    setManualSyncing(true);
+    try {
+      await fetchAuthorizedData({ force: true });
+    } finally {
+      setManualSyncing(false);
+    }
+  }, [fetchAuthorizedData]);
+
   // שער נעילה הרמטי לאנדרואיד — נבדק ראשון לפני הכל (גם במסך התחברות וגם כשמחוברים)
   if (androidUpdateInfo?.isForceUpdateBlocked) {
     return (
@@ -5804,22 +5825,57 @@ export default function HomePage() {
               </button>
             )}
 
-            <button
-              type="button"
-              className="glass spot-header-btn"
-              aria-label="סנכרן נתונים עדכניים מהשרת"
-              disabled={manualSyncing || isOffline}
-              onClick={async () => {
-                setManualSyncing(true);
-                try {
-                  await fetchAuthorizedData({ force: true });
-                } finally {
-                  setManualSyncing(false);
-                }
-              }}
-            >
-              <RefreshCw size={18} className={manualSyncing ? 'spot-spinner' : undefined} />
-            </button>
+            {activeTraineeForHeader ? (
+              <div style={{ position: 'relative', flex: 'none' }}>
+                <button
+                  type="button"
+                  className="glass spot-header-btn"
+                  aria-label={
+                    headerBellUnreadCount > 0
+                      ? `התראות והודעות (${headerBellUnreadCount} שלא נקראו)`
+                      : 'התראות והודעות'
+                  }
+                  onClick={() => setHeaderOpenNotificationsNonce((n) => n + 1)}
+                >
+                  <Bell size={18} />
+                </button>
+                {headerBellUnreadCount > 0 && (
+                  <span
+                    aria-hidden
+                    className="num-mono"
+                    style={{
+                      position: 'absolute',
+                      top: -4,
+                      left: -4,
+                      minWidth: 18,
+                      height: 18,
+                      padding: '0 4px',
+                      borderRadius: 999,
+                      background: 'var(--accent)',
+                      color: '#050608',
+                      fontSize: 10.5,
+                      fontWeight: 900,
+                      lineHeight: '18px',
+                      textAlign: 'center',
+                      pointerEvents: 'none',
+                      boxShadow: '0 0 0 2px var(--bg)',
+                    }}
+                  >
+                    {headerBellUnreadCount > 99 ? '99+' : headerBellUnreadCount}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="glass spot-header-btn"
+                aria-label="סנכרן נתונים עדכניים מהשרת"
+                disabled={manualSyncing || isOffline}
+                onClick={() => void handleHeaderManualRefresh()}
+              >
+                <RefreshCw size={18} className={manualSyncing ? 'spot-spinner' : undefined} />
+              </button>
+            )}
 
             <button
               type="button"
@@ -6029,7 +6085,9 @@ export default function HomePage() {
             onMarkCoachMealEditsRead={handleMarkCoachMealEditsRead}
             onRestoreCoachDeletedItem={handleRestoreCoachDeletedItem}
             onRollbackMealHistory={handleRollbackMealHistory}
-            onRefreshDataFromServer={() => void fetchAuthorizedData({ force: true })}
+            onRefreshDataFromServer={handleHeaderManualRefresh}
+            isRefreshingData={manualSyncing}
+            externalOpenNotificationsNonce={headerOpenNotificationsNonce}
             externalOpenMealRequest={externalOpenMealRequest}
             externalSectionRequest={externalSectionRequest}
             onConsumeExternalOpenMealRequest={handleConsumeExternalMealRequest}
@@ -6098,7 +6156,9 @@ export default function HomePage() {
             onMarkCoachMealEditsRead={handleMarkCoachMealEditsRead}
             onRestoreCoachDeletedItem={handleRestoreCoachDeletedItem}
             onRollbackMealHistory={handleRollbackMealHistory}
-            onRefreshDataFromServer={() => void fetchAuthorizedData({ force: true })}
+            onRefreshDataFromServer={handleHeaderManualRefresh}
+            isRefreshingData={manualSyncing}
+            externalOpenNotificationsNonce={headerOpenNotificationsNonce}
             externalOpenMealRequest={externalOpenMealRequest}
             externalSectionRequest={externalSectionRequest}
             onConsumeExternalOpenMealRequest={handleConsumeExternalMealRequest}

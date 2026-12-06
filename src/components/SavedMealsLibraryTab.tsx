@@ -72,9 +72,12 @@ import { ImageLightbox } from './ui/ImageLightbox';
 import { MealChatSection } from './chat/MealChatSection';
 import { MealChatComposer } from './chat/MealChatComposer';
 import {
+  anchorFromPointerEvent,
   WhatsAppContextMenu,
+  type WhatsAppContextMenuAnchor,
   type WhatsAppContextMenuItem,
 } from './chat/WhatsAppContextMenu';
+import { useIsNativeOrHomeScreenApp } from '@/lib/appEnvironment';
 import {
   startUnifiedVoiceCapture,
   VoiceCaptureController,
@@ -188,6 +191,7 @@ export function SavedMealsLibraryTab({
   onOpenToolsModal,
   onSavedMealAction,
 }: SavedMealsLibraryTabProps) {
+  const hideMenuDots = useIsNativeOrHomeScreenApp();
   const [searchQuery, setSearchQuery] = useState(initialSearchQuery);
   const [filterMode, setFilterMode] = useState<
     'all' | 'history' | 'questions'
@@ -253,6 +257,7 @@ export function SavedMealsLibraryTab({
     preset: SavedMealPreset;
     item: LoggedFoodItem;
     component?: LoggedFoodItem;
+    anchor?: WhatsAppContextMenuAnchor;
   } | null>(null);
   const [presetSwipeOffsets, setPresetSwipeOffsets] = useState<Record<string, number>>({});
   const [presetLightboxImages, setPresetLightboxImages] = useState<string[]>([]);
@@ -1046,11 +1051,13 @@ export function SavedMealsLibraryTab({
     };
     cancelPresetLongPress();
     if (e.pointerType !== 'mouse') {
+      const startX = e.clientX;
+      const startY = e.clientY;
       presetLongPressTimerRef.current = setTimeout(() => {
         if (presetGestureRef.current?.rowKey === rowKey) {
           presetGestureRef.current.lockedAxis = 'y';
           presetSwipeSuppressUntilRef.current = Date.now() + 450;
-          setPresetItemCtx({ preset, item, component });
+          setPresetItemCtx({ preset, item, component, anchor: { x: startX, y: startY } });
         }
       }, 480);
     }
@@ -1981,8 +1988,13 @@ export function SavedMealsLibraryTab({
                             onContextMenu={(e) => {
                               if (!onSendChatMessage || !traineeId) return;
                               e.preventDefault();
-                              setPresetItemCtx({ preset, item: it });
+                              setPresetItemCtx({
+                                preset,
+                                item: it,
+                                anchor: { x: e.clientX, y: e.clientY },
+                              });
                             }}
+                            className="spot-chat-longpress-row"
                             style={{
                               display: 'flex',
                               alignItems: 'center',
@@ -1991,10 +2003,12 @@ export function SavedMealsLibraryTab({
                               padding: '4px 6px',
                               borderRadius: 10,
                               touchAction: 'pan-y',
+                              WebkitTouchCallout: 'none',
+                              userSelect: 'none',
                               transform: itemSwipe ? `translateX(${itemSwipe}px)` : undefined,
                               transition: itemSwipe ? 'none' : 'transform 180ms ease-out, background 220ms ease',
-                              background: isItemHighlighted ? 'rgba(204, 255, 0, 0.14)' : undefined,
-                              boxShadow: isItemHighlighted ? 'inset 0 0 0 1px var(--accent-volt)' : undefined,
+                              background: isItemHighlighted ? 'var(--accent-soft)' : undefined,
+                              boxShadow: isItemHighlighted ? 'inset 0 0 0 1px var(--accent)' : undefined,
                             }}
                           >
                             <input
@@ -2042,14 +2056,18 @@ export function SavedMealsLibraryTab({
                                 {isDishExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
                               </button>
                             )}
-                            {onSendChatMessage && traineeId && (
+                            {!hideMenuDots && onSendChatMessage && traineeId && (
                               <button
                                 type="button"
                                 data-no-swipe="true"
                                 aria-label={`אפשרויות עבור ${it.name}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  setPresetItemCtx({ preset, item: it });
+                                  setPresetItemCtx({
+                                    preset,
+                                    item: it,
+                                    anchor: anchorFromPointerEvent(e),
+                                  });
                                 }}
                                 style={{
                                   width: 24,
@@ -2099,8 +2117,14 @@ export function SavedMealsLibraryTab({
                                       onContextMenu={(e) => {
                                         if (!onSendChatMessage || !traineeId) return;
                                         e.preventDefault();
-                                        setPresetItemCtx({ preset, item: it, component: comp });
+                                        setPresetItemCtx({
+                                          preset,
+                                          item: it,
+                                          component: comp,
+                                          anchor: { x: e.clientX, y: e.clientY },
+                                        });
                                       }}
+                                      className="spot-chat-longpress-row"
                                       style={{
                                         display: 'flex',
                                         alignItems: 'center',
@@ -2110,6 +2134,8 @@ export function SavedMealsLibraryTab({
                                         padding: '3px 6px',
                                         borderRadius: 8,
                                         touchAction: 'pan-y',
+                                        WebkitTouchCallout: 'none',
+                                        userSelect: 'none',
                                         transform: compSwipe ? `translateX(${compSwipe}px)` : undefined,
                                         transition: compSwipe
                                           ? 'none'
@@ -2146,14 +2172,19 @@ export function SavedMealsLibraryTab({
                                           {comp.name} ({comp.grams}g · {Math.round(comp.macros.calories)} קק״ל)
                                         </span>
                                       </label>
-                                      {onSendChatMessage && traineeId && (
+                                      {!hideMenuDots && onSendChatMessage && traineeId && (
                                         <button
                                           type="button"
                                           data-no-swipe="true"
                                           aria-label={`אפשרויות עבור ${comp.name}`}
                                           onClick={(e) => {
                                             e.stopPropagation();
-                                            setPresetItemCtx({ preset, item: it, component: comp });
+                                            setPresetItemCtx({
+                                              preset,
+                                              item: it,
+                                              component: comp,
+                                              anchor: anchorFromPointerEvent(e),
+                                            });
                                           }}
                                           style={{
                                             width: 22,
@@ -2612,167 +2643,232 @@ export function SavedMealsLibraryTab({
                   )}
 
                   {/* צ׳אט מאוחד למנה שמורה (סגור בסגנון YouTube Comments כברירת מחדל) */}
-                  {onSendChatMessage && traineeId && (
-                    <div
-                      id={`spot-preset-chat-${preset.id}`}
-                      style={{
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 8,
-                        marginTop: 4,
-                      }}
-                    >
-                      {!presetChatModuleOpen ? (() => {
-                        const activePresetMsgs = detailChatMessages.filter((m) => !m.deleted);
-                        const latestPresetMsg = activePresetMsgs[activePresetMsgs.length - 1];
-                        const senderInitial = (
-                          latestPresetMsg?.senderName ||
-                          (latestPresetMsg?.senderRole === 'trainee' ? 'א' : 'מ')
-                        )
-                          .trim()
-                          .slice(0, 1);
-                        return (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              presetLastActivityRef.current = Date.now();
-                              setPresetChatModuleOpen(true);
-                              scrollToPresetChat(preset.id);
-                              setFocusChatNonce((n) => n + 1);
-                            }}
-                            style={{
-                              width: '100%',
-                              textAlign: 'right',
-                              padding: '10px 12px',
-                              borderRadius: 16,
-                              background:
-                                detailUnreadCount > 0
-                                  ? 'rgba(204, 255, 0, 0.08)'
-                                  : 'var(--surface-2)',
-                              border:
-                                detailUnreadCount > 0
-                                  ? '1px solid var(--accent-soft)'
-                                  : '1px solid var(--line)',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: 6,
-                              cursor: 'pointer',
-                              fontFamily: 'inherit',
-                            }}
-                          >
+                  {onSendChatMessage && traineeId && (() => {
+                    const presetComposerNode = (
+                      <MealChatComposer
+                        traineeId={traineeId}
+                        senderId={currentUserId || traineeId}
+                        existingChat={detailChatMessages}
+                        replyToMessage={chatReplyToMsg}
+                        onClearReplyMessage={() => setChatReplyToMsg(null)}
+                        quotedTargets={chatQuotedTargets}
+                        onRemoveQuotedTarget={(i) =>
+                          setChatQuotedTargets((prev) => prev.filter((_, idx) => idx !== i))
+                        }
+                        onClearQuotedTargets={() => setChatQuotedTargets([])}
+                        editingMessage={chatEditingMsg}
+                        onCancelEdit={() => setChatEditingMsg(null)}
+                        isCoach={effectiveViewerRole !== 'trainee'}
+                        focusInputNonce={focusChatNonce}
+                        onInputFocusScroll={() => {
+                          presetLastActivityRef.current = Date.now();
+                        }}
+                        onSubmitSend={async (payload) => {
+                          presetLastActivityRef.current = Date.now();
+                          const res = await onSendChatMessage({
+                            traineeId,
+                            targetKind: 'saved_preset',
+                            presetId: preset.id,
+                            text: payload.text,
+                            photoUrls: payload.photoUrls,
+                            quotedTargets: payload.quotedTargets,
+                            replyToMessageId: payload.replyToMessageId,
+                            clientMessageId: payload.clientMessageId,
+                            promoteToSlotId: payload.promoteToSlotId,
+                          });
+                          if (res.ok && !presetChatModuleOpen) {
+                            setPresetChatModuleOpen(true);
+                          }
+                          return res;
+                        }}
+                        onSubmitEdit={
+                          onEditChatMessage
+                            ? async (payload) => {
+                                presetLastActivityRef.current = Date.now();
+                                return onEditChatMessage({
+                                  traineeId,
+                                  targetKind: 'saved_preset',
+                                  presetId: preset.id,
+                                  messageId: payload.messageId,
+                                  text: payload.text,
+                                });
+                              }
+                            : undefined
+                        }
+                      />
+                    );
+
+                    return (
+                      <div
+                        id={`spot-preset-chat-${preset.id}`}
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8,
+                          marginTop: 4,
+                        }}
+                      >
+                        {!presetChatModuleOpen ? (() => {
+                          const activePresetMsgs = detailChatMessages.filter((m) => !m.deleted);
+                          const latestPresetMsg = activePresetMsgs[activePresetMsgs.length - 1];
+                          const senderInitial = (
+                            latestPresetMsg?.senderName ||
+                            (latestPresetMsg?.senderRole === 'trainee' ? 'א' : 'מ')
+                          )
+                            .trim()
+                            .slice(0, 1);
+                          return (
                             <div
+                              className={`spot-chat-card${
+                                detailUnreadCount > 0 ? ' spot-chat-card-unread' : ''
+                              }`}
                               style={{
+                                width: '100%',
+                                padding: '10px 12px',
                                 display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'space-between',
-                                gap: 8,
+                                flexDirection: 'column',
+                                gap: 9,
                               }}
                             >
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                                <MessageCircle size={14} color="var(--accent-volt)" />
-                                <span style={{ fontSize: 12.5, fontWeight: 800, color: 'var(--text)' }}>
-                                  שיחה מול מאמן
-                                </span>
-                                {activePresetMsgs.length > 0 && (
+                              <div
+                                role="button"
+                                tabIndex={0}
+                                onClick={() => {
+                                  presetLastActivityRef.current = Date.now();
+                                  setPresetChatModuleOpen(true);
+                                  scrollToPresetChat(preset.id);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    presetLastActivityRef.current = Date.now();
+                                    setPresetChatModuleOpen(true);
+                                    scrollToPresetChat(preset.id);
+                                  }
+                                }}
+                                style={{
+                                  width: '100%',
+                                  textAlign: 'right',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: 7,
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: 8,
+                                  }}
+                                >
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                    <MessageSquare size={15} color="var(--accent)" />
+                                    <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)' }}>
+                                      שיחה מול מאמן
+                                    </span>
+                                    {activePresetMsgs.length > 0 && (
+                                      <span
+                                        className="num-mono"
+                                        style={{
+                                          fontSize: 11,
+                                          fontWeight: 700,
+                                          padding: '1px 7px',
+                                          borderRadius: 999,
+                                          background: 'var(--fill-1)',
+                                          color: 'var(--text-3)',
+                                        }}
+                                      >
+                                        {activePresetMsgs.length}
+                                      </span>
+                                    )}
+                                    {detailUnreadCount > 0 && (
+                                      <span
+                                        className="num-mono"
+                                        style={{
+                                          fontSize: 10.5,
+                                          fontWeight: 800,
+                                          padding: '1px 7px',
+                                          borderRadius: 999,
+                                          background: 'var(--accent)',
+                                          color: 'var(--on-accent)',
+                                        }}
+                                      >
+                                        {detailUnreadCount} חדשות
+                                      </span>
+                                    )}
+                                  </div>
                                   <span
-                                    className="num-mono"
-                                    style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-3)' }}
-                                  >
-                                    {activePresetMsgs.length}
-                                  </span>
-                                )}
-                                {detailUnreadCount > 0 && (
-                                  <span
-                                    className="num-mono"
+                                    aria-hidden
                                     style={{
-                                      fontSize: 10.5,
-                                      fontWeight: 800,
-                                      padding: '1px 7px',
+                                      width: 26,
+                                      height: 26,
                                       borderRadius: 999,
-                                      background: 'var(--accent)',
-                                      color: '#050608',
+                                      background: 'var(--fill-1)',
+                                      border: '1px solid var(--line)',
+                                      color: 'var(--text-3)',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
                                     }}
                                   >
-                                    {detailUnreadCount} חדשות
+                                    <ChevronDown size={14} />
                                   </span>
-                                )}
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                  <span
+                                    aria-hidden
+                                    style={{
+                                      width: 24,
+                                      height: 24,
+                                      borderRadius: 999,
+                                      background:
+                                        latestPresetMsg?.senderRole === 'trainee'
+                                          ? 'var(--fill-1)'
+                                          : 'var(--accent-soft)',
+                                      color:
+                                        latestPresetMsg?.senderRole === 'trainee'
+                                          ? 'var(--text-2)'
+                                          : 'var(--accent-orange-bright)',
+                                      fontSize: 11,
+                                      fontWeight: 800,
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      flexShrink: 0,
+                                    }}
+                                  >
+                                    {latestPresetMsg ? senderInitial : '?'}
+                                  </span>
+                                  <span
+                                    style={{
+                                      flex: 1,
+                                      fontSize: 12.5,
+                                      color: latestPresetMsg ? 'var(--text-2)' : 'var(--text-3)',
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      display: '-webkit-box',
+                                      WebkitLineClamp: 2,
+                                      WebkitBoxOrient: 'vertical',
+                                      lineHeight: 1.38,
+                                    }}
+                                  >
+                                    {latestPresetMsg
+                                      ? `${latestPresetMsg.senderName || ''}: ${formatChatMessagePreview(
+                                          latestPresetMsg,
+                                          105
+                                        )}`
+                                      : 'יש שאלה על המתכון? לחץ לפתיחת שיחה מול המאמן...'}
+                                  </span>
+                                </div>
                               </div>
-                              <ChevronDown size={14} color="var(--text-3)" />
+                              <div style={{ borderTop: '1px solid var(--line)', paddingTop: 8 }}>
+                                {presetComposerNode}
+                              </div>
                             </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                              <span
-                                aria-hidden
-                                style={{
-                                  width: 24,
-                                  height: 24,
-                                  borderRadius: 999,
-                                  background:
-                                    latestPresetMsg?.senderRole === 'trainee'
-                                      ? 'var(--surface-3, var(--fill-1))'
-                                      : 'rgba(204, 255, 0, 0.16)',
-                                  color:
-                                    latestPresetMsg?.senderRole === 'trainee'
-                                      ? 'var(--text-2)'
-                                      : 'var(--accent-volt)',
-                                  fontSize: 11,
-                                  fontWeight: 800,
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  flexShrink: 0,
-                                }}
-                              >
-                                {latestPresetMsg ? senderInitial : '?'}
-                              </span>
-                              <span
-                                style={{
-                                  flex: 1,
-                                  fontSize: 12,
-                                  color: latestPresetMsg ? 'var(--text-2)' : 'var(--text-3)',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  display: '-webkit-box',
-                                  WebkitLineClamp: 2,
-                                  WebkitBoxOrient: 'vertical',
-                                  lineHeight: 1.35,
-                                }}
-                              >
-                                {latestPresetMsg
-                                  ? `${latestPresetMsg.senderName || ''}: ${formatChatMessagePreview(
-                                      latestPresetMsg,
-                                      105
-                                    )}`
-                                  : 'יש שאלה על המתכון? לחץ לפתיחת שיחה מול המאמן...'}
-                              </span>
-                            </div>
-                          </button>
-                        );
-                      })() : (
-                        <>
-                          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                            <button
-                              type="button"
-                              onClick={() => setPresetChatModuleOpen(false)}
-                              style={{
-                                height: 26,
-                                padding: '0 9px',
-                                borderRadius: 999,
-                                border: '1px solid var(--line)',
-                                background: 'var(--surface-2)',
-                                color: 'var(--text-3)',
-                                fontSize: 11,
-                                fontWeight: 700,
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 4,
-                                cursor: 'pointer',
-                                fontFamily: 'inherit',
-                              }}
-                            >
-                              <X size={11} />
-                              <span>סגור שיחה</span>
-                            </button>
-                          </div>
+                          );
+                        })() : (
                           <MealChatSection
                             messages={detailChatMessages}
                             readState={detailChatReadState}
@@ -2781,6 +2877,8 @@ export function SavedMealsLibraryTab({
                             isCoachPreview={Boolean(isCoachPreview)}
                             emptyHint="אין הודעות עדיין — כתוב למאמן למטה כדי לשאול על מתכון זה."
                             sectionId={`spot-preset-chat-list-${preset.id}`}
+                            onCollapse={() => setPresetChatModuleOpen(false)}
+                            composer={presetComposerNode}
                             onReplyToMessage={(msg) => {
                               presetLastActivityRef.current = Date.now();
                               setChatEditingMsg(null);
@@ -2835,58 +2933,10 @@ export function SavedMealsLibraryTab({
                               setPresetLightboxIdx(idx >= 0 ? idx : 0);
                             }}
                           />
-
-                          <MealChatComposer
-                            traineeId={traineeId}
-                            senderId={currentUserId || traineeId}
-                            existingChat={detailChatMessages}
-                            replyToMessage={chatReplyToMsg}
-                            onClearReplyMessage={() => setChatReplyToMsg(null)}
-                            quotedTargets={chatQuotedTargets}
-                            onRemoveQuotedTarget={(i) =>
-                              setChatQuotedTargets((prev) => prev.filter((_, idx) => idx !== i))
-                            }
-                            onClearQuotedTargets={() => setChatQuotedTargets([])}
-                            editingMessage={chatEditingMsg}
-                            onCancelEdit={() => setChatEditingMsg(null)}
-                            isCoach={effectiveViewerRole !== 'trainee'}
-                            focusInputNonce={focusChatNonce}
-                            onInputFocusScroll={() => {
-                              presetLastActivityRef.current = Date.now();
-                            }}
-                            onSubmitSend={async (payload) => {
-                              presetLastActivityRef.current = Date.now();
-                              return onSendChatMessage({
-                                traineeId,
-                                targetKind: 'saved_preset',
-                                presetId: preset.id,
-                                text: payload.text,
-                                photoUrls: payload.photoUrls,
-                                quotedTargets: payload.quotedTargets,
-                                replyToMessageId: payload.replyToMessageId,
-                                clientMessageId: payload.clientMessageId,
-                                promoteToSlotId: payload.promoteToSlotId,
-                              });
-                            }}
-                            onSubmitEdit={
-                              onEditChatMessage
-                                ? async (payload) => {
-                                    presetLastActivityRef.current = Date.now();
-                                    return onEditChatMessage({
-                                      traineeId,
-                                      targetKind: 'saved_preset',
-                                      presetId: preset.id,
-                                      messageId: payload.messageId,
-                                      text: payload.text,
-                                    });
-                                  }
-                                : undefined
-                            }
-                          />
-                        </>
                       )}
                     </div>
-                  )}
+                    );
+                  })()}
                   </div>
                 </div>
               );
@@ -2898,6 +2948,7 @@ export function SavedMealsLibraryTab({
       {presetItemCtx && (
         <WhatsAppContextMenu
           opened={Boolean(presetItemCtx)}
+          anchor={presetItemCtx.anchor}
           onClose={() => setPresetItemCtx(null)}
           previewTitle={
             presetItemCtx.component

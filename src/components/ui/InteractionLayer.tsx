@@ -160,12 +160,36 @@ export function InteractionLayer() {
       }
     })();
 
-    // ---------- 3. Keep focused inputs above the keyboard ----------
+    // ---------- 3. Keep focused inputs & bottom sheets above the keyboard ----------
+    // (a) frame sheets to the visual viewport via CSS vars (syncKeyboardViewport), (b) scroll the focused field into view (reveal).
     // The visual viewport (not the layout viewport) is what the keyboard shrinks, so the target
     // position is computed from it. The nearest scrollable ancestor is scrolled, and if the content
     // ends too early to bring the field up (a field at the bottom of a sheet), that container gets
     // temporary bottom padding while the field is focused. iOS also draws a ~44px accessory bar
     // (prev / next / done) over the bottom of the visible area, which the field must stay clear of.
+    const rootEl = document.documentElement;
+    const syncKeyboardViewport = () => {
+      const vvCur = window.visualViewport;
+      if (!vvCur || !isPhone()) {
+        rootEl.removeAttribute('data-spot-kb-open');
+        rootEl.style.removeProperty('--spot-vv-top');
+        rootEl.style.removeProperty('--spot-vv-height');
+        return;
+      }
+      const layoutH = window.innerHeight || rootEl.clientHeight;
+      const h = Math.round(vvCur.height);
+      const scale = vvCur.scale || 1;
+      if (scale < 1.1 && h > 180 && h < layoutH - 80) {
+        const offsetTop = Math.max(0, Math.round(vvCur.offsetTop));
+        rootEl.setAttribute('data-spot-kb-open', '1');
+        rootEl.style.setProperty('--spot-vv-top', `${offsetTop}px`);
+        rootEl.style.setProperty('--spot-vv-height', `${h}px`);
+      } else {
+        rootEl.removeAttribute('data-spot-kb-open');
+        rootEl.style.removeProperty('--spot-vv-top');
+        rootEl.style.removeProperty('--spot-vv-height');
+      }
+    };
     const IS_IOS =
       /iPhone|iPad|iPod/.test(navigator.userAgent) ||
       (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
@@ -221,7 +245,9 @@ export function InteractionLayer() {
       revealTimers = [window.setTimeout(reveal, 280), window.setTimeout(reveal, 650)];
     };
     const onFocusIn = (e: FocusEvent) => {
-      if (isField(e.target as Element | null)) scheduleReveal();
+      if (!isField(e.target as Element | null)) return;
+      syncKeyboardViewport();
+      scheduleReveal();
     };
     const onFocusOut = () => {
       window.setTimeout(() => {
@@ -232,9 +258,13 @@ export function InteractionLayer() {
     document.addEventListener('focusout', onFocusOut);
     const vv = window.visualViewport;
     const onViewport = () => {
+      syncKeyboardViewport();
       if (isField(document.activeElement)) scheduleReveal();
     };
+    syncKeyboardViewport();
     vv?.addEventListener('resize', onViewport);
+    vv?.addEventListener('scroll', syncKeyboardViewport);
+    window.addEventListener('resize', syncKeyboardViewport);
 
     // ---------- 4. Hit areas: every small control gets an invisible >=44px target ----------
     const MIN = 44;
@@ -301,6 +331,11 @@ export function InteractionLayer() {
       revealTimers.forEach((t) => window.clearTimeout(t));
       restorePadding();
       vv?.removeEventListener('resize', onViewport);
+      vv?.removeEventListener('scroll', syncKeyboardViewport);
+      window.removeEventListener('resize', syncKeyboardViewport);
+      rootEl.removeAttribute('data-spot-kb-open');
+      rootEl.style.removeProperty('--spot-vv-top');
+      rootEl.style.removeProperty('--spot-vv-height');
       removeNative?.();
     };
   }, []);

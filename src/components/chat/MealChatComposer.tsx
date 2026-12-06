@@ -99,7 +99,7 @@ export function MealChatComposer({
   onSubmitEdit,
   isCoach = false,
   promoteSlotOptions = [],
-  placeholder = 'כתוב הודעה או שאלה למאמן…',
+  placeholder = 'כתוב הודעה או שאלה…',
   focusInputNonce = 0,
   onInputFocusScroll,
   onDirtyChange,
@@ -132,6 +132,13 @@ export function MealChatComposer({
   const remainingPhotos = editingMessage
     ? 0
     : Math.max(0, MAX_CHAT_PHOTOS_PER_USER_PER_THREAD - usedPhotoCount);
+
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(96, Math.max(34, ta.scrollHeight))}px`;
+  }, [text]);
 
   useEffect(() => {
     if (editingMessage) {
@@ -219,17 +226,13 @@ export function MealChatComposer({
       MAX_CHAT_PHOTOS_PER_USER_PER_THREAD - (activeExistingPhotos + stagedPhotos.length)
     );
     if (avail <= 0) {
-      setErrorMsg(
-        `הגעת למכסה של ${MAX_CHAT_PHOTOS_PER_USER_PER_THREAD} תמונות פעילות בשיחה זו. מחיקת הודעה עם תמונה מפנה מקום.`
-      );
+      setErrorMsg('לא ניתן לצרף תמונות נוספות בשיחה זו. מחיקת הודעה עם תמונה מפנה מקום.');
       return;
     }
 
     const picked = fileList.slice(0, avail);
     if (picked.length < fileList.length) {
-      setErrorMsg(
-        `ניתן לצרף עוד ${avail} תמונות בלבד בשיחה זו (מכסה של ${MAX_CHAT_PHOTOS_PER_USER_PER_THREAD} למשתמש).`
-      );
+      setErrorMsg('לא ניתן לצרף את כל התמונות שנבחרו עקב מגבלת תמונות בשיחה.');
     } else {
       setErrorMsg(null);
     }
@@ -459,16 +462,18 @@ export function MealChatComposer({
             alignItems: 'center',
             justifyContent: 'space-between',
             gap: 8,
-            padding: '7px 10px',
+            padding: '6px 10px',
             borderRadius: 12,
-            background: 'var(--surface-2)',
-            borderInlineStart: '3px solid var(--accent-volt)',
+            background: 'var(--chat-input-bg)',
+            borderInlineStart: '2.5px solid var(--accent)',
             fontSize: 12,
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-            <Edit3 size={13} color="var(--accent-volt)" style={{ flexShrink: 0 }} />
-            <span style={{ fontWeight: 700, color: 'var(--accent-volt)' }}>עורך הודעה:</span>
+            <Edit3 size={13} color="var(--accent-orange-bright)" style={{ flexShrink: 0 }} />
+            <span style={{ fontWeight: 700, color: 'var(--accent-orange-bright)' }}>
+              עורך הודעה:
+            </span>
             <span
               style={{
                 color: 'var(--text-2)',
@@ -508,15 +513,23 @@ export function MealChatComposer({
             alignItems: 'center',
             justifyContent: 'space-between',
             gap: 8,
-            padding: '7px 10px',
+            padding: '6px 10px',
             borderRadius: 12,
-            background: 'var(--surface-2)',
-            borderInlineStart: '3px solid var(--accent)',
+            background: 'var(--chat-input-bg)',
+            borderInlineStart: '2.5px solid var(--accent)',
             fontSize: 12,
           }}
         >
           <div style={{ minWidth: 0, flex: 1 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontWeight: 700, color: 'var(--accent)' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 5,
+                fontWeight: 700,
+                color: 'var(--accent-orange-bright)',
+              }}
+            >
               <CornerUpLeft size={12} />
               <span>הגבה אל {replyToMessage.senderName}</span>
             </div>
@@ -558,11 +571,18 @@ export function MealChatComposer({
             flexWrap: 'wrap',
             padding: '6px 8px',
             borderRadius: 12,
-            background: 'var(--surface-2)',
+            background: 'var(--chat-input-bg)',
             border: '1px solid var(--line)',
           }}
         >
-          <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--accent)', marginInlineEnd: 2 }}>
+          <span
+            style={{
+              fontSize: 11.5,
+              fontWeight: 700,
+              color: 'var(--accent-orange-bright)',
+              marginInlineEnd: 2,
+            }}
+          >
             מצוטטים ({quotedTargets.length}):
           </span>
           {quotedTargets.map((q, idx) => (
@@ -745,16 +765,10 @@ export function MealChatComposer({
         {leftAccessory}
 
         <div
+          className="spot-chat-composer-pill"
           style={{
             flex: 1,
             minWidth: 0,
-            display: 'flex',
-            alignItems: 'flex-end',
-            gap: 6,
-            padding: '6px 8px 6px 6px',
-            borderRadius: 26,
-            background: 'var(--surface-2)',
-            border: '1px solid var(--line-2)',
           }}
         >
           {!editingMessage && (
@@ -769,13 +783,13 @@ export function MealChatComposer({
               />
               <button
                 type="button"
-                aria-label={`צרף תמונה לצ׳אט (${usedPhotoCount}/${MAX_CHAT_PHOTOS_PER_USER_PER_THREAD})`}
-                title={`תמונות בצ׳אט (${usedPhotoCount}/${MAX_CHAT_PHOTOS_PER_USER_PER_THREAD})`}
+                aria-label="צרף תמונה לצ׳אט"
+                title="צרף תמונה"
                 disabled={disabled || submitting}
                 onClick={() => {
                   if (remainingPhotos <= 0) {
                     setErrorMsg(
-                      `הגעת למכסה של ${MAX_CHAT_PHOTOS_PER_USER_PER_THREAD} תמונות פעילות בשיחה זו. מחיקת הודעה עם תמונה מפנה מקום.`
+                      'לא ניתן לצרף תמונות נוספות בשיחה זו. מחיקת הודעה עם תמונה מפנה מקום.'
                     );
                     return;
                   }
@@ -783,8 +797,8 @@ export function MealChatComposer({
                 }}
                 style={{
                   position: 'relative',
-                  width: 36,
-                  height: 36,
+                  width: 34,
+                  height: 34,
                   borderRadius: 999,
                   border: 0,
                   background: 'transparent',
@@ -796,27 +810,7 @@ export function MealChatComposer({
                   flexShrink: 0,
                 }}
               >
-                <Camera size={18} />
-                {usedPhotoCount > 0 && (
-                  <span
-                    className="num-mono"
-                    style={{
-                      position: 'absolute',
-                      top: -2,
-                      right: -3,
-                      fontSize: 9.5,
-                      fontWeight: 800,
-                      padding: '0 4px',
-                      borderRadius: 999,
-                      background:
-                        remainingPhotos === 0 ? 'var(--danger-text)' : 'var(--accent)',
-                      color: '#fff',
-                      lineHeight: 1.35,
-                    }}
-                  >
-                    {usedPhotoCount}/{MAX_CHAT_PHOTOS_PER_USER_PER_THREAD}
-                  </span>
-                )}
+                <Camera size={17} />
               </button>
             </>
           )}
@@ -847,9 +841,9 @@ export function MealChatComposer({
             style={{
               flex: 1,
               minWidth: 0,
-              maxHeight: 108,
-              minHeight: 36,
-              padding: '7px 4px',
+              maxHeight: 96,
+              minHeight: 34,
+              padding: '6px 4px',
               border: 0,
               outline: 'none',
               resize: 'none',
@@ -857,7 +851,7 @@ export function MealChatComposer({
               color: 'var(--text)',
               fontFamily: 'inherit',
               fontSize: 16,
-              lineHeight: 1.35,
+              lineHeight: 1.32,
               overflowY: 'auto',
             }}
           />
@@ -874,8 +868,8 @@ export function MealChatComposer({
             disabled={disabled || submitting || voiceState === 'transcribing'}
             onClick={toggleVoice}
             style={{
-              width: 36,
-              height: 36,
+              width: 34,
+              height: 34,
               borderRadius: 999,
               border: 0,
               background:
@@ -894,11 +888,11 @@ export function MealChatComposer({
             }}
           >
             {voiceState === 'listening' ? (
-              <MicOff size={17} />
+              <MicOff size={16} />
             ) : voiceState === 'transcribing' ? (
-              <Loader2 size={17} className="spot-spinner" />
+              <Loader2 size={16} className="spot-spinner" />
             ) : (
-              <Mic size={17} />
+              <Mic size={16} />
             )}
           </button>
 
@@ -907,26 +901,28 @@ export function MealChatComposer({
             aria-label={editingMessage ? 'שמור עריכת הודעה' : 'שלח הודעה בצ׳אט'}
             disabled={!canSubmit}
             onClick={() => void handleSubmit()}
-            className="btn-volt"
             style={{
-              width: 38,
-              height: 38,
+              width: 34,
+              height: 34,
               borderRadius: 999,
+              border: 0,
               padding: 0,
+              background: canSubmit ? 'var(--accent)' : 'var(--fill-1)',
+              color: canSubmit ? 'var(--on-accent)' : 'var(--text-3)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
               flexShrink: 0,
               cursor: canSubmit ? 'pointer' : 'not-allowed',
-              opacity: canSubmit ? 1 : 0.45,
+              transition: 'background-color 140ms ease, color 140ms ease, transform 140ms ease',
             }}
           >
             {submitting ? (
-              <Loader2 size={16} className="spot-spinner" />
+              <Loader2 size={15} className="spot-spinner" />
             ) : editingMessage ? (
-              <Check size={17} />
+              <Check size={16} strokeWidth={2.5} />
             ) : (
-              <Send size={16} style={{ transform: 'rotate(180deg)' }} />
+              <Send size={15} style={{ transform: 'rotate(180deg)' }} />
             )}
           </button>
         </div>

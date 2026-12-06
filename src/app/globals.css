@@ -892,6 +892,22 @@ input, textarea, select {
     height: 44px !important;
     min-width: 44px !important;
   }
+  :root[data-spot-kb-open='1'] .mantine-Modal-inner,
+  :root[data-spot-kb-open='1'] .mantine-Drawer-inner {
+    top: var(--spot-vv-top, 0px) !important;
+    bottom: auto !important;
+    height: var(--spot-vv-height, 100%) !important;
+  }
+  :root[data-spot-kb-open='1'] .mantine-Modal-content:not([data-full-screen]) {
+    max-height: calc(100% - max(var(--sa-top), 12px)) !important;
+    padding-bottom: 10px !important;
+  }
+  :root[data-spot-kb-open='1'] .mantine-Drawer-content:not(.add-meal-full) {
+    max-height: calc(100% - max(var(--sa-top), 12px)) !important;
+  }
+  :root[data-spot-kb-open='1'] .mantine-Drawer-content:not(.add-meal-full):not(.add-meal-sheet) .mantine-Drawer-body {
+    padding-bottom: 12px !important;
+  }
 }
 
 /* ---------- Selection controls are neutral, never orange ---------- */
@@ -1248,8 +1264,8 @@ a.glass {
   box-shadow: none !important;
   background-color: var(--bg) !important;
   max-width: none !important;
-  height: 100dvh !important;
-  max-height: 100dvh !important;
+  height: 100% !important;
+  max-height: 100% !important;
   margin: 0 !important;
 }
 
@@ -1257,7 +1273,8 @@ a.glass {
   background-color: var(--card) !important;
 }
 
-.mantine-Drawer-content.add-meal-full .mantine-Drawer-body {
+.mantine-Drawer-content.add-meal-full .mantine-Drawer-body,
+.mantine-Drawer-content.add-meal-sheet .mantine-Drawer-body {
   padding-bottom: 0 !important;
 }
 
@@ -1279,3 +1296,165 @@ a.glass {
   .decision-overlay, .decision-card { animation: none; }
   .decision-option { transition: none; }
 }
+
+/* ---------- Meal Chat: Compact WhatsApp/iMessage styling tailored to Spot theme ---------- */
+:root,
+:root[data-mantine-color-scheme='dark'] {
+  --chat-card-bg: #1c1c1e;
+  --chat-well-bg: #111113;
+  --chat-input-bg: #262629;
+  --chat-bubble-in-bg: #222226;
+  --chat-bubble-in-border: rgba(255, 255, 255, 0.05);
+  --chat-bubble-in-text: #f5f5f5;
+  --chat-bubble-in-meta: rgba(245, 245, 245, 0.5);
+  --chat-bubble-out-bg: #323237;
+  --chat-bubble-out-border: rgba(255, 255, 255, 0.08);
+  --chat-bubble-out-text: #ffffff;
+  --chat-bubble-out-meta: rgba(255, 255, 255, 0.58);
+}
+
+:root[data-mantine-color-scheme='light'] {
+  --chat-card-bg: #ffffff;
+  --chat-well-bg: #f2f2f4;
+  --chat-input-bg: #f2f2f4;
+  --chat-bubble-in-bg: #ffffff;
+  --chat-bubble-in-border: rgba(0, 0, 0, 0.06);
+  --chat-bubble-in-text: #0a0a0a;
+  --chat-bubble-in-meta: rgba(10, 10, 10, 0.48);
+  --chat-bubble-out-bg: #2c2c2e;
+  --chat-bubble-out-border: transparent;
+  --chat-bubble-out-text: #ffffff;
+  --chat-bubble-out-meta: rgba(255, 255, 255, 0.68);
+}
+
+.spot-chat-card {
+  background: var(--chat-card-bg);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  box-shadow: var(--card-shadow);
+  overflow: hidden;
+  overflow-x: clip;
+}
+
+.spot-chat-card-unread {
+  border-color: rgba(214, 125, 9, 0.48);
+}
+
+.spot-chat-well {
+  background: var(--chat-well-bg);
+  padding: 10px 10px;
+  display: flex;
+  flex-direction: column;
+}
+
+.spot-chat-bubble {
+  max-width: 82%;
+  min-width: 60px;
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  touch-action: pan-y;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+
+.spot-chat-bubble-in {
+  background: var(--chat-bubble-in-bg);
+  border: 1px solid var(--chat-bubble-in-border);
+  color: var(--chat-bubble-in-text);
+}
+
+.spot-chat-bubble-out {
+  background: var(--chat-bubble-out-bg);
+  border: 1px solid var(--chat-bubble-out-border);
+  color: var(--chat-bubble-out-text);
+}
+
+:root[data-mantine-color-scheme='light'] .spot-chat-bubble-in {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+}
+
+.spot-chat-bubble-body {
+  font-size: 13.5px;
+  line-height: 1.38;
+  white-space: pre-wrap;
+  word-break: break-word;
+  display: flow-root;
+  user-select: text;
+}
+
+.spot-chat-meta-inline {
+  float: inline-end;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 14px;
+  font-size: 10px;
+  line-height: 1;
+  margin-inline-start: 8px;
+  margin-top: 5px;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.spot-chat-composer-pill {
+  background: var(--chat-input-bg);
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  padding: 4px 6px;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .spot-chat-bubble,
+  .spot-chat-bubble-body,
+  .spot-chat-longpress-row {
+    -webkit-user-select: none !important;
+    user-select: none !important;
+    -webkit-touch-callout: none !important;
+  }
+}
+
+/* ---------- Floating WhatsApp context bubble (frosted translucency + blur) ---------- */
+.spot-wa-menu-bubble {
+  background: rgba(34, 34, 38, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 18px 44px rgba(0, 0, 0, 0.46);
+  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  backdrop-filter: blur(28px) saturate(185%);
+}
+
+:root[data-mantine-color-scheme='light'] .spot-wa-menu-bubble {
+  background: rgba(255, 255, 255, 0.74);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 16px 40px rgba(0, 0, 0, 0.18);
+}
+
+.spot-wa-menu-item {
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.spot-wa-menu-item:first-of-type {
+  border-top: none;
+}
+
+.spot-wa-menu-item:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+:root[data-mantine-color-scheme='light'] .spot-wa-menu-item {
+  border-top-color: rgba(0, 0, 0, 0.08);
+}
+
+:root[data-mantine-color-scheme='light'] .spot-wa-menu-item:active:not(:disabled) {
+  background: rgba(0, 0, 0, 0.05);
+}
+
+

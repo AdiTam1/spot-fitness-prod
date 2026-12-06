@@ -4,6 +4,7 @@ import { ResilientImage } from '../ui/ResilientImage';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCheck,
+  ChevronUp,
   Copy,
   CornerUpLeft,
   Edit3,
@@ -20,15 +21,16 @@ import {
   UserRole,
 } from '@/types/nutrition';
 import {
-  countActiveChatPhotosBySender,
   DELETED_CHAT_MESSAGE_PLACEHOLDER,
   formatChatMessagePreview,
-  MAX_CHAT_PHOTOS_PER_USER_PER_THREAD,
 } from '@/lib/mealChat';
 import {
+  anchorFromPointerEvent,
   WhatsAppContextMenu,
+  type WhatsAppContextMenuAnchor,
   type WhatsAppContextMenuItem,
 } from './WhatsAppContextMenu';
+import { useIsNativeOrHomeScreenApp } from '@/lib/appEnvironment';
 
 interface MealChatSectionProps {
   messages: MealChatMessage[];
@@ -44,7 +46,11 @@ interface MealChatSectionProps {
   highlightMessageId?: string | null;
   emptyHint?: string;
   sectionId?: string;
+  onCollapse?: () => void;
+  composer?: React.ReactNode;
 }
+
+const MESSAGE_GROUP_GAP_MS = 10 * 60 * 1000;
 
 function formatMessageTimeIl(iso: string): string {
   const ts = Date.parse(iso);
@@ -80,12 +86,21 @@ export function MealChatSection({
   highlightMessageId,
   emptyHint = 'אין הודעות עדיין — כתוב למאמן למטה כדי לשאול על המנה או המרכיבים.',
   sectionId = 'spot-meal-chat-section',
+  onCollapse,
+  composer,
 }: MealChatSectionProps) {
-  const [contextMsg, setContextMsg] = useState<MealChatMessage | null>(null);
+  const hideMenuDots = useIsNativeOrHomeScreenApp();
+  const [contextState, setContextState] = useState<{
+    msg: MealChatMessage;
+    anchor?: WhatsAppContextMenuAnchor;
+  } | null>(null);
+  const contextMsg = contextState?.msg || null;
   const [pulsingMsgId, setPulsingMsgId] = useState<string | null>(null);
   const [swipeOffsets, setSwipeOffsets] = useState<Record<string, number>>({});
   const [deletingMsgId, setDeletingMsgId] = useState<string | null>(null);
 
+  const wellRef = useRef<HTMLDivElement | null>(null);
+  const lastMsgCountRef = useRef<number>(messages.length);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const gestureRef = useRef<{
     msg: MealChatMessage;
@@ -96,10 +111,15 @@ export function MealChatSection({
     triggeredReply: boolean;
   } | null>(null);
 
-  const myUsedPhotos = useMemo(
-    () => countActiveChatPhotosBySender(messages, currentUserId),
-    [messages, currentUserId]
-  );
+  useEffect(() => {
+    if (highlightMessageId) return;
+    const el = wellRef.current;
+    if (!el) return;
+    if (messages.length >= lastMsgCountRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+    lastMsgCountRef.current = messages.length;
+  }, [messages.length, highlightMessageId]);
 
   useEffect(() => {
     if (!highlightMessageId) return;
@@ -154,10 +174,12 @@ export function MealChatSection({
 
     cancelLongPress();
     if (e.pointerType !== 'mouse') {
+      const startX = e.clientX;
+      const startY = e.clientY;
       longPressTimerRef.current = setTimeout(() => {
         if (gestureRef.current && gestureRef.current.msg.id === msg.id) {
           gestureRef.current.lockedAxis = 'y';
-          setContextMsg(msg);
+          setContextState({ msg, anchor: { x: startX, y: startY } });
         }
       }, 480);
     }
@@ -263,20 +285,16 @@ export function MealChatSection({
   }, [contextMsg, currentUserId, deletingMsgId, onDeleteMessage, onEditMessage, onReplyToMessage]);
 
   const viewerIsTraineeSide = currentUserRole === 'trainee' && !isCoachPreview;
+  const activeCount = messages.filter((m) => !m.deleted).length;
 
   return (
     <section
       id={sectionId}
       aria-label="צ׳אט מול המאמן"
+      className="spot-chat-card"
       style={{
         display: 'flex',
         flexDirection: 'column',
-        gap: 10,
-        padding: '12px 12px 14px',
-        borderRadius: 20,
-        background: 'var(--surface-2)',
-        border: '1px solid var(--line)',
-        overflowX: 'clip',
       }}
     >
       <div
@@ -285,30 +303,65 @@ export function MealChatSection({
           alignItems: 'center',
           justifyContent: 'space-between',
           gap: 8,
+          padding: '9px 12px',
+          borderBottom: '1px solid var(--line)',
         }}
       >
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 700 }}>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
           <MessageSquare size={15} color="var(--accent)" />
-          <span>שיחה מול המאמן ({messages.filter((m) => !m.deleted).length})</span>
-        </div>
-        {myUsedPhotos > 0 && (
-          <span
-            className="num-mono"
-            style={{
-              fontSize: 11,
-              fontWeight: 700,
-              color: 'var(--text-3)',
-            }}
-          >
-            תמונות שלי: {myUsedPhotos}/{MAX_CHAT_PHOTOS_PER_USER_PER_THREAD}
+          <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)' }}>
+            שיחה מול המאמן
           </span>
-        )}
+          {activeCount > 0 && (
+            <span
+              className="num-mono"
+              style={{
+                fontSize: 11,
+                fontWeight: 700,
+                padding: '1px 7px',
+                borderRadius: 999,
+                background: 'var(--fill-1)',
+                color: 'var(--text-3)',
+              }}
+            >
+              {activeCount}
+            </span>
+          )}
+        </div>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          {onCollapse && (
+            <button
+              type="button"
+              aria-label="כווץ שיחה מול מאמן"
+              title="כווץ שיחה"
+              onClick={(e) => {
+                e.stopPropagation();
+                onCollapse();
+              }}
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: 999,
+                border: '1px solid var(--line)',
+                background: 'var(--fill-1)',
+                color: 'var(--text-2)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: 'pointer',
+              }}
+            >
+              <ChevronUp size={15} />
+            </button>
+          )}
+        </div>
       </div>
 
       {messages.length === 0 ? (
         <div
+          className="spot-chat-well"
           style={{
-            padding: '10px 6px',
+            padding: '14px 12px',
             fontSize: 12.5,
             color: 'var(--text-3)',
             textAlign: 'center',
@@ -317,16 +370,83 @@ export function MealChatSection({
           {emptyHint}
         </div>
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {messages.map((msg) => {
+        <div
+          ref={wellRef}
+          className="spot-chat-well"
+          style={{
+            maxHeight: composer ? 320 : undefined,
+            overflowY: composer ? 'auto' : undefined,
+          }}
+        >
+          {messages.map((msg, idx) => {
             const isCoachSender = msg.senderRole === 'coach' || msg.senderRole === 'admin';
-            const isMine = msg.senderId === currentUserId || (viewerIsTraineeSide ? !isCoachSender : isCoachSender);
+            const isMine =
+              msg.senderId === currentUserId ||
+              (viewerIsTraineeSide ? !isCoachSender : isCoachSender);
             const offset = swipeOffsets[msg.id] || 0;
             const isPulsing = pulsingMsgId === msg.id;
 
             const isReadByRecipient = viewerIsTraineeSide
               ? Boolean(readState?.coachLastReadAt && readState.coachLastReadAt >= msg.createdAt)
               : Boolean(readState?.traineeLastReadAt && readState.traineeLastReadAt >= msg.createdAt);
+
+            const prevMsg = idx > 0 ? messages[idx - 1] : null;
+            const nextMsg = idx < messages.length - 1 ? messages[idx + 1] : null;
+
+            const curTs = Date.parse(msg.createdAt) || 0;
+            const prevTs = prevMsg ? Date.parse(prevMsg.createdAt) || 0 : 0;
+            const nextTs = nextMsg ? Date.parse(nextMsg.createdAt) || 0 : 0;
+
+            const prevSameSender = Boolean(
+              prevMsg &&
+                !prevMsg.deleted &&
+                !msg.deleted &&
+                prevMsg.senderId === msg.senderId &&
+                Math.abs(curTs - prevTs) <= MESSAGE_GROUP_GAP_MS
+            );
+            const nextSameSender = Boolean(
+              nextMsg &&
+                !nextMsg.deleted &&
+                !msg.deleted &&
+                nextMsg.senderId === msg.senderId &&
+                Math.abs(nextTs - curTs) <= MESSAGE_GROUP_GAP_MS
+            );
+            const isFirstInGroup = !prevSameSender;
+            const isLastInGroup = !nextSameSender;
+
+            const bubbleRadii: React.CSSProperties = isMine
+              ? {
+                  borderTopLeftRadius: 16,
+                  borderBottomLeftRadius: 16,
+                  borderTopRightRadius: isFirstInGroup ? 16 : 6,
+                  borderBottomRightRadius: isLastInGroup ? 4 : 6,
+                }
+              : {
+                  borderTopRightRadius: 16,
+                  borderBottomRightRadius: 16,
+                  borderTopLeftRadius: isFirstInGroup ? 16 : 6,
+                  borderBottomLeftRadius: isLastInGroup ? 4 : 6,
+                };
+
+            const timeLabel = formatMessageTimeIl(msg.createdAt);
+            const metaColor = isMine
+              ? 'var(--chat-bubble-out-meta)'
+              : 'var(--chat-bubble-in-meta)';
+
+            const metaNode = (
+              <span className="spot-chat-meta-inline" style={{ color: metaColor }}>
+                {msg.editedAt && <span>נערך</span>}
+                <span dir="ltr" className="num-mono ltr-num">
+                  {timeLabel}
+                </span>
+                {isMine && (
+                  <CheckCheck
+                    size={12}
+                    color={isReadByRecipient ? '#38bdf8' : 'currentColor'}
+                  />
+                )}
+              </span>
+            );
 
             return (
               <div
@@ -335,8 +455,11 @@ export function MealChatSection({
                 style={{
                   position: 'relative',
                   display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: isMine ? 'flex-start' : 'flex-end',
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: isMine ? 'flex-start' : 'flex-end',
+                  gap: 4,
+                  marginTop: idx === 0 ? 0 : isFirstInGroup ? 9 : 3,
                   overflowX: 'clip',
                 }}
               >
@@ -352,8 +475,36 @@ export function MealChatSection({
                       opacity: Math.min(1, Math.abs(offset) / 44),
                     }}
                   >
-                    <CornerUpLeft size={16} />
+                    <CornerUpLeft size={15} />
                   </div>
+                )}
+
+                {!hideMenuDots && !msg.deleted && !isMine && (
+                  <button
+                    type="button"
+                    aria-label="אפשרויות הודעה"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setContextState({ msg, anchor: anchorFromPointerEvent(e) });
+                    }}
+                    style={{
+                      border: 0,
+                      background: 'transparent',
+                      color: 'var(--text-3)',
+                      opacity: 0.65,
+                      cursor: 'pointer',
+                      width: 24,
+                      height: 24,
+                      padding: 0,
+                      borderRadius: 999,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                    }}
+                  >
+                    <MoreVertical size={13} />
+                  </button>
                 )}
 
                 <div
@@ -364,42 +515,26 @@ export function MealChatSection({
                   onContextMenu={(e) => {
                     if (msg.deleted) return;
                     e.preventDefault();
-                    setContextMsg(msg);
+                    setContextState({ msg, anchor: { x: e.clientX, y: e.clientY } });
                   }}
+                  className={`spot-chat-bubble ${
+                    isMine && !msg.deleted ? 'spot-chat-bubble-out' : 'spot-chat-bubble-in'
+                  }`}
                   style={{
-                    maxWidth: '88%',
-                    minWidth: 112,
-                    padding: '9px 12px 7px',
-                    borderRadius: 16,
-                    borderTopRightRadius: isMine ? 4 : 16,
-                    borderTopLeftRadius: !isMine ? 4 : 16,
-                    background: msg.deleted
-                      ? 'var(--card)'
-                      : isCoachSender
-                      ? 'color-mix(in srgb, var(--accent) 12%, var(--card))'
-                      : 'var(--card)',
-                    border: isPulsing
-                      ? '1.5px solid var(--accent-volt)'
-                      : isCoachSender && !msg.deleted
-                      ? '1px solid color-mix(in srgb, var(--accent) 34%, var(--line))'
-                      : '1px solid var(--line)',
+                    ...bubbleRadii,
+                    borderColor: isPulsing ? 'var(--accent)' : undefined,
+                    boxShadow: isPulsing ? '0 0 0 1px var(--accent)' : undefined,
                     transform: offset !== 0 ? `translateX(${offset}px)` : undefined,
                     transition:
                       offset !== 0
                         ? 'none'
                         : 'transform 160ms ease, border-color 220ms ease',
-                    touchAction: 'pan-y',
-                    WebkitTouchCallout: 'none',
-                    userSelect: 'none',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 5,
                   }}
                 >
                   {msg.deleted ? (
                     <span
                       style={{
-                        fontSize: 12.5,
+                        fontSize: 12,
                         fontStyle: 'italic',
                         color: 'var(--text-3)',
                       }}
@@ -408,43 +543,20 @@ export function MealChatSection({
                     </span>
                   ) : (
                     <>
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 8,
-                        }}
-                      >
+                      {!isMine && isFirstInGroup && msg.senderName && (
                         <span
                           style={{
                             fontSize: 11,
-                            fontWeight: 800,
-                            color: isCoachSender ? 'var(--accent)' : 'var(--text-2)',
+                            fontWeight: 700,
+                            lineHeight: 1.15,
+                            color: isCoachSender
+                              ? 'var(--accent-orange-bright)'
+                              : 'var(--text-2)',
                           }}
                         >
-                          {isCoachSender ? `נענה ע״י ${msg.senderName}` : msg.senderName}
+                          {msg.senderName}
                         </span>
-                        <button
-                          type="button"
-                          aria-label="אפשרויות הודעה"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setContextMsg(msg);
-                          }}
-                          style={{
-                            border: 0,
-                            background: 'transparent',
-                            color: 'var(--text-3)',
-                            cursor: 'pointer',
-                            padding: 2,
-                            display: 'inline-flex',
-                            marginInlineEnd: -4,
-                          }}
-                        >
-                          <MoreVertical size={13} />
-                        </button>
-                      </div>
+                      )}
 
                       {msg.replyToMessage && (
                         <button
@@ -456,10 +568,10 @@ export function MealChatSection({
                           style={{
                             textAlign: 'right',
                             border: 0,
-                            borderInlineStart: '3px solid var(--accent)',
+                            borderInlineStart: '2.5px solid var(--accent)',
                             borderRadius: 8,
-                            padding: '4px 8px',
-                            background: 'var(--surface-2)',
+                            padding: '3px 7px',
+                            background: isMine ? 'rgba(255, 255, 255, 0.1)' : 'var(--fill-1)',
                             cursor: 'pointer',
                             fontFamily: 'inherit',
                             display: 'flex',
@@ -467,17 +579,23 @@ export function MealChatSection({
                             gap: 1,
                           }}
                         >
-                          <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--accent)' }}>
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 700,
+                              color: isMine ? '#eb931c' : 'var(--accent-orange-bright)',
+                            }}
+                          >
                             {msg.replyToMessage.senderName}
                           </span>
                           <span
                             style={{
-                              fontSize: 11.5,
-                              color: 'var(--text-2)',
+                              fontSize: 11,
+                              color: isMine ? 'rgba(255, 255, 255, 0.78)' : 'var(--text-2)',
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
                               whiteSpace: 'nowrap',
-                              maxWidth: 220,
+                              maxWidth: 210,
                             }}
                           >
                             {msg.replyToMessage.previewText}
@@ -487,22 +605,26 @@ export function MealChatSection({
 
                       {msg.quotedTargets && msg.quotedTargets.length > 0 && (
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                          {msg.quotedTargets.map((qt, idx) => (
+                          {msg.quotedTargets.map((qt, qIdx) => (
                             <button
-                              key={`${qt.itemId}-${qt.componentId || 'top'}-${idx}`}
+                              key={`${qt.itemId}-${qt.componentId || 'top'}-${qIdx}`}
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onJumpToQuotedTarget?.(qt);
                               }}
                               style={{
-                                border: '1px solid var(--line-2)',
-                                borderRadius: 10,
-                                padding: '3px 8px',
-                                background: 'var(--surface-2)',
-                                color: 'var(--text)',
+                                border: isMine
+                                  ? '1px solid rgba(255, 255, 255, 0.14)'
+                                  : '1px solid var(--line)',
+                                borderRadius: 8,
+                                padding: '2px 7px',
+                                background: isMine
+                                  ? 'rgba(255, 255, 255, 0.1)'
+                                  : 'var(--fill-1)',
+                                color: 'inherit',
                                 fontFamily: 'inherit',
-                                fontSize: 11.5,
+                                fontSize: 11,
                                 fontWeight: 600,
                                 display: 'inline-flex',
                                 alignItems: 'center',
@@ -511,7 +633,10 @@ export function MealChatSection({
                                 textAlign: 'right',
                               }}
                             >
-                              <CornerUpLeft size={11} color="var(--accent)" />
+                              <CornerUpLeft
+                                size={10}
+                                color={isMine ? '#eb931c' : 'var(--accent)'}
+                              />
                               <span>
                                 {qt.parentDishName ? `${qt.parentDishName} › ${qt.name}` : qt.name}
                                 {typeof qt.grams === 'number' || typeof qt.calories === 'number'
@@ -532,17 +657,17 @@ export function MealChatSection({
                           style={{
                             display: 'inline-flex',
                             alignItems: 'center',
-                            gap: 5,
-                            padding: '3px 8px',
+                            gap: 4,
+                            padding: '2px 7px',
                             borderRadius: 999,
-                            background: 'rgba(16, 185, 129, 0.14)',
-                            color: 'var(--ok-text)',
-                            fontSize: 11,
+                            background: 'rgba(16, 185, 129, 0.16)',
+                            color: isMine ? '#4ade80' : 'var(--ok-text)',
+                            fontSize: 10.5,
                             fontWeight: 700,
                             alignSelf: 'flex-start',
                           }}
                         >
-                          <Sparkles size={11} />
+                          <Sparkles size={10} />
                           <span>קודם כמומלץ בתפריט</span>
                         </div>
                       )}
@@ -553,9 +678,10 @@ export function MealChatSection({
                             display: 'grid',
                             gridTemplateColumns:
                               msg.photoUrls.length === 1
-                                ? 'minmax(0, 220px)'
-                                : 'repeat(2, minmax(0, 130px))',
-                            gap: 6,
+                                ? 'minmax(0, 210px)'
+                                : 'repeat(2, minmax(0, 124px))',
+                            gap: 4,
+                            marginTop: 1,
                           }}
                         >
                           {msg.photoUrls.map((url, pIdx) => (
@@ -570,10 +696,10 @@ export function MealChatSection({
                               style={{
                                 border: 0,
                                 padding: 0,
-                                borderRadius: 12,
+                                borderRadius: 10,
                                 overflow: 'hidden',
                                 aspectRatio: '4 / 3',
-                                minHeight: 86,
+                                minHeight: 74,
                                 background: 'var(--surface-3)',
                                 cursor: 'zoom-in',
                               }}
@@ -596,56 +722,93 @@ export function MealChatSection({
                         </div>
                       )}
 
-                      {msg.text && (
+                      {msg.text ? (
+                        <div className="spot-chat-bubble-body">
+                          {msg.text}
+                          {metaNode}
+                        </div>
+                      ) : (
                         <div
                           style={{
-                            fontSize: 14,
-                            lineHeight: 1.45,
-                            color: 'var(--text)',
-                            whiteSpace: 'pre-wrap',
-                            wordBreak: 'break-word',
-                            userSelect: 'text',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'flex-end',
+                            gap: 3,
+                            fontSize: 10,
+                            lineHeight: 1,
+                            color: metaColor,
+                            marginTop: 2,
                           }}
                         >
-                          {msg.text}
+                          {msg.editedAt && <span>נערך</span>}
+                          <span dir="ltr" className="num-mono ltr-num">
+                            {timeLabel}
+                          </span>
+                          {isMine && (
+                            <CheckCheck
+                              size={12}
+                              color={isReadByRecipient ? '#38bdf8' : 'currentColor'}
+                            />
+                          )}
                         </div>
                       )}
-
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'flex-end',
-                          gap: 5,
-                          fontSize: 10.5,
-                          color: 'var(--text-3)',
-                        }}
-                      >
-                        {msg.editedAt && <span>נערך</span>}
-                        <span dir="ltr" className="num-mono ltr-num">
-                          {formatMessageTimeIl(msg.createdAt)}
-                        </span>
-                        {isMine && (
-                          <CheckCheck
-                            size={13}
-                            color={isReadByRecipient ? '#38bdf8' : 'var(--text-3)'}
-                          />
-                        )}
-                      </div>
                     </>
                   )}
                 </div>
+
+                {!hideMenuDots && !msg.deleted && isMine && (
+                  <button
+                    type="button"
+                    aria-label="אפשרויות הודעה"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setContextState({ msg, anchor: anchorFromPointerEvent(e) });
+                    }}
+                    style={{
+                      border: 0,
+                      background: 'transparent',
+                      color: 'var(--text-3)',
+                      opacity: 0.65,
+                      cursor: 'pointer',
+                      width: 24,
+                      height: 24,
+                      padding: 0,
+                      borderRadius: 999,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                    }}
+                  >
+                    <MoreVertical size={13} />
+                  </button>
+                )}
               </div>
             );
           })}
         </div>
       )}
 
+      {composer && (
+        <div
+          style={{
+            borderTop: '1px solid var(--line)',
+            padding: '8px 10px 10px',
+            background: 'var(--chat-card-bg)',
+          }}
+        >
+          {composer}
+        </div>
+      )}
+
       <WhatsAppContextMenu
-        opened={Boolean(contextMsg)}
-        onClose={() => setContextMsg(null)}
-        previewTitle={contextMsg?.senderName}
-        previewSubtitle={contextMsg ? formatChatMessagePreview(contextMsg, 140) : undefined}
+        opened={Boolean(contextState)}
+        anchor={contextState?.anchor}
+        onClose={() => setContextState(null)}
+        previewTitle={contextState?.msg.senderName}
+        previewSubtitle={
+          contextState ? formatChatMessagePreview(contextState.msg, 140) : undefined
+        }
         items={contextMenuItems}
       />
     </section>
