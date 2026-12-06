@@ -11,6 +11,7 @@ import {
   createTheme,
 } from '@mantine/core';
 import { ThemeMetaSync } from '@/components/ui/ThemeMetaSync';
+import { MotionProvider } from '@/components/ui/MotionProvider';
 import { InteractionLayer } from '@/components/ui/InteractionLayer';
 import { ConflictDecisionHost } from '@/components/ui/ConflictDecisionHost';
 import { NumericSelectOnFocus } from '@/components/ui/NumericSelectOnFocus';
@@ -175,7 +176,7 @@ export default async function RootLayout({
             <NumericSelectOnFocus />
             <Notifications position="top-center" zIndex={300} />
             <ConflictDecisionHost />
-            {children}
+            <MotionProvider>{children}</MotionProvider>
           </MantineProvider>
         </DirectionProvider>
       </body>
