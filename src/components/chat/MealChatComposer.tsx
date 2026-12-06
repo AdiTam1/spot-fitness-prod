@@ -99,7 +99,7 @@ export function MealChatComposer({
   onSubmitEdit,
   isCoach = false,
   promoteSlotOptions = [],
-  placeholder = 'כתוב הודעה או שאלה למאמן…',
+  placeholder = 'כתוב הודעה או שאלה…',
   focusInputNonce = 0,
   onInputFocusScroll,
   onDirtyChange,
@@ -132,6 +132,13 @@ export function MealChatComposer({
   const remainingPhotos = editingMessage
     ? 0
     : Math.max(0, MAX_CHAT_PHOTOS_PER_USER_PER_THREAD - usedPhotoCount);
+
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(108, Math.max(36, ta.scrollHeight))}px`;
+  }, [text]);
 
   useEffect(() => {
     if (editingMessage) {

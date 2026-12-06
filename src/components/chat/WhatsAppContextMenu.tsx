@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 export interface WhatsAppContextMenuItem {
@@ -12,9 +12,47 @@ export interface WhatsAppContextMenuItem {
   onSelect: () => void | Promise<void>;
 }
 
+export interface WhatsAppContextMenuAnchor {
+  x: number;
+  y: number;
+  rect?: {
+    top: number;
+    bottom: number;
+    left: number;
+    right: number;
+    width: number;
+    height: number;
+  };
+}
+
+export function anchorFromPointerEvent(e: {
+  clientX: number;
+  clientY: number;
+  currentTarget?: EventTarget | null;
+}): WhatsAppContextMenuAnchor {
+  const target = e.currentTarget;
+  if (target && target instanceof Element) {
+    const r = target.getBoundingClientRect();
+    return {
+      x: e.clientX || r.left + r.width / 2,
+      y: e.clientY || r.bottom,
+      rect: {
+        top: r.top,
+        bottom: r.bottom,
+        left: r.left,
+        right: r.right,
+        width: r.width,
+        height: r.height,
+      },
+    };
+  }
+  return { x: e.clientX, y: e.clientY };
+}
+
 interface WhatsAppContextMenuProps {
   opened: boolean;
   onClose: () => void;
+  anchor?: WhatsAppContextMenuAnchor | null;
   previewTitle?: string;
   previewSubtitle?: string;
   previewBadge?: string;
@@ -23,22 +61,93 @@ interface WhatsAppContextMenuProps {
 }
 
 /**
- * WhatsApp-style blurred dark context menu for food dishes, nested components, and chat bubbles.
+ * Non-blocking WhatsApp-style floating menu bubble anchored to the tapped button or row,
+ * dismissing automatically when interacting outside without blocking other controls on the page.
  */
 export function WhatsAppContextMenu({
   opened,
   onClose,
+  anchor,
   previewTitle,
-  previewSubtitle,
-  previewBadge,
   items,
   zIndex = 440,
 }: WhatsAppContextMenuProps) {
   const [mounted, setMounted] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const openedAtRef = useRef<number>(0);
+  const [pos, setPos] = useState<{
+    top: number;
+    left: number;
+    originY: 'top' | 'bottom';
+    originX: 'left' | 'right';
+    ready: boolean;
+  }>({
+    top: 100,
+    left: 16,
+    originY: 'top',
+    originX: 'left',
+    ready: false,
+  });
 
   useEffect(() => {
     setMounted(true);
   }, []);
+
+  useEffect(() => {
+    if (opened) {
+      openedAtRef.current = Date.now();
+    } else {
+      setPos((p) => (p.ready ? { ...p, ready: false } : p));
+    }
+  }, [opened]);
+
+  useLayoutEffect(() => {
+    if (!opened || !mounted || typeof window === 'undefined') return;
+    const el = menuRef.current;
+    const vw = window.innerWidth;
+    const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+    const menuW = el ? el.offsetWidth || 228 : 228;
+    const menuH = el ? el.offsetHeight || items.length * 46 : items.length * 46;
+
+    const marginX = 12;
+    const marginTop = 16;
+    const marginBottom = 16;
+
+    let rawLeft: number;
+    if (anchor?.rect) {
+      rawLeft =
+        anchor.rect.left < vw / 2
+          ? anchor.rect.left
+          : anchor.rect.right - menuW;
+    } else if (anchor) {
+      rawLeft = anchor.x < vw / 2 ? anchor.x - 16 : anchor.x - menuW + 16;
+    } else {
+      rawLeft = (vw - menuW) / 2;
+    }
+    const left = Math.max(marginX, Math.min(vw - menuW - marginX, Math.round(rawLeft)));
+
+    const refBottom = anchor?.rect ? anchor.rect.bottom : anchor ? anchor.y : vh / 2;
+    const refTop = anchor?.rect ? anchor.rect.top : anchor ? anchor.y : vh / 2;
+    const spaceBelow = vh - marginBottom - refBottom;
+    const spaceAbove = refTop - marginTop;
+
+    let top: number;
+    let originY: 'top' | 'bottom' = 'top';
+    if (spaceBelow >= menuH + 6 || spaceBelow >= spaceAbove) {
+      top = Math.min(vh - menuH - marginBottom, Math.max(marginTop, Math.round(refBottom + 6)));
+      originY = 'top';
+    } else {
+      top = Math.max(marginTop, Math.min(vh - menuH - marginBottom, Math.round(refTop - menuH - 6)));
+      originY = 'bottom';
+    }
+
+    const anchorCenterX = anchor?.rect
+      ? (anchor.rect.left + anchor.rect.right) / 2
+      : anchor?.x ?? left + menuW / 2;
+    const originX: 'left' | 'right' = anchorCenterX < left + menuW / 2 ? 'left' : 'right';
+
+    setPos({ top, left, originY, originX, ready: true });
+  }, [opened, mounted, anchor, items.length]);
 
   useEffect(() => {
     if (!opened) return;
@@ -48,198 +157,131 @@ export function WhatsAppContextMenu({
         onClose();
       }
     };
+    // Passive non-blocking outside dismissal: allows taps on other page buttons/controls to act immediately.
+    const onOutsidePointerDown = (e: PointerEvent) => {
+      if (Date.now() - openedAtRef.current < 90) return;
+      const target = e.target as Node | null;
+      if (menuRef.current && target && menuRef.current.contains(target)) return;
+      onClose();
+    };
+    const scrollStarts = new WeakMap<EventTarget, { x: number; y: number }>();
+    const onScroll = (e: Event) => {
+      if (Date.now() - openedAtRef.current < 120) return;
+      const t = e.target;
+      if (t && t instanceof Element && menuRef.current?.contains(t)) return;
+      const el = t instanceof Element ? t : document.documentElement;
+      const curX = el.scrollLeft ?? window.scrollX;
+      const curY = el.scrollTop ?? window.scrollY;
+      const prev = scrollStarts.get(e.target || window);
+      if (!prev) {
+        scrollStarts.set(e.target || window, { x: curX, y: curY });
+        return;
+      }
+      if (Math.abs(curX - prev.x) > 8 || Math.abs(curY - prev.y) > 8) {
+        onClose();
+      }
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    document.addEventListener('pointerdown', onOutsidePointerDown, { capture: true, passive: true });
+    window.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('pointerdown', onOutsidePointerDown, true);
+      window.removeEventListener('scroll', onScroll, true);
+    };
   }, [opened, onClose]);
 
-  if (!opened || !mounted || typeof document === 'undefined') {
+  if (!opened || !mounted || typeof document === 'undefined' || items.length === 0) {
     return null;
   }
 
   return createPortal(
     <div
-      role="dialog"
-      aria-modal="true"
+      ref={menuRef}
+      role="menu"
       aria-label={previewTitle ? `אפשרויות עבור ${previewTitle}` : 'תפריט אפשרויות'}
       dir="rtl"
-      onClick={(e) => {
-        e.stopPropagation();
-        onClose();
-      }}
       onContextMenu={(e) => e.preventDefault()}
       style={{
         position: 'fixed',
-        inset: 0,
+        top: pos.top,
+        left: pos.left,
+        minWidth: 210,
+        maxWidth: 'min(264px, calc(100vw - 24px))',
         zIndex,
-        background: 'rgba(6, 8, 12, 0.58)',
-        backdropFilter: 'blur(18px) saturate(1.25)',
-        WebkitBackdropFilter: 'blur(18px) saturate(1.25)',
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: '24px 18px calc(var(--sa-bottom, 0px) + 24px)',
-        animation: 'spotCtxFade 140ms cubic-bezier(0.22, 1, 0.36, 1)',
+        borderRadius: 16,
+        background: 'color-mix(in srgb, var(--card) 92%, transparent)',
+        backdropFilter: 'blur(24px) saturate(1.4)',
+        WebkitBackdropFilter: 'blur(24px) saturate(1.4)',
+        border: '1px solid var(--line-2)',
+        boxShadow: '0 16px 42px rgba(0, 0, 0, 0.38), 0 2px 10px rgba(0, 0, 0, 0.2)',
+        overflow: 'hidden',
+        opacity: pos.ready ? 1 : 0,
+        transformOrigin: `${pos.originY} ${pos.originX}`,
+        animation: pos.ready
+          ? 'spotWaBubbleIn 180ms cubic-bezier(0.22, 1.24, 0.36, 1) forwards'
+          : undefined,
       }}
     >
       <style>{`
-        @keyframes spotCtxFade {
-          from { opacity: 0; }
-          to { opacity: 1; }
-        }
-        @keyframes spotCtxPop {
-          from { opacity: 0; transform: scale(0.94) translateY(8px); }
-          to { opacity: 1; transform: scale(1) translateY(0); }
+        @keyframes spotWaBubbleIn {
+          0% {
+            opacity: 0;
+            transform: scale(0.84);
+          }
+          100% {
+            opacity: 1;
+            transform: scale(1);
+          }
         }
       `}</style>
-      <div
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          width: 'min(340px, 100%)',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 10,
-          animation: 'spotCtxPop 160ms cubic-bezier(0.22, 1, 0.36, 1)',
-        }}
-      >
-        {(previewTitle || previewSubtitle) && (
-          <div
+      {items.map((item, idx) => (
+        <button
+          key={item.id}
+          type="button"
+          role="menuitem"
+          disabled={item.disabled}
+          onClick={() => {
+            if (item.disabled) return;
+            onClose();
+            void item.onSelect();
+          }}
+          style={{
+            width: '100%',
+            minHeight: 44,
+            padding: '10px 14px',
+            border: 0,
+            borderTop: idx > 0 ? '1px solid var(--line)' : 'none',
+            background: 'transparent',
+            color: item.disabled
+              ? 'var(--text-3)'
+              : item.danger
+              ? 'var(--danger-text)'
+              : 'var(--text)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 14,
+            fontFamily: 'inherit',
+            fontSize: 14.5,
+            fontWeight: 600,
+            textAlign: 'right',
+            cursor: item.disabled ? 'not-allowed' : 'pointer',
+          }}
+        >
+          <span>{item.label}</span>
+          <span
             style={{
-              background: 'rgba(29, 32, 41, 0.94)',
-              border: '1px solid rgba(255, 255, 255, 0.14)',
-              borderRadius: 18,
-              padding: '12px 15px',
-              boxShadow: '0 18px 44px rgba(0, 0, 0, 0.45)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 4,
-              color: '#f8fafc',
+              display: 'inline-flex',
+              alignItems: 'center',
+              opacity: item.danger ? 0.95 : 0.85,
+              flexShrink: 0,
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              {previewTitle && (
-                <span
-                  style={{
-                    fontSize: 15,
-                    fontWeight: 700,
-                    color: '#ffffff',
-                    lineHeight: 1.3,
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    display: '-webkit-box',
-                    WebkitLineClamp: 2,
-                    WebkitBoxOrient: 'vertical',
-                  }}
-                >
-                  {previewTitle}
-                </span>
-              )}
-              {previewBadge && (
-                <span
-                  style={{
-                    fontSize: 11,
-                    fontWeight: 700,
-                    padding: '2px 8px',
-                    borderRadius: 999,
-                    background: 'rgba(255, 255, 255, 0.12)',
-                    color: 'rgba(255, 255, 255, 0.85)',
-                    flexShrink: 0,
-                  }}
-                >
-                  {previewBadge}
-                </span>
-              )}
-            </div>
-            {previewSubtitle && (
-              <span
-                style={{
-                  fontSize: 12.5,
-                  color: 'rgba(226, 232, 240, 0.78)',
-                  lineHeight: 1.4,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  display: '-webkit-box',
-                  WebkitLineClamp: 3,
-                  WebkitBoxOrient: 'vertical',
-                }}
-              >
-                {previewSubtitle}
-              </span>
-            )}
-          </div>
-        )}
-
-        <div
-          role="menu"
-          style={{
-            background: 'rgba(27, 29, 36, 0.96)',
-            border: '1px solid rgba(255, 255, 255, 0.13)',
-            borderRadius: 18,
-            overflow: 'hidden',
-            boxShadow: '0 22px 52px rgba(0, 0, 0, 0.52)',
-          }}
-        >
-          {items.map((item, idx) => (
-            <button
-              key={item.id}
-              type="button"
-              role="menuitem"
-              disabled={item.disabled}
-              autoFocus={idx === 0}
-              onClick={() => {
-                if (item.disabled) return;
-                onClose();
-                void item.onSelect();
-              }}
-              style={{
-                width: '100%',
-                minHeight: 50,
-                padding: '12px 16px',
-                border: 0,
-                borderTop: idx > 0 ? '1px solid rgba(255, 255, 255, 0.08)' : 'none',
-                background: 'transparent',
-                color: item.disabled
-                  ? 'rgba(255, 255, 255, 0.35)'
-                  : item.danger
-                  ? '#ff6b6b'
-                  : '#f8fafc',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12,
-                fontFamily: 'inherit',
-                fontSize: 15,
-                fontWeight: 600,
-                textAlign: 'right',
-                cursor: item.disabled ? 'not-allowed' : 'pointer',
-              }}
-            >
-              <span>{item.label}</span>
-              <span style={{ display: 'inline-flex', alignItems: 'center', opacity: 0.92 }}>
-                {item.icon}
-              </span>
-            </button>
-          ))}
-        </div>
-
-        <button
-          type="button"
-          onClick={onClose}
-          style={{
-            height: 46,
-            borderRadius: 16,
-            border: '1px solid rgba(255, 255, 255, 0.12)',
-            background: 'rgba(27, 29, 36, 0.88)',
-            color: 'rgba(255, 255, 255, 0.85)',
-            fontFamily: 'inherit',
-            fontSize: 14,
-            fontWeight: 700,
-            cursor: 'pointer',
-          }}
-        >
-          ביטול
+            {item.icon}
+          </span>
         </button>
-      </div>
+      ))}
     </div>,
     document.body
   );

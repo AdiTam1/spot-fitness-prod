@@ -34,7 +34,9 @@ import { buildQuotedTargetFromItem } from '@/lib/mealChat';
 import { parseOptionalDecimal } from '@/lib/numericInput';
 import { hasPrepAlternative, swapPrepState } from '@/lib/prepState';
 import {
+  anchorFromPointerEvent,
   WhatsAppContextMenu,
+  type WhatsAppContextMenuAnchor,
   type WhatsAppContextMenuItem,
 } from './chat/WhatsAppContextMenu';
 
@@ -170,6 +172,7 @@ export function CompositeDishRow({
   const [contextTarget, setContextTarget] = useState<{
     target: LoggedFoodItem;
     parent?: LoggedFoodItem;
+    anchor?: WhatsAppContextMenuAnchor;
   } | null>(null);
 
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -209,13 +212,15 @@ export function CompositeDishRow({
       }
       const winW = typeof window !== 'undefined' ? window.innerWidth : 400;
       const nearEdge = e.clientX < 24 || e.clientX > winW - 24;
+      const startX = e.clientX;
+      const startY = e.clientY;
       gestureRef.current = {
         rowKey,
         target,
         parent,
         pointerId: e.pointerId,
-        startX: e.clientX,
-        startY: e.clientY,
+        startX,
+        startY,
         lockedAxis: nearEdge ? 'y' : null,
         triggeredReply: false,
       };
@@ -225,7 +230,7 @@ export function CompositeDishRow({
           if (gestureRef.current && gestureRef.current.rowKey === rowKey) {
             gestureRef.current.lockedAxis = 'y';
             suppressNextTapUntilRef.current = Date.now() + 450;
-            setContextTarget({ target, parent });
+            setContextTarget({ target, parent, anchor: { x: startX, y: startY } });
           }
         }, 480);
       }
@@ -293,7 +298,7 @@ export function CompositeDishRow({
     onContextMenu: (e: React.MouseEvent<HTMLDivElement>) => {
       if (parent) e.stopPropagation();
       e.preventDefault();
-      setContextTarget({ target, parent });
+      setContextTarget({ target, parent, anchor: { x: e.clientX, y: e.clientY } });
     },
   });
 
@@ -752,7 +757,7 @@ export function CompositeDishRow({
             aria-label={`אפשרויות עבור ${item.name}`}
             onClick={(e) => {
               e.stopPropagation();
-              setContextTarget({ target: item });
+              setContextTarget({ target: item, anchor: anchorFromPointerEvent(e) });
             }}
             style={{
               width: 30,
@@ -1141,7 +1146,11 @@ export function CompositeDishRow({
                           aria-label={`אפשרויות עבור ${comp.name}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            setContextTarget({ target: comp, parent: item });
+                            setContextTarget({
+                              target: comp,
+                              parent: item,
+                              anchor: anchorFromPointerEvent(e),
+                            });
                           }}
                           style={{
                             width: 26,
@@ -1460,6 +1469,7 @@ export function CompositeDishRow({
       </Collapse>
       <WhatsAppContextMenu
         opened={Boolean(contextTarget)}
+        anchor={contextTarget?.anchor}
         onClose={() => setContextTarget(null)}
         previewTitle={contextTarget?.target.name}
         previewBadge={

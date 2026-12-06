@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCheck,
+  ChevronUp,
   Copy,
   CornerUpLeft,
   Edit3,
@@ -25,7 +26,9 @@ import {
   MAX_CHAT_PHOTOS_PER_USER_PER_THREAD,
 } from '@/lib/mealChat';
 import {
+  anchorFromPointerEvent,
   WhatsAppContextMenu,
+  type WhatsAppContextMenuAnchor,
   type WhatsAppContextMenuItem,
 } from './WhatsAppContextMenu';
 
@@ -43,6 +46,8 @@ interface MealChatSectionProps {
   highlightMessageId?: string | null;
   emptyHint?: string;
   sectionId?: string;
+  onCollapse?: () => void;
+  composer?: React.ReactNode;
 }
 
 function formatMessageTimeIl(iso: string): string {
@@ -79,8 +84,14 @@ export function MealChatSection({
   highlightMessageId,
   emptyHint = 'אין הודעות עדיין — כתוב למאמן למטה כדי לשאול על המנה או המרכיבים.',
   sectionId = 'spot-meal-chat-section',
+  onCollapse,
+  composer,
 }: MealChatSectionProps) {
-  const [contextMsg, setContextMsg] = useState<MealChatMessage | null>(null);
+  const [contextState, setContextState] = useState<{
+    msg: MealChatMessage;
+    anchor?: WhatsAppContextMenuAnchor;
+  } | null>(null);
+  const contextMsg = contextState?.msg || null;
   const [pulsingMsgId, setPulsingMsgId] = useState<string | null>(null);
   const [swipeOffsets, setSwipeOffsets] = useState<Record<string, number>>({});
   const [deletingMsgId, setDeletingMsgId] = useState<string | null>(null);
@@ -153,10 +164,12 @@ export function MealChatSection({
 
     cancelLongPress();
     if (e.pointerType !== 'mouse') {
+      const startX = e.clientX;
+      const startY = e.clientY;
       longPressTimerRef.current = setTimeout(() => {
         if (gestureRef.current && gestureRef.current.msg.id === msg.id) {
           gestureRef.current.lockedAxis = 'y';
-          setContextMsg(msg);
+          setContextState({ msg, anchor: { x: startX, y: startY } });
         }
       }, 480);
     }
@@ -290,18 +303,45 @@ export function MealChatSection({
           <MessageSquare size={15} color="var(--accent)" />
           <span>שיחה מול המאמן ({messages.filter((m) => !m.deleted).length})</span>
         </div>
-        {myUsedPhotos > 0 && (
-          <span
-            className="num-mono"
-            style={{
-              fontSize: 11,
-              fontWeight: 700,
-              color: 'var(--text-3)',
-            }}
-          >
-            תמונות שלי: {myUsedPhotos}/{MAX_CHAT_PHOTOS_PER_USER_PER_THREAD}
-          </span>
-        )}
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          {myUsedPhotos > 0 && (
+            <span
+              className="num-mono"
+              style={{
+                fontSize: 11,
+                fontWeight: 700,
+                color: 'var(--text-3)',
+              }}
+            >
+              תמונות שלי: {myUsedPhotos}/{MAX_CHAT_PHOTOS_PER_USER_PER_THREAD}
+            </span>
+          )}
+          {onCollapse && (
+            <button
+              type="button"
+              aria-label="כווץ שיחה מול מאמן"
+              title="כווץ שיחה"
+              onClick={(e) => {
+                e.stopPropagation();
+                onCollapse();
+              }}
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: 999,
+                border: '1px solid var(--line)',
+                background: 'var(--card)',
+                color: 'var(--text-2)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: 'pointer',
+              }}
+            >
+              <ChevronUp size={15} />
+            </button>
+          )}
+        </div>
       </div>
 
       {messages.length === 0 ? (
@@ -363,7 +403,7 @@ export function MealChatSection({
                   onContextMenu={(e) => {
                     if (msg.deleted) return;
                     e.preventDefault();
-                    setContextMsg(msg);
+                    setContextState({ msg, anchor: { x: e.clientX, y: e.clientY } });
                   }}
                   style={{
                     maxWidth: '88%',
@@ -429,7 +469,7 @@ export function MealChatSection({
                           aria-label="אפשרויות הודעה"
                           onClick={(e) => {
                             e.stopPropagation();
-                            setContextMsg(msg);
+                            setContextState({ msg, anchor: anchorFromPointerEvent(e) });
                           }}
                           style={{
                             border: 0,
@@ -640,11 +680,20 @@ export function MealChatSection({
         </div>
       )}
 
+      {composer && (
+        <div style={{ borderTop: '1px solid var(--line)', paddingTop: 8, marginTop: 2 }}>
+          {composer}
+        </div>
+      )}
+
       <WhatsAppContextMenu
-        opened={Boolean(contextMsg)}
-        onClose={() => setContextMsg(null)}
-        previewTitle={contextMsg?.senderName}
-        previewSubtitle={contextMsg ? formatChatMessagePreview(contextMsg, 140) : undefined}
+        opened={Boolean(contextState)}
+        anchor={contextState?.anchor}
+        onClose={() => setContextState(null)}
+        previewTitle={contextState?.msg.senderName}
+        previewSubtitle={
+          contextState ? formatChatMessagePreview(contextState.msg, 140) : undefined
+        }
         items={contextMenuItems}
       />
     </section>

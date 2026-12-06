@@ -568,7 +568,6 @@ export function AddMealDrawer({
   const [chatReplyToMsg, setChatReplyToMsg] = useState<MealChatMessage | null>(null);
   const [chatQuotedTargets, setChatQuotedTargets] = useState<MealChatQuotedTarget[]>([]);
   const [chatEditingMsg, setChatEditingMsg] = useState<MealChatMessage | null>(null);
-  const [chatComposerExpanded, setChatComposerExpanded] = useState(false);
   const [focusChatNonce, setFocusChatNonce] = useState(0);
   const [highlightedMealItemId, setHighlightedMealItemId] = useState<string | null>(null);
   const [chatLightboxImages, setChatLightboxImages] = useState<string[]>([]);
@@ -744,7 +743,6 @@ export function AddMealDrawer({
     if (!opened || activeTab !== 'meal-items') return;
     if (focusChat) {
       setChatModuleOpen(true);
-      setChatComposerExpanded(true);
       if (highlightMessageId) {
         const msg = effectiveChatMessages.find((m) => m.id === highlightMessageId);
         const qt = msg?.quotedTargets?.[0];
@@ -814,7 +812,6 @@ export function AddMealDrawer({
       return dup ? prev : [...prev, qt].slice(0, 20);
     });
     setChatModuleOpen(true);
-    setChatComposerExpanded(true);
     setFocusChatNonce((n) => n + 1);
     scrollElementIntoViewWhenReady('spot-meal-chat-section', true);
   };
@@ -1285,7 +1282,6 @@ export function AddMealDrawer({
         setChatQuotedTargets([]);
         setChatEditingMsg(null);
         setChatModuleOpen(Boolean(focusChat));
-        setChatComposerExpanded(Boolean(focusChat));
         setHighlightedMealItemId(null);
         chatSyncStampRef.current = undefined;
         lastMarkedReadSigRef.current = '';
@@ -8933,21 +8929,63 @@ export function AddMealDrawer({
                     .trim()
                     .slice(0, 1);
 
+                  const mealChatComposerNode = onSendChatMessage ? (
+                    <MealChatComposer
+                      traineeId={traineeId}
+                      senderId={currentUserId}
+                      existingChat={effectiveChatMessages}
+                      replyToMessage={chatReplyToMsg}
+                      onClearReplyMessage={() => setChatReplyToMsg(null)}
+                      quotedTargets={chatQuotedTargets}
+                      onRemoveQuotedTarget={(idx) =>
+                        setChatQuotedTargets((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      onClearQuotedTargets={() => setChatQuotedTargets([])}
+                      editingMessage={chatEditingMsg}
+                      onCancelEdit={() => setChatEditingMsg(null)}
+                      isCoach={effectiveViewerRole !== 'trainee'}
+                      focusInputNonce={focusChatNonce}
+                      onDirtyChange={(d) => {
+                        chatDirtyRef.current = d;
+                      }}
+                      onInputFocusScroll={() => {
+                        lastChatActivityRef.current = Date.now();
+                        scrollElementIntoViewWhenReady('spot-meal-chat-section', true);
+                      }}
+                      onSubmitSend={async (payload) => {
+                        lastChatActivityRef.current = Date.now();
+                        const res = await onSendChatMessage({
+                          traineeId,
+                          targetKind: 'logged_meal',
+                          date: selectedDate,
+                          mealSlotId: mealSlot.id,
+                          ...payload,
+                        });
+                        if (res.ok && !chatModuleOpen) {
+                          setChatModuleOpen(true);
+                        }
+                        return res;
+                      }}
+                      onSubmitEdit={async (payload) => {
+                        if (!onEditChatMessage) return { ok: false, error: 'עריכה אינה זמינה' };
+                        lastChatActivityRef.current = Date.now();
+                        return await onEditChatMessage({
+                          traineeId,
+                          targetKind: 'logged_meal',
+                          date: selectedDate,
+                          mealSlotId: mealSlot.id,
+                          ...payload,
+                        });
+                      }}
+                    />
+                  ) : null;
+
                   if (!chatModuleOpen) {
                     return (
-                      <button
-                        type="button"
+                      <div
                         id="spot-meal-chat-section"
-                        onClick={() => {
-                          lastChatActivityRef.current = Date.now();
-                          setChatModuleOpen(true);
-                          setChatComposerExpanded(true);
-                          setFocusChatNonce((n) => n + 1);
-                          scrollElementIntoViewWhenReady('spot-meal-chat-section', true);
-                        }}
                         style={{
                           width: '100%',
-                          textAlign: 'right',
                           padding: '12px 14px',
                           borderRadius: 18,
                           background:
@@ -8960,172 +8998,173 @@ export function AddMealDrawer({
                               : '1px solid var(--line)',
                           display: 'flex',
                           flexDirection: 'column',
-                          gap: 8,
-                          cursor: 'pointer',
-                          fontFamily: 'inherit',
+                          gap: 10,
                         }}
                       >
                         <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => {
+                            lastChatActivityRef.current = Date.now();
+                            setChatModuleOpen(true);
+                            scrollElementIntoViewWhenReady('spot-meal-chat-section', true);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              lastChatActivityRef.current = Date.now();
+                              setChatModuleOpen(true);
+                              scrollElementIntoViewWhenReady('spot-meal-chat-section', true);
+                            }
+                          }}
                           style={{
+                            width: '100%',
+                            textAlign: 'right',
                             display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
+                            flexDirection: 'column',
                             gap: 8,
+                            cursor: 'pointer',
                           }}
                         >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <MessageSquare size={15} color="var(--accent-volt)" />
-                            <span style={{ fontSize: 13.5, fontWeight: 800, color: 'var(--text)' }}>
-                              שיחה מול מאמן
-                            </span>
-                            {activeMealChatMsgs.length > 0 && (
-                              <span
-                                className="num-mono"
-                                style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-3)' }}
-                              >
-                                {activeMealChatMsgs.length}
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <MessageSquare size={15} color="var(--accent-volt)" />
+                              <span style={{ fontSize: 13.5, fontWeight: 800, color: 'var(--text)' }}>
+                                שיחה מול מאמן
                               </span>
-                            )}
-                            {unreadChatCount > 0 && (
-                              <span
-                                className="num-mono"
-                                style={{
-                                  fontSize: 11,
-                                  fontWeight: 800,
-                                  padding: '1px 8px',
-                                  borderRadius: 999,
-                                  background: 'var(--accent)',
-                                  color: '#050608',
-                                }}
-                              >
-                                {unreadChatCount} חדשות
-                              </span>
-                            )}
+                              {activeMealChatMsgs.length > 0 && (
+                                <span
+                                  className="num-mono"
+                                  style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-3)' }}
+                                >
+                                  {activeMealChatMsgs.length}
+                                </span>
+                              )}
+                              {unreadChatCount > 0 && (
+                                <span
+                                  className="num-mono"
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: 800,
+                                    padding: '1px 8px',
+                                    borderRadius: 999,
+                                    background: 'var(--accent)',
+                                    color: '#050608',
+                                  }}
+                                >
+                                  {unreadChatCount} חדשות
+                                </span>
+                              )}
+                            </div>
+                            <ChevronDown size={15} color="var(--text-3)" />
                           </div>
-                          <ChevronDown size={15} color="var(--text-3)" />
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                            <span
+                              aria-hidden
+                              style={{
+                                width: 26,
+                                height: 26,
+                                borderRadius: 999,
+                                background:
+                                  latestMealChatMsg?.senderRole === 'trainee'
+                                    ? 'var(--surface-3, var(--fill-1))'
+                                    : 'rgba(204, 255, 0, 0.16)',
+                                color:
+                                  latestMealChatMsg?.senderRole === 'trainee'
+                                    ? 'var(--text-2)'
+                                    : 'var(--accent-volt)',
+                                fontSize: 11.5,
+                                fontWeight: 800,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                flexShrink: 0,
+                              }}
+                            >
+                              {latestMealChatMsg ? senderInitial : '?'}
+                            </span>
+                            <span
+                              style={{
+                                flex: 1,
+                                fontSize: 12.5,
+                                color: latestMealChatMsg ? 'var(--text-2)' : 'var(--text-3)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                display: '-webkit-box',
+                                WebkitLineClamp: 2,
+                                WebkitBoxOrient: 'vertical',
+                                lineHeight: 1.4,
+                              }}
+                            >
+                              {latestMealChatMsg
+                                ? `${latestMealChatMsg.senderName || ''}: ${formatChatMessagePreview(
+                                    latestMealChatMsg,
+                                    110
+                                  )}`
+                                : 'יש שאלה על הארוחה? לחץ לפתיחת שיחה מול המאמן...'}
+                            </span>
+                          </div>
                         </div>
 
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-                          <span
-                            aria-hidden
-                            style={{
-                              width: 26,
-                              height: 26,
-                              borderRadius: 999,
-                              background:
-                                latestMealChatMsg?.senderRole === 'trainee'
-                                  ? 'var(--surface-3, var(--fill-1))'
-                                  : 'rgba(204, 255, 0, 0.16)',
-                              color:
-                                latestMealChatMsg?.senderRole === 'trainee'
-                                  ? 'var(--text-2)'
-                                  : 'var(--accent-volt)',
-                              fontSize: 11.5,
-                              fontWeight: 800,
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              flexShrink: 0,
-                            }}
-                          >
-                            {latestMealChatMsg ? senderInitial : '?'}
-                          </span>
-                          <span
-                            style={{
-                              flex: 1,
-                              fontSize: 12.5,
-                              color: latestMealChatMsg ? 'var(--text-2)' : 'var(--text-3)',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              display: '-webkit-box',
-                              WebkitLineClamp: 2,
-                              WebkitBoxOrient: 'vertical',
-                              lineHeight: 1.4,
-                            }}
-                          >
-                            {latestMealChatMsg
-                              ? `${latestMealChatMsg.senderName || ''}: ${formatChatMessagePreview(
-                                  latestMealChatMsg,
-                                  110
-                                )}`
-                              : 'יש שאלה על הארוחה? לחץ לפתיחת שיחה מול המאמן...'}
-                          </span>
-                        </div>
-                      </button>
+                        {mealChatComposerNode && (
+                          <div style={{ borderTop: '1px solid var(--line)', paddingTop: 8 }}>
+                            {mealChatComposerNode}
+                          </div>
+                        )}
+                      </div>
                     );
                   }
 
                   return (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setChatModuleOpen(false);
-                            setChatComposerExpanded(false);
-                          }}
-                          style={{
-                            height: 26,
-                            padding: '0 10px',
-                            borderRadius: 999,
-                            border: '1px solid var(--line)',
-                            background: 'var(--surface-2)',
-                            color: 'var(--text-3)',
-                            fontSize: 11,
-                            fontWeight: 700,
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 4,
-                            cursor: 'pointer',
-                            fontFamily: 'inherit',
-                          }}
-                        >
-                          <X size={12} />
-                          <span>כווץ שיחה</span>
-                        </button>
-                      </div>
-                      <MealChatSection
-                        messages={effectiveChatMessages}
-                        readState={effectiveChatReadState}
-                        currentUserId={currentUserId}
-                        currentUserRole={actorRole}
-                        isCoachPreview={isCoachPreview}
-                        highlightMessageId={highlightMessageId}
-                        onReplyToMessage={(msg) => {
-                          lastChatActivityRef.current = Date.now();
-                          setChatEditingMsg(null);
-                          setChatReplyToMsg(msg);
-                          setChatModuleOpen(true);
-                          setChatComposerExpanded(true);
-                          setFocusChatNonce((n) => n + 1);
-                        }}
-                        onEditMessage={(msg) => {
-                          lastChatActivityRef.current = Date.now();
-                          setChatReplyToMsg(null);
-                          setChatQuotedTargets([]);
-                          setChatEditingMsg(msg);
-                          setChatModuleOpen(true);
-                          setChatComposerExpanded(true);
-                          setFocusChatNonce((n) => n + 1);
-                        }}
-                        onDeleteMessage={async (msg) => {
-                          if (!onDeleteChatMessage) return { ok: false, error: 'מחיקה אינה זמינה' };
-                          return await onDeleteChatMessage({
-                            traineeId,
-                            targetKind: 'logged_meal',
-                            date: selectedDate,
-                            mealSlotId: mealSlot.id,
-                            messageId: msg.id,
-                          });
-                        }}
-                        onJumpToQuotedTarget={handleJumpToQuotedTarget}
-                        onOpenPhoto={(url, all) => {
-                          setChatLightboxImages(all);
-                          const idx = all.indexOf(url);
-                          setChatLightboxIdx(idx >= 0 ? idx : 0);
-                        }}
-                      />
-                    </div>
+                    <MealChatSection
+                      messages={effectiveChatMessages}
+                      readState={effectiveChatReadState}
+                      currentUserId={currentUserId}
+                      currentUserRole={actorRole}
+                      isCoachPreview={isCoachPreview}
+                      highlightMessageId={highlightMessageId}
+                      onCollapse={() => setChatModuleOpen(false)}
+                      composer={mealChatComposerNode}
+                      onReplyToMessage={(msg) => {
+                        lastChatActivityRef.current = Date.now();
+                        setChatEditingMsg(null);
+                        setChatReplyToMsg(msg);
+                        setChatModuleOpen(true);
+                        setFocusChatNonce((n) => n + 1);
+                      }}
+                      onEditMessage={(msg) => {
+                        lastChatActivityRef.current = Date.now();
+                        setChatReplyToMsg(null);
+                        setChatQuotedTargets([]);
+                        setChatEditingMsg(msg);
+                        setChatModuleOpen(true);
+                        setFocusChatNonce((n) => n + 1);
+                      }}
+                      onDeleteMessage={async (msg) => {
+                        if (!onDeleteChatMessage) return { ok: false, error: 'מחיקה אינה זמינה' };
+                        return await onDeleteChatMessage({
+                          traineeId,
+                          targetKind: 'logged_meal',
+                          date: selectedDate,
+                          mealSlotId: mealSlot.id,
+                          messageId: msg.id,
+                        });
+                      }}
+                      onJumpToQuotedTarget={handleJumpToQuotedTarget}
+                      onOpenPhoto={(url, all) => {
+                        setChatLightboxImages(all);
+                        const idx = all.indexOf(url);
+                        setChatLightboxIdx(idx >= 0 ? idx : 0);
+                      }}
+                    />
                   );
                 })()}
 
@@ -9406,7 +9445,6 @@ export function AddMealDrawer({
                       setSelectionMode(false);
                       setSelectedIds(new Set());
                       setChatModuleOpen(true);
-                      setChatComposerExpanded(true);
                       setFocusChatNonce((n) => n + 1);
                       scrollElementIntoViewWhenReady('spot-meal-chat-section', true);
                     }}
@@ -9450,114 +9488,6 @@ export function AddMealDrawer({
                   <span>תקן נבחרים ב-AI ({selectedIds.size})</span>
                 </button>
               </div>
-            ) : (onSendChatMessage &&
-                traineeId &&
-                selectedDate &&
-                chatModuleOpen &&
-                (!hasMealChanges || chatComposerExpanded)) ? (
-              <MealChatComposer
-                traineeId={traineeId}
-                senderId={currentUserId}
-                existingChat={effectiveChatMessages}
-                replyToMessage={chatReplyToMsg}
-                onClearReplyMessage={() => setChatReplyToMsg(null)}
-                quotedTargets={chatQuotedTargets}
-                onRemoveQuotedTarget={(idx) =>
-                  setChatQuotedTargets((prev) => prev.filter((_, i) => i !== idx))
-                }
-                onClearQuotedTargets={() => setChatQuotedTargets([])}
-                editingMessage={chatEditingMsg}
-                onCancelEdit={() => setChatEditingMsg(null)}
-                isCoach={effectiveViewerRole !== 'trainee'}
-                focusInputNonce={focusChatNonce}
-                onDirtyChange={(d) => {
-                  chatDirtyRef.current = d;
-                }}
-                onInputFocusScroll={() => {
-                  lastChatActivityRef.current = Date.now();
-                  const sc = scrollBodyRef.current;
-                  if (sc) {
-                    sc.scrollTop = sc.scrollHeight;
-                  }
-                }}
-                leftAccessory={
-                  hasMealChanges ? (
-                    <button
-                      type="button"
-                      aria-label="חזרה לשמירת ארוחה"
-                      title="חזרה לכפתור שמירת הארוחה"
-                      onClick={() => setChatComposerExpanded(false)}
-                      className="glass"
-                      style={{
-                        height: 44,
-                        padding: '0 12px',
-                        borderRadius: 999,
-                        fontSize: 12.5,
-                        fontWeight: 700,
-                        color: 'var(--accent-volt)',
-                        borderColor: 'var(--accent-volt)',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 5,
-                        cursor: 'pointer',
-                        flexShrink: 0,
-                      }}
-                    >
-                      <Check size={14} />
-                      <span>שמור</span>
-                    </button>
-                  ) : items.length > 0 ? (
-                    <button
-                      type="button"
-                      className="glass"
-                      aria-label="תקן ארוחה עם AI"
-                      title="תקן ארוחה עם AI"
-                      disabled={isSlotBgProcessing || correctionLoading}
-                      onClick={() => setCorrectionOpen(true)}
-                      style={{
-                        height: 44,
-                        padding: '0 11px',
-                        borderRadius: 999,
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 4,
-                        fontSize: 12.5,
-                        fontWeight: 700,
-                        cursor: isSlotBgProcessing ? 'wait' : 'pointer',
-                        flexShrink: 0,
-                      }}
-                    >
-                      {isSlotBgProcessing && slotBgProcessingJob?.mode === 'adjust' ? (
-                        <Loader2 size={14} className="spot-spinner" />
-                      ) : (
-                        <Wand2 size={14} />
-                      )}
-                      <span>תקן</span>
-                    </button>
-                  ) : null
-                }
-                onSubmitSend={async (payload) => {
-                  lastChatActivityRef.current = Date.now();
-                  return await onSendChatMessage({
-                    traineeId,
-                    targetKind: 'logged_meal',
-                    date: selectedDate,
-                    mealSlotId: mealSlot.id,
-                    ...payload,
-                  });
-                }}
-                onSubmitEdit={async (payload) => {
-                  if (!onEditChatMessage) return { ok: false, error: 'עריכה אינה זמינה' };
-                  lastChatActivityRef.current = Date.now();
-                  return await onEditChatMessage({
-                    traineeId,
-                    targetKind: 'logged_meal',
-                    date: selectedDate,
-                    mealSlotId: mealSlot.id,
-                    ...payload,
-                  });
-                }}
-              />
             ) : (
               <>
                 <button
@@ -9592,35 +9522,6 @@ export function AddMealDrawer({
                     </>
                   )}
                 </button>
-                {onSendChatMessage && traineeId && selectedDate && chatModuleOpen && (
-                  <button
-                    type="button"
-                    className="glass"
-                    aria-label="כתוב הודעה בצ׳אט"
-                    onClick={() => {
-                      lastChatActivityRef.current = Date.now();
-                      setChatComposerExpanded(true);
-                      setFocusChatNonce((n) => n + 1);
-                    }}
-                    style={{
-                      height: 54,
-                      padding: '0 13px',
-                      borderRadius: 999,
-                      flex: 'none',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      fontFamily: 'inherit',
-                      fontSize: 13.5,
-                      fontWeight: 700,
-                      color: 'var(--accent)',
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <MessageSquare size={15} />
-                    <span>צ׳אט</span>
-                  </button>
-                )}
                 <button
                   type="button"
                   disabled={savingMeal || !hasMealChanges}

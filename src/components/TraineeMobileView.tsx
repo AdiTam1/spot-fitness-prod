@@ -5,7 +5,6 @@ import { readViewState, writeViewState } from '@/lib/viewState';
 import { Modal } from '@mantine/core';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
-  Bell,
   Camera,
   Plus,
   Sparkles,
@@ -35,6 +34,7 @@ import {
   Ban,
   Lock,
   AlertTriangle,
+  RefreshCw,
   X,
 } from 'lucide-react';
 import {
@@ -255,7 +255,9 @@ interface TraineeMobileViewProps {
     mealSlotId: string;
     historyEntryId: string;
   }) => Promise<{ error?: string } | void>;
-  onRefreshDataFromServer?: () => void;
+  onRefreshDataFromServer?: () => void | Promise<void>;
+  isRefreshingData?: boolean;
+  externalOpenNotificationsNonce?: number;
   currentUserId?: string;
   olderUnreadChatAlerts?: OlderUnreadChatAlert[];
   onSendChatMessage?: (payload: {
@@ -418,6 +420,8 @@ export function TraineeMobileView({
   onRestoreCoachDeletedItem,
   onRollbackMealHistory,
   onRefreshDataFromServer,
+  isRefreshingData = false,
+  externalOpenNotificationsNonce = 0,
   currentUserId,
   olderUnreadChatAlerts = [],
   onSendChatMessage,
@@ -468,6 +472,18 @@ export function TraineeMobileView({
     onLoadOlderLogs,
   ]);
   const [notificationsSheetOpen, setNotificationsSheetOpen] = useState(false);
+  const lastHeaderBellNonceRef = useRef(0);
+  useEffect(() => {
+    if (
+      externalOpenNotificationsNonce > 0 &&
+      externalOpenNotificationsNonce !== lastHeaderBellNonceRef.current
+    ) {
+      lastHeaderBellNonceRef.current = externalOpenNotificationsNonce;
+      setMeasureAlertOpen(false);
+      setWeekStripOpen(false);
+      setNotificationsSheetOpen(true);
+    }
+  }, [externalOpenNotificationsNonce]);
   const [drawerFocusChat, setDrawerFocusChat] = useState(false);
   const [drawerFocusCoachEdits, setDrawerFocusCoachEdits] = useState(false);
   const [drawerHighlightMsgId, setDrawerHighlightMsgId] = useState<string | null>(null);
@@ -1185,48 +1201,21 @@ export function TraineeMobileView({
                       <AlertTriangle size={17} />
                     </GlassButton>
                   )}
-                  <div style={{ position: 'relative', flex: 'none' }}>
-                    <GlassButton
-                      label={
-                        bellUnreadCount > 0
-                          ? `התראות והודעות (${bellUnreadCount} שלא נקראו)`
-                          : 'התראות והודעות'
-                      }
-                      size={mobileSection === 'journal' ? 38 : 36}
-                      onClick={() => {
-                        setMeasureAlertOpen(false);
-                        setWeekStripOpen(false);
-                        setNotificationsSheetOpen(true);
-                      }}
-                    >
-                      <Bell size={16} />
-                    </GlassButton>
-                    {bellUnreadCount > 0 && (
-                      <span
-                        aria-hidden
-                        className="num-mono"
-                        style={{
-                          position: 'absolute',
-                          top: -4,
-                          left: -4,
-                          minWidth: 18,
-                          height: 18,
-                          padding: '0 4px',
-                          borderRadius: 999,
-                          background: 'var(--accent)',
-                          color: '#050608',
-                          fontSize: 10.5,
-                          fontWeight: 900,
-                          lineHeight: '18px',
-                          textAlign: 'center',
-                          pointerEvents: 'none',
-                          boxShadow: '0 0 0 2px var(--bg)',
-                        }}
-                      >
-                        {bellUnreadCount > 99 ? '99+' : bellUnreadCount}
-                      </span>
-                    )}
-                  </div>
+                  <GlassButton
+                    label="רענן נתונים מהשרת"
+                    size={mobileSection === 'journal' ? 38 : 36}
+                    disabled={Boolean(isRefreshingData)}
+                    onClick={() => {
+                      setMeasureAlertOpen(false);
+                      setWeekStripOpen(false);
+                      void onRefreshDataFromServer?.();
+                    }}
+                  >
+                    <RefreshCw
+                      size={16}
+                      className={isRefreshingData ? 'spot-spinner' : undefined}
+                    />
+                  </GlassButton>
                   <GlassButton
                     label="פתח לוח שנה חודשי"
                     size={mobileSection === 'journal' ? 38 : 36}
