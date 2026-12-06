@@ -439,8 +439,10 @@ export function CompositeDishRow({
   };
 
   const renderScaleControls = (label: string, extraRight?: React.ReactNode) => (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-      <span style={{ fontSize: 12, color: 'var(--text-2)', fontWeight: 600 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+    {/* Always a single line: nothing here may wrap (the optional extra action sits on its own line below). */}
+    <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'nowrap', whiteSpace: 'nowrap' }}>
+      <span style={{ fontSize: 12, color: 'var(--text-2)', fontWeight: 600, flexShrink: 0 }}>
         {label}
       </span>
       {[
@@ -460,13 +462,15 @@ export function CompositeDishRow({
             fontSize: 12,
             fontWeight: 700,
             cursor: 'pointer',
+            flexShrink: 0,
           }}
         >
           {sc.label}
         </button>
       ))}
       <CustomDishScaleInput onApply={applyTopItemScale} />
-      {extraRight}
+    </div>
+    {extraRight}
     </div>
   );
 
@@ -844,7 +848,7 @@ export function CompositeDishRow({
 
             {/* סקיילינג לכל המנה בלחיצה + עדכון Preset אם שונתה */}
             {renderScaleControls(
-              'הכפל / הקטן מנה:',
+              'הכפלה:',
               canSyncBackPreset && onSyncBackPreset ? (
                 <button
                   type="button"
@@ -1345,7 +1349,7 @@ export function CompositeDishRow({
                 />
               </div>
             </div>
-            {renderScaleControls('הכפל / הקטן פריט:')}
+            {renderScaleControls('הכפלה:')}
             <div className="spot-macro-5-grid">
               <NumberInput
                 size="xs"
@@ -1485,6 +1489,8 @@ function CustomDishScaleInput({
         display: 'inline-flex',
         alignItems: 'center',
         gap: 4,
+        flexShrink: 0,
+        whiteSpace: 'nowrap',
       }}
     >
       <input
@@ -1506,7 +1512,7 @@ function CustomDishScaleInput({
         }}
         className="num-mono ltr-num"
         style={{
-          width: 58,
+          width: 54,
           height: 28,
           borderRadius: 999,
           border: '1px solid var(--line)',
