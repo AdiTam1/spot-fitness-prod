@@ -16,6 +16,25 @@ import { ConflictDecisionHost } from '@/components/ui/ConflictDecisionHost';
 import { NumericSelectOnFocus } from '@/components/ui/NumericSelectOnFocus';
 import { Notifications } from '@mantine/notifications';
 import type { Metadata, Viewport } from 'next';
+import { Heebo, Space_Grotesk } from 'next/font/google';
+
+// iOS home-screen launch images (portrait). Safari picks one by CSS device size + pixel ratio.
+const IOS_SPLASH: Array<[cssW: number, cssH: number, ratio: number]> = [
+  [440, 956, 3],
+  [430, 932, 3],
+  [428, 926, 3],
+  [402, 874, 3],
+  [393, 852, 3],
+  [390, 844, 3],
+  [414, 896, 3],
+  [375, 812, 3],
+  [414, 896, 2],
+  [375, 667, 2],
+];
+const iosStartupImages = IOS_SPLASH.map(([w, h, r]) => ({
+  url: `/splash/apple-splash-${w * r}x${h * r}.png`,
+  media: `(device-width: ${w}px) and (device-height: ${h}px) and (-webkit-device-pixel-ratio: ${r}) and (orientation: portrait)`,
+}));
 
 export const metadata: Metadata = {
   title: 'SPOT — מערכת תזונה ומעקב ביצועים',
@@ -35,6 +54,7 @@ export const metadata: Metadata = {
     capable: true,
     statusBarStyle: 'black-translucent',
     title: 'Spot Fitness',
+    startupImage: iosStartupImages,
   },
 };
 
@@ -48,6 +68,18 @@ export const viewport: Viewport = {
   maximumScale: 1,
   viewportFit: 'cover',
 };
+
+// Self-hosted at build time (no render-blocking request to Google Fonts, no font swap flash).
+const heebo = Heebo({
+  subsets: ['hebrew', 'latin'],
+  display: 'swap',
+  variable: '--font-heebo',
+});
+const spaceGrotesk = Space_Grotesk({
+  subsets: ['latin'],
+  display: 'swap',
+  variable: '--font-space-grotesk',
+});
 
 const spotOrange: MantineColorsTuple = [
   '#fef5e7',
@@ -88,11 +120,11 @@ const theme = createTheme({
   defaultRadius: 'lg',
   radius: { xs: '8px', sm: '12px', md: '16px', lg: '22px', xl: '28px' },
   fontFamily:
-    '"Heebo", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-  fontFamilyMonospace: '"Space Grotesk", "Heebo", sans-serif',
+    'var(--font-heebo), "Heebo", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+  fontFamilyMonospace: 'var(--font-space-grotesk), "Space Grotesk", var(--font-heebo), sans-serif',
   headings: {
     fontFamily:
-      '"Heebo", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+      'var(--font-heebo), "Heebo", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
   },
   components: {
     Button: { defaultProps: { radius: 'xl' } },
@@ -122,7 +154,12 @@ export default async function RootLayout({
 }) {
   const nonce = (await headers()).get('x-nonce') ?? undefined;
   return (
-    <html lang="he" dir="rtl" suppressHydrationWarning>
+    <html
+      lang="he"
+      dir="rtl"
+      className={`${heebo.variable} ${spaceGrotesk.variable}`}
+      suppressHydrationWarning
+    >
       <head>
         {/* Defaults to the OS preference; the user's toggle is persisted by Mantine in localStorage. */}
         <ColorSchemeScript defaultColorScheme="auto" nonce={nonce} />
