@@ -66,3 +66,28 @@ export function normalizeHhMmTime(raw: unknown): string | undefined {
   if (!Number.isFinite(hh) || hh < 0 || hh > 23) return undefined;
   return `${String(hh).padStart(2, '0')}:${m[2]}`;
 }
+
+/**
+ * Whether focusing this element should select its whole content, so a number
+ * can be replaced in one go instead of deleting digit by digit.
+ * Covers `type="number"` and text inputs with a decimal/numeric `inputMode`
+ * (what Mantine's NumberInput renders). Opt out with `data-no-select-on-focus`.
+ */
+export function shouldSelectOnFocus(el: {
+  tagName?: string;
+  type?: string;
+  readOnly?: boolean;
+  disabled?: boolean;
+  inputMode?: string;
+  getAttribute?: (name: string) => string | null;
+  hasAttribute?: (name: string) => boolean;
+} | null | undefined): boolean {
+  if (!el || String(el.tagName).toUpperCase() !== 'INPUT') return false;
+  if (el.readOnly || el.disabled) return false;
+  if (el.hasAttribute?.('data-no-select-on-focus')) return false;
+  const type = String(el.type || 'text').toLowerCase();
+  if (type === 'number') return true;
+  if (type !== 'text') return false;
+  const mode = String(el.inputMode || el.getAttribute?.('inputmode') || '').toLowerCase();
+  return mode === 'decimal' || mode === 'numeric';
+}

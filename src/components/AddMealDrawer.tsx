@@ -135,6 +135,7 @@ import { SavedMealsLibraryTab } from './SavedMealsLibraryTab';
 import { AiQuickContextPanel } from './AiQuickContextPanel';
 import { AiClarificationCard } from './AiClarificationCard';
 import { MealHistoryPanel } from './MealHistoryPanel';
+import { haptic } from '@/lib/haptics';
 import { CompositeDishRow, type ItemFieldDraft } from './CompositeDishRow';
 import { MealChatSection } from './chat/MealChatSection';
 import { MealChatComposer } from './chat/MealChatComposer';
@@ -971,6 +972,7 @@ export function AddMealDrawer({
   const [saveSelectedPresetTitle, setSaveSelectedPresetTitle] = useState('');
   const [saveSelectedAsSingleDish, setSaveSelectedAsSingleDish] = useState(false);
   const [savingSelectedPreset, setSavingSelectedPreset] = useState(false);
+  const [savingPresetNow, setSavingPresetNow] = useState(false);
   const [fsZoomScale, setFsZoomScale] = useState(1);
   const [fsPanOffset, setFsPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [fsDismissY, setFsDismissY] = useState(0);
@@ -3696,24 +3698,8 @@ export function AddMealDrawer({
 
   const mealThumbnailUrl = allMealPhotos[0];
 
-  const handleSaveMealAndClose = async () => {
-    if (saveLockRef.current || !hasMealChanges) return;
-    const invalidItem = items.find((it) => {
-      const gDraft = itemFieldDrafts[it.id]?.grams;
-      if (gDraft === undefined) return false;
-      const parsed = parseOptionalDecimal(gDraft);
-      return parsed === undefined || parsed <= 0;
-    });
-    if (invalidItem) {
-      setEditingItemId(invalidItem.id);
-      setAiSummary({
-        msg: `נא להזין משקל בגרם גדול מ-0 עבור "${invalidItem.name}"`,
-        isError: true,
-      });
-      return;
-    }
-
-    const finalItems = items.map((it) => {
+  const resolveItemsWithDrafts = (): LoggedFoodItem[] =>
+    items.map((it) => {
       const d = itemFieldDrafts[it.id];
       const macroField = (
         k: 'calories' | 'protein' | 'carbs' | 'fat',
@@ -3752,6 +3738,95 @@ export function AddMealDrawer({
         macros: resolvedMacros,
       };
     });
+
+  /** Saves the current items as a reusable preset right now, without saving/closing the meal. */
+  const handleSavePresetNow = async () => {
+    if (!mealSlot || !onSavedMealAction || items.length === 0 || savingPresetNow) return;
+    const invalidItem = items.find((it) => {
+      const gDraft = itemFieldDrafts[it.id]?.grams;
+      if (gDraft === undefined) return false;
+      const parsed = parseOptionalDecimal(gDraft);
+      return parsed === undefined || parsed <= 0;
+    });
+    if (invalidItem) {
+      setEditingItemId(invalidItem.id);
+      notifications.show({
+        color: 'red',
+        title: 'שמירת הארוחה השמורה נכשלה',
+        message: `נא להזין משקל בגרם גדול מ-0 עבור "${invalidItem.name}"`,
+      });
+      return;
+    }
+    const resolved = resolveItemsWithDrafts();
+    const title =
+      presetTitleInput.trim() ||
+      resolved
+        .slice(0, 2)
+        .map((i) => i.name)
+        .join(' + ');
+    if (!title) return;
+    setSavingPresetNow(true);
+    try {
+      const asDish = savePresetAsSingleDish && resolved.length > 1;
+      const aiItem = resolved.find((it) => it.aiEngine || it.isAiFallback !== undefined);
+      const res = await onSavedMealAction({
+        op: 'upsert',
+        preset: {
+          title,
+          mealSlotId: mealSlot.id,
+          presetKind: asDish || (resolved.length === 1 && hasCompositeComponents(resolved[0])) ? 'dish' : 'meal',
+          items: asDish ? [groupItemsAsCompositeDish(resolved, title)] : resolved,
+          photoDataUrls: allMealPhotos.length > 0 ? allMealPhotos : undefined,
+          photoDataUrl: allMealPhotos[0],
+          contextParams,
+          aiEngine: aiItem?.aiEngine,
+          isAiFallback: aiItem?.isAiFallback,
+          fallbackReason: aiItem?.fallbackReason,
+          useCount: 1,
+        },
+      });
+      if (res?.error) {
+        notifications.show({ color: 'red', title: 'שמירת הארוחה השמורה נכשלה', message: res.error });
+        return;
+      }
+      notifications.show({
+        color: 'teal',
+        title: 'נשמר בארוחות שמורות ✨',
+        message: `"${title}" זמינה כעת לשימוש חוזר.`,
+      });
+      // Switch off so the regular "save meal" does not create the same preset a second time.
+      setSaveAsPreset(false);
+      setSavePresetAsSingleDish(false);
+      setPresetTitleInput('');
+    } catch {
+      notifications.show({
+        color: 'red',
+        title: 'שמירת הארוחה השמורה נכשלה',
+        message: 'תקלת תקשורת בשמירה — נסה שוב.',
+      });
+    } finally {
+      setSavingPresetNow(false);
+    }
+  };
+
+  const handleSaveMealAndClose = async () => {
+    if (saveLockRef.current || !hasMealChanges) return;
+    const invalidItem = items.find((it) => {
+      const gDraft = itemFieldDrafts[it.id]?.grams;
+      if (gDraft === undefined) return false;
+      const parsed = parseOptionalDecimal(gDraft);
+      return parsed === undefined || parsed <= 0;
+    });
+    if (invalidItem) {
+      setEditingItemId(invalidItem.id);
+      setAiSummary({
+        msg: `נא להזין משקל בגרם גדול מ-0 עבור "${invalidItem.name}"`,
+        isError: true,
+      });
+      return;
+    }
+
+    const finalItems = resolveItemsWithDrafts();
 
     saveLockRef.current = true;
     setSavingMeal(true);
@@ -3811,6 +3886,7 @@ export function AddMealDrawer({
       setPreCorrectionItems(null);
       setItemFieldDrafts({});
       itemScaleBaseRef.current = {};
+      haptic('success');
       onClose();
     } catch (err) {
       const msg =
@@ -3819,6 +3895,7 @@ export function AddMealDrawer({
           : 'שגיאה בשמירת הארוחה בשרת — השינויים לא נשמרו';
       setSaveErrorMsg(msg);
       setAiSummary({ msg, isError: true });
+      haptic('error');
     } finally {
       saveLockRef.current = false;
       setSavingMeal(false);
@@ -9082,6 +9159,24 @@ export function AddMealDrawer({
                             }
                           />
                         )}
+                        <button
+                          type="button"
+                          disabled={savingPresetNow || savingMeal}
+                          onClick={() => void handleSavePresetNow()}
+                          className="btn-volt"
+                          style={{
+                            height: 44,
+                            fontSize: 14,
+                            fontWeight: 700,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: 6,
+                            opacity: savingPresetNow || savingMeal ? 0.6 : 1,
+                          }}
+                        >
+                          {savingPresetNow ? 'שומר...' : 'שמור בארוחות שמורות'}
+                        </button>
                       </>
                     )}
                   </div>

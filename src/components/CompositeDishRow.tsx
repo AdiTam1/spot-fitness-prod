@@ -24,6 +24,7 @@ import {
   hasCompositeComponents,
   recalculateParentDish,
   resolveConfidenceLabelHe,
+  applyManualMacroEdit,
   scaleCompositeDishByFactor,
   scaleLoggedItemToGrams,
   scaleSimpleFoodItemGrams,
@@ -346,7 +347,13 @@ export function CompositeDishRow({
     return out;
   }, [contextTarget, isComposite, item, onQuoteToChat, onRemoveItem, onRequestEditWithAi, onUpdateItem]);
 
-  const stepForGrams = (g: number) => (g <= 15 ? 1 : 10);
+  // Finer steps for small amounts (a flat 10 g is +50% on a 20 g item); exact values are typed in the grams field.
+  const stepForGrams = (g: number) => (g < 30 ? 1 : g < 100 ? 5 : 10);
+
+  // Whole-dish grams typing rescales from the dish as it was when the field got focus. Rescaling
+  // the already-rescaled dish on every keystroke ("1", "12", "120") would compound the 0.1 g
+  // rounding/minimum of each ingredient and permanently skew the proportions.
+  const dishGramsBaseline = useRef<LoggedFoodItem | null>(null);
 
   const applySimpleMacroChange = (
     target: LoggedFoodItem,
@@ -370,12 +377,7 @@ export function CompositeDishRow({
     const normalized =
       field === 'calories' ? Math.round(parsed) : Math.round(parsed * 10) / 10;
     if (normalized === target.macros[field]) return;
-    const nextMacros = { ...target.macros, [field]: normalized };
-    const nextTarget: LoggedFoodItem = {
-      ...target,
-      macros: nextMacros,
-      inputConfidence: 'reported',
-    };
+    const nextTarget: LoggedFoodItem = applyManualMacroEdit(target, field, normalized);
 
     if (isChildComponent && isComposite) {
       const nextComps = item.components!.map((c) =>
@@ -681,6 +683,7 @@ export function CompositeDishRow({
             type="button"
             data-no-swipe="true"
             aria-label={`הפחת כמות ${item.name}`}
+            data-haptic="light"
             onClick={() => {
               onDraftChange?.(item.id, null);
               onUpdateItem(
@@ -716,6 +719,7 @@ export function CompositeDishRow({
             type="button"
             data-no-swipe="true"
             aria-label={`הוסף כמות ${item.name}`}
+            data-haptic="light"
             onClick={() => {
               onDraftChange?.(item.id, null);
               onUpdateItem(
@@ -823,6 +827,37 @@ export function CompositeDishRow({
                 />
               </div>
             </div>
+
+            {/* גרמים למנה כולה: הקלדה ישירה (במקום רק +/- ו-x0.5/x2) */}
+            <NumberInput
+              size="xs"
+              label="גרם (כל המנה)"
+              placeholder="100"
+              value={itemDraft?.grams !== undefined ? itemDraft.grams : item.grams}
+              min={0.1}
+              max={10000}
+              decimalScale={1}
+              clampBehavior="none"
+              onFocus={() => {
+                dishGramsBaseline.current = item;
+              }}
+              onBlur={() => {
+                dishGramsBaseline.current = null;
+                if (itemDraft?.grams === undefined) return;
+                const { grams: _g, ...rest } = itemDraft;
+                void _g;
+                onDraftChange?.(item.id, Object.keys(rest).length ? rest : null);
+              }}
+              onChange={(val) => {
+                onDraftChange?.(item.id, { ...(itemDraft || {}), grams: val });
+                const parsed = parseOptionalDecimal(val);
+                if (parsed === undefined || parsed <= 0) return;
+                const base = dishGramsBaseline.current ?? item;
+                const target = clampGrams(parsed, base.grams);
+                if (Math.round(target * 10) === Math.round(item.grams * 10)) return;
+                onUpdateItem(scaleLoggedItemToGrams(base, target));
+              }}
+            />
 
             {/* סקיילינג לכל המנה בלחיצה + עדכון Preset אם שונתה */}
             {renderScaleControls(
@@ -1025,6 +1060,7 @@ export function CompositeDishRow({
                           type="button"
                           data-no-swipe="true"
                           aria-label={`הפחת ${comp.name}`}
+            data-haptic="light"
                           onClick={() => {
                             const nextG = clampGrams(comp.grams - cStep, 0.5);
                             const scaled = scaleSimpleFoodItemGrams(
@@ -1066,6 +1102,7 @@ export function CompositeDishRow({
                           type="button"
                           data-no-swipe="true"
                           aria-label={`הוסף ${comp.name}`}
+            data-haptic="light"
                           onClick={() => {
                             const nextG = clampGrams(comp.grams + cStep, comp.grams);
                             const scaled = scaleSimpleFoodItemGrams(

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { readViewState, writeViewState } from '@/lib/viewState';
 import { Modal } from '@mantine/core';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -442,7 +443,9 @@ export function TraineeMobileView({
   onLoadOlderLogs,
 }: TraineeMobileViewProps) {
   const todayIso = getTodayIso();
-  const [selectedDate, setSelectedDate] = useState<string>(todayIso);
+  // Restored once on mount (not for the coach's read-only preview of a trainee).
+  const restoredView = useRef(isCoachPreview ? null : readViewState(trainee.id, todayIso)).current;
+  const [selectedDate, setSelectedDate] = useState<string>(restoredView?.date ?? todayIso);
 
   useEffect(() => {
     if (
@@ -488,12 +491,14 @@ export function TraineeMobileView({
   });
   const [mobileSection, setMobileSection] = useState<
     'journal' | 'metrics' | 'profile'
-  >('journal');
+  >(restoredView?.section ?? 'journal');
   const [editingOnboarding, setEditingOnboarding] = useState(false);
   const [measurementModalOpen, setMeasurementModalOpen] = useState(false);
   const [measureAlertOpen, setMeasureAlertOpen] = useState(false);
   const [weekStripOpen, setWeekStripOpen] = useState(false);
-  const [journalSubTab, setJournalSubTab] = useState<'meals' | 'activity'>('meals');
+  const [journalSubTab, setJournalSubTab] = useState<'meals' | 'activity'>(
+    restoredView?.journalSubTab ?? 'meals'
+  );
   const [expandedMealIds, setExpandedMealIds] = useState<Record<string, boolean>>({});
   const [expandedDishIds, setExpandedDishIds] = useState<Record<string, boolean>>({});
   const [stepsModalOpen, setStepsModalOpen] = useState(false);
@@ -680,6 +685,11 @@ export function TraineeMobileView({
   useEffect(() => {
     setCustomSleepOpen(false);
   }, [selectedDate, trainee.id]);
+
+  useEffect(() => {
+    if (isCoachPreview) return;
+    writeViewState(trainee.id, { section: mobileSection, journalSubTab, date: selectedDate });
+  }, [isCoachPreview, trainee.id, mobileSection, journalSubTab, selectedDate]);
 
   useEffect(() => {
     if (mobileSection !== 'journal') {
@@ -3044,6 +3054,7 @@ export function TraineeMobileView({
                   <button
                     type="button"
                     aria-label="הוסף כוס מים"
+                    data-haptic="light"
                     disabled={isBlockedDay}
                     title="לחיצה: כוס אחת · לחיצה ארוכה: בחירת כמות במ״ל"
                     onPointerDown={() => {
@@ -3075,6 +3086,7 @@ export function TraineeMobileView({
                   <button
                     type="button"
                     aria-label="הורד כוס מים"
+                    data-haptic="light"
                     disabled={isBlockedDay || dailyLog.waterCups <= 0}
                     title="לחיצה: להוריד כוס · לחיצה ארוכה: הורדת כמות במ״ל"
                     onPointerDown={() => {

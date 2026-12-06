@@ -7,6 +7,7 @@ import {
   resolveNumericValue,
   sanitizeDecimalInput,
   sanitizeIntegerInput,
+  shouldSelectOnFocus,
 } from '../numericInput';
 import {
   addDaysIso,
@@ -108,5 +109,23 @@ describe('dateUtils', () => {
     const age = computeAgeFromBirthDate('1990-01-01');
     assert.ok(age >= 35 && age <= 40, `age ${age}`);
     assert.equal(computeAgeFromBirthDate('2020-01-01', 30), 30, 'implausible age (<10) uses fallback');
+  });
+});
+
+describe('shouldSelectOnFocus', () => {
+  const input = (o: Record<string, unknown>) => ({ tagName: 'INPUT', type: 'text', ...o });
+  it('selects numeric/decimal inputs and type=number', () => {
+    assert.equal(shouldSelectOnFocus(input({ inputMode: 'decimal' })), true);
+    assert.equal(shouldSelectOnFocus(input({ inputMode: 'numeric' })), true);
+    assert.equal(shouldSelectOnFocus(input({ type: 'number' })), true);
+  });
+  it('skips free text, tel, email, readonly, disabled, opt-out and non-inputs', () => {
+    assert.equal(shouldSelectOnFocus(input({})), false);
+    assert.equal(shouldSelectOnFocus(input({ inputMode: 'tel' })), false);
+    assert.equal(shouldSelectOnFocus(input({ inputMode: 'decimal', readOnly: true })), false);
+    assert.equal(shouldSelectOnFocus(input({ inputMode: 'decimal', disabled: true })), false);
+    assert.equal(shouldSelectOnFocus(input({ inputMode: 'decimal', hasAttribute: () => true })), false);
+    assert.equal(shouldSelectOnFocus({ tagName: 'TEXTAREA', inputMode: 'decimal' }), false);
+    assert.equal(shouldSelectOnFocus(null), false);
   });
 });

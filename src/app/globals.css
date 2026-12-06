@@ -1,5 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Heebo:wght@300;400;500;600;700;800;900&family=Space+Grotesk:wght@500;600;700&display=swap');
-
 /* ============================================================
    Design tokens — Spot Fitness mobile redesign
    Dark (default) is black / neutral gray. Light is a soft gray canvas.
@@ -136,8 +134,8 @@
   --radius-row: 22px;
   --radius-sheet: 34px;
 
-  --font-ui: 'Heebo', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --font-num: 'Space Grotesk', 'Heebo', sans-serif;
+  --font-ui: var(--font-heebo), 'Heebo', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-num: var(--font-space-grotesk), 'Space Grotesk', var(--font-heebo), 'Heebo', sans-serif;
 
   /* ---- Legacy aliases (kept so existing components follow the theme) ---- */
   --bg-canvas: var(--bg);
@@ -199,6 +197,42 @@ button,
 [role='button'] {
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* ---- Native-app feel on touch screens ---- */
+/* No rubber-band / browser pull-to-refresh on the page itself. Inner scrollers keep their own
+   overscroll behaviour (they are not html/body), so sheets and lists still scroll normally. */
+html,
+body {
+  overscroll-behavior-y: none;
+}
+
+@media (pointer: coarse) {
+  /* Long-pressing UI labels and numbers must not start a text selection or open the browser
+     callout. Typed text, tables, code and anything marked data-selectable stay selectable
+     (chat messages opt in with an inline user-select: text). Desktop (mouse) is untouched. */
+  body {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  input,
+  textarea,
+  [contenteditable='true'],
+  [contenteditable=''],
+  table,
+  pre,
+  code,
+  [data-selectable],
+  [data-selectable] * {
+    -webkit-user-select: text;
+    user-select: text;
+    -webkit-touch-callout: default;
+  }
+  img,
+  a {
+    -webkit-touch-callout: none;
+  }
 }
 
 button:focus-visible,

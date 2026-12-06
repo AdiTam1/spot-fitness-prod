@@ -34,7 +34,8 @@ function mk(url: string, method: string, cookie: string, body?: unknown, extra: 
   return new NextRequest(`http://localhost${url}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
 }
 const getData = (cookie: string, qs = '') => data.GET(mk(`/api/data${qs}`, 'GET', cookie));
-const ownTrainee = async (cookie: string) => (await (await getData(cookie)).json()).trainees[0];
+// fullHistory=1: these tests use fixed calendar dates; the default 14-day log window would drop them as time passes.
+const ownTrainee = async (cookie: string) => (await (await getData(cookie, '?fullHistory=1')).json()).trainees[0];
 const postData = (cookie: string, body: unknown, extra?: Record<string, string>) =>
   data.POST(mk('/api/data', 'POST', cookie, body, extra));
 
