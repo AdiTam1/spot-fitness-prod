@@ -395,7 +395,9 @@ export function CompositeDishRow({
   ) => {
     setCompDrafts((prev) => ({
       ...prev,
-      [comp.id]: { ...(prev[comp.id] || {}), grams: val },
+      // Changing grams rescales the macros, so macro drafts typed earlier are stale: drop them
+      // (otherwise the field keeps showing the old number and the meal save would apply it).
+      [comp.id]: { grams: val },
     }));
     const parsed = parseOptionalDecimal(val);
     if (parsed === undefined || parsed <= 0) return;
@@ -849,7 +851,7 @@ export function CompositeDishRow({
                 onDraftChange?.(item.id, Object.keys(rest).length ? rest : null);
               }}
               onChange={(val) => {
-                onDraftChange?.(item.id, { ...(itemDraft || {}), grams: val });
+                onDraftChange?.(item.id, { grams: val });
                 const parsed = parseOptionalDecimal(val);
                 if (parsed === undefined || parsed <= 0) return;
                 const base = dishGramsBaseline.current ?? item;
@@ -1377,7 +1379,7 @@ export function CompositeDishRow({
                 step={0.5}
                 clampBehavior="none"
                 onChange={(val) => {
-                  onDraftChange?.(item.id, { ...(itemDraft || {}), grams: val });
+                  onDraftChange?.(item.id, { grams: val });
                   const parsed = parseOptionalDecimal(val);
                   if (parsed !== undefined && parsed > 0) {
                     const clamped = clampGrams(parsed, item.grams);

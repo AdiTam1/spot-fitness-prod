@@ -2318,12 +2318,11 @@ export function TraineeMobileView({
                                 {String(idx + 1).padStart(2, '0')}
                               </span>
                               <span
+                                title={slot.name}
                                 style={{
                                   fontSize: 16,
                                   fontWeight: 700,
-                                  whiteSpace: 'nowrap',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
+                                  ...titleClampStyle(2),
                                 }}
                               >
                                 {slot.name}
@@ -2513,7 +2512,7 @@ export function TraineeMobileView({
                                               fontSize: 13,
                                               fontWeight: 600,
                                               color: 'var(--text)',
-                                              ...titleClampStyle(2),
+                                              ...titleClampStyle(3),
                                             }}
                                           >
                                             {item.name
