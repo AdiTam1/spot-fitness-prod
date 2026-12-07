@@ -15,7 +15,8 @@ export type AuditCategory =
   | 'profile'
   | 'coach'
   | 'admin'
-  | 'apk';
+  | 'apk'
+  | 'mcp';
 
 export type AuditStatus = 'success' | 'denied' | 'failed';
 

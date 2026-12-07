@@ -30,6 +30,7 @@
     "@mantine/core": "^7.17.8",
     "@mantine/hooks": "^7.17.8",
     "@mantine/notifications": "^7.17.8",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@supabase/supabase-js": "^2.46.1",
     "@vercel/functions": "^3.11.3",
     "aws4fetch": "^1.0.20",
@@ -41,7 +42,8 @@
     "react-dom": "^19.3.1",
     "recharts": "^2.13.3",
     "sharp": "^0.35.5",
-    "web-push": "^4.0.0"
+    "web-push": "^4.0.0",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@capacitor/cli": "^8.6.2",
