@@ -251,3 +251,23 @@ Each item becomes a test unless marked (manual).
 2. Registration: pre-registered only first, DCR later (recommended) — or DCR from day one? (section 6)
 3. Should a password change revoke all agents (recommended) or not? (section 7)
 4. Which stable origin is used for testing, given previews cannot work? (E37)
+
+## 12. Owner decisions (2026-12-07) and revised track
+
+- D1: build stage 1 now. Production safety rests on a fail-closed enable flag plus the full test run before deploy.
+  Note: any variant still touches the main app (migration, new routes, profile UI), so "does not affect production" is only true while the flag is off.
+- D2: the owner prefers manual setup (URL + token) over OAuth. Recommended and adopted as **stage 1 = per-user named personal agent tokens (PAT)**;
+  OAuth (sections 3-8) is **deferred**, not deleted, and can later sit on the same grants table.
+- D3: instant disconnect from the UI: a revoke control per agent plus a master switch "allow agents to act for me" that disconnects all at once.
+  Instant because every MCP call looks the token up in the DB with no validity cache.
+
+### PAT track (replaces phasing in section 10 for now)
+- Table `agent_tokens`: id, trainee_id, name, token_hash (sha256, unique), scopes[], session_version, created_at, last_used_at (throttled), revoked_at.
+  Raw token format `spot_pat_` + 32 random bytes base64url, shown once, never logged. Max tokens per trainee (e.g. 5).
+- Profile UI (Hebrew): create token (name + scopes), copy once, list with last used, per-agent revoke, master switch (`agentsEnabled` on the trainee; checked on every call).
+- RS: bearer -> hash lookup -> not revoked, trainee active, master switch on, scope allows the tool, sessionVersion pin = token's value (password change revokes; Decision 3 of section 11 still applies).
+- Keep from this document: E1, E2, E20-E25, E29-E36, E39 (adapted); drop: E3-E15, E26-E28, E37, E38.
+- New edge cases: token shown once and lost (create a new one); user pastes the token into a chat (revoke is the answer, so make it one click);
+  creation endpoint needs `verifyCsrfOrigin` + live session + a recent-password or re-auth check; rate limit creation; cap active tokens; coach/admin accounts cannot create tokens;
+  static stage 0 token env path removed once the first PAT works in production.
+- Still open: should token creation require re-entering the password? (recommended: yes).
