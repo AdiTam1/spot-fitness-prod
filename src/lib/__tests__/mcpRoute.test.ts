@@ -205,21 +205,41 @@ describe('/api/mcp hardening', () => {
     assert.equal((await bad.json()).error.code, -32700);
   });
 
-  it('locks an IP out after repeated failed authentication, even for the right token', async () => {
+  it('throttles repeated failed authentication per IP but never blocks the right token', async () => {
     const ip = { 'x-real-ip': '198.18.0.77' };
+    const list = { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} };
     for (let i = 0; i < 10; i++) {
       assert.equal((await post({}, { ...ip, authorization: 'Bearer wrong-token-' + i })).status, 401);
     }
     assert.equal((await post({}, { ...ip, authorization: 'Bearer wrong-again' })).status, 429);
-    assert.equal(
-      (await post({ jsonrpc: '2.0', id: ++rpcId, method: 'tools/list', params: {} }, ip)).status,
-      429
-    );
-    // A different IP is unaffected.
-    assert.equal(
-      (await post({ jsonrpc: '2.0', id: ++rpcId, method: 'tools/list', params: {} }, { 'x-real-ip': '198.18.0.78' })).status,
-      200
-    );
+    // The legitimate client behind the same IP is not locked out.
+    assert.equal((await post(list, ip)).status, 200);
+  });
+
+  it('a pinned sessionVersion that no longer matches revokes the agent (REVOKED), and writes nothing', async () => {
+    const before = await cupsNow();
+    env.MCP_POC_SESSION_VERSION = '99';
+    const res = await post(call({ amount_ml: 50, idempotency_key: 'revoked-0001-aa' }));
+    const result = (await res.json()).result;
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /REVOKED/);
+    delete env.MCP_POC_SESSION_VERSION;
+    assert.equal(await cupsNow(), before);
+  });
+
+  it('a matching pin works; a malformed pin or a missing pin in production fails closed (404)', async () => {
+    env.MCP_POC_SESSION_VERSION = '1';
+    const ok = await post({ jsonrpc: '2.0', id: ++rpcId, method: 'tools/list', params: {} });
+    assert.equal(ok.status, 200);
+    for (const bad of ['abc', '0', '-2', '1.5']) {
+      env.MCP_POC_SESSION_VERSION = bad;
+      assert.equal((await post({})).status, 404, `malformed pin accepted: ${bad}`);
+    }
+    delete env.MCP_POC_SESSION_VERSION;
+    const nodeEnv = env.NODE_ENV;
+    env.NODE_ENV = 'production';
+    assert.equal((await post({})).status, 404, 'production without a pin must fail closed');
+    env.NODE_ENV = nodeEnv;
   });
 
   it('refuses weak tokens even when long enough', async () => {

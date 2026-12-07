@@ -8,14 +8,20 @@
  * answers 404. No cookie is read, so there is no CSRF surface and verifyCsrfOrigin
  * does not apply.
  *
- * Hardening, in request order: config -> Origin check -> brute-force lockout (per IP)
- * -> constant-time token check -> per-token rate limit -> bounded body -> reject JSON-RPC
- * batches -> stateless server per request (plain JSON, no SSE, no sessions).
+ * Hardening, in request order: config (strong token, revocation pin) -> Origin check ->
+ * constant-time token check (failures only are counted per IP, in memory and in the shared DB
+ * limiter) -> per-token rate limit (memory + DB) -> bounded body -> reject JSON-RPC batches ->
+ * stateless server per request (plain JSON, no SSE, no sessions).
+ *
+ * Revocation: MCP_POC_SESSION_VERSION pins the trainee's sessionVersion (mandatory in
+ * production). Changing the password or "log out everywhere" bumps it, and every tool call
+ * then answers REVOKED until the owner issues a new token and updates the pin.
  */
 import { NextRequest, NextResponse } from 'next/server';
 import crypto from 'node:crypto';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
-import { checkRateLimit, getClientIp, getRateLimitStatusInMemory } from '@/lib/serverAuth';
+import { checkRateLimit, getClientIp } from '@/lib/serverAuth';
+import { consumePersistentRateLimitsSql } from '@/lib/supabase';
 import { readJsonBounded } from '@/lib/boundedBody';
 import { createMcpServer } from '@/lib/mcpServer';
 import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
@@ -27,7 +33,7 @@ const MAX_BODY_BYTES = 16 * 1024;
 const MIN_TOKEN_LENGTH = 32;
 const MIN_DISTINCT_CHARS = 10;
 const TOKEN_CHARSET = /^[A-Za-z0-9._~+/=-]+$/;
-const FAILED_AUTH_MAX = 10;
+const FAILED_AUTH_MAX = 10; // failed attempts per window, per IP (in-memory layer)
 const FAILED_AUTH_WINDOW_SEC = 600;
 
 function sha256(value: string): Buffer {
@@ -43,11 +49,19 @@ function isStrongToken(token: string): boolean {
   );
 }
 
-function getPocConfig(): { token: string; traineeId: string } | null {
+function getPocConfig(): { token: string; traineeId: string; sessionVersion?: number } | null {
   const token = process.env.MCP_POC_TOKEN || '';
   const traineeId = process.env.MCP_POC_TRAINEE_ID || '';
   if (!isStrongToken(token) || !traineeId) return null;
-  return { token, traineeId };
+  const rawSv = (process.env.MCP_POC_SESSION_VERSION || '').trim();
+  let sessionVersion: number | undefined;
+  if (rawSv) {
+    sessionVersion = Number(rawSv);
+    if (!Number.isInteger(sessionVersion) || sessionVersion < 1) return null; // malformed pin: fail closed
+  } else if (process.env.NODE_ENV === 'production') {
+    return null; // in production the revocation pin is mandatory
+  }
+  return { token, traineeId, sessionVersion };
 }
 
 /** Browsers send Origin; MCP clients (Claude, ChatGPT, SDKs) do not. Reject any unlisted Origin (DNS-rebinding / browser abuse). */
@@ -88,22 +102,39 @@ export const POST = withTelemetryHandler('/api/mcp', async (request, ctx) => {
   }
 
   const ip = getClientIp(request);
-  const failKey = `mcp-poc-fail:${ip}`;
-  if (getRateLimitStatusInMemory(failKey, FAILED_AUTH_MAX).remaining <= 0) {
-    ctx.setErrorCode('MCP_LOCKED_OUT', 'too many failed attempts');
-    return json(429, { error: 'Too many requests' }, { 'Retry-After': String(FAILED_AUTH_WINDOW_SEC) });
-  }
+  const tokenId = sha256(config.token).toString('hex').slice(0, 32);
 
   if (!bearerMatches(request, config.token)) {
-    checkRateLimit(failKey, FAILED_AUTH_MAX, FAILED_AUTH_WINDOW_SEC);
+    // Only FAILED attempts are counted against the IP, so a legitimate client that shares an IP with an
+    // attacker is never locked out. Two layers: per-process memory (fast) and the shared DB limiter.
+    const mem = checkRateLimit(`mcp-poc-fail:${ip}`, FAILED_AUTH_MAX, FAILED_AUTH_WINDOW_SEC);
+    const db = await consumePersistentRateLimitsSql({
+      actorKey: `mcp:fail:${ip}`,
+      hourLimit: 30,
+      dayLimit: 100,
+    });
+    if (!mem.allowed || (db.available && !db.allowed)) {
+      ctx.setErrorCode('MCP_LOCKED_OUT', 'too many failed attempts');
+      return json(429, { error: 'Too many requests' }, { 'Retry-After': String(db.retryAfterSec || FAILED_AUTH_WINDOW_SEC) });
+    }
     ctx.setErrorCode('MCP_UNAUTHORIZED', 'invalid bearer token');
     return json(401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
   }
   ctx.setActor({ id: config.traineeId, role: 'trainee' });
 
-  const limit = checkRateLimit(`mcp-poc:${sha256(config.token).toString('hex')}`, 30, 60);
+  const limit = checkRateLimit(`mcp-poc:${tokenId}`, 30, 60);
   if (!limit.allowed) {
     return json(429, { error: 'Too many requests' }, { 'Retry-After': String(limit.resetInSec) });
+  }
+  // Shared across serverless instances (fails open if the DB limiter is unavailable, like login).
+  const persistent = await consumePersistentRateLimitsSql({
+    actorKey: `mcp:token:${tokenId}`,
+    hourLimit: 600,
+    dayLimit: 5000,
+  });
+  if (persistent.available && !persistent.allowed) {
+    ctx.setErrorCode('MCP_RATE_LIMITED', 'persistent limit reached');
+    return json(429, { error: 'Too many requests' }, { 'Retry-After': String(persistent.retryAfterSec || 300) });
   }
 
   const body = await readJsonBounded(request, MAX_BODY_BYTES);
@@ -118,6 +149,7 @@ export const POST = withTelemetryHandler('/api/mcp', async (request, ctx) => {
   }
 
   const server = createMcpServer(config.traineeId, {
+    requiredSessionVersion: config.sessionVersion,
     onToolResult: ({ tool, status, result }) =>
       ctx.recordAudit({
         category: 'mcp',

@@ -43,6 +43,7 @@ export type LogWaterResult =
         | 'INVALID_INPUT'
         | 'NOT_FOUND'
         | 'INACTIVE'
+        | 'REVOKED'
         | 'DATE_BLOCKED'
         | 'DAILY_CAP'
         | 'IDEMPOTENCY_CONFLICT';
@@ -53,8 +54,13 @@ export async function logWaterForTrainee(
   traineeId: string,
   amountMl: number,
   idempotencyKey: string,
-  now: Date = new Date()
+  opts: {
+    now?: Date;
+    /** When set, the trainee's current sessionVersion must equal it. A password change or "log out everywhere" bumps it, which revokes the agent token. */
+    requiredSessionVersion?: number;
+  } = {}
 ): Promise<LogWaterResult> {
+  const now = opts.now ?? new Date();
   if (
     !Number.isInteger(amountMl) ||
     amountMl < WATER_MIN_ML ||
@@ -86,6 +92,17 @@ export async function logWaterForTrainee(
 
     if (t.status !== 'active') {
       outcome = { ok: false, code: 'INACTIVE', message: 'Account is not active' };
+      return t;
+    }
+    if (
+      opts.requiredSessionVersion !== undefined &&
+      Math.max(1, Number(t.sessionVersion) || 1) !== opts.requiredSessionVersion
+    ) {
+      outcome = {
+        ok: false,
+        code: 'REVOKED',
+        message: 'Agent access was revoked (the account credentials changed)',
+      };
       return t;
     }
     if ((t.blockedDates || []).includes(date)) {

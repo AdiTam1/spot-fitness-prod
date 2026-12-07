@@ -14,6 +14,8 @@ import {
 } from '@/lib/mcpWater';
 
 export interface McpServerDeps {
+  /** Revocation pin, see logWaterForTrainee. */
+  requiredSessionVersion?: number;
   logWater?: typeof logWaterForTrainee;
   /** Called once per tool call (success, rejection or internal failure) for the audit trail. */
   onToolResult?: (event: { tool: 'log_water'; status: 'success' | 'denied' | 'failed'; result?: LogWaterResult }) => void;
@@ -53,7 +55,9 @@ export function createMcpServer(traineeId: string, deps: McpServerDeps = {}): Mc
     async ({ amount_ml, idempotency_key }) => {
       let result: LogWaterResult;
       try {
-        result = await logWater(traineeId, amount_ml, idempotency_key);
+        result = await logWater(traineeId, amount_ml, idempotency_key, {
+          requiredSessionVersion: deps.requiredSessionVersion,
+        });
       } catch (error) {
         // Never forward DB/driver error text to the agent: it can contain internals.
         deps.onInternalError?.(error);
