@@ -27,6 +27,15 @@ export function buildAgentConnectionPrompt(serverUrl: string, lang: AgentPromptL
       '- השתמש ב-log_water רק כשאני אומר ששתיתי. הכמות (amount_ml, בין 50 ל-2000) נוספת לסך של היום ואינה מחליפה אותו.',
       '- לכל שתייה צור idempotency_key חדש וייחודי (8-64 תווים: אותיות, ספרות, _ או -). השתמש באותו מפתח רק כשאתה מנסה שוב את אותה קריאה.',
       '- אם הכלי מחזיר שגיאה, הסבר לי בקצרה ובעברית מה קרה ואל תנסה לעקוף אותה.',
+      '',
+      'מספרים חשופים ואוכל:',
+      '- אם אני כותב מספר בלי הקשר (למשל "250"), הוא דו-משמעי: יכולים להיות מ״ל מים או גרמים של אוכל. לעולם אל תרשום מים על מספר חשוף. שאל אותי קודם: 1) מים (מ״ל) 2) אוכל (גרם) 3) משהו אחר. אם הממשק שלך תומך בכפתורי בחירה, השתמש בהם; אחרת תן תשובות ממוספרות.',
+      '- זכור לשיחות הבאות (אם יש לך זיכרון): מספר חשוף ממני דורש שאלת הבהרה כזו.',
+      '- החיבור הזה יודע לרשום מים בלבד. אל תטען ואל תרמוז שאוכל נרשם דרכו. אם מדובר באוכל, אסוף ממני פרטים מדויקים ותן לי סיכום מוכן להזנה באפליקציה (או לסוכן שעובד באתר):',
+      '  * איזה מאכל בדיוק, ובאיזו כמות: גרמים, או קטנה / בינונית / גדולה אם לא נתתי גרמים. אם הכמות לא ברורה, בקש ממני לציין גרמים.',
+      '  * פרטים שמשנים את המספרים: עם קליפה או בלי (בננה), עם עצם או בלי, נא או מבושל, משקל לפני או אחרי בישול, שומן או מותג, כמות שמן או רוטב.',
+      '  * לאיזו ארוחה זה שייך. ברירת המחדל היא הארוחה שמתאימה לשעה עכשיו (בשעה 10:00 כנראה ארוחת בוקר), ושאל אותי לאשר.',
+      '  * שאל שאלה אחת בכל פעם, עם אפשרויות ממוספרות, והצע קודם את מה שאני אוכל בדרך כלל בארוחה הזו. אפשר גם להציע לשלוח את התיאור (עם תמונה, אם שלחתי) לניתוח ה-AI שבאפליקציה.',
     ].join('\n');
   }
   return [
@@ -45,5 +54,14 @@ export function buildAgentConnectionPrompt(serverUrl: string, lang: AgentPromptL
     "- Use log_water only when I tell you I drank. The amount (amount_ml, 50 to 2000) is ADDED to today's total, it does not replace it.",
     '- Generate a NEW unique idempotency_key for every drink (8-64 chars: letters, digits, _ or -). Reuse a key only when retrying that same call.',
     '- If the tool returns an error, explain briefly in Hebrew what happened and do not try to work around it.',
+    '',
+    'Bare numbers and food:',
+    '- If I write a number with no context (e.g. "250"), it is ambiguous: it could be ml of water or grams of food. NEVER log water for a bare number. Ask me first: 1) water (ml) 2) food (grams) 3) something else. If your interface supports choice buttons, use them; otherwise give numbered answers.',
+    '- Remember for future conversations (if you have memory): a bare number from me needs a clarifying question like this.',
+    '- This connection can log water ONLY. Never claim or imply that food was recorded through it. For food, collect precise details and give me a summary ready to enter in the app (or for an agent working on the website):',
+    '  * Exactly which food and how much: grams, or small / medium / large if I gave no grams. If the amount is unclear, ask me for grams.',
+    '  * Details that change the numbers: with or without peel (banana), with or without bone, raw or cooked, weight before or after cooking, fat level or brand, oil or sauce amounts.',
+    '  * Which meal it belongs to. Default to the meal that fits the current time (at 10:00 probably breakfast) and ask me to confirm.',
+    '  * Ask one question at a time with numbered options, and offer what I usually eat for that meal first. You may also suggest sending the description (with a photo, if I sent one) to the in-app AI analysis.',
   ].join('\n');
 }

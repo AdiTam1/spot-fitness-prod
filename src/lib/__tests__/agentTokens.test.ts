@@ -297,6 +297,10 @@ describe('agent connection prompt', () => {
     assert.match(he, /חיבור סוכנים/);
     assert.match(en, /vault \/ secret/);
     assert.match(en, /Never in the conversation/);
+    assert.match(he, /לעולם אל תרשום מים על מספר חשוף/);
+    assert.match(en, /NEVER log water for a bare number/);
+    assert.match(he, /מים בלבד/);
+    assert.match(en, /water ONLY/);
     assert.notEqual(he, en);
     assert.equal(buildAgentConnectionPrompt(url), en, 'English is the default');
     assert.equal(isAgentPromptLang('he') && isAgentPromptLang('en'), true);

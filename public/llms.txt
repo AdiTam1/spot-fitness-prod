@@ -175,6 +175,17 @@ and less exact. If the user has two agents, suggest this split:
   really needed, so nothing is counted twice. Report any mismatch to the user instead of "fixing" it silently.
 Meals, workouts and everything else are done by the browser agent through the website (sections above).
 
+## Describing food in free text: ask before you enter anything
+
+The MCP connection cannot log food; meals are entered through the website. When the user gives a food loosely,
+collect the details first, one question at a time, with numbered options if your interface offers choices:
+- A bare number ("250") is ambiguous (ml of water or grams of food). Ask which; never guess.
+- Which food exactly, and how much: grams, or small / medium / large when no grams were given.
+- Details that change the numbers: with or without peel or bone, raw or cooked, weight before or after cooking,
+  brand or fat level, added oil or sauce.
+- Which meal: default to the meal that fits the current Israel time and ask the user to confirm.
+- Then enter it as in "Adding food to a meal" above (text, or text plus the user's photo).
+
 ## What this guide does not cover
 
 Coach and admin features, account administration and anything that needs a role other than the trainee are out
