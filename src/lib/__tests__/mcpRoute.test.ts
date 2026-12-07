@@ -1,0 +1,145 @@
+/**
+ * Integration tests for the MCP proof-of-concept endpoint (/api/mcp, tool log_water),
+ * in-process against the local-file store.
+ */
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { NextRequest } from 'next/server';
+
+const env = process.env as Record<string, string | undefined>;
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'spot-mcp-it-'));
+const originalCwd = process.cwd();
+process.chdir(tmp);
+for (const k of ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_ANON_KEY', 'NEXT_PUBLIC_SUPABASE_URL', 'NEXT_PUBLIC_SUPABASE_ANON_KEY']) delete env[k];
+env.NODE_ENV = 'test';
+env.AUTH_SECRET = 'mcp-test-secret';
+env.COACH_EMAIL = 'admin@mcp.test';
+env.COACH_PASSWORD = 'Admin-Pass-1';
+env.COACH_INVITE_CODE = 'mcp-invite';
+const TOKEN = 'mcp-poc-token-0123456789abcdef0123456789abcdef';
+
+type Handler = (req: NextRequest) => Promise<Response> | Response;
+let mcp: Record<string, Handler>;
+let data: Record<string, Handler>;
+let n = 0;
+let cookie = '';
+let traineeId = '';
+
+function mk(url: string, method: string, headers: Record<string, string>, body?: unknown) {
+  const h: Record<string, string> = { 'x-real-ip': `198.51.100.${(n++ % 250) + 1}`, ...headers };
+  if (body !== undefined) h['content-type'] = 'application/json';
+  return new NextRequest(`http://localhost${url}`, { method, headers: h, body: body !== undefined ? JSON.stringify(body) : undefined });
+}
+
+let rpcId = 0;
+const rpc = (method: string, params: unknown, token: string | null = TOKEN) =>
+  mcp.POST(
+    mk('/api/mcp', 'POST', {
+      accept: 'application/json, text/event-stream',
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    }, { jsonrpc: '2.0', id: ++rpcId, method, params })
+  );
+const callWater = async (args: Record<string, unknown>) => {
+  const res = await rpc('tools/call', { name: 'log_water', arguments: args });
+  assert.equal(res.status, 200);
+  return (await res.json()).result;
+};
+const todayWaterCups = async (): Promise<number> => {
+  const res = await data.GET(mk('/api/data?fullHistory=1', 'GET', { cookie }));
+  const t = (await res.json()).trainees[0];
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(new Date());
+  return t.logs?.[today]?.waterCups ?? 0;
+};
+
+before(async () => {
+  const sess = (await import('../../app/api/auth/session/route')) as unknown as Record<string, Handler>;
+  mcp = (await import('../../app/api/mcp/route')) as unknown as Record<string, Handler>;
+  data = (await import('../../app/api/data/route')) as unknown as Record<string, Handler>;
+  const res = await sess.POST(
+    mk('/api/auth/session', 'POST', {}, { action: 'register', name: 'Mcp Trainee', email: 'm@mcp.test', password: 'M-Pass-12345', inviteCode: 'mcp-invite' })
+  );
+  const json = await res.json();
+  traineeId = json.user.id;
+  cookie = res.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))!.split(';')[0];
+});
+after(() => {
+  process.chdir(originalCwd);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+describe('/api/mcp (PoC)', () => {
+  it('fails closed (404) when the PoC env is not configured', async () => {
+    delete env.MCP_POC_TOKEN;
+    delete env.MCP_POC_TRAINEE_ID;
+    assert.equal((await rpc('tools/list', {})).status, 404);
+    env.MCP_POC_TOKEN = 'short';
+    env.MCP_POC_TRAINEE_ID = traineeId;
+    assert.equal((await rpc('tools/list', {})).status, 404, 'a token under 32 chars must not enable the endpoint');
+    env.MCP_POC_TOKEN = TOKEN;
+  });
+
+  it('rejects missing, wrong and cookie-only credentials with 401', async () => {
+    assert.equal((await rpc('tools/list', {}, null)).status, 401);
+    assert.equal((await rpc('tools/list', {}, 'x'.repeat(TOKEN.length))).status, 401);
+    const viaCookie = await mcp.POST(
+      mk('/api/mcp', 'POST', { cookie, accept: 'application/json, text/event-stream' }, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+    );
+    assert.equal(viaCookie.status, 401, 'the session cookie must not authenticate the MCP endpoint');
+  });
+
+  it('only allows POST', async () => {
+    assert.equal((await mcp.GET(mk('/api/mcp', 'GET', { authorization: `Bearer ${TOKEN}` }))).status, 405);
+    assert.equal((await mcp.DELETE(mk('/api/mcp', 'DELETE', { authorization: `Bearer ${TOKEN}` }))).status, 405);
+  });
+
+  it('lists exactly one tool: log_water', async () => {
+    const res = await rpc('tools/list', {});
+    assert.equal(res.status, 200);
+    const tools = (await res.json()).result.tools as { name: string }[];
+    assert.deepEqual(tools.map((t) => t.name), ['log_water']);
+  });
+
+  it('adds water, is visible through /api/data, and accumulates', async () => {
+    const r1 = await callWater({ amount_ml: 500, idempotency_key: 'drink-0001-aaaa' });
+    assert.notEqual(r1.isError, true);
+    assert.equal(r1.structuredContent.totalMl, 500);
+    assert.equal(await todayWaterCups(), 2);
+    const r2 = await callWater({ amount_ml: 250, idempotency_key: 'drink-0002-aaaa' });
+    assert.equal(r2.structuredContent.totalMl, 750);
+    assert.equal(await todayWaterCups(), 3);
+  });
+
+  it('is idempotent: replaying the same key does not double count', async () => {
+    const replay = await callWater({ amount_ml: 500, idempotency_key: 'drink-0001-aaaa' });
+    assert.equal(replay.structuredContent.replayed, true);
+    assert.equal(replay.structuredContent.addedMl, 0);
+    assert.equal(await todayWaterCups(), 3);
+  });
+
+  it('rejects invalid amounts and malformed keys without writing', async () => {
+    for (const args of [{ amount_ml: 0 }, { amount_ml: 49 }, { amount_ml: 2001 }, { amount_ml: 250.5 }, { amount_ml: -300 }, { amount_ml: 250, idempotency_key: 'short' }]) {
+      const res = await rpc('tools/call', { name: 'log_water', arguments: args });
+      const body = await res.json();
+      assert.ok(body.error || body.result?.isError, `expected rejection for ${JSON.stringify(args)}`);
+    }
+    assert.equal(await todayWaterCups(), 3);
+  });
+
+  it('enforces the 50-cup daily cap', async () => {
+    // 3 cups so far: 5 x 2000 ml (8 cups each) -> 43, then 1750 ml (7 cups) -> exactly 50.
+    for (let i = 0; i < 5; i++) {
+      const r = await callWater({ amount_ml: 2000, idempotency_key: `fill-${i}-aaaaaaaa` });
+      assert.notEqual(r.isError, true);
+    }
+    const last = await callWater({ amount_ml: 1750, idempotency_key: 'fill-last-aaaa' });
+    assert.notEqual(last.isError, true);
+    assert.equal(await todayWaterCups(), 50);
+    const over = await callWater({ amount_ml: 250, idempotency_key: 'over-0001-aaaa' });
+    assert.equal(over.isError, true);
+    assert.match(over.content[0].text, /DAILY_CAP/);
+    assert.equal(await todayWaterCups(), 50);
+  });
+});

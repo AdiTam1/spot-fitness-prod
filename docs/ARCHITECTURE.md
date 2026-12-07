@@ -101,6 +101,7 @@ Worker (Dockerfile.worker, Hetzner) ──► same DB + R2 (scrapers, catalog im
 | APK / versions | `ANDROID_APK_VERSION_CODE`, `ANDROID_APK_VERSION_NAME`, `ANDROID_APK_DOWNLOAD_URL`, `ANDROID_BLOCKED_UP_TO_VERSION_CODE` |
 | URLs | `NEXT_PUBLIC_APP_URL`, `APP_BASE_URL`, `CAPACITOR_SERVER_URL`, `SPOT_API_URL`, `SPOT_WORKER_API_URL`, `COOLIFY_FQDN` |
 | System | `NEXT_PUBLIC_WEB_BUILD_ID`, `NEXT_BUILD_ID`, `VERCEL_*`, `GITHUB_ACTIONS`, `NODE_ENV`, `HOSTNAME` |
+| MCP PoC | `MCP_POC_TOKEN` (>= 32 chars, static bearer) and `MCP_POC_TRAINEE_ID` (the one trainee the endpoint writes for). Both unset = `/api/mcp` answers 404 (fail closed). Stage-0 proof of concept only: not for multi-user production, see GAPS section H |
 | CI only | GitHub Secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`; Codemagic keystore named `spot_keystore` |
 
 ## 12. Design
