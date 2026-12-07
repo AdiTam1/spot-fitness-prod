@@ -425,9 +425,12 @@ export function buildMealExportChunk(
   opts: BuildExportOptions,
   isFirstChunk = true
 ): MealExportChunk {
+  const splitEnabled = Boolean(trainee.enableWorkoutRestSplit);
+
   const slotNameFallback = (slotId: string, dayType: string): string => {
-    const primary = dayType === 'rest' ? trainee.restTemplate : trainee.workoutTemplate;
-    const other = dayType === 'rest' ? trainee.workoutTemplate : trainee.restTemplate;
+    const useRestPrimary = splitEnabled && dayType === 'rest';
+    const primary = useRestPrimary ? trainee.restTemplate : trainee.workoutTemplate;
+    const other = useRestPrimary ? trainee.workoutTemplate : trainee.restTemplate;
     return slotNameOf(primary, slotId) ?? slotNameOf(other, slotId) ?? slotId;
   };
 
@@ -493,7 +496,10 @@ export function buildMealExportChunk(
       }
       meals.push(em);
     }
-    const t = dayType === 'rest' ? trainee.restTemplate : trainee.workoutTemplate;
+    const t =
+      splitEnabled && dayType === 'rest'
+        ? trainee.restTemplate
+        : trainee.workoutTemplate;
     const day: ExportDay = {
       date,
       dayType,

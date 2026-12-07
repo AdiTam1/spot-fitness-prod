@@ -4868,14 +4868,13 @@ export default function HomePage() {
 
   const handleSaveTemplate = async (
     updatedTemplate: NutritionTemplate
-  ): Promise<{ error?: string }> => {
+  ): Promise<{ error?: string; template?: NutritionTemplate }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
     const res = await postDataAction({
       action: 'save-template',
       template: updatedTemplate,
     });
     if (!res || !res.ok) {
-      await forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה בשמירת הטמפלייט') };
     }
     const data = await res.json().catch(() => ({}));
@@ -4886,7 +4885,7 @@ export default function HomePage() {
         ? prev.map((t) => (t.id === saved.id ? saved : t))
         : [...prev, saved];
     });
-    return {};
+    return { template: saved };
   };
 
   const handleDeleteTemplate = async (
@@ -4898,7 +4897,6 @@ export default function HomePage() {
       templateId,
     });
     if (!res || !res.ok) {
-      await forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה במחיקת הטמפלייט') };
     }
     setTemplates((prev) => prev.filter((t) => t.id !== templateId));
@@ -4908,17 +4906,29 @@ export default function HomePage() {
   const handleAssignTemplateToTrainee = async (
     traineeId: string,
     dayType: DayType,
-    template: NutritionTemplate
+    template: NutritionTemplate,
+    opts?: {
+      applyTemplateTolerance?: boolean;
+      enableSplitIfRest?: boolean;
+    }
   ): Promise<{ error?: string }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
     const target = trainees.find((t) => t.id === traineeId);
     if (!target) return { error: 'מתאמן לא נמצא' };
     const cloned: NutritionTemplate = JSON.parse(JSON.stringify(template));
+    const nextTolerance = opts?.applyTemplateTolerance
+      ? Math.min(30, Math.max(1, Math.round(Number(template.tolerancePercent) || 10)))
+      : target.tolerancePercent;
+    const enableWorkoutRestSplit =
+      dayType === 'rest' && opts?.enableSplitIfRest ? true : undefined;
+    const syncUnifiedRest =
+      dayType === 'workout' && !target.enableWorkoutRestSplit;
     return await handleUpdateTraineePlan(
       traineeId,
       dayType,
       cloned,
-      target.tolerancePercent
+      nextTolerance,
+      { enableWorkoutRestSplit, syncUnifiedRest }
     );
   };
 
@@ -4926,34 +4936,91 @@ export default function HomePage() {
     traineeId: string,
     dayType: DayType,
     updatedTemplate: NutritionTemplate,
-    tolerancePercent: number
-  ): Promise<{ error?: string }> => {
+    tolerancePercent: number,
+    opts?: {
+      enableWorkoutRestSplit?: boolean;
+      syncUnifiedRest?: boolean;
+    }
+  ): Promise<{ error?: string; template?: NutritionTemplate; tolerancePercent?: number }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
     const prevTrainees = traineesRef.current;
-    setTrainees((prev) =>
-      prev.map((t) => {
-        if (t.id !== traineeId) return t;
-        return {
-          ...t,
-          tolerancePercent,
-          ...(dayType === 'workout'
-            ? { workoutTemplate: updatedTemplate }
-            : { restTemplate: updatedTemplate }),
-        };
-      })
+    const enableWorkoutRestSplitOpt = opts?.enableWorkoutRestSplit;
+    const syncUnifiedRest = Boolean(opts?.syncUnifiedRest);
+
+    const applyLocalPlanState = (
+      tplToStore: NutritionTemplate,
+      tolToStore: number,
+      splitOverride?: boolean
+    ) => {
+      setTrainees((prev) =>
+        prev.map((t) => {
+          if (t.id !== traineeId) return t;
+          const nextSplit =
+            splitOverride !== undefined ? splitOverride : t.enableWorkoutRestSplit;
+          const mirrorRest =
+            !nextSplit && dayType === 'workout' && syncUnifiedRest
+              ? {
+                  restTemplate: JSON.parse(
+                    JSON.stringify(tplToStore)
+                  ) as NutritionTemplate,
+                }
+              : {};
+          return {
+            ...t,
+            tolerancePercent: tolToStore,
+            ...(splitOverride !== undefined
+              ? { enableWorkoutRestSplit: splitOverride }
+              : {}),
+            ...(dayType === 'workout'
+              ? { workoutTemplate: tplToStore, ...mirrorRest }
+              : { restTemplate: tplToStore }),
+          };
+        })
+      );
+    };
+
+    applyLocalPlanState(
+      updatedTemplate,
+      tolerancePercent,
+      enableWorkoutRestSplitOpt
     );
+
     const res = await postDataAction({
       action: 'update-trainee-plan',
       traineeId,
       dayType,
       updatedTemplate,
       tolerancePercent,
+      ...(enableWorkoutRestSplitOpt !== undefined
+        ? { enableWorkoutRestSplit: enableWorkoutRestSplitOpt }
+        : {}),
+      ...(syncUnifiedRest ? { syncUnifiedRest: true } : {}),
     });
     if (!res || !res.ok) {
       traineesRef.current = prevTrainees;
       setTrainees(prevTrainees);
-      void forceRollbackRefresh();
+      if (!res || res.status === 409 || res.status >= 500) {
+        void forceRollbackRefresh();
+      }
       return { error: await extractApiError(res, 'שגיאה בעדכון תוכנית המתאמן') };
+    }
+    const json = await res.json().catch(() => null);
+    if (json?.template) {
+      const serverTol =
+        typeof json.tolerancePercent === 'number'
+          ? json.tolerancePercent
+          : tolerancePercent;
+      applyLocalPlanState(
+        json.template as NutritionTemplate,
+        serverTol,
+        typeof json.enableWorkoutRestSplit === 'boolean'
+          ? json.enableWorkoutRestSplit
+          : enableWorkoutRestSplitOpt
+      );
+      return {
+        template: json.template as NutritionTemplate,
+        tolerancePercent: serverTol,
+      };
     }
     return {};
   };
@@ -5043,7 +5110,16 @@ export default function HomePage() {
       return { error: await extractApiError(res, 'שגיאה בפתיחת חשבון המתאמן') };
     }
     const json = await res.json().catch(() => null);
-    await fetchAuthorizedData();
+    if (json?.trainee) {
+      const created = json.trainee as TraineeProfile;
+      setTrainees((prev) =>
+        prev.some((t) => t.id === created.id)
+          ? prev.map((t) => (t.id === created.id ? created : t))
+          : [...prev, created]
+      );
+    } else {
+      await fetchAuthorizedData();
+    }
     return typeof json?.temporaryPassword === 'string'
       ? { temporaryPassword: json.temporaryPassword }
       : {};
@@ -5198,20 +5274,69 @@ export default function HomePage() {
   const handleBulkGroupAssignTemplate = async (
     groupId: string,
     templateId: string,
-    dayType: DayType
-  ): Promise<{ error?: string }> => {
+    dayType: DayType,
+    opts?: {
+      enableSplitIfRest?: boolean;
+      applyTemplateTolerance?: boolean;
+    }
+  ): Promise<{ error?: string; updatedCount?: number }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
     const res = await postDataAction({
       action: 'bulk-group-assign-template',
       groupId,
       templateId,
       dayType,
+      ...(opts?.enableSplitIfRest ? { enableSplitIfRest: true } : {}),
+      ...(opts?.applyTemplateTolerance ? { applyTemplateTolerance: true } : {}),
     });
     if (!res || !res.ok) {
       return { error: await extractApiError(res, 'שגיאה בהחלת הטמפלייט לקבוצה') };
     }
-    await fetchAuthorizedData();
-    return {};
+    const json = await res.json().catch(() => null);
+    const updatedIds = Array.isArray(json?.updatedTraineeIds)
+      ? new Set(json.updatedTraineeIds as string[])
+      : null;
+    const appliedTemplate = json?.appliedTemplate as NutritionTemplate | undefined;
+    if (updatedIds && appliedTemplate) {
+      setTrainees((prev) =>
+        prev.map((t) => {
+          if (!updatedIds.has(t.id)) return t;
+          const cloned = JSON.parse(
+            JSON.stringify(appliedTemplate)
+          ) as NutritionTemplate;
+          const nextSplit =
+            dayType === 'rest' && json.enableSplitApplied
+              ? true
+              : t.enableWorkoutRestSplit;
+          const mirrorRest =
+            !nextSplit && dayType === 'workout'
+              ? {
+                  restTemplate: JSON.parse(
+                    JSON.stringify(cloned)
+                  ) as NutritionTemplate,
+                }
+              : {};
+          return {
+            ...t,
+            ...(typeof json.appliedTolerancePercent === 'number'
+              ? { tolerancePercent: json.appliedTolerancePercent }
+              : {}),
+            ...(dayType === 'rest' && json.enableSplitApplied
+              ? { enableWorkoutRestSplit: true }
+              : {}),
+            ...(dayType === 'workout'
+              ? { workoutTemplate: cloned, ...mirrorRest }
+              : { restTemplate: cloned }),
+          };
+        })
+      );
+    } else {
+      await fetchAuthorizedData();
+    }
+    return {
+      updatedCount:
+        typeof json?.updatedCount === 'number' ? json.updatedCount : undefined,
+    };
   };
 
   const handleBulkGroupShareCoach = async (

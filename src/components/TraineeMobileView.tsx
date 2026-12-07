@@ -67,6 +67,12 @@ import {
 } from '@/types/nutrition';
 import type { CustomFoodsMutationResult } from '@/components/CustomFoodModal';
 import { getTodayIso, sumMacros } from '@/data/israeliFoodCatalog';
+import {
+  collectDayConsumedItems,
+  countLoggedMealsInDay,
+  getActiveTraineeTemplate,
+  getOrphanedLoggedSlots,
+} from '@/lib/mealSlots';
 import { hasCompositeComponents } from '@/lib/compositeDishes';
 import { getMealChatSummary } from '@/lib/mealChat';
 import { resolveMealPhotos } from '@/lib/mealHistory';
@@ -853,15 +859,17 @@ export function TraineeMobileView({
     selectedDate
   );
 
-  const activeTemplate = !trainee.enableWorkoutRestSplit
-    ? trainee.workoutTemplate
-    : dailyLog.dayType === 'workout'
-    ? trainee.workoutTemplate
-    : trainee.restTemplate;
+  const activeTemplate = getActiveTraineeTemplate(trainee, dailyLog.dayType);
+  const orphanedLoggedSlots = getOrphanedLoggedSlots(
+    dailyLog,
+    activeTemplate,
+    trainee
+  );
 
   const dailyTarget = sumMacros(activeTemplate.meals.map((m) => m.targets));
-  const allLoggedItems: LoggedFoodItem[] = activeTemplate.meals.flatMap(
-    (slot) => dailyLog.meals[slot.id]?.items || []
+  const allLoggedItems: LoggedFoodItem[] = collectDayConsumedItems(
+    dailyLog,
+    activeTemplate
   );
   const dailyConsumed = sumMacros(allLoggedItems.map((i) => i.macros));
 
@@ -936,9 +944,7 @@ export function TraineeMobileView({
     isMeasurementsScheduled &&
     !trainee.onboarding?.measurementsCompleted &&
     !latestMeasurement;
-  const loggedMealsCount = activeTemplate.meals.filter(
-    (m) => (dailyLog.meals[m.id]?.items?.length || 0) > 0
-  ).length;
+  const loggedMealsCount = countLoggedMealsInDay(dailyLog);
   const findAdjacentActiveDate = (dir: -1 | 1): string | null => {
     for (let step = 1; step <= 90; step++) {
       const cand = addDaysIso(selectedDate, dir * step);
@@ -2871,6 +2877,91 @@ export function TraineeMobileView({
                       </article>
                     );
                   })}
+                  {orphanedLoggedSlots.length > 0 && (
+                    <div
+                      style={{
+                        marginTop: 6,
+                        padding: 12,
+                        borderRadius: 18,
+                        border: '1px dashed var(--line-2, var(--line))',
+                        background: 'var(--surface-2)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      <div
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 700,
+                          color: 'var(--text-2)',
+                        }}
+                      >
+                        ארוחות מתועדות מתפריט קודם (מחושבות בסך היומי)
+                      </div>
+                      {orphanedLoggedSlots.map(({ slot, entry }) => {
+                        const orphanMacros = sumMacros(
+                          (entry.items || []).map((i) => i.macros)
+                        );
+                        const itemCount = entry.items?.length || 0;
+                        return (
+                          <button
+                            key={slot.id}
+                            type="button"
+                            disabled={isBlockedDay}
+                            onClick={() => openMealDrawer(slot, 'meal-items')}
+                            style={{
+                              width: '100%',
+                              textAlign: 'start',
+                              padding: '10px 12px',
+                              borderRadius: 14,
+                              border: '1px solid var(--line)',
+                              background: 'var(--surface)',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              cursor: isBlockedDay ? 'default' : 'pointer',
+                              color: 'var(--text)',
+                              fontFamily: 'inherit',
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 13, fontWeight: 700 }}>
+                                {slot.name}
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 11.5,
+                                  color: 'var(--text-2)',
+                                }}
+                              >
+                                {itemCount} פריטים •{' '}
+                                <bdi dir="ltr" className="num-mono">
+                                  {Math.round(orphanMacros.calories)}
+                                </bdi>{' '}
+                                קל׳ •{' '}
+                                <bdi dir="ltr" className="num-mono">
+                                  {Math.round(orphanMacros.protein)}g
+                                </bdi>{' '}
+                                ח׳
+                              </div>
+                            </div>
+                            <span
+                              style={{
+                                fontSize: 11.5,
+                                fontWeight: 700,
+                                color: 'var(--accent)',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              עריכה / צפייה
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
