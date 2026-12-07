@@ -69,7 +69,10 @@ function getPocConfig(): { token: string; traineeId: string; sessionVersion?: nu
 function originAllowed(request: NextRequest): boolean {
   const origin = request.headers.get('origin');
   if (!origin) return true;
-  const allowed = (process.env.MCP_POC_ALLOWED_ORIGINS || '')
+  // MCP_ALLOWED_ORIGINS is the current name; the stage-0 name MCP_POC_ALLOWED_ORIGINS is still read so existing deployments keep working.
+  const allowed = [process.env.MCP_ALLOWED_ORIGINS, process.env.MCP_POC_ALLOWED_ORIGINS]
+    .filter(Boolean)
+    .join(',')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
@@ -84,7 +87,7 @@ function safeOrigin(request: NextRequest): string {
 const CORS_ALLOW_HEADERS = 'authorization, content-type, accept, mcp-protocol-version, mcp-session-id, last-event-id';
 
 /**
- * CORS only for explicitly allowlisted origins (MCP_POC_ALLOWED_ORIGINS). Never wildcard, never credentials:
+ * CORS only for explicitly allowlisted origins (MCP_ALLOWED_ORIGINS, legacy MCP_POC_ALLOWED_ORIGINS). Never wildcard, never credentials:
  * the token travels in the Authorization header, not in cookies.
  */
 function withCors(request: NextRequest, response: NextResponse): NextResponse {
