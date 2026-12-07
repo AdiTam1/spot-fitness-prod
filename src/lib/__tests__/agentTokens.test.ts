@@ -102,7 +102,7 @@ describe('agent tokens: creation', () => {
     const body = await res.json();
     assert.match(body.token, /^spot_pat_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/);
     assert.ok(!body.connectionPrompt.includes(body.token), 'the prompt must never contain the token');
-    assert.match(body.connectionPrompt, /do NOT ask me to paste the token/);
+    assert.match(body.connectionPrompt, /Do NOT ask me to paste the token/);
     const listed = await list();
     assert.equal(listed.tokens.length, 1);
     assert.ok(!JSON.stringify(listed).includes(body.token.split('.')[1]));
@@ -264,6 +264,37 @@ describe('agent tokens: revocation when the account credentials change', () => {
     assert.equal(res.ok, false);
     if (!res.ok) assert.equal(res.code, 'REVOKED');
     cookie = await loginCookie(EMAIL, PASSWORD);
+  });
+});
+
+describe('agent connection prompt', () => {
+  it('exists in Hebrew and English, never contains a token, and asks for Hebrew replies in both', async () => {
+    const { buildAgentConnectionPrompt, isAgentPromptLang } = await import('../agentPrompt');
+    const url = 'https://example.test/api/mcp';
+    const he = buildAgentConnectionPrompt(url, 'he');
+    const en = buildAgentConnectionPrompt(url, 'en');
+    for (const p of [he, en]) {
+      assert.ok(p.includes(url));
+      assert.ok(!/spot_pat_/.test(p), 'the prompt must never contain a token');
+      assert.ok(p.includes('log_water'));
+      assert.ok(p.includes('idempotency_key'));
+    }
+    assert.match(he, /אל תבקש ממני להדביק את הטוקן בצ׳אט/);
+    assert.match(he, /דבר איתי תמיד בעברית/);
+    assert.match(en, /Do NOT ask me to paste the token/);
+    assert.match(en, /Always talk to me in Hebrew/);
+    assert.notEqual(he, en);
+    assert.equal(buildAgentConnectionPrompt(url), en, 'English is the default');
+    assert.equal(isAgentPromptLang('he') && isAgentPromptLang('en'), true);
+    assert.equal(isAgentPromptLang('fr'), false);
+  });
+
+  it('the create endpoint returns the prompt in the requested language and falls back to English', async () => {
+    const he = await (await create({ name: 'He', lang: 'he' })).json();
+    assert.match(he.connectionPrompt, /דבר איתי תמיד בעברית/);
+    const bad = await (await create({ name: 'Bad', lang: 'fr' })).json();
+    assert.match(bad.connectionPrompt, /Always talk to me in Hebrew/);
+    await post({ action: 'revoke-all' });
   });
 });
 

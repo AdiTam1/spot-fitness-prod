@@ -214,13 +214,4 @@ export function publicAgentTokens(t: Pick<TraineeProfile, 'agentTokens'>, now = 
   }));
 }
 
-/** Copyable prompt for the user's agent. Deliberately contains NO token. */
-export function buildAgentConnectionPrompt(serverUrl: string): string {
-  return [
-    'I want to connect you to my SPOT Fitness account through an MCP connector.',
-    `MCP server URL: ${serverUrl}`,
-    'Tool available: log_water (adds water to today\'s intake).',
-    'Authentication: a bearer token that I enter myself in the connector / secret settings.',
-    'IMPORTANT: do NOT ask me to paste the token into this chat, and if I paste it here anyway, tell me to revoke it and create a new one.',
-  ].join('\n');
-}
+export { buildAgentConnectionPrompt } from '@/lib/agentPrompt';

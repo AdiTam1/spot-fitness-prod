@@ -14,9 +14,9 @@ import { consumePersistentRateLimitsSql } from '@/lib/supabase';
 import { getSingleTraineeFromServer } from '@/lib/serverStore';
 import { readJsonBounded } from '@/lib/boundedBody';
 import { withTelemetryHandler, type ApiTelemetryContext } from '@/lib/telemetry/withApiTelemetry';
+import { buildAgentConnectionPrompt, isAgentPromptLang } from '@/lib/agentPrompt';
 import {
   agentTokensEnabled,
-  buildAgentConnectionPrompt,
   createAgentToken,
   publicAgentTokens,
   revokeAgentToken,
@@ -121,7 +121,7 @@ export const POST = withTelemetryHandler('/api/agent-tokens', async (request: Ne
       return json(201, {
         token: created.token, // shown once, never stored in clear
         id: created.entry.id,
-        connectionPrompt: buildAgentConnectionPrompt(serverUrl),
+        connectionPrompt: buildAgentConnectionPrompt(serverUrl, isAgentPromptLang(b.lang) ? b.lang : 'en'),
         serverUrl,
       });
     }

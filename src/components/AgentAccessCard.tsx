@@ -10,6 +10,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Bot, Check, Copy, Loader2, Plug, ShieldAlert, Trash2 } from 'lucide-react';
 import { Switch } from '@mantine/core';
 import { Sheet } from './ui/Sheet';
+import { buildAgentConnectionPrompt, type AgentPromptLang } from '@/lib/agentPrompt';
 
 interface AgentTokenView {
   id: string;
@@ -70,13 +71,14 @@ async function api(method: 'GET' | 'POST', body?: unknown) {
   return { ok: res.ok, status: res.status, json };
 }
 
-function CopyButton({ text, label, onCopied }: { text: string; label: string; onCopied?: () => void }) {
+function CopyButton({ text, label, onCopied, confirmText }: { text: string; label: string; onCopied?: () => void; confirmText?: string }) {
   const [done, setDone] = useState(false);
   return (
     <button
       type="button"
       className="btn-surface"
       onClick={async () => {
+        if (confirmText && !window.confirm(confirmText)) return;
         try {
           await navigator.clipboard.writeText(text);
           setDone(true);
@@ -94,6 +96,38 @@ function CopyButton({ text, label, onCopied }: { text: string; label: string; on
   );
 }
 
+function LangToggle({ lang, onChange }: { lang: AgentPromptLang; onChange: (l: AgentPromptLang) => void }) {
+  return (
+    <div role="group" aria-label="שפת ההוראות" style={{ display: 'inline-flex', gap: 4, background: 'var(--bg-surface-2)', borderRadius: 999, padding: 3 }}>
+      {(['he', 'en'] as const).map((l) => (
+        <button
+          key={l}
+          type="button"
+          aria-pressed={lang === l}
+          onClick={() => onChange(l)}
+          style={{
+            height: 30,
+            padding: '0 14px',
+            borderRadius: 999,
+            border: 'none',
+            fontSize: 12,
+            fontWeight: 700,
+            fontFamily: 'inherit',
+            cursor: 'pointer',
+            background: lang === l ? 'var(--text-primary)' : 'transparent',
+            color: lang === l ? 'var(--bg)' : 'var(--text-2)',
+          }}
+        >
+          {l === 'he' ? 'עברית' : 'English'}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+const TOKEN_COPY_CONFIRM =
+  'לפני ההעתקה: אסור להדביק את הטוקן בצ׳אט עם הסוכן (Claude, ChatGPT, Instinct או כל סוכן אחר).\nמדביקים אותו רק בשדה הסוד בהגדרות החיבור של הסוכן.\n\nאני מאשר/ת, להעתיק?';
+
 export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: boolean }) {
   const [state, setState] = useState<'loading' | 'hidden' | 'ready'>('loading');
   const [data, setData] = useState<ListResponse | null>(null);
@@ -107,8 +141,9 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
   const [ack, setAck] = useState(false);
   const [formError, setFormError] = useState('');
   const [creating, setCreating] = useState(false);
-  const [result, setResult] = useState<{ token: string; prompt: string; serverUrl: string } | null>(null);
+  const [result, setResult] = useState<{ token: string; serverUrl: string } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [lang, setLang] = useState<AgentPromptLang>('he');
 
   const load = useCallback(async () => {
     try {
@@ -184,7 +219,6 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
       }
       setResult({
         token: String(r.json.token || ''),
-        prompt: String(r.json.connectionPrompt || ''),
         serverUrl: String(r.json.serverUrl || data.serverUrl),
       });
     } catch {
@@ -252,6 +286,17 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
       )}
 
       {error && <div role="alert" style={{ fontSize: 13, color: 'var(--danger, #e5484d)', marginBottom: 10 }}>{error}</div>}
+
+      <div style={{ background: 'var(--bg-surface-2)', padding: '10px 12px', borderRadius: 20, marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ fontSize: 14, fontWeight: 700 }}>הוראות חיבור לסוכן</div>
+          <LangToggle lang={lang} onChange={setLang} />
+        </div>
+        <div style={{ fontSize: 12, color: 'var(--text-2)', lineHeight: 1.5 }}>
+          אפשר להעתיק בכל זמן ולשלוח לסוכן. ההוראות לא כוללות טוקן. את הטוקן עצמו אי אפשר להעתיק אחרי יצירתו (הוא נשמר רק כהצפנה חד-כיוונית); אם אבד, נתק את הסוכן וצור טוקן חדש.
+        </div>
+        <div><CopyButton text={buildAgentConnectionPrompt(data.serverUrl, lang)} label="העתק הוראות לסוכן" /></div>
+      </div>
 
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         <button
@@ -328,7 +373,7 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
               <b>הטוקן (פעם אחת בלבד)</b>
               <input style={{ ...inputStyle, direction: 'ltr', textAlign: 'left', marginTop: 4, fontFamily: 'monospace' }} readOnly value={result.token} onFocus={(e) => e.currentTarget.select()} autoComplete="off" />
               <div style={{ marginTop: 8 }}>
-                <CopyButton text={result.token} label="העתק טוקן" onCopied={() => setCopied(true)} />
+                <CopyButton text={result.token} label="העתק טוקן" confirmText={TOKEN_COPY_CONFIRM} onCopied={() => setCopied(true)} />
               </div>
             </div>
             <div style={{ fontSize: 13, background: 'var(--bg-surface-2)', padding: '10px 12px', borderRadius: 16, lineHeight: 1.6 }}>
@@ -340,9 +385,13 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
               </ol>
             </div>
             <div style={{ fontSize: 13 }}>
-              <b>הוראות לסוכן (בלי הטוקן)</b>
-              <textarea readOnly value={result.prompt} rows={5} style={{ ...inputStyle, height: 'auto', padding: 12, marginTop: 4, direction: 'ltr', textAlign: 'left', resize: 'none' }} onFocus={(e) => e.currentTarget.select()} />
-              <div style={{ marginTop: 8 }}><CopyButton text={result.prompt} label="העתק הוראות" /></div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <b>הוראות לסוכן (בלי הטוקן)</b>
+                <LangToggle lang={lang} onChange={setLang} />
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--text-2)', margin: '4px 0' }}>בשתי השפות הסוכן יתבקש לדבר איתך בעברית.</div>
+              <textarea readOnly value={buildAgentConnectionPrompt(result.serverUrl, lang)} rows={10} style={{ ...inputStyle, height: 'auto', padding: 12, marginTop: 4, direction: lang === 'he' ? 'rtl' : 'ltr', textAlign: lang === 'he' ? 'right' : 'left', resize: 'none' }} onFocus={(e) => e.currentTarget.select()} />
+              <div style={{ marginTop: 8 }}><CopyButton text={buildAgentConnectionPrompt(result.serverUrl, lang)} label="העתק הוראות" /></div>
             </div>
             <button type="button" className="btn-volt" onClick={requestClose} style={{ height: 48, fontSize: 15, cursor: 'pointer', fontFamily: 'inherit' }}>
               סיימתי
