@@ -30,6 +30,7 @@ import { Chip } from './ui/Chip';
 import { GlassButton } from './ui/GlassButton';
 import { ThemeToggle } from './ui/ThemeToggle';
 import { AndroidApkDownloadCard } from './ui/AndroidApkDownloadCard';
+import { AgentAccessCard } from './AgentAccessCard';
 import {
   MealCardShortcutId,
   TraineeProfile,
@@ -1271,6 +1272,9 @@ export function TraineeProfileView({
           </div>
         </div>
       </div>
+
+      {/* חיבור סוכנים (MCP): מוסתר אם הפיצ'ר כבוי בשרת */}
+      <AgentAccessCard isCoachPreview={isCoachPreview} />
 
       {/* 3.5 התאמת קיצורי דרך בכרטיסי הארוחה (עד 2 לבחירה) */}
       {onUpdateMealShortcuts && (
