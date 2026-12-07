@@ -49,7 +49,11 @@ export function redactWebPushSubscriptions(
 export function sanitizeTraineeForClient(
   trainee: TraineeProfile
 ): TraineeProfile {
-  const { recentIdempotencyKeys: _ignoredIdem, ...publicFields } = trainee;
+  const {
+    recentIdempotencyKeys: _ignoredIdem,
+    recentMcpIdempotencyKeys: _ignoredMcpIdem,
+    ...publicFields
+  } = trainee;
   return {
     ...publicFields,
     password: '',

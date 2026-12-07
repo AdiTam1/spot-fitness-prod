@@ -2,8 +2,10 @@
  * MCP proof of concept: the single write action exposed to agents (log water).
  *
  * Deliberately independent of /api/data. Writes go through updateTraineeAtomic
- * (CAS) and reuse the trainee's `recentIdempotencyKeys` so an agent retry never
- * double-counts. Water is stored in cups (1 cup = 250 ml, 2 decimals), capped at
+ * (CAS). Agent retries are de-duplicated with a REQUIRED idempotency key kept in the
+ * trainee's own `recentMcpIdempotencyKeys` (separate from the offline-outbox list, so
+ * agent traffic can never evict those keys). Reusing a key with a different amount is
+ * rejected rather than silently ignored. Water is stored in cups (1 cup = 250 ml, 2 decimals), capped at
  * 50 cups/day exactly like the app UI and /api/data.
  */
 import { updateTraineeAtomic } from '@/lib/serverStore';
@@ -13,7 +15,8 @@ export const WATER_CUP_ML = 250;
 export const WATER_MAX_CUPS_PER_DAY = 50;
 export const WATER_MIN_ML = 50;
 export const WATER_MAX_ML_PER_CALL = 2000;
-const IDEM_RE = /^[A-Za-z0-9_-]{8,64}$/;
+export const MCP_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const MCP_IDEMPOTENCY_WINDOW = 50;
 
 export function israelDateKey(now: Date = new Date()): string {
   return new Intl.DateTimeFormat('en-CA', {
@@ -41,14 +44,15 @@ export type LogWaterResult =
         | 'NOT_FOUND'
         | 'INACTIVE'
         | 'DATE_BLOCKED'
-        | 'DAILY_CAP';
+        | 'DAILY_CAP'
+        | 'IDEMPOTENCY_CONFLICT';
       message: string;
     };
 
 export async function logWaterForTrainee(
   traineeId: string,
   amountMl: number,
-  idempotencyKey?: string,
+  idempotencyKey: string,
   now: Date = new Date()
 ): Promise<LogWaterResult> {
   if (
@@ -62,16 +66,16 @@ export async function logWaterForTrainee(
       message: `amount_ml must be an integer between ${WATER_MIN_ML} and ${WATER_MAX_ML_PER_CALL}`,
     };
   }
-  if (idempotencyKey !== undefined && !IDEM_RE.test(idempotencyKey)) {
+  if (typeof idempotencyKey !== 'string' || !MCP_IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
     return {
       ok: false,
       code: 'INVALID_INPUT',
-      message: 'idempotency_key must be 8-64 chars of A-Z a-z 0-9 _ -',
+      message: 'idempotency_key is required: 8-64 chars of A-Z a-z 0-9 _ -',
     };
   }
 
   const date = israelDateKey(now);
-  const scopeKey = idempotencyKey ? `mcp:water:${traineeId}:${idempotencyKey}` : '';
+  const action = `mcp.log_water:${amountMl}`;
   const addCups = amountMl / WATER_CUP_ML;
 
   let outcome: LogWaterResult | null = null;
@@ -96,7 +100,18 @@ export async function logWaterForTrainee(
     const curCups = curDay?.waterCups || 0;
     const goalCups = curDay?.waterGoal || 12;
 
-    if (scopeKey && (t.recentIdempotencyKeys || []).some((e) => e && e.key === scopeKey)) {
+    const seen = (t.recentMcpIdempotencyKeys || []).find(
+      (e) => e && e.key === idempotencyKey
+    );
+    if (seen) {
+      if (seen.action !== action) {
+        outcome = {
+          ok: false,
+          code: 'IDEMPOTENCY_CONFLICT',
+          message: 'This idempotency_key was already used with a different amount',
+        };
+        return t;
+      }
       outcome = {
         ok: true,
         date,
@@ -140,17 +155,15 @@ export async function logWaterForTrainee(
       replayed: false,
     };
 
-    const keys = scopeKey
-      ? [
-          ...(t.recentIdempotencyKeys || []).filter((e) => e && e.key !== scopeKey),
-          { key: scopeKey, action: 'mcp.log_water', at: new Date().toISOString() },
-        ].slice(-30)
-      : t.recentIdempotencyKeys;
+    const keys = [
+      ...(t.recentMcpIdempotencyKeys || []),
+      { key: idempotencyKey, action, at: new Date().toISOString() },
+    ].slice(-MCP_IDEMPOTENCY_WINDOW);
 
     return {
       ...t,
       logs: { ...(t.logs || {}), [date]: nextDay },
-      recentIdempotencyKeys: keys,
+      recentMcpIdempotencyKeys: keys,
     };
   });
 

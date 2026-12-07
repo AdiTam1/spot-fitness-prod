@@ -1254,6 +1254,8 @@ export interface TraineeProfile {
   lastSeenAt?: string;
   lastClientInfo?: UserClientVersionInfo;
   recentIdempotencyKeys?: { key: string; action: string; at: string }[];
+  /** Agent (MCP) write keys. Kept apart from recentIdempotencyKeys so agent traffic cannot evict the offline-outbox keys. */
+  recentMcpIdempotencyKeys?: { key: string; action: string; at: string }[];
   createdAt?: string;
 }
 

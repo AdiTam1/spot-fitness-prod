@@ -143,3 +143,112 @@ describe('/api/mcp (PoC)', () => {
     assert.equal(await todayWaterCups(), 50);
   });
 });
+
+describe('/api/mcp hardening', () => {
+  const post = (body: unknown, headers: Record<string, string> = {}, raw?: string) =>
+    mcp.POST(
+      new NextRequest('http://localhost/api/mcp', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: `Bearer ${TOKEN}`,
+          'x-real-ip': `203.0.113.${(n++ % 250) + 1}`,
+          ...headers,
+        },
+        body: raw ?? JSON.stringify(body),
+      })
+    );
+  const call = (args: Record<string, unknown>) => ({
+    jsonrpc: '2.0', id: ++rpcId, method: 'tools/call', params: { name: 'log_water', arguments: args },
+  });
+  const cupsNow = () => todayWaterCups();
+
+  it('rejects JSON-RPC batches so one HTTP request cannot bypass the rate limit', async () => {
+    const before = await cupsNow();
+    const batch = Array.from({ length: 5 }, (_, i) => call({ amount_ml: 50, idempotency_key: `batch-${i}-aaaaaaaa` }));
+    const res = await post(batch);
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, -32600);
+    assert.equal(await cupsNow(), before, 'no batch entry may have been executed');
+  });
+
+  it('requires idempotency_key', async () => {
+    const before = await cupsNow();
+    const body = await (await post(call({ amount_ml: 50 }))).json();
+    assert.ok(body.error || body.result?.isError);
+    assert.equal(await cupsNow(), before);
+  });
+
+  it('rejects reusing an idempotency_key with a different amount', async () => {
+    // Use a fresh trainee-day-independent check: the cap test above filled the day, so use a clean replay of an old key.
+    const res = await post(call({ amount_ml: 100, idempotency_key: 'drink-0001-aaaa' }));
+    const result = (await res.json()).result;
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /IDEMPOTENCY_CONFLICT/);
+  });
+
+  it('rejects any Origin that is not explicitly allowed (403), allows none-or-listed', async () => {
+    const evil = await post(call({ amount_ml: 50, idempotency_key: 'origin-0001-aaa' }), { origin: 'https://evil.example' });
+    assert.equal(evil.status, 403);
+    env.MCP_POC_ALLOWED_ORIGINS = 'https://agent.example';
+    const listed = await post({ jsonrpc: '2.0', id: ++rpcId, method: 'tools/list', params: {} }, { origin: 'https://agent.example' });
+    assert.equal(listed.status, 200);
+    delete env.MCP_POC_ALLOWED_ORIGINS;
+  });
+
+  it('answers 413 for an oversized body and 400 for malformed JSON', async () => {
+    const big = await post(null, {}, JSON.stringify({ pad: 'x'.repeat(20 * 1024) }));
+    assert.equal(big.status, 413);
+    const bad = await post(null, {}, '{not json');
+    assert.equal(bad.status, 400);
+    assert.equal((await bad.json()).error.code, -32700);
+  });
+
+  it('locks an IP out after repeated failed authentication, even for the right token', async () => {
+    const ip = { 'x-real-ip': '198.18.0.77' };
+    for (let i = 0; i < 10; i++) {
+      assert.equal((await post({}, { ...ip, authorization: 'Bearer wrong-token-' + i })).status, 401);
+    }
+    assert.equal((await post({}, { ...ip, authorization: 'Bearer wrong-again' })).status, 429);
+    assert.equal(
+      (await post({ jsonrpc: '2.0', id: ++rpcId, method: 'tools/list', params: {} }, ip)).status,
+      429
+    );
+    // A different IP is unaffected.
+    assert.equal(
+      (await post({ jsonrpc: '2.0', id: ++rpcId, method: 'tools/list', params: {} }, { 'x-real-ip': '198.18.0.78' })).status,
+      200
+    );
+  });
+
+  it('refuses weak tokens even when long enough', async () => {
+    for (const weak of ['a'.repeat(40), 'abcabcabcabcabcabcabcabcabcabcabcabc', 'has space in token 0123456789abcdef01234567']) {
+      env.MCP_POC_TOKEN = weak;
+      assert.equal((await post({}, { authorization: `Bearer ${weak}` })).status, 404, `weak token accepted: ${weak}`);
+    }
+    env.MCP_POC_TOKEN = TOKEN;
+  });
+});
+
+describe('createMcpServer error handling', () => {
+  it('never forwards internal error text to the agent', async () => {
+    const { createMcpServer } = await import('../mcpServer');
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+    const logged: unknown[] = [];
+    const server = createMcpServer('t-1', {
+      logWater: async () => { throw new Error('PGRST301 password=hunter2 host=db.internal:5432'); },
+      onInternalError: (e) => logged.push(e),
+    });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test', version: '1' });
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    const res = await client.callTool({ name: 'log_water', arguments: { amount_ml: 250, idempotency_key: 'err-0001-aaaa' } });
+    const text = JSON.stringify(res);
+    assert.equal(res.isError, true);
+    assert.ok(!/hunter2|PGRST|db\.internal/.test(text), 'internal error text leaked to the agent: ' + text);
+    assert.equal(logged.length, 1, 'the failure must be logged server-side');
+    await client.close();
+  });
+});

@@ -214,9 +214,11 @@ interface EmbeddedTraineeMeta {
   groupId?: string | null;
   sessionVersion?: number;
   lastSeenAt?: string;
+  recentIdempotencyKeys?: TraineeProfile['recentIdempotencyKeys'];
+  recentMcpIdempotencyKeys?: TraineeProfile['recentMcpIdempotencyKeys'];
 }
 
-function mapRowToTrainee(row: Record<string, unknown>): TraineeProfile {
+export function mapRowToTrainee(row: Record<string, unknown>): TraineeProfile {
   const name = String(row.name || 'מתאמן');
   const rawLogs =
     row.logs && typeof row.logs === 'object'
@@ -403,6 +405,12 @@ function mapRowToTrainee(row: Record<string, unknown>): TraineeProfile {
       ? embeddedMeta.pushHistory
       : [],
     logs: rawLogs as TraineeProfile['logs'],
+    recentIdempotencyKeys: Array.isArray(embeddedMeta.recentIdempotencyKeys)
+      ? embeddedMeta.recentIdempotencyKeys
+      : [],
+    recentMcpIdempotencyKeys: Array.isArray(embeddedMeta.recentMcpIdempotencyKeys)
+      ? embeddedMeta.recentMcpIdempotencyKeys
+      : [],
     sessionVersion: Math.max(
       1,
       Number(row.session_version) || 1,
@@ -2343,7 +2351,7 @@ export async function deleteTemplateFromSupabase(templateId: string) {
   }
 }
 
-function packTraineeLogsWithMeta(t: TraineeProfile) {
+export function packTraineeLogsWithMeta(t: TraineeProfile) {
   return {
     ...t.logs,
     __profile_meta: {
@@ -2387,6 +2395,9 @@ function packTraineeLogsWithMeta(t: TraineeProfile) {
       groupId: t.groupId || null,
       sessionVersion: Math.max(1, Number(t.sessionVersion) || 1),
       lastSeenAt: t.lastSeenAt,
+      // Without these two lines the keys live only in memory and are dropped on every save.
+      recentIdempotencyKeys: t.recentIdempotencyKeys || [],
+      recentMcpIdempotencyKeys: t.recentMcpIdempotencyKeys || [],
     },
   };
 }
