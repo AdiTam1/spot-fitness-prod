@@ -272,3 +272,85 @@ describe('createMcpServer error handling', () => {
     await client.close();
   });
 });
+
+describe('/api/mcp browser agents (CORS for allowlisted origins only)', () => {
+  const ALLOWED = 'https://agent.example';
+  const opts = (origin?: string, extra: Record<string, string> = {}) =>
+    mcp.OPTIONS(
+      new NextRequest('http://localhost/api/mcp', {
+        method: 'OPTIONS',
+        headers: {
+          'x-real-ip': `192.0.2.${(n++ % 250) + 1}`,
+          ...(origin ? { origin, 'access-control-request-method': 'POST', 'access-control-request-headers': 'authorization,content-type' } : {}),
+          ...extra,
+        },
+      })
+    );
+  const list = (origin?: string) =>
+    mcp.POST(
+      new NextRequest('http://localhost/api/mcp', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: `Bearer ${TOKEN}`,
+          'x-real-ip': `203.0.113.${(n++ % 250) + 1}`,
+          ...(origin ? { origin } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method: 'tools/list', params: {} }),
+      })
+    );
+
+  it('an unlisted Origin is rejected with a reason, and the reason is logged without leaking into CORS', async () => {
+    const res = await list('https://evil.example');
+    assert.equal(res.status, 403);
+    assert.deepEqual(await res.json(), { error: 'Forbidden', reason: 'origin_not_allowed' });
+    assert.equal(res.headers.get('access-control-allow-origin'), null);
+  });
+
+  it('preflight: allowlisted origin gets CORS headers, an unlisted one gets 403 and none', async () => {
+    env.MCP_POC_ALLOWED_ORIGINS = ALLOWED;
+    const ok = await opts(ALLOWED);
+    assert.equal(ok.status, 204);
+    assert.equal(ok.headers.get('access-control-allow-origin'), ALLOWED);
+    assert.match(ok.headers.get('access-control-allow-headers') || '', /authorization/);
+    assert.equal(ok.headers.get('access-control-allow-credentials'), null, 'credentials must never be allowed');
+    assert.notEqual(ok.headers.get('access-control-allow-origin'), '*');
+    const bad = await opts('https://evil.example');
+    assert.equal(bad.status, 403);
+    assert.equal(bad.headers.get('access-control-allow-origin'), null);
+    delete env.MCP_POC_ALLOWED_ORIGINS;
+  });
+
+  it('a real call from an allowlisted origin works and carries ACAO; without Origin there is no CORS header', async () => {
+    env.MCP_POC_ALLOWED_ORIGINS = ALLOWED;
+    const withOrigin = await list(ALLOWED);
+    assert.equal(withOrigin.status, 200);
+    assert.equal(withOrigin.headers.get('access-control-allow-origin'), ALLOWED);
+    assert.match(withOrigin.headers.get('vary') || '', /Origin/i);
+    const noOrigin = await list();
+    assert.equal(noOrigin.status, 200);
+    assert.equal(noOrigin.headers.get('access-control-allow-origin'), null);
+    delete env.MCP_POC_ALLOWED_ORIGINS;
+  });
+
+  it('a request without a token from an allowlisted origin is still 401 (CORS is not authentication)', async () => {
+    env.MCP_POC_ALLOWED_ORIGINS = ALLOWED;
+    const res = await mcp.POST(
+      new NextRequest('http://localhost/api/mcp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', origin: ALLOWED, 'x-real-ip': '192.0.2.250' },
+        body: '{}',
+      })
+    );
+    assert.equal(res.status, 401);
+    delete env.MCP_POC_ALLOWED_ORIGINS;
+  });
+
+  it('OPTIONS fails closed (404) when the PoC is not configured', async () => {
+    const t = env.MCP_POC_TOKEN;
+    delete env.MCP_POC_TOKEN;
+    assert.equal((await opts(ALLOWED)).status, 404);
+    env.MCP_POC_TOKEN = t;
+  });
+});

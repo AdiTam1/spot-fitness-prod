@@ -24,7 +24,7 @@ import { checkRateLimit, getClientIp } from '@/lib/serverAuth';
 import { consumePersistentRateLimitsSql } from '@/lib/supabase';
 import { readJsonBounded } from '@/lib/boundedBody';
 import { createMcpServer } from '@/lib/mcpServer';
-import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
+import { withTelemetryHandler, type ApiTelemetryContext } from '@/lib/telemetry/withApiTelemetry';
 
 export const dynamic = 'force-dynamic';
 export const fetchCache = 'force-no-store';
@@ -75,6 +75,26 @@ function originAllowed(request: NextRequest): boolean {
   return allowed.includes(origin);
 }
 
+/** Printable-ASCII, length-capped copy of the Origin header for logs (attacker-controlled). */
+function safeOrigin(request: NextRequest): string {
+  return (request.headers.get('origin') || '').slice(0, 120).replace(/[^\x20-\x7e]/g, '?');
+}
+
+const CORS_ALLOW_HEADERS = 'authorization, content-type, accept, mcp-protocol-version, mcp-session-id, last-event-id';
+
+/**
+ * CORS only for explicitly allowlisted origins (MCP_POC_ALLOWED_ORIGINS). Never wildcard, never credentials:
+ * the token travels in the Authorization header, not in cookies.
+ */
+function withCors(request: NextRequest, response: NextResponse): NextResponse {
+  const origin = request.headers.get('origin');
+  if (origin && originAllowed(request)) {
+    response.headers.set('Access-Control-Allow-Origin', origin);
+    response.headers.append('Vary', 'Origin');
+  }
+  return response;
+}
+
 function bearerMatches(request: NextRequest, expected: string): boolean {
   const m = /^Bearer\s+(\S+)$/i.exec(request.headers.get('authorization') || '');
   if (!m) return false;
@@ -92,13 +112,13 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
 const rpcError = (status: number, code: number, message: string) =>
   json(status, { jsonrpc: '2.0', error: { code, message }, id: null });
 
-export const POST = withTelemetryHandler('/api/mcp', async (request, ctx) => {
+async function handlePost(request: NextRequest, ctx: ApiTelemetryContext): Promise<NextResponse> {
   const config = getPocConfig();
   if (!config) return json(404, { error: 'Not found' });
 
   if (!originAllowed(request)) {
-    ctx.setErrorCode('MCP_ORIGIN_REJECTED', 'origin not allowed');
-    return json(403, { error: 'Forbidden' });
+    ctx.setErrorCode('MCP_ORIGIN_REJECTED', `origin not allowed: ${safeOrigin(request)}`);
+    return json(403, { error: 'Forbidden', reason: 'origin_not_allowed' });
   }
 
   const ip = getClientIp(request);
@@ -180,6 +200,31 @@ export const POST = withTelemetryHandler('/api/mcp', async (request, ctx) => {
     await transport.close().catch(() => undefined);
     await server.close().catch(() => undefined);
   }
+}
+
+export const POST = withTelemetryHandler('/api/mcp', async (request, ctx) =>
+  withCors(request, await handlePost(request, ctx))
+);
+
+/** CORS preflight: answered without credentials; only allowlisted origins get CORS headers (others: 403). */
+export const OPTIONS = withTelemetryHandler('/api/mcp', async (request) => {
+  if (!getPocConfig()) return json(404, { error: 'Not found' });
+  if (!request.headers.get('origin')) {
+    return new NextResponse(null, { status: 204, headers: { Allow: 'POST, OPTIONS', 'Cache-Control': 'no-store' } });
+  }
+  if (!originAllowed(request)) return json(403, { error: 'Forbidden', reason: 'origin_not_allowed' });
+  return withCors(
+    request,
+    new NextResponse(null, {
+      status: 204,
+      headers: {
+        'Access-Control-Allow-Methods': 'POST, OPTIONS',
+        'Access-Control-Allow-Headers': CORS_ALLOW_HEADERS,
+        'Access-Control-Max-Age': '600',
+        'Cache-Control': 'no-store',
+      },
+    })
+  );
 });
 
 // Stateless server: no standalone SSE stream and no session to delete.
