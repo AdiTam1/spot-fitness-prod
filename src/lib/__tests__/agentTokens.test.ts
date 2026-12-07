@@ -219,6 +219,38 @@ describe('agent tokens: authentication on /api/mcp', () => {
   });
 });
 
+describe('agent tokens: audit, audience and bloat', () => {
+  it('audit metadata keys survive telemetry redaction (a key containing "token" would be masked)', async () => {
+    const { sanitizeTelemetryMetadata } = await import('../telemetry/redact');
+    const out = sanitizeTelemetryMetadata({ agentId: 'abc123', agentName: 'Claude' });
+    assert.equal(out.agentId, 'abc123');
+    assert.equal(out.agentName, 'Claude');
+    assert.equal(sanitizeTelemetryMetadata({ agentTokenId: 'abc123' }).agentTokenId, '[REDACTED]', 'documents why the key is not named *token*');
+  });
+
+  it('a personal token authenticates nothing but /api/mcp (no audience confusion with the app API)', async () => {
+    const { token } = await (await create({ name: 'Audience' })).json();
+    const viaData = await data.GET(mk('/api/data?fullHistory=1', 'GET', { authorization: `Bearer ${token}` }));
+    assert.equal(viaData.status, 401);
+    const viaMgmt = await mgmt.GET(mk('/api/agent-tokens', 'GET', { authorization: `Bearer ${token}` }));
+    assert.equal(viaMgmt.status, 401, 'an agent token cannot list or create tokens (no privilege escalation)');
+    const viaCreate = await mgmt.POST(mk('/api/agent-tokens', 'POST', { authorization: `Bearer ${token}` }, { action: 'revoke-all' }));
+    assert.equal(viaCreate.status, 401);
+    await post({ action: 'revoke-all' });
+  });
+
+  it('create/revoke loops cannot grow the stored list without bound', async () => {
+    for (let i = 0; i < 12; i++) {
+      const r = await create({ name: `loop${i}` });
+      assert.equal(r.status, 201);
+      await post({ action: 'revoke', id: (await r.json()).id });
+    }
+    const { getSingleTraineeFromServer } = await import('../serverStore');
+    const t = await getSingleTraineeFromServer(traineeId);
+    assert.ok((t!.agentTokens || []).length <= 5 + 1, `stored ${(t!.agentTokens || []).length}`);
+  });
+});
+
 describe('agent tokens: password guessing on the creation form', () => {
   it('locks creation after 5 wrong passwords, even for the correct one (runs last: it locks the user)', async () => {
     const codes: number[] = [];

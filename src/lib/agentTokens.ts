@@ -98,8 +98,13 @@ export async function authenticateAgentToken(token: string, now = Date.now()): P
   return entry ? { traineeId: trainee.id, entry } : null;
 }
 
+/** Drops tombstones older than 30 days and keeps at most MAX_TOMBSTONES of the rest, so create/revoke loops cannot bloat the trainee row. */
+const MAX_TOMBSTONES = 5;
 function prune(list: AgentTokenEntry[], now: number): AgentTokenEntry[] {
-  return list.filter((e) => !e.revokedAt || now - Date.parse(e.revokedAt) < REVOKED_RETENTION_MS);
+  const recent = list.filter((e) => !e.revokedAt || now - Date.parse(e.revokedAt) < REVOKED_RETENTION_MS);
+  const dead = recent.filter((e) => e.revokedAt).sort((a, b) => Date.parse(b.revokedAt!) - Date.parse(a.revokedAt!));
+  const drop = new Set(dead.slice(MAX_TOMBSTONES).map((e) => e.id));
+  return recent.filter((e) => !drop.has(e.id));
 }
 
 export type CreateAgentTokenResult =

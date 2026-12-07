@@ -116,7 +116,7 @@ export const POST = withTelemetryHandler('/api/agent-tokens', async (request: Ne
           code: created.code,
         });
       }
-      audit('agent_token.create', 'success', { agentTokenId: created.entry.id, preset });
+      audit('agent_token.create', 'success', { agentId: created.entry.id, preset });
       const serverUrl = `${request.nextUrl.origin}/api/mcp`;
       return json(201, {
         token: created.token, // shown once, never stored in clear
@@ -128,7 +128,7 @@ export const POST = withTelemetryHandler('/api/agent-tokens', async (request: Ne
     case 'revoke': {
       const id = typeof b.id === 'string' ? b.id.slice(0, 40) : '';
       const ok = id ? await revokeAgentToken(who.id, id) : false;
-      audit('agent_token.revoke', ok ? 'success' : 'denied', { agentTokenId: id });
+      audit('agent_token.revoke', ok ? 'success' : 'denied', { agentId: id });
       return ok ? json(200, { ok: true }) : json(404, { error: 'Not found' });
     }
     case 'revoke-all': {
