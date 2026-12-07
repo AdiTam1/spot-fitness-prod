@@ -1,0 +1,230 @@
+/**
+ * Personal agent tokens (MCP stage 1): management route + authentication on /api/mcp, in-process against the local store.
+ */
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { NextRequest } from 'next/server';
+
+const env = process.env as Record<string, string | undefined>;
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'spot-agent-it-'));
+const originalCwd = process.cwd();
+process.chdir(tmp);
+for (const k of ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_ANON_KEY', 'NEXT_PUBLIC_SUPABASE_URL', 'NEXT_PUBLIC_SUPABASE_ANON_KEY']) delete env[k];
+env.NODE_ENV = 'test';
+env.AUTH_SECRET = 'agent-test-secret';
+env.COACH_EMAIL = 'admin@agent.test';
+env.COACH_PASSWORD = 'Admin-Pass-1';
+env.COACH_INVITE_CODE = 'agent-invite';
+delete env.MCP_POC_TOKEN;
+delete env.MCP_POC_TRAINEE_ID;
+delete env.MCP_AGENT_TOKENS_ENABLED;
+
+type Handler = (req: NextRequest) => Promise<Response> | Response;
+let mcp: Record<string, Handler>;
+let mgmt: Record<string, Handler>;
+let data: Record<string, Handler>;
+let lib: typeof import('../agentTokens');
+let water: typeof import('../mcpWater');
+let n = 0;
+let cookie = '';
+let traineeId = '';
+const PASSWORD = 'M-Pass-12345';
+
+function mk(url: string, method: string, headers: Record<string, string>, body?: unknown) {
+  const h: Record<string, string> = { 'x-real-ip': `203.0.113.${(n++ % 250) + 1}`, ...headers };
+  if (body !== undefined) h['content-type'] = 'application/json';
+  return new NextRequest(`http://localhost${url}`, { method, headers: h, body: body !== undefined ? JSON.stringify(body) : undefined });
+}
+const post = (body: unknown, c: string | null = cookie) =>
+  mgmt.POST(mk('/api/agent-tokens', 'POST', c ? { cookie: c } : {}, body));
+const create = (extra: Record<string, unknown> = {}) =>
+  post({ action: 'create', name: 'Claude', preset: 'water_only', password: PASSWORD, acknowledgedNoPaste: true, ...extra });
+let rpcId = 0;
+const rpc = (method: string, params: unknown, token: string | null, ip?: string) =>
+  mcp.POST(
+    mk('/api/mcp', 'POST', {
+      accept: 'application/json, text/event-stream',
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(ip ? { 'x-real-ip': ip } : {}),
+    }, { jsonrpc: '2.0', id: ++rpcId, method, params })
+  );
+const water250 = (token: string, key: string) =>
+  rpc('tools/call', { name: 'log_water', arguments: { amount_ml: 250, idempotency_key: key } }, token);
+const list = async () => (await (await mgmt.GET(mk('/api/agent-tokens', 'GET', { cookie }))).json());
+
+before(async () => {
+  const sess = (await import('../../app/api/auth/session/route')) as unknown as Record<string, Handler>;
+  mcp = (await import('../../app/api/mcp/route')) as unknown as Record<string, Handler>;
+  mgmt = (await import('../../app/api/agent-tokens/route')) as unknown as Record<string, Handler>;
+  data = (await import('../../app/api/data/route')) as unknown as Record<string, Handler>;
+  lib = await import('../agentTokens');
+  water = await import('../mcpWater');
+  const res = await sess.POST(
+    mk('/api/auth/session', 'POST', {}, { action: 'register', name: 'Agent Trainee', email: 'a@agent.test', password: PASSWORD, inviteCode: 'agent-invite' })
+  );
+  traineeId = (await res.json()).user.id;
+  cookie = res.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))!.split(';')[0];
+});
+after(() => {
+  process.chdir(originalCwd);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+describe('agent tokens: kill switch', () => {
+  it('everything answers 404 while MCP_AGENT_TOKENS_ENABLED is not "true"', async () => {
+    assert.equal((await mgmt.GET(mk('/api/agent-tokens', 'GET', { cookie }))).status, 404);
+    assert.equal((await create()).status, 404);
+    assert.equal((await rpc('tools/list', {}, 'spot_pat_x.y')).status, 404);
+    env.MCP_AGENT_TOKENS_ENABLED = 'true';
+  });
+});
+
+describe('agent tokens: creation', () => {
+  it('needs a session, the acknowledgement, a preset, and the account password', async () => {
+    assert.equal((await post({ action: 'create' }, null)).status, 401);
+    assert.equal((await create({ acknowledgedNoPaste: false })).status, 400);
+    assert.equal((await create({ preset: 'everything' })).status, 400);
+    const wrong = await create({ password: 'wrong-password' });
+    assert.equal(wrong.status, 403);
+    assert.equal((await wrong.json()).code, 'BAD_PASSWORD');
+    assert.equal((await create({ name: '   ' })).status, 400);
+    assert.deepEqual((await list()).tokens, []);
+  });
+
+  it('returns the raw token once; the list and the client payload never contain secrets or hashes', async () => {
+    const res = await create({ name: 'Claude' });
+    assert.equal(res.status, 201);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const body = await res.json();
+    assert.match(body.token, /^spot_pat_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/);
+    assert.ok(!body.connectionPrompt.includes(body.token), 'the prompt must never contain the token');
+    assert.match(body.connectionPrompt, /do NOT ask me to paste the token/);
+    const listed = await list();
+    assert.equal(listed.tokens.length, 1);
+    assert.ok(!JSON.stringify(listed).includes(body.token.split('.')[1]));
+    assert.ok(!('hash' in listed.tokens[0]));
+    const dataRes = await data.GET(mk('/api/data?fullHistory=1', 'GET', { cookie }));
+    const payload = JSON.stringify(await dataRes.json());
+    assert.ok(!payload.includes('agentTokens'), '/api/data must not expose agentTokens');
+    await post({ action: 'revoke-all' });
+  });
+
+  it('strips direction-control characters from names and caps their length', () => {
+    assert.equal(lib.sanitizeAgentName('‮evil‏<b>x'), 'evilbx');
+    assert.equal(lib.sanitizeAgentName('a'.repeat(100)).length, 40);
+  });
+
+  it('caps active tokens at 5, and a revoked slot can be reused', async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) ids.push((await (await create({ name: `a${i}` })).json()).id);
+    const sixth = await create({ name: 'a6' });
+    assert.equal(sixth.status, 409);
+    assert.equal((await post({ action: 'revoke', id: ids[0] })).status, 200);
+    assert.equal((await create({ name: 'a7' })).status, 201);
+    await post({ action: 'revoke-all' });
+  });
+});
+
+describe('agent tokens: authentication on /api/mcp', () => {
+  it('a live token lists only log_water, writes water, and records lastUsedAt', async () => {
+    const { token, id } = await (await create({ name: 'Instinct' })).json();
+    const tools = (await (await rpc('tools/list', {}, token)).json()).result.tools as { name: string }[];
+    assert.deepEqual(tools.map((t) => t.name), ['log_water']);
+    const res = await water250(token, 'agent-drink-0001');
+    assert.equal(res.status, 200);
+    assert.notEqual((await res.json()).result.isError, true);
+    const entry = (await list()).tokens.find((t: { id: string }) => t.id === id);
+    assert.ok(entry.lastUsedAt, 'lastUsedAt is recorded');
+    await post({ action: 'revoke', id });
+  });
+
+  it('rejects malformed, unknown-trainee and wrong-secret tokens with 401', async () => {
+    const { token } = await (await create({ name: 'T' })).json();
+    const [prefix, secret] = token.split('.');
+    const wrongSecret = `${prefix}.${secret.slice(0, -1)}${secret.endsWith('A') ? 'B' : 'A'}`;
+    const unknownTrainee = `spot_pat_${Buffer.from('ghost-id').toString('base64url')}.${secret}`;
+    for (const bad of ['spot_pat_', 'spot_pat_x.y', wrongSecret, unknownTrainee]) {
+      assert.equal((await rpc('tools/list', {}, bad)).status, 401, bad);
+    }
+    assert.equal((await rpc('tools/list', {}, token)).status, 200);
+    await post({ action: 'revoke-all' });
+  });
+
+  it('revoking one token is immediate and leaves the others working', async () => {
+    const a = await (await create({ name: 'A' })).json();
+    const b = await (await create({ name: 'B' })).json();
+    assert.equal((await rpc('tools/list', {}, a.token)).status, 200);
+    assert.equal((await post({ action: 'revoke', id: a.id })).status, 200);
+    assert.equal((await rpc('tools/list', {}, a.token)).status, 401);
+    assert.equal((await rpc('tools/list', {}, b.token)).status, 200);
+    assert.equal((await post({ action: 'revoke', id: a.id })).status, 404, 'already revoked');
+    await post({ action: 'revoke-all' });
+  });
+
+  it('a revoke that lands after authentication still blocks the write (re-checked inside the CAS)', async () => {
+    const { token, id } = await (await create({ name: 'Race' })).json();
+    const parsed = lib.parseAgentToken(token)!;
+    const hash = lib.hashSecret(parsed.secret);
+    await post({ action: 'revoke', id });
+    const res = await water.logWaterForTrainee(traineeId, 250, 'race-key-0001', { agentToken: { id, hash } });
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.code, 'REVOKED');
+  });
+
+  it('the master switch disconnects every agent at once and can be turned back on', async () => {
+    const { token } = await (await create({ name: 'Switch' })).json();
+    assert.equal((await rpc('tools/list', {}, token)).status, 200);
+    assert.equal((await post({ action: 'set-access', disabled: true })).status, 200);
+    assert.equal((await rpc('tools/list', {}, token)).status, 401);
+    assert.equal((await list()).accessDisabled, true);
+    await post({ action: 'set-access', disabled: false });
+    assert.equal((await rpc('tools/list', {}, token)).status, 200);
+    const all = await post({ action: 'revoke-all' });
+    assert.ok((await all.json()).revoked >= 1);
+    assert.equal((await rpc('tools/list', {}, token)).status, 401);
+  });
+
+  it('expired tokens are refused', () => {
+    const secret = 'S'.repeat(43);
+    const t = {
+      status: 'active' as const,
+      agentTokens: [{ id: 'x', name: 'x', hash: lib.hashSecret(secret), scopes: ['water:write' as const], preset: 'water_only' as const, createdAt: '2026-01-01T00:00:00Z', expiresAt: '2026-02-01T00:00:00Z' }],
+    };
+    assert.ok(lib.findLiveAgentToken(t, secret, Date.parse('2026-01-15T00:00:00Z')));
+    assert.equal(lib.findLiveAgentToken(t, secret, Date.parse('2026-03-01T00:00:00Z')), null);
+  });
+
+  it('requests without any credential are plain 401s and never lock an IP out; wrong credentials still do', async () => {
+    const ip = '192.0.2.77';
+    for (let i = 0; i < 25; i++) assert.equal((await rpc('tools/list', {}, null, ip)).status, 401);
+    const { token } = await (await create({ name: 'Shared IP' })).json();
+    assert.equal((await rpc('tools/list', {}, token, ip)).status, 200, 'discovery traffic must not lock out a real client');
+    const bad = 'spot_pat_x.y';
+    const codes: number[] = [];
+    for (let i = 0; i < 14; i++) codes.push((await rpc('tools/list', {}, bad, '192.0.2.78')).status);
+    assert.ok(codes.includes(429), 'repeated wrong credentials are throttled');
+    await post({ action: 'revoke-all' });
+  });
+
+  it('the stage 0 static token keeps working next to personal tokens', async () => {
+    const STATIC = 'mcp-poc-token-0123456789abcdef0123456789abcdef';
+    env.MCP_POC_TOKEN = STATIC;
+    env.MCP_POC_TRAINEE_ID = traineeId;
+    env.MCP_POC_SESSION_VERSION = '1';
+    assert.equal((await rpc('tools/list', {}, STATIC)).status, 200);
+    delete env.MCP_POC_TOKEN;
+  });
+});
+
+describe('agent tokens: password guessing on the creation form', () => {
+  it('locks creation after 5 wrong passwords, even for the correct one (runs last: it locks the user)', async () => {
+    const codes: number[] = [];
+    for (let i = 0; i < 6; i++) codes.push((await create({ password: `guess-${i}-xxxxxx` })).status);
+    assert.ok(codes.includes(403) && codes.includes(429), `got ${codes}`);
+    assert.equal(codes.indexOf(429) <= 5, true, 'locked within 5 wrong attempts (earlier tests already spent some)');
+    assert.equal((await create()).status, 429, 'the correct password is refused while locked');
+  });
+});

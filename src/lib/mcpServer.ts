@@ -16,6 +16,10 @@ import {
 export interface McpServerDeps {
   /** Revocation pin, see logWaterForTrainee. */
   requiredSessionVersion?: number;
+  /** Personal agent token behind this server instance (absent for the stage 0 static token). */
+  agentToken?: { id: string; hash: string };
+  /** Granted scopes; tools outside them are not registered. Defaults to all (stage 0 static token). */
+  scopes?: readonly string[];
   logWater?: typeof logWaterForTrainee;
   /** Called once per tool call (success, rejection or internal failure) for the audit trail. */
   onToolResult?: (event: { tool: 'log_water'; status: 'success' | 'denied' | 'failed'; result?: LogWaterResult }) => void;
@@ -26,6 +30,10 @@ export interface McpServerDeps {
 export function createMcpServer(traineeId: string, deps: McpServerDeps = {}): McpServer {
   const logWater = deps.logWater ?? logWaterForTrainee;
   const server = new McpServer({ name: 'spot-fitness', version: '0.1.0' });
+
+  // Scope gate: a tool the token may not use is not listed at all (and cannot be called).
+  const scopes = deps.scopes;
+  if (scopes && !scopes.includes('water:write')) return server;
 
   server.registerTool(
     'log_water',
@@ -57,6 +65,7 @@ export function createMcpServer(traineeId: string, deps: McpServerDeps = {}): Mc
       try {
         result = await logWater(traineeId, amount_ml, idempotency_key, {
           requiredSessionVersion: deps.requiredSessionVersion,
+          agentToken: deps.agentToken,
         });
       } catch (error) {
         // Never forward DB/driver error text to the agent: it can contain internals.

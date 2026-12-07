@@ -52,6 +52,8 @@ export function sanitizeTraineeForClient(
   const {
     recentIdempotencyKeys: _ignoredIdem,
     recentMcpIdempotencyKeys: _ignoredMcpIdem,
+    agentTokens: _ignoredAgentTokens,
+    agentAccessDisabled: _ignoredAgentAccess,
     ...publicFields
   } = trainee;
   return {

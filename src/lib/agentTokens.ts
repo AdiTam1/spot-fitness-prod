@@ -1,0 +1,213 @@
+/**
+ * Personal agent tokens (MCP stage 1).
+ *
+ * A trainee creates a named token per agent (Claude, Instinct, ...). Only sha256(secret) is stored, inside the
+ * trainee's own profile meta (`agentTokens`), so there is no new table and the existing CAS store applies.
+ * Token format: `spot_pat_<base64url(traineeId)>.<43 chars base64url secret>`; the id prefix makes lookup a single
+ * trainee read (no cross-trainee scan). Revocation is a stored flag checked on every call and re-checked inside the
+ * write transaction, so it is effective immediately.
+ *
+ * Scopes are stored as an explicit list (never a wildcard): tools added later do not widen existing tokens.
+ */
+import crypto from 'node:crypto';
+import { getSingleTraineeFromServer, updateTraineeAtomic } from '@/lib/serverStore';
+import type { AgentPreset, AgentScope, AgentTokenEntry, TraineeProfile } from '@/types/nutrition';
+
+export const AGENT_TOKEN_PREFIX = 'spot_pat_';
+export const MAX_ACTIVE_AGENT_TOKENS = 5;
+export const MAX_AGENT_TOKEN_NAME = 40;
+const REVOKED_RETENTION_MS = 30 * 24 * 3600 * 1000;
+const TOKEN_RE = /^spot_pat_([A-Za-z0-9_-]{1,300})\.([A-Za-z0-9_-]{43})$/;
+
+export const AGENT_PRESETS: Record<AgentPreset, { scopes: AgentScope[] }> = {
+  water_only: { scopes: ['water:write'] },
+};
+
+export function agentTokensEnabled(): boolean {
+  return process.env.MCP_AGENT_TOKENS_ENABLED === 'true';
+}
+
+export function hashSecret(secret: string): string {
+  return crypto.createHash('sha256').update(secret).digest('hex');
+}
+
+function toB64url(s: string): string {
+  return Buffer.from(s, 'utf8').toString('base64url');
+}
+function fromB64url(s: string): string | null {
+  try {
+    const out = Buffer.from(s, 'base64url').toString('utf8');
+    return out && toB64url(out) === s ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseAgentToken(token: string): { traineeId: string; secret: string } | null {
+  const m = TOKEN_RE.exec(token);
+  if (!m) return null;
+  const traineeId = fromB64url(m[1]);
+  return traineeId ? { traineeId, secret: m[2] } : null;
+}
+
+export function sanitizeAgentName(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\u0000-\u001f\u007f‎‏‪-‮⁦-⁩<>]/g, '')
+    .trim()
+    .slice(0, MAX_AGENT_TOKEN_NAME);
+}
+
+function entryIsLive(e: AgentTokenEntry, now: number): boolean {
+  if (e.revokedAt) return false;
+  if (e.expiresAt && Date.parse(e.expiresAt) <= now) return false;
+  return true;
+}
+
+/** Constant-time lookup over ALL entries (no early exit), so timing does not reveal which one matched. */
+export function findLiveAgentToken(
+  t: Pick<TraineeProfile, 'agentTokens' | 'agentAccessDisabled' | 'status'>,
+  secret: string,
+  now = Date.now()
+): AgentTokenEntry | null {
+  const given = Buffer.from(hashSecret(secret), 'hex');
+  let found: AgentTokenEntry | null = null;
+  for (const e of t.agentTokens || []) {
+    const stored = Buffer.from(typeof e.hash === 'string' ? e.hash : '', 'hex');
+    const match = stored.length === given.length && crypto.timingSafeEqual(stored, given);
+    if (match && entryIsLive(e, now)) found = e;
+  }
+  if (!found) return null;
+  if (t.agentAccessDisabled === true) return null;
+  if ((t.status || 'active') !== 'active') return null;
+  return found;
+}
+
+export type AgentAuthResult = { traineeId: string; entry: AgentTokenEntry };
+
+/** Resolve a raw bearer token to its live entry, or null (unknown, malformed, revoked, expired, disabled, inactive). */
+export async function authenticateAgentToken(token: string, now = Date.now()): Promise<AgentAuthResult | null> {
+  const parsed = parseAgentToken(token);
+  if (!parsed) return null;
+  const trainee = await getSingleTraineeFromServer(parsed.traineeId);
+  if (!trainee) {
+    findLiveAgentToken({ agentTokens: [], status: 'active' }, parsed.secret, now); // keep the work comparable
+    return null;
+  }
+  const entry = findLiveAgentToken(trainee, parsed.secret, now);
+  return entry ? { traineeId: trainee.id, entry } : null;
+}
+
+function prune(list: AgentTokenEntry[], now: number): AgentTokenEntry[] {
+  return list.filter((e) => !e.revokedAt || now - Date.parse(e.revokedAt) < REVOKED_RETENTION_MS);
+}
+
+export type CreateAgentTokenResult =
+  | { ok: true; token: string; entry: AgentTokenEntry }
+  | { ok: false; code: 'INVALID_INPUT' | 'LIMIT' | 'NOT_FOUND' | 'INACTIVE' };
+
+export async function createAgentToken(
+  traineeId: string,
+  input: { name: string; preset: AgentPreset; expiresInDays?: number },
+  now = new Date()
+): Promise<CreateAgentTokenResult> {
+  const name = sanitizeAgentName(input.name);
+  const preset = AGENT_PRESETS[input.preset];
+  if (!name || !preset) return { ok: false, code: 'INVALID_INPUT' };
+  const days = input.expiresInDays;
+  if (days !== undefined && (!Number.isInteger(days) || days < 1 || days > 365)) {
+    return { ok: false, code: 'INVALID_INPUT' };
+  }
+
+  const secret = crypto.randomBytes(32).toString('base64url');
+  const entry: AgentTokenEntry = {
+    id: crypto.randomBytes(8).toString('hex'),
+    name,
+    hash: hashSecret(secret),
+    scopes: [...preset.scopes],
+    preset: input.preset,
+    createdAt: now.toISOString(),
+    ...(days ? { expiresAt: new Date(now.getTime() + days * 86400000).toISOString() } : {}),
+  };
+
+  let outcome: CreateAgentTokenResult | null = null;
+  const { prev } = await updateTraineeAtomic(traineeId, (t) => {
+    outcome = null;
+    if ((t.status || 'active') !== 'active') {
+      outcome = { ok: false, code: 'INACTIVE' };
+      return t;
+    }
+    const list = prune(t.agentTokens || [], now.getTime());
+    if (list.filter((e) => entryIsLive(e, now.getTime())).length >= MAX_ACTIVE_AGENT_TOKENS) {
+      outcome = { ok: false, code: 'LIMIT' };
+      return t;
+    }
+    outcome = { ok: true, token: `${AGENT_TOKEN_PREFIX}${toB64url(traineeId)}.${secret}`, entry };
+    return { ...t, agentTokens: [...list, entry] };
+  });
+  if (!prev) return { ok: false, code: 'NOT_FOUND' };
+  return outcome ?? { ok: false, code: 'NOT_FOUND' };
+}
+
+/** Revoke one token (tombstone keeps id/name for the audit trail; the hash is wiped). Returns false if not found. */
+export async function revokeAgentToken(traineeId: string, tokenId: string, now = new Date()): Promise<boolean> {
+  let hit = false;
+  await updateTraineeAtomic(traineeId, (t) => {
+    hit = false;
+    const list = (t.agentTokens || []).map((e) => {
+      if (e.id !== tokenId || e.revokedAt) return e;
+      hit = true;
+      return { ...e, hash: '', revokedAt: now.toISOString() };
+    });
+    return hit ? { ...t, agentTokens: list } : t;
+  });
+  return hit;
+}
+
+/** "Disconnect all agents": used by the UI button and by password change (when the user keeps the checkbox on). */
+export async function revokeAllAgentTokens(traineeId: string, now = new Date()): Promise<number> {
+  let count = 0;
+  await updateTraineeAtomic(traineeId, (t) => {
+    count = 0;
+    const list = (t.agentTokens || []).map((e) => {
+      if (e.revokedAt) return e;
+      count++;
+      return { ...e, hash: '', revokedAt: now.toISOString() };
+    });
+    return count ? { ...t, agentTokens: list } : t;
+  });
+  return count;
+}
+
+export async function setAgentAccessDisabled(traineeId: string, disabled: boolean): Promise<boolean> {
+  const { prev } = await updateTraineeAtomic(traineeId, (t) =>
+    (t.agentAccessDisabled === true) === disabled ? t : { ...t, agentAccessDisabled: disabled }
+  );
+  return Boolean(prev);
+}
+
+/** What the UI may see: never the hash. */
+export function publicAgentTokens(t: Pick<TraineeProfile, 'agentTokens'>, now = Date.now()) {
+  return (t.agentTokens || []).map((e) => ({
+    id: e.id,
+    name: e.name,
+    scopes: e.scopes,
+    preset: e.preset,
+    createdAt: e.createdAt,
+    expiresAt: e.expiresAt,
+    lastUsedAt: e.lastUsedAt,
+    revokedAt: e.revokedAt,
+    active: entryIsLive(e, now),
+  }));
+}
+
+/** Copyable prompt for the user's agent. Deliberately contains NO token. */
+export function buildAgentConnectionPrompt(serverUrl: string): string {
+  return [
+    'I want to connect you to my SPOT Fitness account through an MCP connector.',
+    `MCP server URL: ${serverUrl}`,
+    'Tool available: log_water (adds water to today\'s intake).',
+    'Authentication: a bearer token that I enter myself in the connector / secret settings.',
+    'IMPORTANT: do NOT ask me to paste the token into this chat, and if I paste it here anyway, tell me to revoke it and create a new one.',
+  ].join('\n');
+}

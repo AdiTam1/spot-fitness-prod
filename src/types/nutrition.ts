@@ -1256,6 +1256,10 @@ export interface TraineeProfile {
   recentIdempotencyKeys?: { key: string; action: string; at: string }[];
   /** Agent (MCP) write keys. Kept apart from recentIdempotencyKeys so agent traffic cannot evict the offline-outbox keys. */
   recentMcpIdempotencyKeys?: { key: string; action: string; at: string }[];
+  /** Personal agent tokens (hashes only). Server-owned: stripped from client payloads, managed via /api/agent-tokens. */
+  agentTokens?: AgentTokenEntry[];
+  /** Master switch: when true every agent token of this trainee is refused (instant "disconnect all"). */
+  agentAccessDisabled?: boolean;
   createdAt?: string;
 }
 
@@ -1266,4 +1270,21 @@ export interface AuthSessionUser {
   role: UserRole;
   status: AccountStatus;
   sv?: number;
+}
+
+
+export type AgentScope = 'water:write';
+export type AgentPreset = 'water_only';
+
+/** One personal agent token. `hash` is sha256(secret) in hex; the raw token is shown once at creation and never stored. */
+export interface AgentTokenEntry {
+  id: string;
+  name: string;
+  hash: string;
+  scopes: AgentScope[];
+  preset: AgentPreset;
+  createdAt: string;
+  expiresAt?: string;
+  lastUsedAt?: string;
+  revokedAt?: string;
 }

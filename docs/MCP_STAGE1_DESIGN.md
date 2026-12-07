@@ -293,3 +293,11 @@ Token creation offers plain-language presets, not raw scopes:
 Stored on the token as an explicit scope list (never a wildcard), so tools added later do not widen existing tokens.
 Stage 1 core ships preset 1 only; the scope model and UI are built to accept the others.
 Optional token expiry (e.g. 90 days) with a renewal reminder is allowed; IP allow-listing is not (shared agent egress IPs).
+
+### Implementation note (2026-12-07): tokens stored in the trainee's profile meta, not a new table
+Deviation from the PAT sketch above: no `agent_tokens` table and no migration. Entries live in `__profile_meta.agentTokens` (hash only), the token embeds
+the base64url trainee id (`spot_pat_<id>.<secret>`) so lookup is one trainee read, and revocation is re-checked inside the CAS write.
+Reasons: no migration to roll out, existing local/Supabase store and tests apply, per-trainee atomicity for free. Cost: a few hundred bytes on the
+trainee row, `lastUsedAt` rides on writes that already happen, and the exposure listed as GAPS H15. If token volume or cross-trainee queries
+(e.g. an admin view of all agents) ever matter, move to a table; the module boundary is `src/lib/agentTokens.ts`.
+Done: backend, route, MCP auth path, scopes gate, tests. Not done: profile UI, password-change wiring (GAPS H12, H13).
