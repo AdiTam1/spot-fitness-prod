@@ -218,7 +218,7 @@ describe('/api/data persistence and concurrency (CAS) in Postgres', opts, () => 
       patch(cookie, date, { waterCups: 4 }),
       patch(cookie, date, { sleepHours: 6.5 }),
       patch(cookie, date, { weightKg: 71.4 }),
-      patch(cookie, date, { steps: 5000, stepsSyncedAt: '2026-09-15T10:00:00.000Z' }),
+      patch(cookie, date, { steps: 5000, stepsSource: 'health-connect', stepsSyncedAt: '2026-09-15T10:00:00.000Z' }),
     ]);
     assert.deepEqual(rs.map((r) => r.status), [200, 200, 200, 200]);
     const day = (await getTraineeRow(id)).logs[date];
