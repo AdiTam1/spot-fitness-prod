@@ -46,6 +46,9 @@ The page contains one live region, always present after sign-in:
   seconds, then returns to "idle".
 - data-agent-state="failed" (text "השמירה נכשלה"): something failed or was given up. Read the visible message on
   the screen, tell the user, and ask before retrying.
+  "failed" can also be left over from an EARLIER problem (an edit the queue gave up on, a failed AI job the user did
+  not dismiss). It stays until that item is dismissed or resolved, so read the message on the screen to see
+  which action it belongs to before assuming your own action failed.
 
 The state is derived from the app's own queue of edits (water, weight, sleep, cardio and meal saves are queued
 and sent from there) and from running AI meal jobs. It never contains personal data. If the app is offline the
@@ -53,6 +56,9 @@ state stays "saving" until the connection returns: that is normal, not a failure
 
 Some buttons carry `data-agent-action` and `aria-busy`. `aria-busy="true"` means that button's work is running.
 Known values: `meal.analyze.text`, `meal.analyze.photo`, `meal.save`.
+
+"saved" appears only when work really finished. If the user (or you) cancels a running AI analysis ("עצור"), the
+state goes back to "idle" without "saved".
 
 Do not rely on the markers alone: after "saved", also check the number you changed on the screen.
 
@@ -80,11 +86,13 @@ Free text analysis, step by step:
 2. Type the description in the text box. Put the amount and the state of the food in the sentence (grams, "בלי
    קליפה", "מבושל").
 3. Press "פרק משפט לקלוריות ומאקרו" (`data-agent-action="meal.analyze.text"`) ONCE.
-4. The button shows progress text and `aria-busy="true"`; `#agent-status` becomes "saving". This takes several
-   seconds. Wait.
+4. The drawer closes and the journal is shown (if you had unsaved edits in the same drawer it stays open and shows a
+   panel "ניתוח AI מתקדם..."; keep waiting, then save your edits); `#agent-status` becomes "saving" (while the drawer was open the
+   button had `aria-busy="true"`). This takes several seconds. Wait.
 5. When `#agent-status` is "saved", the result is already written to the meal by the server (the job text is
-   "הושלם וסונכרן ליומן"). You do not need to press the save button for the AI result. The text box is emptied
-   when the job starts, so the same text cannot be sent twice by accident.
+   "הושלם וסונכרן ליומן"). You do not need to press the save button for the AI result. The drawer closes as soon
+   as the job starts and the app shows the journal ("יומן"), so the same text cannot be sent twice by accident.
+   Watch `#agent-status` and the meal card there; reopen the slot only to check or edit the rows.
 6. The new rows appear in the meal with the AI's grams and macros. Check them against what the user asked.
    Edit the amounts in the rows if they are wrong. The save button ("שמור · N קק״ל", `data-agent-action="meal.save"`) is for
    manual edits you made to the rows.

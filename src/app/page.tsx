@@ -4051,6 +4051,11 @@ export default function HomePage() {
 
         if (abortController.signal.aborted) return;
         const data = res ? await res.json().catch(() => ({})) : {};
+        if (res?.status === 202 && data?.inProgress) {
+          // Another copy of this job is still running on the server. Keep the local job as "processing": the job
+          // poll below adopts the server's result (completed or failed) when it lands.
+          return;
+        }
         if (data?.cancelled) {
           setLocalBgJobs((prev) => prev.filter((j) => j.id !== jobId));
           return;
@@ -5819,16 +5824,7 @@ export default function HomePage() {
         <AgentStatusRegion
           outboxPending={pendingOutboxCount}
           outboxDead={deadLetterOutboxCount}
-          aiProcessing={
-            (loggedInTraineeProfile ? mergeTraineeBgJobs(loggedInTraineeProfile) : []).filter((j) =>
-              isAiJobActivelyProcessing(j)
-            ).length
-          }
-          aiFailed={
-            (loggedInTraineeProfile ? mergeTraineeBgJobs(loggedInTraineeProfile) : []).filter(
-              (j) => j.status === 'failed' && !j.acknowledged
-            ).length
-          }
+          jobs={loggedInTraineeProfile ? mergeTraineeBgJobs(loggedInTraineeProfile) : []}
         />
       )}
 

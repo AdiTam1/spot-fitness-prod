@@ -22,3 +22,25 @@ describe('deriveAgentState', () => {
     assert.equal(AGENT_STATE_TEXT_HE.idle, '');
   });
 });
+
+import { countAgentJobs } from '../agentStatus';
+import type { PendingAiMealJob } from '../../types/nutrition';
+
+const job = (over: Partial<PendingAiMealJob>): PendingAiMealJob =>
+  ({ id: 'j', targetTraineeId: 't', date: '2026-01-01', mealSlotId: 'm', mealSlotName: 'x', mode: 'text', status: 'processing', startedAt: new Date().toISOString(), lastHeartbeatAt: new Date().toISOString(), acknowledged: false, ...over }) as PendingAiMealJob;
+
+describe('countAgentJobs', () => {
+  it('counts running, failed (undismissed) and completed jobs', () => {
+    const c = countAgentJobs([
+      job({ id: 'a' }),
+      job({ id: 'b', status: 'failed' }),
+      job({ id: 'c', status: 'failed', acknowledged: true }),
+      job({ id: 'd', status: 'completed' }),
+    ]);
+    assert.deepEqual(c, { processing: 1, failed: 1, completed: 1 });
+  });
+  it('does not count a stale processing job as running', () => {
+    const old = new Date(Date.now() - 24 * 3600_000).toISOString();
+    assert.equal(countAgentJobs([job({ startedAt: old, lastHeartbeatAt: old })]).processing, 0);
+  });
+});

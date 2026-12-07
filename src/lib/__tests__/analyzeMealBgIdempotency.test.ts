@@ -84,8 +84,8 @@ describe('analyze-meal background job idempotency', () => {
       analyze.POST(mk('/api/ai/analyze-meal', 'POST', bgBody('aijob-dup-1'))),
       analyze.POST(mk('/api/ai/analyze-meal', 'POST', bgBody('aijob-dup-1'))),
     ]);
-    assert.equal(a.status, 200);
-    assert.equal(b.status, 200);
+    // The second copy is either answered "still running" (202) or, if the first already finished, "already completed".
+    for (const r of [a, b]) assert.ok(r.status === 200 || r.status === 202, `unexpected status ${r.status}`);
     assert.equal((await mealItems()).length, 1, 'same jobId must append exactly one item');
   });
 
@@ -103,5 +103,33 @@ describe('analyze-meal background job idempotency', () => {
     assert.equal((await analyze.POST(mk('/api/ai/analyze-meal', 'POST', bgBody('aijob-a')))).status, 200);
     assert.equal((await analyze.POST(mk('/api/ai/analyze-meal', 'POST', bgBody('aijob-b')))).status, 200);
     assert.equal((await mealItems()).length, 2);
+  });
+
+  const seedJob = async (jobId: string, heartbeatAgeMs: number) => {
+    const { updateTraineeAtomic } = await import('../serverStore');
+    const at = new Date(Date.now() - heartbeatAgeMs).toISOString();
+    await updateTraineeAtomic(traineeId, (t) => ({
+      ...t,
+      pendingAiJobs: [
+        { id: jobId, targetTraineeId: traineeId, date: DATE, mealSlotId: 'meal-1', mealSlotName: 'ארוחת בוקר', mode: 'text', status: 'processing', startedAt: at, lastHeartbeatAt: at, acknowledged: false },
+      ],
+    }));
+  };
+
+  it('answers 202 and does not analyse again while the same job is running (fresh heartbeat)', async () => {
+    await registerTrainee('idem4@test.local');
+    await seedJob('aijob-running', 1_000);
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', bgBody('aijob-running')));
+    assert.equal(res.status, 202);
+    assert.equal((await res.json()).inProgress, true);
+    assert.equal((await mealItems()).length, 0, 'the duplicate must not write anything');
+  });
+
+  it('takes over a job whose heartbeat is stale (the first request is gone)', async () => {
+    await registerTrainee('idem5@test.local');
+    await seedJob('aijob-stale', 60_000);
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', bgBody('aijob-stale')));
+    assert.equal(res.status, 200);
+    assert.equal((await mealItems()).length, 1);
   });
 });

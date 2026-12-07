@@ -6,6 +6,9 @@
  * hide anything from anyone: the same text is read aloud by assistive technology. Real protection stays in
  * authentication and server-side checks.
  */
+import { isAiJobActivelyProcessing } from '@/lib/aiJobs';
+import type { PendingAiMealJob } from '@/types/nutrition';
+
 export type AgentState = 'idle' | 'saving' | 'saved' | 'failed';
 
 export interface AgentStateInput {
@@ -38,3 +41,19 @@ export const AGENT_STATE_TEXT_HE: Record<AgentState, string> = {
 
 /** How long "saved" stays visible in the page after the last piece of work finished. */
 export const AGENT_SAVED_HOLD_MS = 5000;
+
+/** Counts the AI meal jobs the status region cares about. Completed jobs count only until the user dismisses them. */
+export function countAgentJobs(
+  jobs: PendingAiMealJob[],
+  nowMs: number = Date.now()
+): { processing: number; failed: number; completed: number } {
+  let processing = 0;
+  let failed = 0;
+  let completed = 0;
+  for (const j of jobs) {
+    if (isAiJobActivelyProcessing(j, nowMs)) processing++;
+    else if (j.status === 'failed' && !j.acknowledged) failed++;
+    else if (j.status === 'completed') completed++;
+  }
+  return { processing, failed, completed };
+}

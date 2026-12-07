@@ -3896,6 +3896,7 @@ export function TraineeMobileView({
 
       <AddMealDrawer
         opened={Boolean(activeMealSlot)}
+        onAiJobStarted={() => setMobileSection('journal')}
         onClose={() => {
           setActiveMealSlot(null);
           setDrawerTargetDayType(null);
