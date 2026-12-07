@@ -90,6 +90,7 @@ import {
 import { TraineeMobileView } from '@/components/TraineeMobileView';
 import { buildTraineeNotificationFeed } from '@/components/TraineeNotificationsSheet';
 import { PendingApprovalView } from '@/components/PendingApprovalView';
+import AgentStatusRegion from '@/components/AgentStatusRegion';
 import { CoachDashboardView } from '@/components/CoachDashboardView';
 import { AuthGateView } from '@/components/AuthGateView';
 import { CoachOnboardingWizard } from '@/components/CoachOnboardingWizard';
@@ -5812,6 +5813,23 @@ export default function HomePage() {
             רענן עכשיו
           </button>
         </div>
+      )}
+
+      {currentUser && (
+        <AgentStatusRegion
+          outboxPending={pendingOutboxCount}
+          outboxDead={deadLetterOutboxCount}
+          aiProcessing={
+            (loggedInTraineeProfile ? mergeTraineeBgJobs(loggedInTraineeProfile) : []).filter((j) =>
+              isAiJobActivelyProcessing(j)
+            ).length
+          }
+          aiFailed={
+            (loggedInTraineeProfile ? mergeTraineeBgJobs(loggedInTraineeProfile) : []).filter(
+              (j) => j.status === 'failed' && !j.acknowledged
+            ).length
+          }
+        />
       )}
 
       {isOffline && (

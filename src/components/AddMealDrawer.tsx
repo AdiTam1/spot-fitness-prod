@@ -3081,6 +3081,15 @@ export function AddMealDrawer({
         textPrompt: promptToUse,
         contextParams: fullContextParams,
       });
+      // The job now owns this input and its result is saved by the server. Clear it so that once the job finishes
+      // and the button unlocks, a second click cannot submit the same text/photos again and append them twice.
+      // A failed job restores the input from the saved failed draft when the drawer is reopened.
+      if (mode === 'text') {
+        setFreeTextPrompt('');
+      } else {
+        setPhotoItems([]);
+        setPhotoNote('');
+      }
       return;
     }
 
@@ -7997,6 +8006,8 @@ export function AddMealDrawer({
                       (photoItems.length === 0 && !photoDataUrl && !photoNote.trim())
                     }
                     onClick={() => runAiAnalysis('photo')}
+                    data-agent-action="meal.analyze.photo"
+                    aria-busy={isSlotBgProcessing || aiLoading}
                     className="btn-volt"
                     style={{
                       flex: 1,
@@ -8126,6 +8137,8 @@ export function AddMealDrawer({
                     type="button"
                     disabled={isSlotBgProcessing || aiLoading || !freeTextPrompt.trim()}
                     onClick={() => runAiAnalysis('text')}
+                    data-agent-action="meal.analyze.text"
+                    aria-busy={isSlotBgProcessing || aiLoading}
                     className="btn-volt"
                     style={{
                       flex: 1,
@@ -9395,6 +9408,8 @@ export function AddMealDrawer({
                   disabled={savingMeal || !hasMealChanges}
                   title={!hasMealChanges ? 'הוסף, הסר או ערוך פריט כדי לשמור שינויים' : undefined}
                   onClick={() => void handleSaveMealAndClose()}
+                  data-agent-action="meal.save"
+                  aria-busy={savingMeal}
                   className="btn-volt"
                   style={{
                     flex: 1,
@@ -9476,6 +9491,8 @@ export function AddMealDrawer({
               disabled={savingMeal || !hasMealChanges}
               title={!hasMealChanges ? 'אין שינויים לשמירה' : undefined}
               onClick={() => void handleSaveMealAndClose()}
+                  data-agent-action="meal.save"
+                  aria-busy={savingMeal}
               className="btn-volt"
               style={{
                 flex: 1,

@@ -248,3 +248,71 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
     assert.ok(trackerCode.includes('MAX_TELEMETRY_BATCH_CHARS'));
   });
 });
+
+describe('public agent guide (public/llms.txt) stays safe and truthful', () => {
+  const guide = readRepoFile('public/llms.txt');
+
+  it('names no environment variable used by the code', () => {
+    const names = new Set();
+    for (const rel of ['src', 'scripts']) {
+      for (const file of walkTsFiles(rel)) {
+        for (const m of readRepoFile(file).matchAll(/process\.env\.([A-Z][A-Z0-9_]+)/g)) names.add(m[1]);
+      }
+    }
+    assert.ok(names.size >= 20, 'env var discovery broke: found ' + names.size);
+    const leaked = [...names].filter((n) => new RegExp(`\\b${n}\\b`).test(guide));
+    assert.deepEqual(leaked, []);
+  });
+
+  it('mentions only the public MCP route among /api paths and no admin, coach or cron routes', () => {
+    const apiPaths = [...guide.matchAll(/\/api\/[A-Za-z0-9_\-/]*/g)].map((m) => m[0].replace(/\/$/, ''));
+    assert.deepEqual([...new Set(apiPaths)], ['/api/mcp']);
+    assert.ok(!/\/(admin|coach|cron)\b/i.test(guide), 'admin/coach/cron route mentioned');
+  });
+
+  it('contains no secrets, keys, internal hosts, IPs or infrastructure names', () => {
+    const forbidden = [
+      /service[_ -]?role/i,
+      /supabase/i,
+      /hetzner|coolify|vercel|codemagic|cloudflare|\bR2\b|minio/i,
+      /HETZNER_INFRA_GUIDE/i,
+      /\.env\b/i,
+      /AIza[0-9A-Za-z_-]{20,}/,
+      /\beyJ[A-Za-z0-9_-]{10,}\./, // JWT
+      /\bsk-[A-Za-z0-9]{16,}/,
+      /Bearer\s+(?!<token>)[A-Za-z0-9._~+/=-]{16,}/,
+      /\b(?:\d{1,3}\.){3}\d{1,3}\b/, // IPv4
+      /\blocalhost\b|\b127\.0\.0\.1\b|\.internal\b|\.local\b/i,
+      /password\s*[:=]\s*\S+/i,
+    ];
+    const hits = forbidden.filter((re) => re.test(guide)).map(String);
+    assert.deepEqual(hits, []);
+  });
+
+  it('links only to the public site host', () => {
+    const hosts = [...guide.matchAll(/https?:\/\/([^/\s)]+)/g)].map((m) => m[1]);
+    assert.deepEqual([...new Set(hosts)], ['fitness.spot-base.com']);
+  });
+
+  it('documents only markers that exist in the code', () => {
+    const region = readRepoFile('src/components/AgentStatusRegion.tsx');
+    assert.ok(region.includes('id="agent-status"') && region.includes('data-agent-state') && region.includes('data-agent-pending'));
+    const drawer = readRepoFile('src/components/AddMealDrawer.tsx');
+    for (const action of ['meal.analyze.text', 'meal.analyze.photo', 'meal.save']) {
+      assert.ok(guide.includes(action), action + ' missing from guide');
+      assert.ok(drawer.includes(`data-agent-action="${action}"`), action + ' missing from code');
+    }
+    const statusText = readRepoFile('src/lib/agentStatus.ts');
+    for (const he of ['שומר…', 'נשמר', 'השמירה נכשלה']) {
+      assert.ok(statusText.includes(he) && guide.includes(he), he);
+    }
+  });
+
+  it('keeps MCP limits in the guide equal to the code', () => {
+    const water = readRepoFile('src/lib/mcpWater.ts');
+    const num = (name) => Number(new RegExp(`${name} = (\\d+)`).exec(water)[1]);
+    assert.ok(guide.includes(`${num('WATER_MIN_ML')} to ${num('WATER_MAX_ML_PER_CALL')} millilitres`));
+    assert.ok(guide.includes(`1 cup = ${num('WATER_CUP_ML')} ml`));
+    assert.ok(guide.includes(`Maximum ${num('WATER_MAX_CUPS_PER_DAY')} cups`) || guide.includes(`${num('WATER_MAX_CUPS_PER_DAY')} cups`));
+  });
+});

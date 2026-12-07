@@ -1404,6 +1404,18 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
           cancelledBeforeSave = true;
           return { ...t, pendingAiJobs: cleaned };
         }
+        // The same background job delivered twice at once (client auto-retry after a 502/503/504 while the first
+        // request is still running) passes the start-of-request "already completed" check in both copies. The
+        // atomic update is the only place that sees the first copy's result, so the result is applied once here.
+        if (
+          authorizedBgJob &&
+          existingSelf?.status === 'completed' &&
+          !params.isClarifyResponse &&
+          !params.overrideJobId
+        ) {
+          cancelledBeforeSave = true;
+          return { ...t, pendingAiJobs: cleaned };
+        }
 
         const nextJobs = authorizedBgJob || params.isClarifyResponse || jobStatus === 'failed'
           ? existingSelf
