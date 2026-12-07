@@ -32,6 +32,7 @@ let n = 0;
 let cookie = '';
 let traineeId = '';
 const PASSWORD = 'M-Pass-12345';
+const EMAIL = 'a@agent.test';
 
 function mk(url: string, method: string, headers: Record<string, string>, body?: unknown) {
   const h: Record<string, string> = { 'x-real-ip': `203.0.113.${(n++ % 250) + 1}`, ...headers };
@@ -63,7 +64,7 @@ before(async () => {
   lib = await import('../agentTokens');
   water = await import('../mcpWater');
   const res = await sess.POST(
-    mk('/api/auth/session', 'POST', {}, { action: 'register', name: 'Agent Trainee', email: 'a@agent.test', password: PASSWORD, inviteCode: 'agent-invite' })
+    mk('/api/auth/session', 'POST', {}, { action: 'register', name: 'Agent Trainee', email: EMAIL, password: PASSWORD, inviteCode: 'agent-invite' })
   );
   traineeId = (await res.json()).user.id;
   cookie = res.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))!.split(';')[0];
@@ -191,7 +192,8 @@ describe('agent tokens: authentication on /api/mcp', () => {
     const secret = 'S'.repeat(43);
     const t = {
       status: 'active' as const,
-      agentTokens: [{ id: 'x', name: 'x', hash: lib.hashSecret(secret), scopes: ['water:write' as const], preset: 'water_only' as const, createdAt: '2026-01-01T00:00:00Z', expiresAt: '2026-02-01T00:00:00Z' }],
+      sessionVersion: 1,
+      agentTokens: [{ id: 'x', name: 'x', hash: lib.hashSecret(secret), scopes: ['water:write' as const], preset: 'water_only' as const, sv: 1, createdAt: '2026-01-01T00:00:00Z', expiresAt: '2026-02-01T00:00:00Z' }],
     };
     assert.ok(lib.findLiveAgentToken(t, secret, Date.parse('2026-01-15T00:00:00Z')));
     assert.equal(lib.findLiveAgentToken(t, secret, Date.parse('2026-03-01T00:00:00Z')), null);
@@ -216,6 +218,52 @@ describe('agent tokens: authentication on /api/mcp', () => {
     env.MCP_POC_SESSION_VERSION = '1';
     assert.equal((await rpc('tools/list', {}, STATIC)).status, 200);
     delete env.MCP_POC_TOKEN;
+  });
+});
+
+describe('agent tokens: revocation when the account credentials change', () => {
+  let sess: Record<string, Handler>;
+  const adminPost = (cookieHdr: string, body: unknown) => data.POST(mk('/api/data', 'POST', { cookie: cookieHdr }, body));
+  const loginCookie = async (email: string, password: string) => {
+    const res = await sess.POST(mk('/api/auth/session', 'POST', {}, { action: 'login', email, password }));
+    assert.equal(res.status, 200);
+    return res.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))!.split(';')[0];
+  };
+  before(async () => {
+    sess = (await import('../../app/api/auth/session/route')) as unknown as Record<string, Handler>;
+  });
+
+  it('a coach/admin password reset always disconnects the trainee\'s agents', async () => {
+    const { token } = await (await create({ name: 'BeforeReset' })).json();
+    assert.equal((await rpc('tools/list', {}, token)).status, 200);
+    const adminCookie = await loginCookie('admin@agent.test', 'Admin-Pass-1');
+    const res = await adminPost(adminCookie, { action: 'coach-update-credentials', traineeId, password: PASSWORD });
+    assert.equal(res.status, 200);
+    assert.equal((await rpc('tools/list', {}, token)).status, 401, 'token must die when the password was reset');
+    cookie = await loginCookie(EMAIL, PASSWORD); // the trainee\'s own session was bumped too
+    assert.equal((await rpc('tools/list', {}, token)).status, 401, 'logging in again does not resurrect it');
+    assert.equal((await create({ name: 'AfterReset' })).status, 201, 'new tokens work after the reset');
+    await post({ action: 'revoke-all' });
+  });
+
+  it('force-logout of the trainee also disconnects the agents', async () => {
+    const { token } = await (await create({ name: 'BeforeLogout' })).json();
+    assert.equal((await rpc('tools/list', {}, token)).status, 200);
+    const adminCookie = await loginCookie('admin@agent.test', 'Admin-Pass-1');
+    assert.equal((await adminPost(adminCookie, { action: 'force-logout-trainee', traineeId })).status, 200);
+    assert.equal((await rpc('tools/list', {}, token)).status, 401);
+    cookie = await loginCookie(EMAIL, PASSWORD);
+  });
+
+  it('a write already past authentication is refused when the version moved (re-checked in the CAS)', async () => {
+    const { token, id } = await (await create({ name: 'RaceSv' })).json();
+    const hash = lib.hashSecret(lib.parseAgentToken(token)!.secret);
+    const adminCookie = await loginCookie('admin@agent.test', 'Admin-Pass-1');
+    await adminPost(adminCookie, { action: 'force-logout-trainee', traineeId });
+    const res = await water.logWaterForTrainee(traineeId, 250, 'race-sv-key-01', { agentToken: { id, hash } });
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.code, 'REVOKED');
+    cookie = await loginCookie(EMAIL, PASSWORD);
   });
 });
 

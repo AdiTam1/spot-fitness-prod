@@ -301,3 +301,8 @@ Reasons: no migration to roll out, existing local/Supabase store and tests apply
 trainee row, `lastUsedAt` rides on writes that already happen, and the exposure listed as GAPS H15. If token volume or cross-trainee queries
 (e.g. an admin view of all agents) ever matter, move to a table; the module boundary is `src/lib/agentTokens.ts`.
 Done: backend, route, MCP auth path, scopes gate, tests. Not done: profile UI, password-change wiring (GAPS H12, H13).
+
+### Implementation note: password-change revocation (2026-12-07)
+Revocation is implemented as a version pin, not as a call in each password path: `AgentTokenEntry.sv` = the trainee's `sessionVersion` at creation, checked
+on every call and again inside the write. All existing bumps (coach/admin credential reset, force logout, pause, ownership change, onboarding reset) therefore
+revoke agents automatically. The app has no trainee self-service password change or forgot-password, so the "keep agents" checkbox from round 2 has nothing to attach to yet.

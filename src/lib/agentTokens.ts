@@ -58,6 +58,10 @@ export function sanitizeAgentName(raw: unknown): string {
     .slice(0, MAX_AGENT_TOKEN_NAME);
 }
 
+export function sessionVersionOf(t: { sessionVersion?: number }): number {
+  return Math.max(1, Number(t.sessionVersion) || 1);
+}
+
 function entryIsLive(e: AgentTokenEntry, now: number): boolean {
   if (e.revokedAt) return false;
   if (e.expiresAt && Date.parse(e.expiresAt) <= now) return false;
@@ -66,7 +70,7 @@ function entryIsLive(e: AgentTokenEntry, now: number): boolean {
 
 /** Constant-time lookup over ALL entries (no early exit), so timing does not reveal which one matched. */
 export function findLiveAgentToken(
-  t: Pick<TraineeProfile, 'agentTokens' | 'agentAccessDisabled' | 'status'>,
+  t: Pick<TraineeProfile, 'agentTokens' | 'agentAccessDisabled' | 'status' | 'sessionVersion'>,
   secret: string,
   now = Date.now()
 ): AgentTokenEntry | null {
@@ -79,6 +83,8 @@ export function findLiveAgentToken(
   }
   if (!found) return null;
   if (t.agentAccessDisabled === true) return null;
+  // Fail-safe revocation: every code path that bumps sessionVersion (coach password reset, force logout, pause, ...) kills the agents too.
+  if (sessionVersionOf(t) !== found.sv) return null;
   if ((t.status || 'active') !== 'active') return null;
   return found;
 }
@@ -91,7 +97,7 @@ export async function authenticateAgentToken(token: string, now = Date.now()): P
   if (!parsed) return null;
   const trainee = await getSingleTraineeFromServer(parsed.traineeId);
   if (!trainee) {
-    findLiveAgentToken({ agentTokens: [], status: 'active' }, parsed.secret, now); // keep the work comparable
+    findLiveAgentToken({ agentTokens: [], status: 'active', sessionVersion: 1 }, parsed.secret, now); // keep the work comparable
     return null;
   }
   const entry = findLiveAgentToken(trainee, parsed.secret, now);
@@ -131,6 +137,7 @@ export async function createAgentToken(
     hash: hashSecret(secret),
     scopes: [...preset.scopes],
     preset: input.preset,
+    sv: 1, // replaced with the trainee's real sessionVersion inside the transaction
     createdAt: now.toISOString(),
     ...(days ? { expiresAt: new Date(now.getTime() + days * 86400000).toISOString() } : {}),
   };
@@ -147,8 +154,9 @@ export async function createAgentToken(
       outcome = { ok: false, code: 'LIMIT' };
       return t;
     }
-    outcome = { ok: true, token: `${AGENT_TOKEN_PREFIX}${toB64url(traineeId)}.${secret}`, entry };
-    return { ...t, agentTokens: [...list, entry] };
+    const pinned: AgentTokenEntry = { ...entry, sv: sessionVersionOf(t) };
+    outcome = { ok: true, token: `${AGENT_TOKEN_PREFIX}${toB64url(traineeId)}.${secret}`, entry: pinned };
+    return { ...t, agentTokens: [...list, pinned] };
   });
   if (!prev) return { ok: false, code: 'NOT_FOUND' };
   return outcome ?? { ok: false, code: 'NOT_FOUND' };

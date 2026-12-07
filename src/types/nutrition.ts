@@ -1283,6 +1283,8 @@ export interface AgentTokenEntry {
   hash: string;
   scopes: AgentScope[];
   preset: AgentPreset;
+  /** The trainee's sessionVersion when the token was created. Any later bump (coach password reset, force logout, pause, ownership change) invalidates the token. */
+  sv: number;
   createdAt: string;
   expiresAt?: string;
   lastUsedAt?: string;

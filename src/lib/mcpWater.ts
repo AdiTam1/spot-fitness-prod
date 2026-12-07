@@ -115,6 +115,7 @@ export async function logWaterForTrainee(
         e.hash === opts.agentToken.hash &&
         !(e.expiresAt && Date.parse(e.expiresAt) <= now.getTime()) &&
         t.agentAccessDisabled !== true &&
+        e.sv === Math.max(1, Number(t.sessionVersion) || 1) &&
         e.scopes.includes('water:write');
       if (!live) {
         outcome = { ok: false, code: 'REVOKED', message: 'Agent access was revoked' };
