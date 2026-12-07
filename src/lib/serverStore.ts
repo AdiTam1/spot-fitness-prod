@@ -128,6 +128,8 @@ declare global {
   // eslint-disable-next-line no-var
   var __spotTraineeWriteLocks: Map<string, Promise<unknown>> | undefined;
   // eslint-disable-next-line no-var
+  var __spotMetaWriteLock: Promise<unknown> | undefined;
+  // eslint-disable-next-line no-var
   var __spotLocalTraineeChatVersions: Map<string, number> | undefined;
 }
 
@@ -135,6 +137,25 @@ function bumpLocalTraineeChatVersion(traineeId: string): void {
   if (!traineeId) return;
   const map = (global.__spotLocalTraineeChatVersions ||= new Map());
   map.set(traineeId, (map.get(traineeId) || 1) + 1);
+}
+
+async function runWithMetaLock<T>(task: () => Promise<T>): Promise<T> {
+  const prev = global.__spotMetaWriteLock || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((res) => {
+    release = res;
+  });
+  const chained = prev.catch(() => {}).then(() => gate);
+  global.__spotMetaWriteLock = chained;
+  await prev.catch(() => {});
+  try {
+    return await task();
+  } finally {
+    release();
+    if (global.__spotMetaWriteLock === chained) {
+      global.__spotMetaWriteLock = undefined;
+    }
+  }
 }
 
 async function runWithTraineeLock<T>(
@@ -843,7 +864,13 @@ async function persistUpdatedStateDiff(
       tasks.push(saveGroupsToSupabase(next.groups));
     }
     if (next.templates !== current.templates) {
-      tasks.push(saveTemplatesToSupabase(next.templates));
+      const prevById = new Map(current.templates.map((t) => [t.id, t]));
+      const changedTemplates = next.templates.filter(
+        (nt) => prevById.get(nt.id) !== nt
+      );
+      if (changedTemplates.length > 0) {
+        tasks.push(saveTemplatesToSupabase(changedTemplates));
+      }
     }
     if (!options.skipTrainees && next.trainees !== current.trainees) {
       // שליחת עדכון אך ורק לשורות המתאמנים שהשתנו בפועל (מונע דריסות צולבות ועומס מיותר)
@@ -906,9 +933,11 @@ async function persistUpdatedStateDiff(
 export async function updateServerMetaState(
   updater: (prev: ServerDatabaseState) => ServerDatabaseState
 ): Promise<ServerDatabaseState> {
-  const current = await getServerMetaAndCoachesState();
-  const next = updater(current);
-  return persistUpdatedStateDiff(current, next, { skipTrainees: true });
+  return runWithMetaLock(async () => {
+    const current = await getServerMetaAndCoachesState();
+    const next = updater(current);
+    return persistUpdatedStateDiff(current, next, { skipTrainees: true });
+  });
 }
 
 export async function updateServerDbState(
@@ -1021,9 +1050,18 @@ export async function deleteCoachWithOrphanProtection(
   if (isSupabaseConfigured) {
     const [affectedRes, metaState] = await Promise.all([
       loadTraineeIdsForCoachFromSupabase(coachId),
-      getServerMetaAndCoachesState(),
+      runWithMetaLock(async () => {
+        const meta = await getServerMetaAndCoachesState();
+        const orphanedTemplates = meta.templates
+          .filter((t) => t.ownerCoachId === coachId)
+          .map((t) => ({ ...t, ownerCoachId: 'coach-admin' }));
+        if (orphanedTemplates.length > 0) {
+          await saveTemplatesToSupabase(orphanedTemplates);
+        }
+        await deleteCoachFromSupabase(coachId);
+        return meta;
+      }),
     ]);
-    await deleteCoachFromSupabase(coachId);
     for (const tid of affectedRes.ids) {
       await updateTraineeAtomic(tid, (t) => {
         if (t.primaryCoachId !== coachId && !(t.sharedCoachIds || []).includes(coachId)) {
@@ -1040,23 +1078,31 @@ export async function deleteCoachWithOrphanProtection(
     return {
       ...metaState,
       coaches: metaState.coaches.filter((c) => c.id !== coachId),
+      templates: metaState.templates.map((t) =>
+        t.ownerCoachId === coachId ? { ...t, ownerCoachId: 'coach-admin' } : t
+      ),
       trainees: [],
     };
   }
 
-  const current = await getServerDbState();
-  const next: ServerDatabaseState = {
-    ...current,
-    coaches: current.coaches.filter((c) => c.id !== coachId),
-    trainees: current.trainees.map((t) => ({
-      ...t,
-      primaryCoachId:
-        t.primaryCoachId === coachId ? 'coach-admin' : t.primaryCoachId,
-      sharedCoachIds: (t.sharedCoachIds || []).filter((id) => id !== coachId),
-    })),
-  };
-  saveLocalServerFile(next);
-  return next;
+  return runWithMetaLock(async () => {
+    const current = await getServerDbState();
+    const next: ServerDatabaseState = {
+      ...current,
+      coaches: current.coaches.filter((c) => c.id !== coachId),
+      templates: current.templates.map((t) =>
+        t.ownerCoachId === coachId ? { ...t, ownerCoachId: 'coach-admin' } : t
+      ),
+      trainees: current.trainees.map((t) => ({
+        ...t,
+        primaryCoachId:
+          t.primaryCoachId === coachId ? 'coach-admin' : t.primaryCoachId,
+        sharedCoachIds: (t.sharedCoachIds || []).filter((id) => id !== coachId),
+      })),
+    };
+    saveLocalServerFile(next);
+    return next;
+  });
 }
 
 export async function deleteGroupOnServer(
@@ -1065,9 +1111,12 @@ export async function deleteGroupOnServer(
   if (isSupabaseConfigured) {
     const [groupIdsRes, metaState] = await Promise.all([
       loadTraineeIdsInGroupFromSupabase(groupId),
-      getServerMetaAndCoachesState(),
+      runWithMetaLock(async () => {
+        const meta = await getServerMetaAndCoachesState();
+        await deleteGroupFromSupabase(groupId);
+        return meta;
+      }),
     ]);
-    await deleteGroupFromSupabase(groupId);
     for (const tid of groupIdsRes.ids) {
       await updateTraineeAtomic(tid, (t) =>
         t.groupId === groupId ? { ...t, groupId: undefined } : t
@@ -1080,39 +1129,68 @@ export async function deleteGroupOnServer(
     };
   }
 
-  const current = await getServerDbState();
-  const next: ServerDatabaseState = {
-    ...current,
-    groups: current.groups.filter((g) => g.id !== groupId),
-    // מחיקת קבוצה אינה מוחקת את המתאמנים שבה! רק מנתקת את שיוך הקבוצה
-    trainees: current.trainees.map((t) =>
-      t.groupId === groupId ? { ...t, groupId: undefined } : t
-    ),
-  };
-  saveLocalServerFile(next);
-  return next;
+  return runWithMetaLock(async () => {
+    const current = await getServerDbState();
+    const next: ServerDatabaseState = {
+      ...current,
+      groups: current.groups.filter((g) => g.id !== groupId),
+      // מחיקת קבוצה אינה מוחקת את המתאמנים שבה! רק מנתקת את שיוך הקבוצה
+      trainees: current.trainees.map((t) =>
+        t.groupId === groupId ? { ...t, groupId: undefined } : t
+      ),
+    };
+    saveLocalServerFile(next);
+    return next;
+  });
 }
 
 export async function deleteTemplateOnServer(
-  templateId: string
+  templateId: string,
+  options?: { blockIfLastSystemTemplate?: boolean }
 ): Promise<ServerDatabaseState> {
+  const assertNotLastSystemTemplate = (templates: NutritionTemplate[]) => {
+    if (!options?.blockIfLastSystemTemplate) return;
+    const target = templates.find((t) => t.id === templateId);
+    if (!target) {
+      throw new Error('TEMPLATE_NOT_FOUND');
+    }
+    const isSystem = !target.ownerCoachId || target.ownerCoachId === 'coach-admin';
+    if (isSystem) {
+      const remainingSystem = templates.filter(
+        (t) =>
+          t.id !== templateId &&
+          (!t.ownerCoachId || t.ownerCoachId === 'coach-admin') &&
+          !t.id.toLowerCase().startsWith('__spot_system_')
+      );
+      if (remainingSystem.length === 0) {
+        throw new Error('LAST_SYSTEM_TEMPLATE');
+      }
+    }
+  };
+
   if (isSupabaseConfigured) {
-    const current = await getServerMetaAndCoachesState();
-    await deleteTemplateFromSupabase(templateId);
-    return {
-      ...current,
-      templates: current.templates.filter((t) => t.id !== templateId),
-      trainees: [],
-    };
+    return runWithMetaLock(async () => {
+      const current = await getServerMetaAndCoachesState();
+      assertNotLastSystemTemplate(current.templates);
+      await deleteTemplateFromSupabase(templateId);
+      return {
+        ...current,
+        templates: current.templates.filter((t) => t.id !== templateId),
+        trainees: [],
+      };
+    });
   }
 
-  const current = await getServerDbState();
-  const next: ServerDatabaseState = {
-    ...current,
-    templates: current.templates.filter((t) => t.id !== templateId),
-  };
-  saveLocalServerFile(next);
-  return next;
+  return runWithMetaLock(async () => {
+    const current = await getServerDbState();
+    assertNotLastSystemTemplate(current.templates);
+    const next: ServerDatabaseState = {
+      ...current,
+      templates: current.templates.filter((t) => t.id !== templateId),
+    };
+    saveLocalServerFile(next);
+    return next;
+  });
 }
 
 export async function deleteTraineeOnServer(traineeId: string): Promise<void> {

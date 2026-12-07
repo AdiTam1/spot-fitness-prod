@@ -61,6 +61,8 @@ import {
   formatVectorLiteral,
 } from '@/lib/foodSemanticEngine';
 import { normalizeSemanticQueryText } from '@/lib/foodSynonyms';
+import { DEFAULT_TEMPLATES } from '@/data/israeliFoodCatalog';
+import { normalizeTemplateFallback } from '@/lib/mealSlots';
 
 const cleanEnv = (v?: string) =>
   (v || '')
@@ -315,8 +317,17 @@ export function mapRowToTrainee(row: Record<string, unknown>): TraineeProfile {
         : row.group_id
         ? String(row.group_id)
         : undefined,
-    workoutTemplate: row.workout_template as NutritionTemplate,
-    restTemplate: row.rest_template as NutritionTemplate,
+    workoutTemplate: normalizeTemplateFallback(
+      row.workout_template,
+      DEFAULT_TEMPLATES[0]
+    ),
+    restTemplate: normalizeTemplateFallback(
+      row.rest_template,
+      normalizeTemplateFallback(
+        row.workout_template,
+        DEFAULT_TEMPLATES[1] || DEFAULT_TEMPLATES[0]
+      )
+    ),
     favoriteFoodIds: Array.isArray(row.favorite_food_ids)
       ? (row.favorite_food_ids as string[])
       : [],

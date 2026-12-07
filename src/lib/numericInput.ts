@@ -47,11 +47,15 @@ export function isEmptyOrPartialNumericInput(
 export function resolveNumericValue(
   val: number | string | null | undefined,
   fallback: number,
-  options?: { min?: number; max?: number; integer?: boolean }
+  options?: { min?: number; max?: number; integer?: boolean; roundDecimals?: number }
 ): number {
   const parsed = parseOptionalDecimal(val);
   const raw = parsed !== undefined ? parsed : fallback;
   let next = options?.integer ? Math.round(raw) : raw;
+  if (!options?.integer && options?.roundDecimals !== undefined) {
+    const factor = 10 ** options.roundDecimals;
+    next = Math.round(next * factor) / factor;
+  }
   if (options?.min !== undefined) next = Math.max(options.min, next);
   if (options?.max !== undefined) next = Math.min(options.max, next);
   return next;

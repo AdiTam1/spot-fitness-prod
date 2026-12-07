@@ -102,7 +102,11 @@ import {
   sanitizeMetricsScheduleConfig,
 } from '@/lib/dateUtils';
 import { cardioTotalsForLogs, formatKm, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
-import { parseOptionalDecimal, resolveNumericValue } from '@/lib/numericInput';
+import {
+  normalizeHhMmTime,
+  parseOptionalDecimal,
+  resolveNumericValue,
+} from '@/lib/numericInput';
 import {
   countUnreadChatMessages,
   getEffectiveMealChat,
@@ -117,7 +121,10 @@ import { QuickChipsAdminPanel } from './QuickChipsAdminPanel';
 import { CoachSavedMealsPanel } from './CoachSavedMealsPanel';
 import { CustomFoodsLibraryPanel } from './CustomFoodsLibraryPanel';
 import type { CustomFoodsMutationResult } from './CustomFoodModal';
-import { CLIENT_WEB_BUILD_ID } from '@/lib/webVersionGuard';
+import {
+  CLIENT_WEB_BUILD_ID,
+  useSpotUnsavedEditing,
+} from '@/lib/webVersionGuard';
 import { CoachPushModal } from './CoachPushModal';
 import { CoachMealExportModal } from './CoachMealExportModal';
 import { CoachAlertSettingsModal } from './CoachAlertSettingsModal';
@@ -127,6 +134,14 @@ import { AdminAppVersionsAndPushPanel } from './AdminAppVersionsAndPushPanel';
 import { AdminMonitoringPanel } from './AdminMonitoringPanel';
 import { buildTraineeAiContextLines } from '@/lib/aiTraineeContext';
 import { hasCompositeComponents } from '@/lib/compositeDishes';
+import {
+  collectDayConsumedItems,
+  countLoggedMealsInDay,
+  formatRecommendedOptionsText,
+  getActiveTraineeTemplate,
+  getOrphanedLoggedSlots,
+  parseRecommendedOptionsText,
+} from '@/lib/mealSlots';
 import {
   DEFAULT_TEMPLATES,
   getTodayIso,
@@ -142,19 +157,29 @@ interface CoachDashboardViewProps {
   coachDirectory: CoachDirectoryItem[];
   coachInviteCode: string;
   onUpdateCoachInviteCode: (newCode: string) => Promise<{ error?: string }> | void;
-  onSaveTemplate: (template: NutritionTemplate) => Promise<{ error?: string }> | void;
+  onSaveTemplate: (
+    template: NutritionTemplate
+  ) => Promise<{ error?: string; template?: NutritionTemplate }> | void;
   onDeleteTemplate: (templateId: string) => Promise<{ error?: string }> | void;
   onAssignTemplateToTrainee: (
     traineeId: string,
     dayType: DayType,
-    template: NutritionTemplate
+    template: NutritionTemplate,
+    opts?: {
+      applyTemplateTolerance?: boolean;
+      enableSplitIfRest?: boolean;
+    }
   ) => Promise<{ error?: string }> | void;
   onUpdateTraineePlan: (
     traineeId: string,
     dayType: DayType,
     updatedTemplate: NutritionTemplate,
-    tolerancePercent: number
-  ) => Promise<{ error?: string }> | void;
+    tolerancePercent: number,
+    opts?: {
+      enableWorkoutRestSplit?: boolean;
+      syncUnifiedRest?: boolean;
+    }
+  ) => Promise<{ error?: string; template?: NutritionTemplate; tolerancePercent?: number }> | void;
   onAddCoachFeedback: (
     traineeId: string,
     date: string,
@@ -192,8 +217,12 @@ interface CoachDashboardViewProps {
   onBulkGroupAssignTemplate: (
     groupId: string,
     templateId: string,
-    dayType: DayType
-  ) => Promise<{ error?: string }> | void;
+    dayType: DayType,
+    opts?: {
+      enableSplitIfRest?: boolean;
+      applyTemplateTolerance?: boolean;
+    }
+  ) => Promise<{ error?: string; updatedCount?: number }> | void;
   onBulkGroupShareCoach: (groupId: string, targetCoachId: string) => Promise<{ error?: string }> | void;
   onManageObservationDays: (
     traineeId: string,
@@ -916,7 +945,7 @@ export function CoachDashboardView({
   };
 
   const openInboxConversation = (item: CoachInboxItem) => {
-    setSelectedTraineeId(item.traineeId);
+    if (!handleSelectTrainee(item.traineeId)) return;
     setActiveSection('inspector');
     void onInspectTraineeDetails?.(item.traineeId);
     if (item.targetKind === 'saved_preset' && item.presetId) {
@@ -1062,10 +1091,25 @@ export function CoachDashboardView({
   const draftCommitTimersRef = React.useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   useEffect(() => {
-    draftCommitTimersRef.current.forEach((t) => clearTimeout(t));
-    draftCommitTimersRef.current.clear();
-    setNumericDrafts({});
-  }, [selectedTrainee?.id, editingDayType, selectedTemplateId]);
+    draftCommitTimersRef.current.forEach((t, key) => {
+      if (key.startsWith('tpl:') || key.startsWith('tplMeal:')) {
+        clearTimeout(t);
+        draftCommitTimersRef.current.delete(key);
+      }
+    });
+    setNumericDrafts((prev) => {
+      let changed = false;
+      const next: Record<string, string | number> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (k.startsWith('tpl:') || k.startsWith('tplMeal:')) {
+          changed = true;
+        } else {
+          next[k] = v;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [selectedTemplateId]);
 
   useEffect(() => {
     const timers = draftCommitTimersRef.current;
@@ -1167,6 +1211,34 @@ export function CoachDashboardView({
   const [newAiRuleDraft, setNewAiRuleDraft] = useState<string>('');
   const [coachAiConfirmedAt, setCoachAiConfirmedAt] = useState<string | null>(null);
   const [recOptionDrafts, setRecOptionDrafts] = useState<Record<string, string>>({});
+  const [tplRecOptionDrafts, setTplRecOptionDrafts] = useState<Record<string, string>>({});
+  const [applyTplTolerance, setApplyTplTolerance] = useState<boolean>(false);
+  const [enableSplitOnAssign, setEnableSplitOnAssign] = useState<boolean>(true);
+  const [bulkApplyTolerance, setBulkApplyTolerance] = useState<boolean>(false);
+  const [bulkEnableSplitIfRest, setBulkEnableSplitIfRest] = useState<boolean>(true);
+  const [planDraft, setPlanDraft] = useState<NutritionTemplate>(() =>
+    JSON.parse(
+      JSON.stringify(
+        selectedTrainee
+          ? !selectedTrainee.enableWorkoutRestSplit
+            ? selectedTrainee.workoutTemplate
+            : editingDayType === 'workout'
+            ? selectedTrainee.workoutTemplate
+            : selectedTrainee.restTemplate
+          : currentTemplate
+      )
+    )
+  );
+  const [planToleranceDraft, setPlanToleranceDraft] = useState<number>(
+    () => selectedTrainee?.tolerancePercent ?? 10
+  );
+  const [planDraftKey, setPlanDraftKey] = useState<string>(() =>
+    selectedTrainee
+      ? `${selectedTrainee.id}:${
+          selectedTrainee.enableWorkoutRestSplit ? editingDayType : 'workout'
+        }`
+      : ''
+  );
 
   useEffect(() => {
     setCoachGoalDraft(selectedTrainee?.onboarding?.goal || selectedTrainee?.goal || '');
@@ -1177,7 +1249,6 @@ export function CoachDashboardView({
     setPrefScheduleNoteDraft(selectedTrainee?.onboarding?.scheduleAndNotes || '');
     setNewAiRuleDraft('');
     setCoachAiConfirmedAt(null);
-    setRecOptionDrafts({});
   }, [
     selectedTrainee?.id,
     selectedTrainee?.goal,
@@ -1218,12 +1289,16 @@ export function CoachDashboardView({
   }, [coachInviteCode]);
 
   useEffect(() => {
-    const found = templates.find((t) => t.id === selectedTemplateId);
-    if (!found && templates.length > 0) {
-      setSelectedTemplateId(templates[0].id);
-      setEditableTemplate(JSON.parse(JSON.stringify(templates[0])));
+    if (
+      templates.length > 0 &&
+      !templates.some((t) => t.id === newTraineeTplId)
+    ) {
+      setNewTraineeTplId(templates[0].id);
     }
-  }, [templates, selectedTemplateId]);
+    if (templates.length > 0 && !templates.some((t) => t.id === bulkTplId)) {
+      setBulkTplId(templates[0].id);
+    }
+  }, [templates, newTraineeTplId, bulkTplId]);
 
   useEffect(() => {
     if (
@@ -1315,16 +1390,191 @@ export function CoachDashboardView({
   const canEditCurrentTemplate =
     isSuperAdmin || editableTemplate.ownerCoachId === currentUser.id;
 
+  const normalizeTplForCompare = (tpl: NutritionTemplate, fallbackTol?: number) => {
+    const tolRaw = Number(tpl.tolerancePercent ?? fallbackTol ?? 10);
+    const tol = Number.isFinite(tolRaw)
+      ? Math.min(30, Math.max(1, Math.round(tolRaw)))
+      : 10;
+    return {
+      name: (tpl.name || '').trim(),
+      description: (tpl.description || '').trim(),
+      dayType: tpl.dayType === 'rest' ? 'rest' : 'workout',
+      tolerancePercent: tol,
+      meals: (tpl.meals || []).map((m) => ({
+        id: m.id,
+        name: (m.name || '').trim(),
+        timeHint: (m.timeHint || '').trim(),
+        calories: Math.round(Number(m.targets?.calories) || 0),
+        protein: Math.round((Number(m.targets?.protein) || 0) * 10) / 10,
+        carbs: Math.round((Number(m.targets?.carbs) || 0) * 10) / 10,
+        fat: Math.round((Number(m.targets?.fat) || 0) * 10) / 10,
+        recommendedOptions: Array.isArray(m.recommendedOptions)
+          ? m.recommendedOptions.map((s) => s.trim()).filter(Boolean)
+          : [],
+      })),
+    };
+  };
+
+  const clearDraftEntriesByPrefixes = (prefixes: string[]) => {
+    draftCommitTimersRef.current.forEach((timer, key) => {
+      if (prefixes.some((p) => key.startsWith(p))) {
+        clearTimeout(timer);
+        draftCommitTimersRef.current.delete(key);
+      }
+    });
+    setNumericDrafts((prev) => {
+      let changed = false;
+      const next: Record<string, string | number> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (prefixes.some((p) => k.startsWith(p))) {
+          changed = true;
+        } else {
+          next[k] = v;
+        }
+      }
+      return changed ? next : prev;
+    });
+  };
+
+  const flushTemplateDraftSnapshot = (base: NutritionTemplate): NutritionTemplate => {
+    const tolKey = `tpl:${base.id}:tolerance`;
+    const nextTolerance = resolveNumericValue(
+      numericDrafts[tolKey],
+      base.tolerancePercent ?? 10,
+      { min: 1, max: 30, integer: true }
+    );
+    return {
+      ...base,
+      tolerancePercent: nextTolerance,
+      meals: base.meals.map((m) => {
+        const recRaw = tplRecOptionDrafts[m.id];
+        const nextRec =
+          recRaw !== undefined
+            ? parseRecommendedOptionsText(recRaw)
+            : m.recommendedOptions;
+        return {
+          ...m,
+          timeHint: normalizeHhMmTime(m.timeHint),
+          targets: {
+            calories: resolveNumericValue(
+              numericDrafts[`tplMeal:${base.id}:${m.id}:calories`],
+              m.targets.calories,
+              { min: 0, integer: true }
+            ),
+            protein: resolveNumericValue(
+              numericDrafts[`tplMeal:${base.id}:${m.id}:protein`],
+              m.targets.protein,
+              { min: 0, roundDecimals: 1 }
+            ),
+            carbs: resolveNumericValue(
+              numericDrafts[`tplMeal:${base.id}:${m.id}:carbs`],
+              m.targets.carbs,
+              { min: 0, roundDecimals: 1 }
+            ),
+            fat: resolveNumericValue(
+              numericDrafts[`tplMeal:${base.id}:${m.id}:fat`],
+              m.targets.fat,
+              { min: 0, roundDecimals: 1 }
+            ),
+          },
+          ...(nextRec && nextRec.length > 0
+            ? { recommendedOptions: nextRec }
+            : { recommendedOptions: undefined }),
+        };
+      }),
+    };
+  };
+
+  const flushAndClearTemplateDrafts = (base: NutritionTemplate): NutritionTemplate => {
+    const flushed = flushTemplateDraftSnapshot(base);
+    clearDraftEntriesByPrefixes([`tplMeal:${base.id}:`, `tpl:${base.id}:`]);
+    setTplRecOptionDrafts({});
+    return flushed;
+  };
+
+  const isTemplateDirty = useMemo(() => {
+    const serverMatch = templates.find((t) => t.id === editableTemplate.id);
+    if (!serverMatch) return false;
+    const flushed = flushTemplateDraftSnapshot(editableTemplate);
+    return (
+      JSON.stringify(normalizeTplForCompare(flushed)) !==
+      JSON.stringify(normalizeTplForCompare(serverMatch))
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editableTemplate, templates, numericDrafts, tplRecOptionDrafts]);
+
+  const nextUniqueMealSlotId = (meals: MealTemplateSlot[]): string => {
+    const used = new Set((meals || []).map((m) => m.id));
+    let n = (meals?.length || 0) + 1;
+    let cand = `meal-${Date.now()}-${n}`;
+    while (used.has(cand)) {
+      n += 1;
+      cand = `meal-${Date.now()}-${n}`;
+    }
+    return cand;
+  };
+
+  useEffect(() => {
+    const found = templates.find((t) => t.id === selectedTemplateId);
+    if (!found && templates.length > 0) {
+      setSelectedTemplateId(templates[0].id);
+      setEditableTemplate(JSON.parse(JSON.stringify(templates[0])));
+      setAssignDayType(templates[0].dayType === 'rest' ? 'rest' : 'workout');
+      setTplRecOptionDrafts({});
+      return;
+    }
+    if (found && !isTemplateDirty) {
+      setEditableTemplate((prev) => {
+        if (
+          prev.id === found.id &&
+          JSON.stringify(normalizeTplForCompare(prev)) ===
+            JSON.stringify(normalizeTplForCompare(found))
+        ) {
+          return prev;
+        }
+        return JSON.parse(JSON.stringify(found));
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [templates, selectedTemplateId, isTemplateDirty]);
+
+  useEffect(() => {
+    const found = templates.find((t) => t.id === selectedTemplateId);
+    if (found && !isTemplateDirty) {
+      setAssignDayType(found.dayType === 'rest' ? 'rest' : 'workout');
+    }
+  }, [templates, selectedTemplateId, isTemplateDirty]);
+
   const handleSelectTemplate = (tplId: string) => {
+    if (tplId !== selectedTemplateId && isTemplateDirty) {
+      if (
+        !confirmDanger(
+          `ישנם שינויים שלא נשמרו בטמפלייט "${editableTemplate.name}". לעבור ולהשליך שינויים?`
+        )
+      ) {
+        return;
+      }
+    }
     setSelectedTemplateId(tplId);
-    setNumericDrafts({});
+    clearDraftEntriesByPrefixes(['tplMeal:', 'tpl:']);
+    setTplRecOptionDrafts({});
     const found = templates.find((t) => t.id === tplId);
     if (found) {
       setEditableTemplate(JSON.parse(JSON.stringify(found)));
+      setAssignDayType(found.dayType === 'rest' ? 'rest' : 'workout');
     }
   };
 
   const handleCreateNewTemplate = () => {
+    if (isTemplateDirty) {
+      if (
+        !confirmDanger(
+          `ישנם שינויים שלא נשמרו בטמפלייט "${editableTemplate.name}". ליצור טמפלייט חדש ולהשליך שינויים?`
+        )
+      ) {
+        return;
+      }
+    }
     const newTpl: NutritionTemplate = {
       id: `tpl-${Date.now()}`,
       name: isSuperAdmin
@@ -1336,19 +1586,19 @@ export function CoachDashboardView({
       ownerCoachId: currentUser.id,
       meals: [
         {
-          id: `meal-${Date.now()}-1`,
+          id: `meal-1`,
           name: 'ארוחת בוקר',
           timeHint: '08:00',
           targets: { calories: 450, protein: 35, carbs: 45, fat: 14 },
         },
         {
-          id: `meal-${Date.now()}-2`,
+          id: `meal-2`,
           name: 'ארוחת צהריים',
           timeHint: '13:30',
           targets: { calories: 650, protein: 50, carbs: 70, fat: 18 },
         },
         {
-          id: `meal-${Date.now()}-3`,
+          id: `meal-3`,
           name: 'ארוחת ערב',
           timeHint: '20:00',
           targets: { calories: 500, protein: 40, carbs: 40, fat: 20 },
@@ -1360,8 +1610,20 @@ export function CoachDashboardView({
       async () => {
         const res = await onSaveTemplate(newTpl);
         if (res && typeof res === 'object' && res.error) return res;
-        setSelectedTemplateId(newTpl.id);
-        setEditableTemplate(JSON.parse(JSON.stringify(newTpl)));
+        const storedTpl =
+          res && typeof res === 'object' && 'template' in res && res.template
+            ? res.template
+            : newTpl;
+        clearDraftEntriesByPrefixes(['tplMeal:', 'tpl:']);
+        setTplRecOptionDrafts({});
+        setSelectedTemplateId(storedTpl.id);
+        setEditableTemplate(JSON.parse(JSON.stringify(storedTpl)));
+        setAssignDayType(storedTpl.dayType === 'rest' ? 'rest' : 'workout');
+        if (!isSuperAdmin) {
+          setTplScope('mine');
+        } else if (tplScope === 'mine' || tplScope === 'foods') {
+          setTplScope('system');
+        }
         return undefined;
       },
       'נוצר טמפלייט חדש בבעלותך'
@@ -1369,10 +1631,11 @@ export function CoachDashboardView({
   };
 
   const handleDuplicateTemplateToPersonal = () => {
+    const baseSource = flushTemplateDraftSnapshot(editableTemplate);
     const cloned: NutritionTemplate = {
-      ...JSON.parse(JSON.stringify(editableTemplate)),
+      ...JSON.parse(JSON.stringify(baseSource)),
       id: `tpl-${Date.now()}`,
-      name: `${editableTemplate.name} (עותק של ${currentUser.name})`,
+      name: `${baseSource.name} (עותק של ${currentUser.name})`.slice(0, 80),
       ownerCoachId: currentUser.id,
     };
     runBusy(
@@ -1380,11 +1643,23 @@ export function CoachDashboardView({
       async () => {
         const res = await onSaveTemplate(cloned);
         if (res && typeof res === 'object' && res.error) return res;
-        setSelectedTemplateId(cloned.id);
-        setEditableTemplate(cloned);
+        const storedTpl =
+          res && typeof res === 'object' && 'template' in res && res.template
+            ? res.template
+            : cloned;
+        clearDraftEntriesByPrefixes(['tplMeal:', 'tpl:']);
+        setTplRecOptionDrafts({});
+        setSelectedTemplateId(storedTpl.id);
+        setEditableTemplate(JSON.parse(JSON.stringify(storedTpl)));
+        setAssignDayType(storedTpl.dayType === 'rest' ? 'rest' : 'workout');
+        if (!isSuperAdmin) {
+          setTplScope('mine');
+        } else if (tplScope === 'mine' || tplScope === 'foods') {
+          setTplScope('system');
+        }
         return undefined;
       },
-      'הטמפלייט שוכפל לספרייה האישית שלך וכעת ניתן לעריכה מלאה'
+      'הטמפלייט שוכפל בהצלחה וכעת ניתן לעריכה מלאה'
     );
   };
 
@@ -1405,11 +1680,11 @@ export function CoachDashboardView({
       meals: prev.meals.map((m) => {
         if (m.id !== mealId) return m;
         if (field === 'recommendedOptions') {
-          const opts = String(value)
-            .split('|')
-            .map((s) => s.trim())
-            .filter(Boolean);
-          return { ...m, recommendedOptions: opts };
+          const opts = parseRecommendedOptionsText(String(value));
+          return {
+            ...m,
+            recommendedOptions: opts.length > 0 ? opts : undefined,
+          };
         }
         if (field === 'name' || field === 'timeHint') {
           return { ...m, [field]: String(value) };
@@ -1431,7 +1706,7 @@ export function CoachDashboardView({
       meals: [
         ...prev.meals,
         {
-          id: `meal-${Date.now()}`,
+          id: nextUniqueMealSlotId(prev.meals),
           name: `ארוחה ${prev.meals.length + 1}`,
           timeHint: '17:00',
           targets: { calories: 350, protein: 30, carbs: 35, fat: 10 },
@@ -1442,6 +1717,21 @@ export function CoachDashboardView({
 
   const removeMealSlotFromTemplate = (mealId: string) => {
     if (editableTemplate.meals.length <= 1) return;
+    const target = editableTemplate.meals.find((m) => m.id === mealId);
+    if (
+      !confirmDanger(
+        `להסיר את "${target?.name || 'הארוחה'}" מהטמפלייט "${editableTemplate.name}"?`
+      )
+    ) {
+      return;
+    }
+    clearDraftEntriesByPrefixes([`tplMeal:${editableTemplate.id}:${mealId}:`]);
+    setTplRecOptionDrafts((prev) => {
+      if (!(mealId in prev)) return prev;
+      const next = { ...prev };
+      delete next[mealId];
+      return next;
+    });
     setEditableTemplate((prev) => ({
       ...prev,
       meals: prev.meals.filter((m) => m.id !== mealId),
@@ -1450,16 +1740,14 @@ export function CoachDashboardView({
 
   const getTraineeStatus = (t: TraineeProfile) => {
     const log = t.logs[today];
-    const tpl = log?.dayType === 'rest' ? t.restTemplate : t.workoutTemplate;
+    const tpl = getActiveTraineeTemplate(t, log?.dayType);
     const target = sumMacros(tpl.meals.map((m) => m.targets));
-    const loggedMealsCount = log ? Object.keys(log.meals).length : 0;
+    const loggedMealsCount = countLoggedMealsInDay(log);
     const isTodayObs =
       (t.observationDates || []).includes(today) ||
       Boolean(log?.isObservationDay);
 
-    const allItems = log
-      ? tpl.meals.flatMap((m) => log.meals[m.id]?.items || [])
-      : [];
+    const allItems = collectDayConsumedItems(log, tpl);
     const consumed = sumMacros(allItems.map((i) => i.macros));
 
     // אם היום הוא יום תשקיף והמאמן בחר להחריג ימי תשקיף מחישוב החריגות
@@ -1555,33 +1843,168 @@ export function CoachDashboardView({
       : selectedTrainee.restTemplate
     : currentTemplate;
 
-  const updateTraineeDirectMeal = async (
+  const activePlanScopeKey = selectedTrainee
+    ? `${selectedTrainee.id}:${
+        selectedTrainee.enableWorkoutRestSplit ? editingDayType : 'workout'
+      }`
+    : '';
+
+  const flushPlanDraftSnapshot = (
+    basePlan: NutritionTemplate,
+    baseTol: number
+  ): { template: NutritionTemplate; tolerancePercent: number } => {
+    if (!selectedTrainee) {
+      return { template: basePlan, tolerancePercent: baseTol };
+    }
+    const effectiveDay: DayType = selectedTrainee.enableWorkoutRestSplit
+      ? editingDayType
+      : 'workout';
+    const nextTol = resolveNumericValue(
+      numericDrafts[`plan:${selectedTrainee.id}:tolerance`],
+      baseTol,
+      { min: 1, max: 30, integer: true }
+    );
+    const nextTpl: NutritionTemplate = {
+      ...basePlan,
+      meals: basePlan.meals.map((m) => {
+        const scopeKey = `${selectedTrainee.id}:${effectiveDay}:${m.id}`;
+        const rawRec = recOptionDrafts[scopeKey];
+        const nextRec =
+          rawRec !== undefined
+            ? parseRecommendedOptionsText(rawRec)
+            : m.recommendedOptions;
+        return {
+          ...m,
+          timeHint: normalizeHhMmTime(m.timeHint),
+          targets: {
+            calories: resolveNumericValue(
+              numericDrafts[`planMeal:${scopeKey}:calories`],
+              m.targets.calories,
+              { min: 0, integer: true }
+            ),
+            protein: resolveNumericValue(
+              numericDrafts[`planMeal:${scopeKey}:protein`],
+              m.targets.protein,
+              { min: 0, roundDecimals: 1 }
+            ),
+            carbs: resolveNumericValue(
+              numericDrafts[`planMeal:${scopeKey}:carbs`],
+              m.targets.carbs,
+              { min: 0, roundDecimals: 1 }
+            ),
+            fat: resolveNumericValue(
+              numericDrafts[`planMeal:${scopeKey}:fat`],
+              m.targets.fat,
+              { min: 0, roundDecimals: 1 }
+            ),
+          },
+          ...(nextRec && nextRec.length > 0
+            ? { recommendedOptions: nextRec }
+            : { recommendedOptions: undefined }),
+        };
+      }),
+    };
+    return { template: nextTpl, tolerancePercent: nextTol };
+  };
+
+  const isPlanDirty = useMemo(() => {
+    if (!selectedTrainee || planDraftKey !== activePlanScopeKey) return false;
+    const flushed = flushPlanDraftSnapshot(planDraft, planToleranceDraft);
+    return (
+      JSON.stringify(
+        normalizeTplForCompare(flushed.template, flushed.tolerancePercent)
+      ) !==
+        JSON.stringify(
+          normalizeTplForCompare(
+            activeTraineePlan,
+            selectedTrainee.tolerancePercent
+          )
+        ) || flushed.tolerancePercent !== selectedTrainee.tolerancePercent
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    selectedTrainee,
+    planDraft,
+    planToleranceDraft,
+    planDraftKey,
+    activePlanScopeKey,
+    activeTraineePlan,
+    numericDrafts,
+    recOptionDrafts,
+  ]);
+
+  useEffect(() => {
+    if (!selectedTrainee) return;
+    if (planDraftKey !== activePlanScopeKey) {
+      setPlanDraft(JSON.parse(JSON.stringify(activeTraineePlan)));
+      setPlanToleranceDraft(selectedTrainee.tolerancePercent ?? 10);
+      setPlanDraftKey(activePlanScopeKey);
+      clearDraftEntriesByPrefixes(['plan:', 'planMeal:']);
+      setRecOptionDrafts({});
+      return;
+    }
+    if (!isPlanDirty) {
+      setPlanDraft(JSON.parse(JSON.stringify(activeTraineePlan)));
+      setPlanToleranceDraft(selectedTrainee.tolerancePercent ?? 10);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activePlanScopeKey, activeTraineePlan, selectedTrainee?.tolerancePercent]);
+
+  useSpotUnsavedEditing('coach-template-plan-editor', isTemplateDirty || isPlanDirty);
+
+  const handleSelectTrainee = (nextTraineeId: string): boolean => {
+    if (nextTraineeId !== selectedTrainee?.id && isPlanDirty) {
+      if (
+        !confirmDanger(
+          `ישנם שינויים שלא נשמרו בתוכנית התזונה של ${selectedTrainee?.name || 'המתאמן'}. לעבור ולהשליך שינויים?`
+        )
+      ) {
+        return false;
+      }
+    }
+    setSelectedTraineeId(nextTraineeId);
+    return true;
+  };
+
+  const handleSwitchPlanDayType = (nextDayType: DayType) => {
+    if (nextDayType !== editingDayType && isPlanDirty) {
+      if (
+        !confirmDanger(
+          'ישנם שינויים שלא נשמרו בתוכנית היום הנוכחית. לעבור יום ולהשליך שינויים?'
+        )
+      ) {
+        return;
+      }
+    }
+    setEditingDayType(nextDayType);
+  };
+
+  const updatePlanDraftMeal = (
     mealId: string,
     field:
       | 'name'
+      | 'timeHint'
       | 'calories'
       | 'protein'
       | 'carbs'
       | 'fat'
       | 'recommendedOptions',
     value: string | number
-  ): Promise<{ error?: string }> => {
-    if (!selectedTrainee) return {};
-    const effectiveDayType: DayType = selectedTrainee.enableWorkoutRestSplit
-      ? editingDayType
-      : 'workout';
-    const updatedTpl: NutritionTemplate = {
-      ...activeTraineePlan,
-      meals: activeTraineePlan.meals.map((m) => {
+  ) => {
+    setPlanDraft((prev) => ({
+      ...prev,
+      meals: prev.meals.map((m) => {
         if (m.id !== mealId) return m;
         if (field === 'recommendedOptions') {
-          const opts = String(value)
-            .split('|')
-            .map((s) => s.trim())
-            .filter(Boolean);
-          return { ...m, recommendedOptions: opts };
+          const opts = parseRecommendedOptionsText(String(value));
+          return {
+            ...m,
+            recommendedOptions: opts.length > 0 ? opts : undefined,
+          };
         }
-        if (field === 'name') return { ...m, name: String(value) };
+        if (field === 'name' || field === 'timeHint') {
+          return { ...m, [field]: String(value) };
+        }
         return {
           ...m,
           targets: {
@@ -1590,55 +2013,99 @@ export function CoachDashboardView({
           },
         };
       }),
-    };
-    const res = await onUpdateTraineePlan(
-      selectedTrainee.id,
-      effectiveDayType,
-      updatedTpl,
-      selectedTrainee.tolerancePercent
-    );
-    return res || {};
+    }));
   };
 
-  const addMealToTraineePlan = () => {
-    if (!selectedTrainee) return;
-    const effectiveDayType: DayType = selectedTrainee.enableWorkoutRestSplit
-      ? editingDayType
-      : 'workout';
-    const updatedTpl: NutritionTemplate = {
-      ...activeTraineePlan,
+  const addMealToPlanDraft = () => {
+    setPlanDraft((prev) => ({
+      ...prev,
       meals: [
-        ...activeTraineePlan.meals,
+        ...prev.meals,
         {
-          id: `meal-${Date.now()}`,
-          name: `ארוחה ${activeTraineePlan.meals.length + 1}`,
+          id: nextUniqueMealSlotId(prev.meals),
+          name: `ארוחה ${prev.meals.length + 1}`,
           timeHint: '16:30',
           targets: { calories: 300, protein: 25, carbs: 30, fat: 8 },
         },
       ],
-    };
-    void onUpdateTraineePlan(
-      selectedTrainee.id,
-      effectiveDayType,
-      updatedTpl,
-      selectedTrainee.tolerancePercent
-    );
+    }));
   };
 
-  const removeMealFromTraineePlan = (mealId: string) => {
-    if (!selectedTrainee || activeTraineePlan.meals.length <= 1) return;
+  const removeMealFromPlanDraft = (mealId: string) => {
+    if (!selectedTrainee || planDraft.meals.length <= 1) return;
+    const meal = planDraft.meals.find((m) => m.id === mealId);
+    const hasTodayItems =
+      (selectedTrainee.logs?.[today]?.meals?.[mealId]?.items?.length || 0) > 0;
+    const msg = hasTodayItems
+      ? `להסיר את "${meal?.name || 'הארוחה'}" מהתפריט? תיעודי היום הקיימים בה יישמרו כ"ארוחה מתפריט קודם" וימשיכו להיחשב בסך היומי.`
+      : `להסיר את "${meal?.name || 'הארוחה'}" מתוכנית התזונה?`;
+    if (!confirmDanger(msg)) return;
+    const effectiveDay: DayType = selectedTrainee.enableWorkoutRestSplit
+      ? editingDayType
+      : 'workout';
+    const scopeKey = `${selectedTrainee.id}:${effectiveDay}:${mealId}`;
+    clearDraftEntriesByPrefixes([`planMeal:${scopeKey}:`]);
+    setRecOptionDrafts((prev) => {
+      if (!(scopeKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[scopeKey];
+      return next;
+    });
+    setPlanDraft((prev) => ({
+      ...prev,
+      meals: prev.meals.filter((m) => m.id !== mealId),
+    }));
+  };
+
+  const resetPlanDraft = () => {
+    if (!selectedTrainee) return;
+    clearDraftEntriesByPrefixes(['plan:', 'planMeal:']);
+    setRecOptionDrafts({});
+    setPlanDraft(JSON.parse(JSON.stringify(activeTraineePlan)));
+    setPlanToleranceDraft(selectedTrainee.tolerancePercent ?? 10);
+    showToast('השינויים בוטלו ושוחזרו לתוכנית השמורה');
+  };
+
+  const handleSaveTraineePlan = () => {
+    if (!selectedTrainee) return;
     const effectiveDayType: DayType = selectedTrainee.enableWorkoutRestSplit
       ? editingDayType
       : 'workout';
-    const updatedTpl: NutritionTemplate = {
-      ...activeTraineePlan,
-      meals: activeTraineePlan.meals.filter((m) => m.id !== mealId),
-    };
-    void onUpdateTraineePlan(
-      selectedTrainee.id,
-      effectiveDayType,
-      updatedTpl,
-      selectedTrainee.tolerancePercent
+    const flushed = flushPlanDraftSnapshot(planDraft, planToleranceDraft);
+    if (!flushed.template.name.trim()) {
+      showToast('נא להזין שם לתוכנית התזונה לפני השמירה', true);
+      return;
+    }
+    const syncUnifiedRest =
+      effectiveDayType === 'workout' && !selectedTrainee.enableWorkoutRestSplit;
+    clearDraftEntriesByPrefixes(['plan:', 'planMeal:']);
+    setRecOptionDrafts({});
+    setPlanDraft(flushed.template);
+    setPlanToleranceDraft(flushed.tolerancePercent);
+    void runBusy(
+      'save-trainee-plan',
+      async () => {
+        const res = await onUpdateTraineePlan(
+          selectedTrainee.id,
+          effectiveDayType,
+          flushed.template,
+          flushed.tolerancePercent,
+          { syncUnifiedRest }
+        );
+        if (res && typeof res === 'object' && 'template' in res && res.template) {
+          setPlanDraft(JSON.parse(JSON.stringify(res.template)));
+        }
+        if (
+          res &&
+          typeof res === 'object' &&
+          'tolerancePercent' in res &&
+          typeof res.tolerancePercent === 'number'
+        ) {
+          setPlanToleranceDraft(res.tolerancePercent);
+        }
+        return res;
+      },
+      `תוכנית התזונה של ${selectedTrainee.name} נשמרה בהצלחה!`
     );
   };
 
@@ -2540,57 +3007,119 @@ export function CoachDashboardView({
                   flexWrap: 'wrap',
                 }}
               >
-                <Select
-                  size="xs"
-                  label="בחר טמפלייט להחלה קבוצתית"
-                  w={200}
-                  value={bulkTplId}
-                  onChange={(val) => val && setBulkTplId(val)}
-                  data={templates.map((t) => ({
-                    value: t.id,
-                    label: t.name,
-                  }))}
-                />
-                <Select
-                  size="xs"
-                  label="עבור יום"
-                  w={110}
-                  value={bulkDayType}
-                  onChange={(val) => val && setBulkDayType(val as DayType)}
-                  data={[
-                    { value: 'workout', label: 'יום אימון' },
-                    { value: 'rest', label: 'יום מנוחה' },
-                  ]}
-                />
-                <button
-                  disabled={isBusy('bulk-assign')}
-                  onClick={() =>
-                    runBusy(
-                      'bulk-assign',
-                      () =>
-                        onBulkGroupAssignTemplate(
-                          activeGroupObj.id,
-                          bulkTplId,
-                          bulkDayType
-                        ),
-                      `הטמפלייט הוחל בהצלחה על כל מתאמני קבוצת "${activeGroupObj.name}"!`
-                    )
-                  }
-                  className="btn-volt"
-                  style={{
-                    padding: '7px 14px',
-                    fontSize: 13,
-                    cursor: 'pointer',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 6,
-                  }}
-                >
-                  {isBusy('bulk-assign') && <BusyIcon size={13} />}
-                  <span>
-                    {isBusy('bulk-assign') ? 'מחיל...' : 'החל טמפלייט לקבוצה'}
-                  </span>
-                </button>
+                {(() => {
+                  const groupMembers = trainees.filter(
+                    (t) => t.groupId === activeGroupObj.id
+                  );
+                  const groupNoSplitCount = groupMembers.filter(
+                    (t) => !t.enableWorkoutRestSplit
+                  ).length;
+                  const bulkTplList =
+                    templates.length > 0 ? templates : DEFAULT_TEMPLATES;
+                  const needsBulkSplitWarning =
+                    bulkDayType === 'rest' && groupNoSplitCount > 0;
+                  return (
+                    <>
+                      <Select
+                        size="xs"
+                        label="בחר טמפלייט להחלה קבוצתית"
+                        w={200}
+                        value={bulkTplId}
+                        onChange={(val) => val && setBulkTplId(val)}
+                        data={bulkTplList.map((t) => ({
+                          value: t.id,
+                          label: t.name,
+                        }))}
+                      />
+                      <Select
+                        size="xs"
+                        label="עבור יום"
+                        w={110}
+                        value={bulkDayType}
+                        onChange={(val) =>
+                          val && setBulkDayType(val as DayType)
+                        }
+                        data={[
+                          { value: 'workout', label: 'יום אימון' },
+                          { value: 'rest', label: 'יום מנוחה' },
+                        ]}
+                      />
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Checkbox
+                          size="xs"
+                          checked={bulkApplyTolerance}
+                          onChange={(e) =>
+                            setBulkApplyTolerance(e.currentTarget.checked)
+                          }
+                          label="החל גמישות (%)"
+                        />
+                        {needsBulkSplitWarning && (
+                          <Checkbox
+                            size="xs"
+                            color="orange"
+                            checked={bulkEnableSplitIfRest}
+                            onChange={(e) =>
+                              setBulkEnableSplitIfRest(e.currentTarget.checked)
+                            }
+                            label={`הפעל פיצול אימון/מנוחה (${groupNoSplitCount} ללא פיצול)`}
+                          />
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isBusy('bulk-assign')}
+                        onClick={() => {
+                          if (needsBulkSplitWarning && !bulkEnableSplitIfRest) {
+                            showToast(
+                              'למתאמנים בקבוצה זו תפריט אחיד. סמן הפעלת פיצול או בחר יום אימון.',
+                              true
+                            );
+                            return;
+                          }
+                          runBusy(
+                            'bulk-assign',
+                            () =>
+                              onBulkGroupAssignTemplate(
+                                activeGroupObj.id,
+                                bulkTplId,
+                                bulkDayType,
+                                {
+                                  enableSplitIfRest:
+                                    needsBulkSplitWarning &&
+                                    bulkEnableSplitIfRest,
+                                  applyTemplateTolerance: bulkApplyTolerance,
+                                }
+                              ),
+                            `הטמפלייט הוחל בהצלחה על כל מתאמני קבוצת "${activeGroupObj.name}"!`
+                          );
+                        }}
+                        className="btn-volt"
+                        style={{
+                          padding: '7px 14px',
+                          fontSize: 13,
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                        }}
+                      >
+                        {isBusy('bulk-assign') && <BusyIcon size={13} />}
+                        <span>
+                          {isBusy('bulk-assign')
+                            ? 'מחיל...'
+                            : 'החל טמפלייט לקבוצה'}
+                        </span>
+                      </button>
+                    </>
+                  );
+                })()}
 
                 {coachDirectory.length > 1 && (
                   <>
@@ -2862,7 +3391,7 @@ export function CoachDashboardView({
                               if (firstUnread) {
                                 openInboxConversation(firstUnread);
                               } else {
-                                setSelectedTraineeId(t.id);
+                                if (!handleSelectTrainee(t.id)) return;
                                 setActiveSection('inspector');
                               }
                             }}
@@ -2973,7 +3502,7 @@ export function CoachDashboardView({
                         <button
                           type="button"
                           onClick={() => {
-                            setSelectedTraineeId(t.id);
+                            if (!handleSelectTrainee(t.id)) return;
                             setActiveSection('inspector');
                           }}
                           className="btn-volt"
@@ -3108,7 +3637,7 @@ export function CoachDashboardView({
                                         if (firstUnread) {
                                           openInboxConversation(firstUnread);
                                         } else {
-                                          setSelectedTraineeId(t.id);
+                                          if (!handleSelectTrainee(t.id)) return;
                                           setActiveSection('inspector');
                                         }
                                       }}
@@ -3328,7 +3857,7 @@ export function CoachDashboardView({
                             <div style={{ display: 'inline-flex', gap: 6 }}>
                               <button
                                 onClick={() => {
-                                  setSelectedTraineeId(t.id);
+                                  if (!handleSelectTrainee(t.id)) return;
                                   setActiveSection('inspector');
                                 }}
                                 className="btn-surface"
@@ -5738,8 +6267,23 @@ export function CoachDashboardView({
               }}
             >
               <div>
-                <div style={{ fontSize: 16, fontWeight: 800 }}>
-                  הגדרת ארוחות ומאקרו — {selectedTrainee.name}
+                <div style={{ fontSize: 16, fontWeight: 800, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span>הגדרת ארוחות ומאקרו — {selectedTrainee.name}</span>
+                  {isPlanDirty && (
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 800,
+                        padding: '2px 8px',
+                        borderRadius: 999,
+                        background: 'rgba(245, 158, 11, 0.16)',
+                        color: '#f59e0b',
+                        border: '1px solid rgba(245, 158, 11, 0.35)',
+                      }}
+                    >
+                      יש שינויים שלא נשמרו
+                    </span>
+                  )}
                 </div>
                 <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
                   מאמן ראשי: {getCoachNameById(selectedTrainee.primaryCoachId)}
@@ -5750,7 +6294,7 @@ export function CoachDashboardView({
                 size="xs"
                 w={160}
                 value={selectedTrainee.id}
-                onChange={(val) => val && setSelectedTraineeId(val)}
+                onChange={(val) => val && handleSelectTrainee(val)}
                 data={trainees.map((t) => ({ value: t.id, label: t.name }))}
               />
             </div>
@@ -5771,6 +6315,16 @@ export function CoachDashboardView({
                 checked={Boolean(selectedTrainee.enableWorkoutRestSplit)}
                 onChange={async (e) => {
                   const nextSplit = e.currentTarget.checked;
+                  if (
+                    !nextSplit &&
+                    editingDayType === 'rest' &&
+                    isPlanDirty &&
+                    !confirmDanger(
+                      'ישנם שינויים שלא נשמרו בתפריט יום המנוחה. לכבות פיצול ולהשליך שינויים?'
+                    )
+                  ) {
+                    return;
+                  }
                   if (onUpdateAiNotesAndSplit) {
                     const res = await onUpdateAiNotesAndSplit(selectedTrainee.id, {
                       enableWorkoutRestSplit: nextSplit,
@@ -5796,17 +6350,20 @@ export function CoachDashboardView({
               style={{
                 display: 'flex',
                 gap: 10,
-                marginBottom: 16,
+                marginBottom: 12,
                 alignItems: 'flex-end',
+                flexWrap: 'wrap',
               }}
             >
               {Boolean(selectedTrainee.enableWorkoutRestSplit) ? (
                 <Select
                   label="תפריט יום"
                   size="xs"
-                  style={{ flex: 1 }}
+                  style={{ flex: '1 1 160px' }}
                   value={editingDayType}
-                  onChange={(val) => val && setEditingDayType(val as DayType)}
+                  onChange={(val) =>
+                    val && handleSwitchPlanDayType(val as DayType)
+                  }
                   data={[
                     { value: 'workout', label: 'יום אימון' },
                     { value: 'rest', label: 'יום מנוחה' },
@@ -5815,7 +6372,7 @@ export function CoachDashboardView({
               ) : (
                 <div
                   style={{
-                    flex: 1,
+                    flex: '1 1 180px',
                     fontSize: 13,
                     fontWeight: 700,
                     color: 'var(--text-secondary)',
@@ -5832,10 +6389,10 @@ export function CoachDashboardView({
                 w={120}
                 value={getNumDraft(
                   `plan:${selectedTrainee.id}:tolerance`,
-                  selectedTrainee.tolerancePercent
+                  planToleranceDraft
                 )}
                 min={1}
-                max={25}
+                max={30}
                 allowDecimal={false}
                 clampBehavior="none"
                 suffix="%"
@@ -5843,23 +6400,54 @@ export function CoachDashboardView({
                   handleNumDraftChange(
                     `plan:${selectedTrainee.id}:tolerance`,
                     val,
-                    (num) =>
-                      onUpdateTraineePlan(
-                        selectedTrainee.id,
-                        selectedTrainee.enableWorkoutRestSplit
-                          ? editingDayType
-                          : 'workout',
-                        activeTraineePlan,
-                        num
-                      ),
-                    { min: 1, max: 25, integer: true }
+                    (num) => setPlanToleranceDraft(num),
+                    { min: 1, max: 30, integer: true }
                   )
                 }
               />
             </div>
 
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+                gap: 10,
+                marginBottom: 14,
+              }}
+            >
+              <TextInput
+                size="xs"
+                label="שם התוכנית"
+                value={planDraft.name}
+                onChange={(e) => {
+                  const v = e.currentTarget.value;
+                  setPlanDraft((prev) => ({ ...prev, name: v }));
+                }}
+              />
+              <TextInput
+                size="xs"
+                label="תיאור ודגשים לתוכנית"
+                value={planDraft.description || ''}
+                onChange={(e) => {
+                  const v = e.currentTarget.value;
+                  setPlanDraft((prev) => ({ ...prev, description: v }));
+                }}
+              />
+            </div>
+
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {activeTraineePlan.meals.map((meal: MealTemplateSlot) => (
+              {planDraft.meals.map((meal: MealTemplateSlot) => {
+                const effectiveDayType: DayType =
+                  selectedTrainee.enableWorkoutRestSplit ? editingDayType : 'workout';
+                const planSlotScopeKey = `${selectedTrainee.id}:${effectiveDayType}:${meal.id}`;
+                const savedOptsStr = formatRecommendedOptionsText(
+                  meal.recommendedOptions
+                );
+                const draftOptsStr =
+                  recOptionDrafts[planSlotScopeKey] !== undefined
+                    ? recOptionDrafts[planSlotScopeKey]
+                    : savedOptsStr;
+                return (
                 <div
                   key={meal.id}
                   style={{
@@ -5871,36 +6459,67 @@ export function CoachDashboardView({
                 >
                   <div
                     style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
+                      display: 'grid',
+                      gridTemplateColumns: 'minmax(0, 1fr) 92px auto',
+                      gap: 8,
                       alignItems: 'center',
                       marginBottom: 8,
                     }}
                   >
                     <input
+                      aria-label={`שם ${meal.name}`}
                       value={meal.name}
                       onChange={(e) =>
-                        updateTraineeDirectMeal(meal.id, 'name', e.target.value)
+                        updatePlanDraftMeal(meal.id, 'name', e.target.value)
                       }
                       style={{
-                        background: 'transparent',
-                        border: 'none',
+                        background: 'var(--card)',
+                        border: '1px solid var(--line)',
+                        borderRadius: 10,
+                        padding: '5px 9px',
                         color: 'var(--text-primary)',
                         fontWeight: 800,
-                        fontSize: 14,
+                        fontSize: 13.5,
                         outline: 'none',
-                        width: '75%',
+                        width: '100%',
+                      }}
+                    />
+                    <TextInput
+                      size="xs"
+                      dir="ltr"
+                      placeholder="08:00"
+                      aria-label={`שעה עבור ${meal.name}`}
+                      value={meal.timeHint || ''}
+                      onChange={(e) =>
+                        updatePlanDraftMeal(
+                          meal.id,
+                          'timeHint',
+                          e.currentTarget.value
+                        )
+                      }
+                      onBlur={(e) => {
+                        const normalized = normalizeHhMmTime(
+                          e.currentTarget.value
+                        );
+                        updatePlanDraftMeal(meal.id, 'timeHint', normalized || '');
                       }}
                     />
                     <button
-                      disabled={activeTraineePlan.meals.length <= 1}
-                      onClick={() => removeMealFromTraineePlan(meal.id)}
+                      type="button"
+                      disabled={planDraft.meals.length <= 1}
+                      onClick={() => removeMealFromPlanDraft(meal.id)}
                       style={{
                         background: 'transparent',
                         border: 'none',
-                        color: 'var(--text-muted)',
-                        cursor: 'pointer',
+                        color:
+                          planDraft.meals.length <= 1
+                            ? 'var(--text-muted)'
+                            : '#ef4444',
+                        cursor:
+                          planDraft.meals.length <= 1 ? 'not-allowed' : 'pointer',
+                        padding: 4,
                       }}
+                      title="הסר ארוחה מהתפריט"
                     >
                       <Trash2 size={14} />
                     </button>
@@ -5913,7 +6532,7 @@ export function CoachDashboardView({
                       placeholder="0"
                       clampBehavior="none"
                       value={getNumDraft(
-                        `planMeal:${selectedTrainee.id}:${meal.id}:calories`,
+                        `planMeal:${planSlotScopeKey}:calories`,
                         meal.targets.calories
                       )}
                       min={0}
@@ -5921,9 +6540,10 @@ export function CoachDashboardView({
                       allowDecimal={false}
                       onChange={(val) =>
                         handleNumDraftChange(
-                          `planMeal:${selectedTrainee.id}:${meal.id}:calories`,
+                          `planMeal:${planSlotScopeKey}:calories`,
                           val,
-                          (num) => updateTraineeDirectMeal(meal.id, 'calories', num),
+                          (num) =>
+                            updatePlanDraftMeal(meal.id, 'calories', num),
                           { min: 0, integer: true }
                         )
                       }
@@ -5934,16 +6554,17 @@ export function CoachDashboardView({
                       placeholder="0"
                       clampBehavior="none"
                       value={getNumDraft(
-                        `planMeal:${selectedTrainee.id}:${meal.id}:protein`,
+                        `planMeal:${planSlotScopeKey}:protein`,
                         meal.targets.protein
                       )}
                       min={0}
                       decimalScale={1}
                       onChange={(val) =>
                         handleNumDraftChange(
-                          `planMeal:${selectedTrainee.id}:${meal.id}:protein`,
+                          `planMeal:${planSlotScopeKey}:protein`,
                           val,
-                          (num) => updateTraineeDirectMeal(meal.id, 'protein', num),
+                          (num) =>
+                            updatePlanDraftMeal(meal.id, 'protein', num),
                           { min: 0, roundDecimals: 1 }
                         )
                       }
@@ -5954,16 +6575,16 @@ export function CoachDashboardView({
                       placeholder="0"
                       clampBehavior="none"
                       value={getNumDraft(
-                        `planMeal:${selectedTrainee.id}:${meal.id}:carbs`,
+                        `planMeal:${planSlotScopeKey}:carbs`,
                         meal.targets.carbs
                       )}
                       min={0}
                       decimalScale={1}
                       onChange={(val) =>
                         handleNumDraftChange(
-                          `planMeal:${selectedTrainee.id}:${meal.id}:carbs`,
+                          `planMeal:${planSlotScopeKey}:carbs`,
                           val,
-                          (num) => updateTraineeDirectMeal(meal.id, 'carbs', num),
+                          (num) => updatePlanDraftMeal(meal.id, 'carbs', num),
                           { min: 0, roundDecimals: 1 }
                         )
                       }
@@ -5974,129 +6595,146 @@ export function CoachDashboardView({
                       placeholder="0"
                       clampBehavior="none"
                       value={getNumDraft(
-                        `planMeal:${selectedTrainee.id}:${meal.id}:fat`,
+                        `planMeal:${planSlotScopeKey}:fat`,
                         meal.targets.fat
                       )}
                       min={0}
                       decimalScale={1}
                       onChange={(val) =>
                         handleNumDraftChange(
-                          `planMeal:${selectedTrainee.id}:${meal.id}:fat`,
+                          `planMeal:${planSlotScopeKey}:fat`,
                           val,
-                          (num) => updateTraineeDirectMeal(meal.id, 'fat', num),
+                          (num) => updatePlanDraftMeal(meal.id, 'fat', num),
                           { min: 0, roundDecimals: 1 }
                         )
                       }
                     />
                   </div>
-                  <div style={{ marginTop: 8, display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap' }}>
-                    {(() => {
-                      const savedOptsStr = (meal.recommendedOptions || []).join(' | ');
-                      const draftStr =
-                        recOptionDrafts[meal.id] !== undefined
-                          ? recOptionDrafts[meal.id]
-                          : savedOptsStr;
-                      const isRecDirty =
-                        recOptionDrafts[meal.id] !== undefined &&
-                        recOptionDrafts[meal.id].trim() !== savedOptsStr.trim();
-                      return (
-                        <>
-                          <TextInput
-                            size="xs"
-                            style={{ flex: '1 1 220px' }}
-                            label="אופציות ארוחה מומלצות למתאמן (מופרדות ב- | )"
-                            placeholder="למשל: 2 ביצים + חצי קוטג' + 2 פרוסות לחם | יוגורט חלבון + בננה + 10 שקדים"
-                            value={draftStr}
-                            onChange={(e) => {
-                              const v = e.currentTarget.value;
-                              setRecOptionDrafts((prev) => ({
-                                ...prev,
-                                [meal.id]: v,
-                              }));
-                            }}
-                          />
-                          <button
-                            type="button"
-                            disabled={!isRecDirty}
-                            onClick={async () => {
-                              const res = await updateTraineeDirectMeal(
-                                meal.id,
-                                'recommendedOptions',
-                                draftStr
-                              );
-                              if (res?.error) {
-                                showToast(res.error, true);
-                                return;
-                              }
-                              setRecOptionDrafts((prev) => {
-                                const next = { ...prev };
-                                delete next[meal.id];
-                                return next;
-                              });
-                              showToast(`האופציות המומלצות עבור "${meal.name}" נשמרו למתאמן!`);
-                            }}
-                            className={isRecDirty ? 'btn-volt' : 'btn-surface'}
-                            style={{
-                              height: 30,
-                              padding: '0 12px',
-                              borderRadius: 999,
-                              fontSize: 12,
-                              fontWeight: 700,
-                              cursor: isRecDirty ? 'pointer' : 'default',
-                              opacity: isRecDirty ? 1 : 0.7,
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {isRecDirty ? 'שמור אופציות למתאמן' : '✓ שמור'}
-                          </button>
-                        </>
-                      );
-                    })()}
+                  <div style={{ marginTop: 8 }}>
+                    <TextInput
+                      size="xs"
+                      label="אופציות ארוחה מומלצות למתאמן (מופרדות ב- | )"
+                      placeholder="למשל: 2 ביצים + חצי קוטג' + 2 פרוסות לחם | יוגורט חלבון + בננה + 10 שקדים"
+                      value={draftOptsStr}
+                      onChange={(e) => {
+                        const v = e.currentTarget.value;
+                        setRecOptionDrafts((prev) => ({
+                          ...prev,
+                          [planSlotScopeKey]: v,
+                        }));
+                      }}
+                      onBlur={() => {
+                        if (recOptionDrafts[planSlotScopeKey] === undefined) return;
+                        const raw = recOptionDrafts[planSlotScopeKey];
+                        updatePlanDraftMeal(meal.id, 'recommendedOptions', raw);
+                      }}
+                    />
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
 
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                marginTop: 16,
-              }}
-            >
-              <button
-                onClick={addMealToTraineePlan}
-                className="btn-surface"
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  padding: '8px 14px',
-                  fontSize: 13,
-                  cursor: 'pointer',
-                }}
-              >
-                <Plus size={14} />
-                <span>הוסף ארוחה ({activeTraineePlan.meals.length + 1})</span>
-              </button>
+            {(() => {
+              const planTotals = sumMacros(
+                planDraft.meals.map((m) => m.targets)
+              );
+              return (
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    marginTop: 16,
+                    flexWrap: 'wrap',
+                    gap: 10,
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={addMealToPlanDraft}
+                    className="btn-surface"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '8px 14px',
+                      fontSize: 13,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Plus size={14} />
+                    <span>הוסף ארוחה ({planDraft.meals.length + 1})</span>
+                  </button>
 
-              <div
-                className="num-mono"
-                style={{
-                  fontSize: 13,
-                  fontWeight: 800,
-                  color: 'var(--text)',
-                }}
-              >
-                סה״כ יומי:{' '}
-                {
-                  sumMacros(activeTraineePlan.meals.map((m) => m.targets))
-                    .calories
-                }{' '}
-                קק״ל
-              </div>
-            </div>
+                  <div
+                    className="num-mono"
+                    style={{
+                      fontSize: 13,
+                      fontWeight: 800,
+                      color: 'var(--text)',
+                    }}
+                  >
+                    סה״כ יומי:{' '}
+                    <span style={{ color: 'var(--accent-volt)' }}>
+                      {planTotals.calories} קק״ל
+                    </span>{' '}
+                    · ח׳ {planTotals.protein}g · פ׳ {planTotals.carbs}g · ש׳{' '}
+                    {planTotals.fat}g
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    {isPlanDirty && (
+                      <button
+                        type="button"
+                        disabled={isBusy('save-trainee-plan')}
+                        onClick={resetPlanDraft}
+                        className="btn-surface"
+                        style={{
+                          padding: '9px 14px',
+                          fontSize: 13,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        ביטול שינויים
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={isBusy('save-trainee-plan') || !isPlanDirty}
+                      onClick={handleSaveTraineePlan}
+                      className={isPlanDirty ? 'btn-volt' : 'btn-surface'}
+                      style={{
+                        padding: '10px 18px',
+                        fontSize: 13,
+                        fontWeight: 800,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        cursor:
+                          isBusy('save-trainee-plan') || !isPlanDirty
+                            ? 'default'
+                            : 'pointer',
+                        opacity: !isPlanDirty ? 0.72 : 1,
+                      }}
+                    >
+                      {isBusy('save-trainee-plan') ? (
+                        <BusyIcon size={14} />
+                      ) : (
+                        <Check size={14} />
+                      )}
+                      <span>
+                        {isBusy('save-trainee-plan')
+                          ? 'שומר תוכנית...'
+                          : isPlanDirty
+                          ? 'שמור תוכנית למתאמן *'
+                          : '✓ התוכנית שמורה'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
           </div>
           </div>
@@ -6215,11 +6853,27 @@ export function CoachDashboardView({
             })()}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              {((selectedTrainee.enableWorkoutRestSplit &&
-                selectedTrainee.logs?.[coachJournalDate]?.dayType === 'rest')
-                ? selectedTrainee.restTemplate.meals
-                : selectedTrainee.workoutTemplate.meals
-              ).map((slot) => {
+              {(() => {
+                const journalDayLog = selectedTrainee.logs?.[coachJournalDate];
+                const activeJournalTpl = getActiveTraineeTemplate(
+                  selectedTrainee,
+                  journalDayLog?.dayType
+                );
+                return [
+                  ...activeJournalTpl.meals.map((slot) => ({
+                    slot,
+                    isOrphan: false,
+                  })),
+                  ...getOrphanedLoggedSlots(
+                    journalDayLog,
+                    activeJournalTpl,
+                    selectedTrainee
+                  ).map(({ slot }) => ({
+                    slot,
+                    isOrphan: true,
+                  })),
+                ];
+              })().map(({ slot, isOrphan }) => {
                 const entry = selectedTrainee.logs?.[coachJournalDate]?.meals?.[slot.id];
                 const items = entry?.items || [];
                 const mealTotals = sumMacros(items.map((i) => i.macros));
@@ -6264,6 +6918,8 @@ export function CoachDashboardView({
                       border:
                         unreadChat > 0
                           ? '1.5px solid var(--accent-soft)'
+                          : isOrphan
+                          ? '1px dashed var(--line-2, var(--line))'
                           : '1px solid var(--line)',
                       borderRadius: 20,
                       padding: 14,
@@ -6277,8 +6933,23 @@ export function CoachDashboardView({
                         marginBottom: 8,
                       }}
                     >
-                      <div style={{ fontWeight: 800, fontSize: 14, display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div style={{ fontWeight: 800, fontSize: 14, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <span>{slot.name}</span>
+                        {isOrphan && (
+                          <span
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 700,
+                              padding: '1px 7px',
+                              borderRadius: 999,
+                              background: 'var(--surface-3, var(--card))',
+                              color: 'var(--text-2)',
+                              border: '1px solid var(--line)',
+                            }}
+                          >
+                            מתפריט קודם
+                          </span>
+                        )}
                         {(entry?.mealTime || slot.timeHint) && (
                           <span
                             dir="ltr"
@@ -6650,7 +7321,10 @@ export function CoachDashboardView({
             options={[
               { value: 'all', label: 'הכל' },
               { value: 'system', label: 'מערכת' },
-              { value: 'mine', label: 'האישיים שלי' },
+              {
+                value: 'mine',
+                label: isSuperAdmin ? 'אישיים של מאמנים' : 'האישיים שלי',
+              },
               { value: 'foods', label: `מוצרים אישיים (${coachAndGlobalFoods.length})` },
             ]}
           />
@@ -6673,14 +7347,40 @@ export function CoachDashboardView({
             />
           ) : (
             <>
-          {templates
-            .filter((t) => {
+          {(() => {
+            const visibleTemplates = templates.filter((t) => {
               const isGlobal = !t.ownerCoachId || t.ownerCoachId === 'coach-admin';
-              return tplScope === 'all' || (tplScope === 'system' ? isGlobal : !isGlobal);
-            })
-            .map((t) => {
+              if (tplScope === 'all') return true;
+              if (tplScope === 'system') return isGlobal;
+              return isSuperAdmin ? !isGlobal : t.ownerCoachId === currentUser.id;
+            });
+            if (visibleTemplates.length === 0) {
+              return (
+                <div
+                  className="pro-card"
+                  style={{
+                    padding: 20,
+                    textAlign: 'center',
+                    color: 'var(--text-2)',
+                    fontSize: 13.5,
+                  }}
+                >
+                  {tplScope === 'mine'
+                    ? isSuperAdmin
+                      ? 'אין עדיין טמפלייטים אישיים של מאמנים.'
+                      : 'אין לך עדיין טמפלייטים אישיים — לחץ על "+ טמפלייט חדש" או שכפל טמפלייט מערכתי.'
+                    : 'לא נמצאו טמפלייטים בסינון הנוכחי.'}
+                </div>
+              );
+            }
+            return visibleTemplates.map((t) => {
               const isGlobal = !t.ownerCoachId || t.ownerCoachId === 'coach-admin';
               const on = t.id === selectedTemplateId;
+              const badgeLabel = isGlobal
+                ? 'מערכת'
+                : isSuperAdmin && t.ownerCoachId
+                ? `אישי · ${getCoachNameById(t.ownerCoachId)}`
+                : 'אישי';
               return (
                 <article
                   key={t.id}
@@ -6700,22 +7400,38 @@ export function CoachDashboardView({
                       <span style={{ fontSize: 17, fontWeight: 700 }}>{t.name}</span>
                       {t.description && <span style={{ fontSize: 13, color: 'var(--text-2)' }}>{t.description}</span>}
                     </span>
-                    <span
-                      style={{
-                        height: 26,
-                        padding: '0 10px',
-                        borderRadius: 999,
-                        background: 'var(--surface-2)',
-                        color: 'var(--text-2)',
-                        fontSize: 13,
-                        fontWeight: 700,
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        flex: 'none',
-                      }}
-                    >
-                      {isGlobal ? 'מערכת' : 'אישי'}
-                    </span>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end', flexShrink: 0 }}>
+                      <span
+                        style={{
+                          height: 26,
+                          padding: '0 10px',
+                          borderRadius: 999,
+                          background: 'var(--surface-2)',
+                          color: 'var(--text-2)',
+                          fontSize: 12,
+                          fontWeight: 700,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                        }}
+                      >
+                        {t.dayType === 'rest' ? 'יום מנוחה' : 'יום אימון'} · {t.tolerancePercent ?? 10}%
+                      </span>
+                      <span
+                        style={{
+                          height: 26,
+                          padding: '0 10px',
+                          borderRadius: 999,
+                          background: 'var(--surface-2)',
+                          color: 'var(--text-2)',
+                          fontSize: 12.5,
+                          fontWeight: 700,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                        }}
+                      >
+                        {badgeLabel}
+                      </span>
+                    </div>
                   </div>
                   <div data-h-scroll style={{ display: 'flex', gap: 6 }}>
                     {t.meals.map((m) => (
@@ -6755,7 +7471,8 @@ export function CoachDashboardView({
                   </button>
                 </article>
               );
-            })}
+            });
+          })()}
         <div className="pro-card" style={{ padding: 22 }}>
           <div
             style={{
@@ -6778,6 +7495,7 @@ export function CoachDashboardView({
               }}
             >
               <button
+                type="button"
                 disabled={isBusy('create-tpl')}
                 onClick={handleCreateNewTemplate}
                 className="btn-surface"
@@ -6800,105 +7518,162 @@ export function CoachDashboardView({
                 </span>
               </button>
 
-              {!canEditCurrentTemplate && (
-                <button
-                  disabled={isBusy('dup-tpl')}
-                  onClick={handleDuplicateTemplateToPersonal}
-                  className="btn-volt"
-                  style={{
-                    padding: '9px 14px',
-                    fontSize: 13,
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {isBusy('dup-tpl') ? (
-                    <BusyIcon size={14} />
-                  ) : (
-                    <Copy size={14} />
-                  )}
-                  <span>
-                    {isBusy('dup-tpl')
-                      ? 'משכפל...'
-                      : 'שכפל לטמפלייטים האישיים שלי לעריכה'}
-                  </span>
-                </button>
-              )}
-            </div>
-
-            {trainees.length > 0 && (
-              <div
+              <button
+                type="button"
+                disabled={isBusy('dup-tpl')}
+                onClick={handleDuplicateTemplateToPersonal}
+                className={!canEditCurrentTemplate ? 'btn-volt' : 'btn-surface'}
                 style={{
+                  padding: '9px 14px',
+                  fontSize: 13,
                   display: 'flex',
-                  flexDirection: 'column',
-                  gap: 10,
-                  background: 'var(--surface-2)',
-                  padding: 16,
-                  borderRadius: 22,
-                  border: '1px solid var(--line)',
-                  width: '100%',
+                  alignItems: 'center',
+                  gap: 6,
+                  cursor: 'pointer',
                 }}
               >
-                <Select
-                  size="xs"
-                  label="הקצה טמפלייט זה למתאמן"
-                  value={assignTraineeId}
-                  onChange={(val) => val && setAssignTraineeId(val)}
-                  data={trainees.map((t) => ({ value: t.id, label: t.name }))}
-                />
-                <Select
-                  size="xs"
-                  label="סוג יום"
-                  value={assignDayType}
-                  onChange={(val) => val && setAssignDayType(val as DayType)}
-                  data={[
-                    { value: 'workout', label: 'יום אימון' },
-                    { value: 'rest', label: 'יום מנוחה' },
-                  ]}
-                />
-                <button
-                  disabled={isBusy('assign-tpl')}
-                  onClick={() => {
-                    const tName =
-                      trainees.find((t) => t.id === assignTraineeId)?.name ||
-                      '';
-                    runBusy(
-                      'assign-tpl',
-                      () =>
-                        onAssignTemplateToTrainee(
-                          assignTraineeId,
-                          assignDayType,
-                          editableTemplate
-                        ),
-                      `הטמפלייט "${editableTemplate.name}" שויך למתאמן ${tName}`
-                    );
-                  }}
-                  className="btn-volt"
+                {isBusy('dup-tpl') ? (
+                  <BusyIcon size={14} />
+                ) : (
+                  <Copy size={14} />
+                )}
+                <span>
+                  {isBusy('dup-tpl')
+                    ? 'משכפל...'
+                    : canEditCurrentTemplate
+                    ? 'שכפל לעותק חדש'
+                    : 'שכפל לטמפלייטים האישיים שלי לעריכה'}
+                </span>
+              </button>
+            </div>
+
+            {trainees.length > 0 && (() => {
+              const assignTargetTrainee = trainees.find(
+                (t) => t.id === assignTraineeId
+              );
+              const needsSplitWarning =
+                assignDayType === 'rest' &&
+                Boolean(assignTargetTrainee) &&
+                !assignTargetTrainee?.enableWorkoutRestSplit;
+              return (
+                <div
                   style={{
-                    height: 52,
-                    fontSize: 16,
-                    cursor: 'pointer',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 8,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                    background: 'var(--surface-2)',
+                    padding: 16,
+                    borderRadius: 22,
+                    border: '1px solid var(--line)',
+                    width: '100%',
                   }}
                 >
-                  {isBusy('assign-tpl') && <BusyIcon size={15} />}
-                  <span>
-                    {isBusy('assign-tpl') ? 'משייך...' : 'שייך למתאמן'}
-                  </span>
-                </button>
-              </div>
-            )}
+                  <Select
+                    size="xs"
+                    label="הקצה טמפלייט זה למתאמן"
+                    value={assignTraineeId}
+                    onChange={(val) => val && setAssignTraineeId(val)}
+                    data={trainees.map((t) => ({ value: t.id, label: t.name }))}
+                  />
+                  <Select
+                    size="xs"
+                    label="סוג יום"
+                    value={assignDayType}
+                    onChange={(val) => val && setAssignDayType(val as DayType)}
+                    data={[
+                      { value: 'workout', label: 'יום אימון' },
+                      { value: 'rest', label: 'יום מנוחה' },
+                    ]}
+                  />
+                  <Checkbox
+                    size="xs"
+                    checked={applyTplTolerance}
+                    onChange={(e) => setApplyTplTolerance(e.currentTarget.checked)}
+                    label={`החל גם את טווח הגמישות של הטמפלייט (${
+                      editableTemplate.tolerancePercent ?? 10
+                    }%)`}
+                  />
+                  {needsSplitWarning && (
+                    <div
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 12,
+                        background: 'rgba(245, 158, 11, 0.12)',
+                        border: '1px solid rgba(245, 158, 11, 0.35)',
+                        fontSize: 12,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                      }}
+                    >
+                      <span style={{ fontWeight: 700, color: '#f59e0b' }}>
+                        שימו לב: אצל {assignTargetTrainee?.name} פיצול יום אימון/מנוחה כבוי כרגע.
+                      </span>
+                      <Checkbox
+                        size="xs"
+                        checked={enableSplitOnAssign}
+                        onChange={(e) =>
+                          setEnableSplitOnAssign(e.currentTarget.checked)
+                        }
+                        label="הפעל פיצול אימון/מנוחה אוטומטית כדי שתפריט יום המנוחה יהיה פעיל למתאמן"
+                      />
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isBusy('assign-tpl')}
+                    onClick={() => {
+                      if (needsSplitWarning && !enableSplitOnAssign) {
+                        showToast(
+                          'למתאמן זה תפריט אחיד. סמן הפעלת פיצול או הקצה ליום אימון.',
+                          true
+                        );
+                        return;
+                      }
+                      const tName = assignTargetTrainee?.name || '';
+                      const flushedTpl = flushAndClearTemplateDrafts(editableTemplate);
+                      setEditableTemplate(flushedTpl);
+                      runBusy(
+                        'assign-tpl',
+                        () =>
+                          onAssignTemplateToTrainee(
+                            assignTraineeId,
+                            assignDayType,
+                            flushedTpl,
+                            {
+                              applyTemplateTolerance: applyTplTolerance,
+                              enableSplitIfRest:
+                                needsSplitWarning && enableSplitOnAssign,
+                            }
+                          ),
+                        `הטמפלייט "${flushedTpl.name}" שויך למתאמן ${tName}`
+                      );
+                    }}
+                    className="btn-volt"
+                    style={{
+                      height: 52,
+                      fontSize: 16,
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 8,
+                    }}
+                  >
+                    {isBusy('assign-tpl') && <BusyIcon size={15} />}
+                    <span>
+                      {isBusy('assign-tpl') ? 'משייך...' : 'שייך למתאמן'}
+                    </span>
+                  </button>
+                </div>
+              );
+            })()}
           </div>
 
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
               gap: 14,
               marginBottom: 18,
             }}
@@ -6920,6 +7695,46 @@ export function CoachDashboardView({
                 const val = e.currentTarget.value;
                 setEditableTemplate((prev) => ({ ...prev, description: val }));
               }}
+            />
+            <Select
+              label="סוג יום ברירת מחדל"
+              disabled={!canEditCurrentTemplate}
+              value={editableTemplate.dayType || 'workout'}
+              onChange={(val) => {
+                if (!val) return;
+                const nextType = val as DayType;
+                setEditableTemplate((prev) => ({ ...prev, dayType: nextType }));
+                setAssignDayType(nextType);
+              }}
+              data={[
+                { value: 'workout', label: 'יום אימון' },
+                { value: 'rest', label: 'יום מנוחה' },
+              ]}
+            />
+            <NumberInput
+              label="טווח גמישות (%)"
+              disabled={!canEditCurrentTemplate}
+              value={getNumDraft(
+                `tpl:${editableTemplate.id}:tolerance`,
+                editableTemplate.tolerancePercent ?? 10
+              )}
+              min={1}
+              max={30}
+              allowDecimal={false}
+              clampBehavior="none"
+              suffix="%"
+              onChange={(val) =>
+                handleNumDraftChange(
+                  `tpl:${editableTemplate.id}:tolerance`,
+                  val,
+                  (num) =>
+                    setEditableTemplate((prev) => ({
+                      ...prev,
+                      tolerancePercent: num,
+                    })),
+                  { min: 1, max: 30, integer: true }
+                )
+              }
             />
           </div>
 
@@ -7001,6 +7816,8 @@ export function CoachDashboardView({
                   />
                   <TextInput
                     label="שעה"
+                    placeholder="08:00"
+                    dir="ltr"
                     disabled={!canEditCurrentTemplate}
                     value={meal.timeHint || ''}
                     onChange={(e) =>
@@ -7010,8 +7827,13 @@ export function CoachDashboardView({
                         e.currentTarget.value
                       )
                     }
+                    onBlur={(e) => {
+                      const normalized = normalizeHhMmTime(e.currentTarget.value);
+                      updateTemplateMealField(meal.id, 'timeHint', normalized || '');
+                    }}
                   />
                   <button
+                    type="button"
                     disabled={
                       !canEditCurrentTemplate ||
                       editableTemplate.meals.length <= 1
@@ -7119,14 +7941,23 @@ export function CoachDashboardView({
                   disabled={!canEditCurrentTemplate}
                   label="אופציות ארוחה מומלצות למתאמן (מופרדות ב- | )"
                   placeholder="למשל: 2 ביצים + חצי קוטג' + 2 פרוסות לחם | יוגורט חלבון + בננה + 10 שקדים"
-                  value={(meal.recommendedOptions || []).join(' | ')}
-                  onChange={(e) =>
-                    updateTemplateMealField(
-                      meal.id,
-                      'recommendedOptions',
-                      e.currentTarget.value
-                    )
+                  value={
+                    tplRecOptionDrafts[meal.id] !== undefined
+                      ? tplRecOptionDrafts[meal.id]
+                      : formatRecommendedOptionsText(meal.recommendedOptions)
                   }
+                  onChange={(e) => {
+                    const v = e.currentTarget.value;
+                    setTplRecOptionDrafts((prev) => ({
+                      ...prev,
+                      [meal.id]: v,
+                    }));
+                  }}
+                  onBlur={() => {
+                    if (tplRecOptionDrafts[meal.id] === undefined) return;
+                    const raw = tplRecOptionDrafts[meal.id];
+                    updateTemplateMealField(meal.id, 'recommendedOptions', raw);
+                  }}
                 />
                 </div>
               </div>
@@ -7145,6 +7976,7 @@ export function CoachDashboardView({
           >
             {canEditCurrentTemplate ? (
               <button
+                type="button"
                 onClick={addMealSlotToTemplate}
                 className="btn-surface"
                 style={{
@@ -7166,7 +7998,7 @@ export function CoachDashboardView({
               </div>
             )}
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
               <div
                 className="num-mono"
                 style={{ fontSize: 14, fontWeight: 700 }}
@@ -7179,10 +8011,23 @@ export function CoachDashboardView({
                 {templateTotals.fat}g
               </div>
 
-              {canEditCurrentTemplate && (
+              {canEditCurrentTemplate && (() => {
+                const isEditedTplSystem =
+                  !editableTemplate.ownerCoachId ||
+                  editableTemplate.ownerCoachId === 'coach-admin';
+                const remainingSystemCount = templates.filter(
+                  (t) =>
+                    t.id !== editableTemplate.id &&
+                    (!t.ownerCoachId || t.ownerCoachId === 'coach-admin')
+                ).length;
+                const canDeleteThisTemplate =
+                  templates.length > 1 &&
+                  (!isEditedTplSystem || remainingSystemCount >= 1);
+                return (
                 <>
-                  {templates.length > 1 && (
+                  {canDeleteThisTemplate && (
                     <button
+                      type="button"
                       disabled={isBusy('del-tpl')}
                       onClick={() => {
                         if (
@@ -7213,14 +8058,30 @@ export function CoachDashboardView({
                     </button>
                   )}
                   <button
+                    type="button"
                     disabled={isBusy('save-tpl')}
-                    onClick={() =>
+                    onClick={() => {
+                      const flushed = flushAndClearTemplateDrafts(editableTemplate);
+                      if (!flushed.name.trim()) {
+                        showToast('נא להזין שם לטמפלייט לפני השמירה', true);
+                        return;
+                      }
+                      setEditableTemplate(flushed);
                       runBusy(
                         'save-tpl',
-                        () => onSaveTemplate(editableTemplate),
-                        `הטמפלייט "${editableTemplate.name}" נשמר`
-                      )
-                    }
+                        async () => {
+                          const res = await onSaveTemplate(flushed);
+                          if (res && typeof res === 'object' && 'template' in res && res.template) {
+                            setEditableTemplate(JSON.parse(JSON.stringify(res.template)));
+                            setAssignDayType(
+                              res.template.dayType === 'rest' ? 'rest' : 'workout'
+                            );
+                          }
+                          return res;
+                        },
+                        `הטמפלייט "${flushed.name.trim()}" נשמר`
+                      );
+                    }}
                     className="btn-volt"
                     style={{
                       padding: '10px 20px',
@@ -7237,11 +8098,16 @@ export function CoachDashboardView({
                       <Check size={16} />
                     )}
                     <span>
-                      {isBusy('save-tpl') ? 'שומר טמפלייט...' : 'שמור טמפלייט'}
+                      {isBusy('save-tpl')
+                        ? 'שומר טמפלייט...'
+                        : isTemplateDirty
+                        ? 'שמור טמפלייט *'
+                        : 'שמור טמפלייט'}
                     </span>
                   </button>
                 </>
-              )}
+                );
+              })()}
             </div>
           </div>
         </div>
@@ -8474,7 +9340,15 @@ export function CoachDashboardView({
             label="שיוך טמפלייט ארוחות התחלתי"
             value={newTraineeTplId}
             onChange={(val) => val && setNewTraineeTplId(val)}
-            data={templates.map((t) => ({ value: t.id, label: t.name }))}
+            data={(templates.length > 0 ? templates : DEFAULT_TEMPLATES).map((t) => {
+              const isSystem = !t.ownerCoachId || t.ownerCoachId === 'coach-admin';
+              const suffix = isSuperAdmin && !isSystem
+                ? ` (${getCoachNameById(t.ownerCoachId || '')})`
+                : isSystem
+                ? ''
+                : ' (אישי)';
+              return { value: t.id, label: `${t.name}${suffix}` };
+            })}
           />
           <button
             type="submit"
