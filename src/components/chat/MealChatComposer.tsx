@@ -68,7 +68,7 @@ export interface MealChatComposerProps {
     photoUrls?: string[];
   }) => Promise<{ ok: boolean; error?: string }>;
   isCoach?: boolean;
-  promoteSlotOptions?: MealTemplateSlot[];
+  promoteSlotOptions?: Array<MealTemplateSlot & { optionKey?: string }>;
   placeholder?: string;
   focusInputNonce?: number;
   onInputFocusScroll?: () => void;
@@ -752,7 +752,7 @@ export function MealChatComposer({
           >
             <option value="">ללא קידום (תשובה בלבד)</option>
             {promoteSlotOptions.map((s) => (
-              <option key={s.id} value={s.id}>
+              <option key={s.optionKey || s.id} value={s.optionKey || s.id}>
                 {s.name}
               </option>
             ))}

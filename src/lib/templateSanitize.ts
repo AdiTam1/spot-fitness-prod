@@ -118,6 +118,15 @@ export function sanitizeNutritionTemplate(
       : undefined;
   const ownerCoachId = opts?.forcedOwnerCoachId || rawOwner;
 
+  const rawSourceTplId =
+    typeof obj.sourceTemplateId === 'string' && isValidTemplateId(obj.sourceTemplateId)
+      ? obj.sourceTemplateId.trim()
+      : undefined;
+  const customizedAfterAssign =
+    typeof obj.customizedAfterAssign === 'boolean'
+      ? obj.customizedAfterAssign
+      : undefined;
+
   return {
     ok: true,
     template: {
@@ -127,6 +136,8 @@ export function sanitizeNutritionTemplate(
       dayType,
       tolerancePercent,
       ...(ownerCoachId ? { ownerCoachId } : {}),
+      ...(rawSourceTplId ? { sourceTemplateId: rawSourceTplId } : {}),
+      ...(customizedAfterAssign !== undefined ? { customizedAfterAssign } : {}),
       meals: sanitizedMeals,
     },
   };

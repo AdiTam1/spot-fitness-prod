@@ -43,6 +43,10 @@ import {
   MAX_CHAT_MESSAGE_LENGTH,
   MAX_CHAT_QUOTED_TARGETS,
 } from '@/lib/mealChat';
+import {
+  applyPromotedOptionToTraineeTemplates,
+  decodeCombinedSlotKey,
+} from '@/lib/mealSlots';
 import { BadJsonBodyError, withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 import {
   DailyLog,
@@ -51,7 +55,6 @@ import {
   MealChatQuotedTarget,
   MealChatReadState,
   MealChatTargetKind,
-  NutritionTemplate,
   SavedMealPreset,
   TraineeProfile,
 } from '@/types/nutrition';
@@ -429,8 +432,15 @@ export const POST = withTelemetryHandler('/api/chat', async (request: NextReques
     80
   );
   const quotedTargets = sanitizeQuotedTargetsInput(body.quotedTargets);
+  const rawPromoteToSlotId =
+    session.role !== 'trainee' ? sanitizeText(body.promoteToSlotId, 80) : '';
+  const decodedPromote = rawPromoteToSlotId
+    ? decodeCombinedSlotKey(rawPromoteToSlotId)
+    : { slotId: '' };
   const promoteToSlotId =
-    session.role !== 'trainee' ? sanitizeText(body.promoteToSlotId, 50) : '';
+    decodedPromote.slotId && /^[a-zA-Z0-9_-]{1,64}$/.test(decodedPromote.slotId)
+      ? rawPromoteToSlotId
+      : '';
 
   if (action === 'send') {
     if (!cleanText && cleanPhotoUrls.length === 0) {
@@ -716,22 +726,14 @@ export const POST = withTelemetryHandler('/api/chat', async (request: NextReques
         };
       });
 
-      const addPromoToTemplate = (tpl: NutritionTemplate): NutritionTemplate => {
-        if (!promoteToSlotId || !promotedOptionText) return tpl;
-        return {
-          ...tpl,
-          meals: tpl.meals.map((slot) =>
-            slot.id === promoteToSlotId
-              ? {
-                  ...slot,
-                  recommendedOptions: Array.from(
-                    new Set([...(slot.recommendedOptions || []), promotedOptionText])
-                  ).slice(0, 12),
-                }
-              : slot
-          ),
-        };
-      };
+      const promotedRes =
+        promoteToSlotId && promotedOptionText
+          ? applyPromotedOptionToTraineeTemplates(
+              t,
+              promoteToSlotId,
+              promotedOptionText
+            )
+          : null;
 
       const nextPushHistory =
         action === 'mark-read' && senderRole === 'trainee'
@@ -746,10 +748,10 @@ export const POST = withTelemetryHandler('/api/chat', async (request: NextReques
       return {
         ...t,
         savedMeals: nextSavedMeals,
-        ...(promoteToSlotId && promotedOptionText
+        ...(promotedRes
           ? {
-              workoutTemplate: addPromoToTemplate(t.workoutTemplate),
-              restTemplate: addPromoToTemplate(t.restTemplate),
+              workoutTemplate: promotedRes.workoutTemplate,
+              restTemplate: promotedRes.restTemplate,
             }
           : {}),
         ...(nextPushHistory !== t.pushHistory ? { pushHistory: nextPushHistory } : {}),

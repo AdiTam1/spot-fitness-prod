@@ -121,6 +121,7 @@ import {
   appendMealHistoryEntry,
   computeMealItemChanges,
 } from '@/lib/mealHistory';
+import { applyPromotedOptionToTraineeTemplates } from '@/lib/mealSlots';
 import { AndroidForceUpdateGate } from '@/components/AndroidForceUpdateGate';
 import {
   AppUpdateInfo,
@@ -266,6 +267,7 @@ export default function HomePage() {
     traineeId: string;
     date: string;
     mealSlotId: string;
+    dayType?: DayType;
     initialTab?: string;
     openAdjustWithDraft?: boolean;
     openClarificationJobId?: string;
@@ -800,6 +802,36 @@ export default function HomePage() {
             Number.isFinite(payloadKBHeader) && payloadKBHeader > 0
               ? payloadKBHeader
               : Math.round(JSON.stringify(remoteData).length / 1024);
+
+          if (remoteData?.deltaOnly === true) {
+            if (
+              !opts?.force &&
+              !includeDateParam &&
+              syncingCountRef.current > 0
+            ) {
+              lastDataFetchDiagRef.current = {
+                ok: true,
+                status: dataRes.status,
+                durationMs,
+                payloadKB: resolvedPayloadKB,
+              };
+              return;
+            }
+            if (Array.isArray(remoteData.templates)) {
+              setTemplates(remoteData.templates);
+            }
+            if (typeof remoteData.syncVersion === 'string' && curUserKey) {
+              lastSyncVersionRef.current = remoteData.syncVersion;
+              lastSyncUserKeyRef.current = curUserKey;
+            }
+            lastDataFetchDiagRef.current = {
+              ok: true,
+              status: dataRes.status,
+              durationMs,
+              payloadKB: resolvedPayloadKB,
+            };
+            return;
+          }
 
           if (
             (durationMs >= 1500 || resolvedPayloadKB >= 300) &&
@@ -1591,6 +1623,7 @@ export default function HomePage() {
             traineeId,
             date: targetDate,
             mealSlotId: target.mealSlotId!,
+            ...(target.dayType ? { dayType: target.dayType } : {}),
             initialTab:
               target.kind === 'ai-meal' || target.focusChat ? 'meal-items' : undefined,
             ...(target.focusChat ? { focusChat: true } : {}),
@@ -2601,8 +2634,35 @@ export default function HomePage() {
       ...data,
     });
     if (res && res.ok) {
+      const json = (await res.json().catch(() => null)) as {
+        templates?: NutritionTemplate[];
+        groups?: TraineeGroup[];
+        myCoachProfile?: CoachProfile;
+      } | null;
       setEditingCoachOnboarding(false);
-      await fetchAuthorizedData();
+      if (json && Array.isArray(json.templates) && Array.isArray(json.groups)) {
+        setTemplates(json.templates);
+        setGroups(json.groups);
+        if (json.myCoachProfile) {
+          const updatedProfile = json.myCoachProfile;
+          setMyCoachProfile(updatedProfile);
+          setCoaches((prev) =>
+            prev.some((c) => c.id === updatedProfile.id)
+              ? prev.map((c) => (c.id === updatedProfile.id ? updatedProfile : c))
+              : [...prev, updatedProfile]
+          );
+          if (updatedProfile.name) {
+            setCurrentUser((prev) =>
+              prev && prev.id === updatedProfile.id && prev.name !== updatedProfile.name
+                ? { ...prev, name: updatedProfile.name }
+                : prev
+            );
+          }
+        }
+        lastSyncVersionRef.current = null;
+      } else {
+        await fetchAuthorizedData();
+      }
     } else {
       const msg = await extractApiError(res, 'שגיאה בשמירת הגדרות המאמן');
       setSyncError(msg);
@@ -3142,24 +3202,14 @@ export default function HomePage() {
                   }
                 : p
             );
-            const addPromo = (tpl?: NutritionTemplate): NutritionTemplate | undefined => {
-              if (!tpl || !opts?.promotedOptionText || !opts?.promoteToSlotId) return tpl;
-              return {
-                ...tpl,
-                meals: tpl.meals.map((s) =>
-                  s.id === opts.promoteToSlotId &&
-                  !(s.recommendedOptions || []).includes(opts.promotedOptionText!)
-                    ? {
-                        ...s,
-                        recommendedOptions: [
-                          ...(s.recommendedOptions || []),
-                          opts.promotedOptionText!,
-                        ],
-                      }
-                    : s
-                ),
-              };
-            };
+            const promotedRes =
+              opts?.promotedOptionText && opts?.promoteToSlotId
+                ? applyPromotedOptionToTraineeTemplates(
+                    t,
+                    opts.promoteToSlotId,
+                    opts.promotedOptionText
+                  )
+                : null;
             const nextPushHistory =
               actorIsTrainee && Array.isArray(t.pushHistory)
                 ? t.pushHistory.map((e) =>
@@ -3172,10 +3222,10 @@ export default function HomePage() {
             return {
               ...t,
               savedMeals: nextSaved,
-              ...(opts?.promotedOptionText && opts?.promoteToSlotId
+              ...(promotedRes
                 ? {
-                    workoutTemplate: addPromo(t.workoutTemplate) || t.workoutTemplate,
-                    restTemplate: addPromo(t.restTemplate) || t.restTemplate,
+                    workoutTemplate: promotedRes.workoutTemplate,
+                    restTemplate: promotedRes.restTemplate,
                   }
                 : {}),
               ...(nextPushHistory ? { pushHistory: nextPushHistory } : {}),
@@ -4915,7 +4965,11 @@ export default function HomePage() {
     if (!currentUser || currentUser.role === 'trainee') return {};
     const target = trainees.find((t) => t.id === traineeId);
     if (!target) return { error: 'מתאמן לא נמצא' };
-    const cloned: NutritionTemplate = JSON.parse(JSON.stringify(template));
+    const cloned: NutritionTemplate = {
+      ...(JSON.parse(JSON.stringify(template)) as NutritionTemplate),
+      sourceTemplateId: template.id,
+      customizedAfterAssign: false,
+    };
     const nextTolerance = opts?.applyTemplateTolerance
       ? Math.min(30, Math.max(1, Math.round(Number(template.tolerancePercent) || 10)))
       : target.tolerancePercent;
@@ -4928,7 +4982,12 @@ export default function HomePage() {
       dayType,
       cloned,
       nextTolerance,
-      { enableWorkoutRestSplit, syncUnifiedRest }
+      {
+        enableWorkoutRestSplit,
+        syncUnifiedRest,
+        markAsLibraryAssign: true,
+        sourceTemplateId: template.id,
+      }
     );
   };
 
@@ -4940,12 +4999,24 @@ export default function HomePage() {
     opts?: {
       enableWorkoutRestSplit?: boolean;
       syncUnifiedRest?: boolean;
+      markAsLibraryAssign?: boolean;
+      sourceTemplateId?: string;
     }
   ): Promise<{ error?: string; template?: NutritionTemplate; tolerancePercent?: number }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
     const prevTrainees = traineesRef.current;
     const enableWorkoutRestSplitOpt = opts?.enableWorkoutRestSplit;
     const syncUnifiedRest = Boolean(opts?.syncUnifiedRest);
+    const isLibraryAssign = Boolean(opts?.markAsLibraryAssign);
+    const resolvedSourceId =
+      opts?.sourceTemplateId ||
+      updatedTemplate.sourceTemplateId ||
+      (isLibraryAssign ? updatedTemplate.id : undefined);
+    const optimisticTemplate: NutritionTemplate = {
+      ...updatedTemplate,
+      ...(resolvedSourceId ? { sourceTemplateId: resolvedSourceId } : {}),
+      customizedAfterAssign: !isLibraryAssign,
+    };
 
     const applyLocalPlanState = (
       tplToStore: NutritionTemplate,
@@ -4980,7 +5051,7 @@ export default function HomePage() {
     };
 
     applyLocalPlanState(
-      updatedTemplate,
+      optimisticTemplate,
       tolerancePercent,
       enableWorkoutRestSplitOpt
     );
@@ -4995,6 +5066,8 @@ export default function HomePage() {
         ? { enableWorkoutRestSplit: enableWorkoutRestSplitOpt }
         : {}),
       ...(syncUnifiedRest ? { syncUnifiedRest: true } : {}),
+      ...(isLibraryAssign ? { markAsLibraryAssign: true } : {}),
+      ...(resolvedSourceId ? { sourceTemplateId: resolvedSourceId } : {}),
     });
     if (!res || !res.ok) {
       traineesRef.current = prevTrainees;
@@ -5278,8 +5351,9 @@ export default function HomePage() {
     opts?: {
       enableSplitIfRest?: boolean;
       applyTemplateTolerance?: boolean;
+      skipCustomized?: boolean;
     }
-  ): Promise<{ error?: string; updatedCount?: number }> => {
+  ): Promise<{ error?: string; updatedCount?: number; skippedCount?: number }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
     const res = await postDataAction({
       action: 'bulk-group-assign-template',
@@ -5288,6 +5362,7 @@ export default function HomePage() {
       dayType,
       ...(opts?.enableSplitIfRest ? { enableSplitIfRest: true } : {}),
       ...(opts?.applyTemplateTolerance ? { applyTemplateTolerance: true } : {}),
+      ...(opts?.skipCustomized ? { skipCustomized: true } : {}),
     });
     if (!res || !res.ok) {
       return { error: await extractApiError(res, 'שגיאה בהחלת הטמפלייט לקבוצה') };
@@ -5301,9 +5376,11 @@ export default function HomePage() {
       setTrainees((prev) =>
         prev.map((t) => {
           if (!updatedIds.has(t.id)) return t;
-          const cloned = JSON.parse(
-            JSON.stringify(appliedTemplate)
-          ) as NutritionTemplate;
+          const cloned: NutritionTemplate = {
+            ...(JSON.parse(JSON.stringify(appliedTemplate)) as NutritionTemplate),
+            sourceTemplateId: appliedTemplate.id,
+            customizedAfterAssign: false,
+          };
           const nextSplit =
             dayType === 'rest' && json.enableSplitApplied
               ? true
@@ -5336,6 +5413,8 @@ export default function HomePage() {
     return {
       updatedCount:
         typeof json?.updatedCount === 'number' ? json.updatedCount : undefined,
+      skippedCount:
+        typeof json?.skippedCount === 'number' ? json.skippedCount : undefined,
     };
   };
 

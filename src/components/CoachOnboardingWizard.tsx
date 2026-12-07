@@ -168,6 +168,38 @@ const STARTER_TEMPLATE_PRESETS: {
       },
     ],
   },
+  {
+    key: 'rest-1550',
+    name: 'יום מנוחה מאוזן – 1,550 קל׳',
+    description: '4 ארוחות דלות יותר בפחמימה לשמירה על חלבון ושובע בימי מנוחה',
+    dayType: 'rest',
+    meals: [
+      {
+        id: 'meal-1',
+        name: 'ארוחת בוקר',
+        timeHint: '08:30',
+        targets: { calories: 380, protein: 35, carbs: 24, fat: 16 },
+      },
+      {
+        id: 'meal-2',
+        name: 'ארוחת צהריים',
+        timeHint: '13:30',
+        targets: { calories: 520, protein: 48, carbs: 35, fat: 21 },
+      },
+      {
+        id: 'meal-3',
+        name: 'נשנוש אחר הצהריים',
+        timeHint: '17:00',
+        targets: { calories: 230, protein: 24, carbs: 16, fat: 8 },
+      },
+      {
+        id: 'meal-4',
+        name: 'ארוחת ערב',
+        timeHint: '20:30',
+        targets: { calories: 420, protein: 38, carbs: 22, fat: 20 },
+      },
+    ],
+  },
 ];
 
 export function CoachOnboardingWizard({
@@ -236,8 +268,20 @@ export function CoachOnboardingWizard({
   const [selectedTemplateKeys, setSelectedTemplateKeys] = useState<string[]>([
     'cut-1450',
     'cut-1850',
+    'rest-1550',
     'bulk-2600',
   ]);
+  const [starterOverrides, setStarterOverrides] = useState<
+    Record<
+      string,
+      {
+        name?: string;
+        dayType?: 'workout' | 'rest';
+        tolerancePercent?: number | string;
+        scalePercent?: 80 | 100 | 115;
+      }
+    >
+  >({});
   const [selectedGroupNames, setSelectedGroupNames] = useState<string[]>([
     'חיטוב ומיצוק',
     'עלייה במסת שריר',
@@ -284,14 +328,42 @@ export function CoachOnboardingWizard({
 
     const starterTemplates: NutritionTemplate[] = STARTER_TEMPLATE_PRESETS.filter(
       (p) => selectedTemplateKeys.includes(p.key)
-    ).map((p, idx) => ({
-      id: `tpl-coach-${Date.now()}-${idx}`,
-      name: p.name,
-      description: p.description,
-      dayType: p.dayType,
-      tolerancePercent: defaultTolerancePercent,
-      meals: JSON.parse(JSON.stringify(p.meals)),
-    }));
+    ).map((p, idx) => {
+      const ov = starterOverrides[p.key];
+      const scalePct = ov?.scalePercent ?? 100;
+      const scale = scalePct / 100;
+      const customTol = resolveNumericValue(
+        ov?.tolerancePercent,
+        defaultTolerancePercent,
+        { min: 1, max: 30, integer: true }
+      );
+      const scaledMeals: MealTemplateSlot[] = (
+        JSON.parse(JSON.stringify(p.meals)) as MealTemplateSlot[]
+      ).map((m) =>
+        scale === 1
+          ? m
+          : {
+              ...m,
+              targets: {
+                calories: Math.round(m.targets.calories * scale),
+                protein: Math.round(m.targets.protein * scale * 10) / 10,
+                carbs: Math.round(m.targets.carbs * scale * 10) / 10,
+                fat: Math.round(m.targets.fat * scale * 10) / 10,
+              },
+            }
+      );
+      return {
+        id: `tpl-coach-${Date.now()}-${idx}`,
+        name: (ov?.name ?? p.name).trim() || p.name,
+        description:
+          scalePct === 100
+            ? p.description
+            : `${p.description} (מותאם ל-${scalePct}%)`,
+        dayType: ov?.dayType ?? p.dayType,
+        tolerancePercent: customTol,
+        meals: scaledMeals,
+      };
+    });
 
     const finalGroups = [
       ...selectedGroupNames,
@@ -1024,6 +1096,23 @@ export function CoachOnboardingWizard({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {STARTER_TEMPLATE_PRESETS.map((preset) => {
                   const checked = selectedTemplateKeys.includes(preset.key);
+                  const ov = starterOverrides[preset.key] || {};
+                  const activeScale = ov.scalePercent ?? 100;
+                  const activeDayType = ov.dayType ?? preset.dayType;
+                  const activeToleranceVal =
+                    ov.tolerancePercent !== undefined
+                      ? ov.tolerancePercent
+                      : defaultTolerancePercent;
+                  const baseCalories = preset.meals.reduce(
+                    (acc, m) => acc + m.targets.calories,
+                    0
+                  );
+                  const baseProtein = preset.meals.reduce(
+                    (acc, m) => acc + m.targets.protein,
+                    0
+                  );
+                  const previewCalories = Math.round((baseCalories * activeScale) / 100);
+                  const previewProtein = Math.round((baseProtein * activeScale) / 100);
                   return (
                     <div
                       key={preset.key}
@@ -1048,7 +1137,7 @@ export function CoachOnboardingWizard({
                         label={
                           <div>
                             <div style={{ fontWeight: 800, fontSize: 13 }}>
-                              {preset.name}
+                              {ov.name?.trim() || preset.name}
                             </div>
                             <div
                               style={{
@@ -1056,11 +1145,140 @@ export function CoachOnboardingWizard({
                                 color: 'var(--text-secondary)',
                               }}
                             >
-                              {preset.description}
+                              {preset.description} ·{' '}
+                              {activeDayType === 'rest' ? 'יום מנוחה' : 'יום אימון'} · ~
+                              {previewCalories} קק״ל · {previewProtein}g ח׳
                             </div>
                           </div>
                         }
                       />
+                      {checked && (
+                        <div
+                          style={{
+                            marginTop: 10,
+                            paddingTop: 10,
+                            borderTop: '1px dashed var(--line-2)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+                            <TextInput
+                              size="xs"
+                              label="שם מותאם"
+                              style={{ flex: '1 1 180px' }}
+                              value={ov.name ?? preset.name}
+                              onChange={(e) => {
+                                const v = e.currentTarget.value;
+                                setStarterOverrides((prev) => ({
+                                  ...prev,
+                                  [preset.key]: { ...prev[preset.key], name: v },
+                                }));
+                              }}
+                            />
+                            <NumberInput
+                              size="xs"
+                              label="גמישות (%)"
+                              placeholder={String(defaultTolerancePercent)}
+                              w={86}
+                              min={1}
+                              max={30}
+                              allowDecimal={false}
+                              clampBehavior="none"
+                              value={activeToleranceVal}
+                              onChange={(val) => {
+                                setStarterOverrides((prev) => ({
+                                  ...prev,
+                                  [preset.key]: {
+                                    ...prev[preset.key],
+                                    tolerancePercent: val,
+                                  },
+                                }));
+                              }}
+                            />
+                          </div>
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              flexWrap: 'wrap',
+                              gap: 8,
+                            }}
+                          >
+                            <div style={{ display: 'flex', gap: 4 }}>
+                              {(['workout', 'rest'] as const).map((dt) => {
+                                const on = activeDayType === dt;
+                                return (
+                                  <button
+                                    key={dt}
+                                    type="button"
+                                    onClick={() =>
+                                      setStarterOverrides((prev) => ({
+                                        ...prev,
+                                        [preset.key]: { ...prev[preset.key], dayType: dt },
+                                      }))
+                                    }
+                                    style={{
+                                      padding: '3px 9px',
+                                      borderRadius: 999,
+                                      fontSize: 11,
+                                      fontWeight: 700,
+                                      cursor: 'pointer',
+                                      border: on
+                                        ? '1px solid var(--accent-volt, #a3e635)'
+                                        : '1px solid var(--line-2)',
+                                      background: on
+                                        ? 'rgba(163, 230, 53, 0.14)'
+                                        : 'transparent',
+                                      color: on ? 'var(--text-primary)' : 'var(--text-secondary)',
+                                    }}
+                                  >
+                                    {dt === 'workout' ? 'יום אימון' : 'יום מנוחה'}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                              <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                                התאמת נפח:
+                              </span>
+                              {([80, 100, 115] as const).map((sc) => {
+                                const on = activeScale === sc;
+                                return (
+                                  <button
+                                    key={sc}
+                                    type="button"
+                                    onClick={() =>
+                                      setStarterOverrides((prev) => ({
+                                        ...prev,
+                                        [preset.key]: { ...prev[preset.key], scalePercent: sc },
+                                      }))
+                                    }
+                                    style={{
+                                      padding: '3px 8px',
+                                      borderRadius: 999,
+                                      fontSize: 11,
+                                      fontWeight: 700,
+                                      cursor: 'pointer',
+                                      border: on
+                                        ? '1px solid var(--accent-volt, #a3e635)'
+                                        : '1px solid var(--line-2)',
+                                      background: on
+                                        ? 'rgba(163, 230, 53, 0.14)'
+                                        : 'transparent',
+                                      color: on ? 'var(--text-primary)' : 'var(--text-secondary)',
+                                    }}
+                                  >
+                                    {sc}%
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })}

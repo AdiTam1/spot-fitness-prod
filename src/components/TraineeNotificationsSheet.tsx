@@ -27,6 +27,7 @@ import {
   getEffectivePresetChatReadState,
   LEGACY_NOTIFICATION_BASELINE_ISO,
 } from '@/lib/mealChat';
+import { resolveTraineeMealSlotLabel } from '@/lib/mealSlots';
 
 export interface NormalizedTraineeNotification {
   id: string;
@@ -37,6 +38,7 @@ export interface NormalizedTraineeNotification {
   unread: boolean;
   date?: string;
   mealSlotId?: string;
+  dayType?: 'workout' | 'rest';
   presetId?: string;
   targetScreen?: TraineePushHistoryEntry['targetScreen'];
   sourceChatKey?: string;
@@ -48,13 +50,12 @@ export interface NormalizedTraineeNotification {
   focusCoachEdits?: boolean;
 }
 
-function findSlotName(trainee: TraineeProfile, slotId?: string): string {
+function findSlotName(trainee: TraineeProfile, slotId?: string, date?: string): string {
   if (!slotId) return 'ארוחה';
-  const allSlots = [
-    ...(trainee.workoutTemplate?.meals || []),
-    ...(trainee.restTemplate?.meals || []),
-  ];
-  return allSlots.find((s) => s.id === slotId)?.name || 'ארוחה';
+  return resolveTraineeMealSlotLabel(trainee, slotId, {
+    date,
+    fallbackName: 'ארוחה',
+  });
 }
 
 function toIsraelDateFromIso(iso?: string): string | undefined {
@@ -129,7 +130,7 @@ export function buildTraineeNotificationFeed(
             latestCoachMsg.createdAt < LEGACY_NOTIFICATION_BASELINE_ISO);
         if (latestCoachMsg) {
           activeChatKeys.add(chatKey);
-          const slotName = findSlotName(trainee, slotId);
+          const slotName = findSlotName(trainee, slotId, date);
           feed.push({
             id: `chat:${chatKey}`,
             kind: 'meal_chat',
@@ -150,7 +151,7 @@ export function buildTraineeNotificationFeed(
       }
 
       if (meal.coachEditState?.unreadBanner) {
-        const slotName = findSlotName(trainee, slotId);
+        const slotName = findSlotName(trainee, slotId, date);
         const editTs =
           meal.coachEditState.lastEditedAt || meal.updatedAt || `${date}T12:00:00.000Z`;
         const isNewEdit = !editTs || editTs >= LEGACY_NOTIFICATION_BASELINE_ISO;
@@ -249,7 +250,7 @@ export function buildTraineeNotificationFeed(
     const chatKey = `meal:${older.date}:${older.mealSlotId}`;
     if (activeChatKeys.has(chatKey)) continue;
     activeChatKeys.add(chatKey);
-    const slotName = older.mealSlotName || findSlotName(trainee, older.mealSlotId);
+    const slotName = older.mealSlotName || findSlotName(trainee, older.mealSlotId, older.date);
     feed.push({
       id: `older:${chatKey}`,
       kind: 'meal_chat',
@@ -310,6 +311,7 @@ export function buildTraineeNotificationFeed(
       unread: isUnread,
       date: resolvedDate,
       mealSlotId: entry.targetMealSlotId,
+      dayType: entry.targetDayType,
       presetId: entry.presetId,
       targetScreen: entry.targetScreen,
       sourceChatKey: entry.sourceChatKey,
@@ -345,6 +347,7 @@ interface TraineeNotificationsSheetProps {
   onOpenMealChat: (params: {
     date: string;
     mealSlotId: string;
+    dayType?: 'workout' | 'rest';
     focusChat?: boolean;
     focusCoachEdits?: boolean;
     highlightMessageId?: string;
@@ -418,6 +421,7 @@ export function TraineeNotificationsSheet({
         await onOpenMealChat({
           date: targetDate,
           mealSlotId: item.mealSlotId,
+          ...(item.dayType ? { dayType: item.dayType } : {}),
           focusChat: item.focusChat ?? false,
           focusCoachEdits: item.focusCoachEdits ?? !item.focusChat,
           highlightMessageId: item.highlightMessageId,

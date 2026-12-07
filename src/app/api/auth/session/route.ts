@@ -321,8 +321,16 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
           pastDays: Math.max(0, Math.min(365, Math.round(Number(defaultActivePastDays) || 0))),
           futureDays: Math.max(0, Math.min(180, Math.round(Number(defaultActiveFutureDays) || 0))),
         },
-        workoutTemplate: JSON.parse(JSON.stringify(defaultTpl)),
-        restTemplate: JSON.parse(JSON.stringify(defaultTpl)),
+        workoutTemplate: {
+          ...(JSON.parse(JSON.stringify(defaultTpl)) as typeof defaultTpl),
+          sourceTemplateId: defaultTpl.id,
+          customizedAfterAssign: false,
+        },
+        restTemplate: {
+          ...(JSON.parse(JSON.stringify(defaultTpl)) as typeof defaultTpl),
+          sourceTemplateId: defaultTpl.id,
+          customizedAfterAssign: false,
+        },
         favoriteFoodIds: defaultFavoriteFoodIds,
         weightHistory: hasExplicitWeight
           ? [{ date: 'התחלה', weight: currentWeight }]

@@ -369,6 +369,12 @@ function normalizeWebDeepLink(
     pushId: pushId || `web-${Date.now()}`,
     screen,
     mealSlotId: raw.spotMealSlotId ? String(raw.spotMealSlotId) : undefined,
+    dayType:
+      raw.spotDayType === 'rest'
+        ? 'rest'
+        : raw.spotDayType === 'workout'
+        ? 'workout'
+        : undefined,
     traineeId: raw.spotTraineeId ? String(raw.spotTraineeId) : undefined,
     date: raw.spotDate ? String(raw.spotDate) : undefined,
     presetId: raw.spotPresetId ? String(raw.spotPresetId) : undefined,
@@ -398,6 +404,7 @@ export function subscribeWebPushLifecycle(options: {
       spotPushId: params.get('spotPushId') || undefined,
       spotScreen: params.get('spotScreen') || undefined,
       spotMealSlotId: params.get('spotMealSlotId') || undefined,
+      spotDayType: params.get('spotDayType') || undefined,
       spotTraineeId: params.get('spotTraineeId') || undefined,
       spotDate: params.get('spotDate') || undefined,
       spotPresetId: params.get('spotPresetId') || undefined,
@@ -409,6 +416,7 @@ export function subscribeWebPushLifecycle(options: {
       params.delete('spotPushId');
       params.delete('spotScreen');
       params.delete('spotMealSlotId');
+      params.delete('spotDayType');
       params.delete('spotTraineeId');
       params.delete('spotDate');
       params.delete('spotPresetId');

@@ -68,6 +68,7 @@ export interface WebPushSendPayload {
   kind: 'ai-meal' | 'coach' | 'coach-alert' | 'test' | 'app-update';
   screen: 'meal' | 'journal' | 'saved-meals' | 'metrics' | 'profile' | 'inspector' | 'app-update';
   mealSlotId?: string;
+  dayType?: 'workout' | 'rest';
   traineeId?: string;
   date?: string;
   presetId?: string;
@@ -92,6 +93,7 @@ function buildAbsoluteDeepLinkUrl(payload: WebPushSendPayload): {
   url.searchParams.set('spotKind', payload.kind);
   url.searchParams.set('spotScreen', payload.screen);
   if (payload.mealSlotId) url.searchParams.set('spotMealSlotId', payload.mealSlotId);
+  if (payload.dayType) url.searchParams.set('spotDayType', payload.dayType);
   if (payload.traineeId) url.searchParams.set('spotTraineeId', payload.traineeId);
   if (payload.date) url.searchParams.set('spotDate', payload.date);
   if (payload.presetId) url.searchParams.set('spotPresetId', payload.presetId);
@@ -141,6 +143,7 @@ export async function sendWebPushToSubscriptions(
       spotKind: payload.kind,
       spotScreen: payload.screen,
       spotMealSlotId: payload.mealSlotId,
+      spotDayType: payload.dayType,
       spotTraineeId: payload.traineeId,
       spotDate: payload.date,
       spotPresetId: payload.presetId,

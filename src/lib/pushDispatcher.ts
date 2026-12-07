@@ -1,4 +1,5 @@
 import {
+  DayType,
   TraineeFcmTokenEntry,
   TraineeProfile,
   TraineeWebPushSubscriptionEntry,
@@ -21,6 +22,7 @@ export interface UnifiedPushMessage {
   kind: 'ai-meal' | 'coach' | 'coach-alert' | 'test' | 'app-update';
   screen: 'meal' | 'journal' | 'saved-meals' | 'metrics' | 'profile' | 'inspector' | 'app-update';
   mealSlotId?: string;
+  dayType?: DayType;
   traineeId?: string;
   date?: string;
   presetId?: string;
@@ -125,6 +127,7 @@ export async function dispatchPushToTargets(params: {
             spotKind: message.kind,
             spotScreen: message.screen,
             spotMealSlotId: message.mealSlotId,
+            spotDayType: message.dayType,
             spotTraineeId: message.traineeId,
             spotDate: message.date,
             spotPresetId: message.presetId,
@@ -140,6 +143,7 @@ export async function dispatchPushToTargets(params: {
           kind: message.kind,
           screen: message.screen,
           mealSlotId: message.mealSlotId,
+          dayType: message.dayType,
           traineeId: message.traineeId,
           date: message.date,
           presetId: message.presetId,

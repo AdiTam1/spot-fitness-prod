@@ -1,4 +1,4 @@
-﻿'use client';
+'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
 import {
@@ -41,6 +41,7 @@ import {
   ALL_MEAL_SHORTCUT_OPTIONS,
   DEFAULT_MEAL_CARD_SHORTCUTS,
 } from '@/lib/dateUtils';
+import { resolveTraineeMealSlotLabel } from '@/lib/mealSlots';
 import {
   AndroidPushStatus,
   getAndroidPushStatus,
@@ -205,14 +206,6 @@ export function TraineeProfileView({
 
   // רשימת ארוחות המתאמן מדף הפרופיל (חיפוש + צפייה היסטורית)
   const loggedMealsList = useMemo(() => {
-    const slotNames = new Map<string, string>();
-    for (const s of trainee.workoutTemplate?.meals || []) {
-      slotNames.set(s.id, s.name);
-    }
-    for (const s of trainee.restTemplate?.meals || []) {
-      if (!slotNames.has(s.id)) slotNames.set(s.id, s.name);
-    }
-
     const rows: Array<{
       id: string;
       date: string;
@@ -237,7 +230,10 @@ export function TraineeProfileView({
       for (const [slotId, entry] of Object.entries(dayLog.meals)) {
         if (!entry || !entry.items || entry.items.length === 0) continue;
         const m = sumMacros(entry.items.map((item) => item.macros));
-        const slotName = slotNames.get(slotId) || slotId;
+        const slotName = resolveTraineeMealSlotLabel(trainee, slotId, {
+          date,
+          dayType: dayLog.dayType,
+        });
         const summary = entry.items
           .map((i) => {
             const compsLabel =

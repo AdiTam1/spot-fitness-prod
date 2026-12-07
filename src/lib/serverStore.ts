@@ -39,6 +39,7 @@ export {
   trimTraineeLogsToWindow,
 };
 export type { OlderLogsInfo };
+import { normalizeTemplateFallback } from '@/lib/mealSlots';
 import {
   AiTargetAuthorizationResult,
   canCoachAccessTraineeTarget,
@@ -48,12 +49,14 @@ import {
 export type { AiTargetAuthorizationResult };
 import {
   checkTraineeEmailExistsInSupabase,
+  computeSyncStampDigest,
   deleteCoachFromSupabase,
   deleteGroupFromSupabase,
   deleteTemplateFromSupabase,
   deleteTraineeFromSupabase,
   findTraineeLoginCandidateInSupabase,
   getRosterSyncStampFromSupabase,
+  getRosterSyncStampPartsFromSupabase,
   getTraineeChatSyncStampFromSupabase,
   getTraineeSyncStampFromSupabase,
   isSupabaseConfigured,
@@ -75,6 +78,10 @@ import {
   loadTraineeLiveAuthState,
   loadTraineePendingAiJobsFromSupabase,
   loadTraineeSyncBundleFromSupabase,
+  loadUserTemplatesOnlyFromSupabase,
+  parseRosterSyncVersion,
+  RosterSyncStampParts,
+  RosterSyncViewer,
   saveAppReleasePolicyToSupabase,
   saveCoachCustomFoodsToSupabase,
   saveCoachInviteCodeToSupabase,
@@ -94,6 +101,8 @@ import {
   appendAppUpdatePushHistoryInSupabase,
   replacePasswordHashInSupabase,
 } from '@/lib/supabase';
+export { parseRosterSyncVersion };
+export type { RosterSyncStampParts, RosterSyncViewer };
 
 export interface ServerDatabaseState {
   coachEmail: string;
@@ -751,13 +760,76 @@ export async function getTraineeChatSyncStampOnServer(
   return { stamp: `chat:local:${traineeId}:${ver}` };
 }
 
-export async function getRosterSyncStampOnServer(
-  previewTraineeId?: string
-): Promise<string | null> {
+export async function getRosterSyncStampPartsOnServer(
+  previewTraineeId?: string,
+  viewer?: RosterSyncViewer
+): Promise<RosterSyncStampParts | null> {
   if (isSupabaseConfigured) {
-    return await getRosterSyncStampFromSupabase(previewTraineeId);
+    return await getRosterSyncStampPartsFromSupabase(previewTraineeId, viewer);
   }
-  return null;
+  const localState = loadLocalServerFile();
+  const visibleTemplates = (localState.templates || []).filter((tpl) => {
+    if (viewer?.role !== 'coach' || !viewer.coachId) return true;
+    const owner = tpl.ownerCoachId || 'coach-admin';
+    return owner === 'coach-admin' || owner === viewer.coachId;
+  });
+  const coreDigest = computeSyncStampDigest([
+    JSON.stringify({
+      ...localState,
+      templates: undefined,
+      preview: previewTraineeId || '',
+    }),
+  ]);
+  const tplDigest = computeSyncStampDigest([JSON.stringify(visibleTemplates)]);
+  return {
+    stamp: `ro2:${coreDigest}:${tplDigest}`,
+    coreDigest,
+    tplDigest,
+  };
+}
+
+export async function getRosterSyncStampOnServer(
+  previewTraineeId?: string,
+  viewer?: RosterSyncViewer
+): Promise<string | null> {
+  const parts = await getRosterSyncStampPartsOnServer(previewTraineeId, viewer);
+  return parts?.stamp ?? null;
+}
+
+export async function getTemplatesOnlyOnServer(): Promise<{
+  templates: NutritionTemplate[];
+  readErrors: string[];
+}> {
+  if (isSupabaseConfigured) {
+    const remote = await loadUserTemplatesOnlyFromSupabase();
+    let templates = remote.templates;
+    if (templates.length === 0) {
+      templates = DEFAULT_TEMPLATES;
+      if (remote.readErrors.length === 0) {
+        try {
+          await saveTemplatesToSupabase(templates);
+        } catch {
+          // ignore auto-seed errors on initial read
+        }
+      }
+    }
+    return {
+      templates: templates.map(
+        (tpl) => stripLegacySeededRecommendedOptionsFromTemplate(tpl).template
+      ),
+      readErrors: remote.readErrors,
+    };
+  }
+  const localState = loadLocalServerFile();
+  return {
+    templates: (localState.templates || [])
+      .filter((tpl) => tpl?.id && !tpl.id.toLowerCase().startsWith('__spot_system_'))
+      .map((tpl) => {
+        const normalized = normalizeTemplateFallback(tpl);
+        return stripLegacySeededRecommendedOptionsFromTemplate(normalized).template;
+      }),
+    readErrors: [],
+  };
 }
 
 export async function getTraineeSyncBundleOnServer(opts: {

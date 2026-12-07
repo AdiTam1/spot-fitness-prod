@@ -3,6 +3,7 @@ import {
   DayType,
   LoggedFoodItem,
   LoggedMealEntry,
+  MacroTargets,
   MealTemplateSlot,
   NutritionTemplate,
   TraineeProfile,
@@ -66,6 +67,12 @@ export function normalizeTemplateFallback(
     tolerancePercent: Number.isFinite(tol) ? Math.min(30, Math.max(1, Math.round(tol))) : fallback.tolerancePercent || 10,
     ...(typeof obj.ownerCoachId === 'string' && obj.ownerCoachId.trim()
       ? { ownerCoachId: obj.ownerCoachId.trim() }
+      : {}),
+    ...(typeof obj.sourceTemplateId === 'string' && obj.sourceTemplateId.trim()
+      ? { sourceTemplateId: obj.sourceTemplateId.trim() }
+      : {}),
+    ...(typeof obj.customizedAfterAssign === 'boolean'
+      ? { customizedAfterAssign: obj.customizedAfterAssign }
       : {}),
     meals: safeMeals,
   };
@@ -165,33 +172,293 @@ export function getOrphanedLoggedSlots(
   return out;
 }
 
+export function encodeCombinedSlotKey(
+  dayType: DayType | 'both',
+  slotId: string
+): string {
+  return `${dayType}::${slotId}`;
+}
+
+export function decodeCombinedSlotKey(raw: string): {
+  dayType?: DayType | 'both';
+  slotId: string;
+} {
+  const trimmed = String(raw || '').trim();
+  if (trimmed.startsWith('workout::')) {
+    return { dayType: 'workout', slotId: trimmed.slice('workout::'.length).trim() };
+  }
+  if (trimmed.startsWith('rest::')) {
+    return { dayType: 'rest', slotId: trimmed.slice('rest::'.length).trim() };
+  }
+  if (trimmed.startsWith('both::')) {
+    return { dayType: 'both', slotId: trimmed.slice('both::'.length).trim() };
+  }
+  return { slotId: trimmed };
+}
+
+export function applyPromotedOptionToTraineeTemplates(
+  trainee: Pick<
+    TraineeProfile,
+    'enableWorkoutRestSplit' | 'workoutTemplate' | 'restTemplate'
+  >,
+  rawPromoteToSlotId: string,
+  promotedOptionText: string
+): {
+  workoutTemplate: NutritionTemplate;
+  restTemplate: NutritionTemplate;
+  targetDayType?: DayType | 'both';
+  slotId: string;
+} {
+  const { dayType, slotId } = decodeCombinedSlotKey(rawPromoteToSlotId);
+  if (!slotId || !promotedOptionText) {
+    return {
+      workoutTemplate: trainee.workoutTemplate,
+      restTemplate: trainee.restTemplate,
+      slotId,
+    };
+  }
+  const addOpt = (tpl: NutritionTemplate): NutritionTemplate => {
+    const hasSlot = (tpl?.meals || []).some((slot) => slot.id === slotId);
+    if (!hasSlot) return tpl;
+    return {
+      ...tpl,
+      customizedAfterAssign: true,
+      meals: (tpl?.meals || []).map((slot) =>
+        slot.id === slotId
+          ? {
+              ...slot,
+              recommendedOptions: Array.from(
+                new Set([...(slot.recommendedOptions || []), promotedOptionText])
+              ).slice(0, 12),
+            }
+          : slot
+      ),
+    };
+  };
+
+  if (!trainee.enableWorkoutRestSplit) {
+    return {
+      workoutTemplate: addOpt(trainee.workoutTemplate),
+      restTemplate: addOpt(trainee.restTemplate),
+      targetDayType: 'workout',
+      slotId,
+    };
+  }
+
+  if (dayType === 'workout') {
+    return {
+      workoutTemplate: addOpt(trainee.workoutTemplate),
+      restTemplate: trainee.restTemplate,
+      targetDayType: 'workout',
+      slotId,
+    };
+  }
+  if (dayType === 'rest') {
+    return {
+      workoutTemplate: trainee.workoutTemplate,
+      restTemplate: addOpt(trainee.restTemplate),
+      targetDayType: 'rest',
+      slotId,
+    };
+  }
+  return {
+    workoutTemplate: addOpt(trainee.workoutTemplate),
+    restTemplate: addOpt(trainee.restTemplate),
+    targetDayType: 'both',
+    slotId,
+  };
+}
+
 export function getCombinedTraineeMealSlots(
   trainee: Pick<TraineeProfile, 'enableWorkoutRestSplit' | 'workoutTemplate' | 'restTemplate'> | undefined
-): Array<MealTemplateSlot & { dayTypeTag?: DayType; optionLabel: string }> {
+): Array<MealTemplateSlot & { dayTypeTag: DayType; optionKey: string; optionLabel: string }> {
   if (!trainee) return [];
-  const seen = new Set<string>();
-  const out: Array<MealTemplateSlot & { dayTypeTag?: DayType; optionLabel: string }> = [];
+  const hasSplit = Boolean(trainee.enableWorkoutRestSplit);
+  const seenWorkout = new Set<string>();
+  const seenRest = new Set<string>();
+  const out: Array<
+    MealTemplateSlot & { dayTypeTag: DayType; optionKey: string; optionLabel: string }
+  > = [];
   for (const slot of trainee.workoutTemplate?.meals || []) {
-    if (!slot?.id || seen.has(slot.id)) continue;
-    seen.add(slot.id);
+    if (!slot?.id || seenWorkout.has(slot.id)) continue;
+    seenWorkout.add(slot.id);
     out.push({
       ...slot,
       dayTypeTag: 'workout',
-      optionLabel: slot.name,
+      optionKey: encodeCombinedSlotKey('workout', slot.id),
+      optionLabel: hasSplit ? `${slot.name} (יום אימון)` : slot.name,
     });
   }
-  if (trainee.enableWorkoutRestSplit) {
+  if (hasSplit) {
     for (const slot of trainee.restTemplate?.meals || []) {
-      if (!slot?.id || seen.has(slot.id)) continue;
-      seen.add(slot.id);
+      if (!slot?.id || seenRest.has(slot.id)) continue;
+      seenRest.add(slot.id);
       out.push({
         ...slot,
         dayTypeTag: 'rest',
+        optionKey: encodeCombinedSlotKey('rest', slot.id),
         optionLabel: `${slot.name} (יום מנוחה)`,
       });
     }
   }
   return out;
+}
+
+type TraineeSlotContext = Pick<
+  TraineeProfile,
+  'enableWorkoutRestSplit' | 'workoutTemplate' | 'restTemplate'
+> & { logs?: TraineeProfile['logs'] };
+
+export function resolveTraineeMealSlotLabel(
+  trainee: TraineeSlotContext | undefined,
+  mealSlotId: string | undefined,
+  opts?: { date?: string; dayType?: DayType; fallbackName?: string }
+): string {
+  const id = String(mealSlotId || '').trim();
+  if (!id) return opts?.fallbackName || 'ארוחה';
+  if (!trainee) return opts?.fallbackName || id;
+  const effectiveDayType: DayType | undefined =
+    opts?.dayType ?? (opts?.date ? trainee.logs?.[opts.date]?.dayType : undefined);
+  const primary = getActiveTraineeTemplate(trainee, effectiveDayType);
+  const inPrimary = primary.meals.find((m) => m.id === id)?.name;
+  if (inPrimary) return inPrimary;
+
+  // Secondary lookup strictly as historical name fallback (if slot was moved or split toggled later)
+  const secondary =
+    Boolean(trainee.enableWorkoutRestSplit) && effectiveDayType === 'rest'
+      ? trainee.workoutTemplate
+      : trainee.restTemplate;
+  const inSecondary = (secondary?.meals || []).find((m) => m.id === id)?.name;
+  if (inSecondary) return inSecondary;
+
+  return opts?.fallbackName || id;
+}
+
+export function resolveTraineeMealSlotForEditing(
+  trainee: TraineeSlotContext | undefined,
+  mealSlotId: string,
+  opts?: { date?: string; dayType?: DayType }
+): { slot: MealTemplateSlot; isOrphan: boolean } {
+  const effectiveDayType: DayType | undefined =
+    opts?.dayType ?? (opts?.date ? trainee?.logs?.[opts.date]?.dayType : undefined);
+  const activeTpl = getActiveTraineeTemplate(trainee, effectiveDayType);
+  const matched = activeTpl.meals.find((s) => s.id === mealSlotId);
+  if (matched) {
+    return { slot: matched, isOrphan: false };
+  }
+  const existingEntry = opts?.date
+    ? trainee?.logs?.[opts.date]?.meals?.[mealSlotId]
+    : undefined;
+  const fallbackLabel = resolveTraineeMealSlotLabel(trainee, mealSlotId, {
+    date: opts?.date,
+    dayType: effectiveDayType,
+    fallbackName: 'ארוחה מתפריט קודם',
+  });
+  return {
+    slot: {
+      id: mealSlotId,
+      name: fallbackLabel === mealSlotId ? 'ארוחה מתפריט קודם' : fallbackLabel,
+      ...(existingEntry?.mealTime ? { timeHint: existingEntry.mealTime } : {}),
+      targets: { calories: 0, protein: 0, carbs: 0, fat: 0 },
+    },
+    isOrphan: true,
+  };
+}
+
+export function findSlotsBecomingOrphanedOnDayTypeSwitch(
+  dayLog: DailyLog | undefined,
+  trainee:
+    | Pick<TraineeProfile, 'enableWorkoutRestSplit' | 'workoutTemplate' | 'restTemplate'>
+    | undefined,
+  nextDayType: DayType
+): MealTemplateSlot[] {
+  if (!dayLog?.meals || !trainee) return [];
+  const nextTpl = getActiveTraineeTemplate(trainee, nextDayType);
+  const nextIds = new Set(nextTpl.meals.map((m) => m.id));
+  const currentTpl = getActiveTraineeTemplate(trainee, dayLog.dayType);
+  const currentNames = new Map(currentTpl.meals.map((m) => [m.id, m.name]));
+
+  const out: MealTemplateSlot[] = [];
+  for (const [slotId, entry] of Object.entries(dayLog.meals)) {
+    if (!slotId || nextIds.has(slotId)) continue;
+    if (!isMealSlotVisibleContent(entry)) continue;
+    out.push({
+      id: slotId,
+      name: currentNames.get(slotId) || resolveTraineeMealSlotLabel(trainee, slotId),
+      ...(entry.mealTime ? { timeHint: entry.mealTime } : {}),
+      targets: { calories: 0, protein: 0, carbs: 0, fat: 0 },
+    });
+  }
+  return out;
+}
+
+export function moveMealSlotInList(
+  meals: MealTemplateSlot[],
+  index: number,
+  delta: -1 | 1
+): MealTemplateSlot[] {
+  const nextIndex = index + delta;
+  if (
+    !Array.isArray(meals) ||
+    index < 0 ||
+    index >= meals.length ||
+    nextIndex < 0 ||
+    nextIndex >= meals.length
+  ) {
+    return meals;
+  }
+  const copy = [...meals];
+  const [moved] = copy.splice(index, 1);
+  copy.splice(nextIndex, 0, moved);
+  return copy;
+}
+
+export function getMacroCalorieDeviation(targets: MacroTargets | undefined): {
+  expectedCalories: number;
+  diffCalories: number;
+  isMismatch: boolean;
+} {
+  if (!targets) {
+    return { expectedCalories: 0, diffCalories: 0, isMismatch: false };
+  }
+  const cal = Math.round(Number(targets.calories) || 0);
+  const p = Math.max(0, Number(targets.protein) || 0);
+  const c = Math.max(0, Number(targets.carbs) || 0);
+  const f = Math.max(0, Number(targets.fat) || 0);
+  const expectedCalories = Math.round(4 * p + 4 * c + 9 * f);
+  const diffCalories = Math.abs(cal - expectedCalories);
+  const isMismatch = cal > 0 && diffCalories > Math.max(35, Math.round(cal * 0.12));
+  return { expectedCalories, diffCalories, isMismatch };
+}
+
+function normalizedTemplateBodySignature(tpl: NutritionTemplate): string {
+  const mealsSig = (tpl.meals || []).map((m) => ({
+    id: m.id,
+    name: (m.name || '').trim(),
+    c: Math.round(Number(m.targets?.calories) || 0),
+    p: Math.round((Number(m.targets?.protein) || 0) * 10),
+    cb: Math.round((Number(m.targets?.carbs) || 0) * 10),
+    f: Math.round((Number(m.targets?.fat) || 0) * 10),
+    ro: (m.recommendedOptions || []).map((s) => s.trim()).filter(Boolean),
+  }));
+  return JSON.stringify({
+    name: (tpl.name || '').trim(),
+    meals: mealsSig,
+  });
+}
+
+export function isTraineePlanLikelyCustomized(
+  traineePlan: NutritionTemplate | undefined,
+  libraryTemplates: NutritionTemplate[]
+): boolean {
+  if (!traineePlan) return false;
+  if (typeof traineePlan.customizedAfterAssign === 'boolean') {
+    return traineePlan.customizedAfterAssign;
+  }
+  const planSig = normalizedTemplateBodySignature(traineePlan);
+  return !libraryTemplates.some(
+    (lib) => normalizedTemplateBodySignature(lib) === planSig
+  );
 }
 
 export function formatMealSlotShortLabel(name: string, allNames?: string[]): string {

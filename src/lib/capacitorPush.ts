@@ -28,6 +28,7 @@ export interface PushDeepLinkTarget {
   pushId: string;
   screen: 'meal' | 'journal' | 'saved-meals' | 'metrics' | 'profile' | 'inspector' | 'app-update';
   mealSlotId?: string;
+  dayType?: 'workout' | 'rest';
   traineeId?: string;
   date?: string;
   presetId?: string;
@@ -321,6 +322,12 @@ function normalizeTargetFromData(
     pushId,
     screen,
     mealSlotId: data.spotMealSlotId ? String(data.spotMealSlotId) : undefined,
+    dayType:
+      data.spotDayType === 'rest'
+        ? 'rest'
+        : data.spotDayType === 'workout'
+        ? 'workout'
+        : undefined,
     traineeId: data.spotTraineeId ? String(data.spotTraineeId) : undefined,
     date: data.spotDate ? String(data.spotDate) : undefined,
     presetId: data.spotPresetId ? String(data.spotPresetId) : undefined,

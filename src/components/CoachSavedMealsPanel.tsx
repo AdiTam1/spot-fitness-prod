@@ -272,7 +272,7 @@ export function CoachSavedMealsPanel({
     return [
       { value: '', label: 'ללא הוספה לאופציות מומלצות' },
       ...combinedSlots.map((s) => ({
-        value: s.id,
+        value: s.optionKey,
         label: `קדם כאופציה ב: ${s.optionLabel}`,
       })),
     ];

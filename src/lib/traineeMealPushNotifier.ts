@@ -5,6 +5,7 @@ import {
   shouldNotifyTraineeCoachMealChange,
   stripDeadPushTargetsFromTrainee,
 } from '@/lib/pushDispatcher';
+import { resolveTraineeMealSlotLabel } from '@/lib/mealSlots';
 import {
   DailyLog,
   DayType,
@@ -22,20 +23,6 @@ export interface CoachLoggedMealDelta {
   itemCount: number;
   totalCalories: number;
   summaryText: string;
-}
-
-function resolveMealSlotName(
-  trainee: TraineeProfile,
-  mealSlotId: string
-): string {
-  const fromWorkout = (trainee.workoutTemplate?.meals || []).find(
-    (m) => m.id === mealSlotId
-  )?.name;
-  if (fromWorkout) return fromWorkout;
-  const fromRest = (trainee.restTemplate?.meals || []).find(
-    (m) => m.id === mealSlotId
-  )?.name;
-  return fromRest || mealSlotId;
 }
 
 function mealFingerprint(meal?: LoggedMealEntry): string {
@@ -63,6 +50,8 @@ export function detectCoachChangedLoggedMeals(
   for (const date of Array.from(allDates).sort((a, b) => b.localeCompare(a))) {
     const prevMeals = prevLogs[date]?.meals || {};
     const nextMeals = nextLogs[date]?.meals || {};
+    const dayTypeForDate: DayType | undefined =
+      nextLogs[date]?.dayType ?? prevLogs[date]?.dayType;
     const allSlots = new Set([...Object.keys(prevMeals), ...Object.keys(nextMeals)]);
 
     for (const slotId of Array.from(allSlots)) {
@@ -82,7 +71,10 @@ export function detectCoachChangedLoggedMeals(
           0
         )
       );
-      const mealSlotName = resolveMealSlotName(prevTrainee, slotId);
+      const mealSlotName = resolveTraineeMealSlotLabel(prevTrainee, slotId, {
+        date,
+        dayType: dayTypeForDate,
+      });
 
       let changeKind: CoachLoggedMealDelta['changeKind'] = 'updated';
       let summaryText = `${nextCount} מרכיבים (${totalCalories} קק״ל)`;
