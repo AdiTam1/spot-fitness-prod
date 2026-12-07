@@ -271,3 +271,15 @@ Each item becomes a test unless marked (manual).
   creation endpoint needs `verifyCsrfOrigin` + live session + a recent-password or re-auth check; rate limit creation; cap active tokens; coach/admin accounts cannot create tokens;
   static stage 0 token env path removed once the first PAT works in production.
 - Still open: should token creation require re-entering the password? (recommended: yes).
+
+### Owner answers, round 2 (2026-12-07)
+- Password change revokes agents, with a visible checkbox "disconnect agents" in the change-password form, **checked by default**.
+  Consequence for the design: revocation on password change is an explicit action (mark all of the trainee's agent tokens revoked) instead of a silent
+  sessionVersion pin. Unchecking leaves agents connected, which weakens the "password change = compromise response" property, so:
+  the checkbox is **not offered and forced on** for forgot-password / reset flows and for any reset by a coach or admin. Audit-log the choice.
+- Token creation requires re-entering the password (re-auth), plus a **mandatory checkbox** the user must tick before the token is revealed:
+  "I will not paste this token into any chat (Claude, ChatGPT, Instinct or other agents). I enter it only in the agent's connector/secret settings."
+- The UI offers a copyable **connection prompt without the token** (server URL, tool name, "ask me to enter the token in your connector settings, never in the chat").
+  Limits to state honestly: a prompt cannot make an agent connect by itself, the token still goes into the agent's own settings field; the checkbox is a speed bump,
+  not a control. Real defenses stay: hashed storage, scopes (`water:write` only, the unanswered scope question defaults to the recommendation), one-click revoke,
+  master switch, per-agent audit identity, rate limits.
