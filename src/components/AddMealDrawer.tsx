@@ -82,6 +82,7 @@ import {
   computePer100gFromServing,
   customFoodToCatalogItem,
 } from '@/lib/customFoods';
+import { formatMealSlotShortLabel } from '@/lib/mealSlots';
 import {
   CustomFoodModal,
   type CustomFoodsMutationResult,
@@ -5111,10 +5112,13 @@ export function AddMealDrawer({
                 const next = mealSlotOptions.find((m) => m.id === id);
                 if (next && next.id !== mealSlot.id && !savingMeal) onChangeMealSlot(next);
               }}
-              options={mealSlotOptions.map((m) => ({
-                value: m.id,
-                label: m.name.replace(/^ארוחת\s+/, '').replace(/\s*\(.*\)\s*$/, ''),
-              }))}
+              options={(() => {
+                const allNames = mealSlotOptions.map((o) => o.name);
+                return mealSlotOptions.map((m) => ({
+                  value: m.id,
+                  label: formatMealSlotShortLabel(m.name, allNames),
+                }));
+              })()}
             />
           )}
 

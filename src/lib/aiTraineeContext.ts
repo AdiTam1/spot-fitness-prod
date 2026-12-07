@@ -20,16 +20,11 @@ export function resolveTraineeGoalMode(
   trainee: Pick<
     TraineeProfile,
     'goal' | 'currentWeight' | 'targetWeight' | 'onboarding' | 'workoutTemplate'
-  >
+  > & {
+    enableWorkoutRestSplit?: boolean;
+    restTemplate?: TraineeProfile['restTemplate'];
+  }
 ): { mode: TraineeGoalMode; label: string } {
-  const goalSources = [
-    trainee.onboarding?.goal || '',
-    trainee.goal || '',
-    trainee.workoutTemplate?.name || '',
-  ]
-    .join(' | ')
-    .toLowerCase();
-
   const cutRegex =
     /חיטוב|יריד|הורד|להרז|הרזי|מיצוק|שומן|גירעון|גירעון קלורי|\bcut\b|lean|fat loss/;
   const bulkRegex =
@@ -41,25 +36,50 @@ export function resolveTraineeGoalMode(
     (trainee.goal || '').trim() ||
     '';
 
-  if (cutRegex.test(goalSources) && !bulkRegex.test(goalSources)) {
-    return {
-      mode: 'cut',
-      label: displayLabel || 'חיטוב וירידה באחוזי שומן',
-    };
-  }
-  if (bulkRegex.test(goalSources) && !cutRegex.test(goalSources)) {
-    return {
-      mode: 'bulk',
-      label: displayLabel || 'עלייה במסת שריר',
-    };
-  }
-  if (maintainRegex.test(goalSources)) {
-    return {
-      mode: 'maintain',
-      label: displayLabel || 'שמירה ואיזון',
-    };
-  }
+  const matchGoalText = (
+    raw: string | undefined
+  ): { mode: TraineeGoalMode; label: string } | null => {
+    const lower = (raw || '').trim().toLowerCase();
+    if (!lower) return null;
+    const isCut = cutRegex.test(lower);
+    const isBulk = bulkRegex.test(lower);
+    const isMaintain = maintainRegex.test(lower);
+    if (isCut && !isBulk) {
+      return {
+        mode: 'cut',
+        label: displayLabel || 'חיטוב וירידה באחוזי שומן',
+      };
+    }
+    if (isBulk && !isCut) {
+      return {
+        mode: 'bulk',
+        label: displayLabel || 'עלייה במסת שריר',
+      };
+    }
+    if (isMaintain && !isCut && !isBulk) {
+      return {
+        mode: 'maintain',
+        label: displayLabel || 'שמירה ואיזון',
+      };
+    }
+    return null;
+  };
 
+  // 1. Explicit onboarding goal and profile goal always override template naming.
+  const fromExplicit =
+    matchGoalText(trainee.onboarding?.goal) ||
+    matchGoalText(trainee.goal);
+  if (fromExplicit) return fromExplicit;
+
+  // 2. Fall back to active nutrition template name only when explicit goal text is inconclusive.
+  const fromTemplate =
+    matchGoalText(trainee.workoutTemplate?.name) ||
+    (trainee.enableWorkoutRestSplit
+      ? matchGoalText(trainee.restTemplate?.name)
+      : null);
+  if (fromTemplate) return fromTemplate;
+
+  // 3. Fall back to target vs. current weight delta.
   const cw = Number(trainee.currentWeight) || 0;
   const tw = Number(trainee.targetWeight) || 0;
   if (cw > 0 && tw > 0) {

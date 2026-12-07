@@ -30,6 +30,7 @@ import {
   TraineeProfile,
 } from '@/types/nutrition';
 import { DEFAULT_TEMPLATES, getTodayIso } from '@/data/israeliFoodCatalog';
+import { resolveDefaultTemplateForNewTrainee } from '@/lib/templateSanitize';
 import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 
 export const GET = withTelemetryHandler('/api/auth/session', async (request: NextRequest, ctx) => {
@@ -292,7 +293,7 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
         initialObservationDates.push(getTodayIso(i));
       }
 
-      const defaultTpl = dbState.templates[0] || DEFAULT_TEMPLATES[0];
+      const defaultTpl = resolveDefaultTemplateForNewTrainee(dbState.templates);
       const hasExplicitWeight =
         typeof body.currentWeight === 'number' &&
         Number.isFinite(body.currentWeight);

@@ -112,6 +112,13 @@ import {
   sanitizeWeeklyCheckIns,
   sanitizeWeightHistory,
 } from '@/lib/traineeHistorySanitize';
+import {
+  isReservedSystemTemplateId,
+  isSystemOwnedTemplate,
+  isValidTemplateId,
+  resolveDefaultTemplateForNewTrainee,
+  sanitizeNutritionTemplate,
+} from '@/lib/templateSanitize';
 import { diagnoseSupabaseError } from '@/lib/supabase';
 import {
   AccountStatus,
@@ -3548,19 +3555,28 @@ async function handleDataPost(
       }
       const onboarding = body.onboarding;
       const starterTemplates = Array.isArray(body.starterTemplates)
-        ? (body.starterTemplates as NutritionTemplate[])
+        ? (body.starterTemplates as unknown[])
         : [];
       const starterGroupNames = Array.isArray(body.starterGroupNames)
         ? (body.starterGroupNames as string[])
         : [];
 
-      const stampedTemplates: NutritionTemplate[] = starterTemplates.map(
-        (tpl) => ({
-          ...tpl,
-          id: generateSecureId('tpl'),
-          ownerCoachId: session.id,
-        })
-      );
+      const stampedTemplates: NutritionTemplate[] = [];
+      for (const rawTpl of starterTemplates.slice(0, 10)) {
+        if (!rawTpl || typeof rawTpl !== 'object') continue;
+        const freshId = generateSecureId('tpl');
+        const sanitized = sanitizeNutritionTemplate(
+          { ...(rawTpl as Record<string, unknown>), id: freshId },
+          {
+            requireName: true,
+            requireValidId: true,
+            forcedOwnerCoachId: session.id,
+          }
+        );
+        if (sanitized.ok) {
+          stampedTemplates.push(sanitized.template);
+        }
+      }
 
       const palette = ['#d67d09', '#38bdf8', '#ff5e7e', '#ffb800', '#22c55e'];
       const cleanedGroupNames = starterGroupNames
@@ -3658,10 +3674,23 @@ async function handleDataPost(
             ownerCoachId: session.id,
           }));
 
+        const existingNamesForCoach = new Set(
+          prev.templates
+            .filter((t) => (t.ownerCoachId || 'coach-admin') === session.id)
+            .map((t) => t.name.trim().toLowerCase())
+            .filter(Boolean)
+        );
+        const dedupedStarterTemplates = stampedTemplates.filter((tpl) => {
+          const key = tpl.name.trim().toLowerCase();
+          if (!key || existingNamesForCoach.has(key)) return false;
+          existingNamesForCoach.add(key);
+          return true;
+        });
+
         return {
           ...prev,
           coaches: updatedCoaches,
-          templates: [...prev.templates, ...stampedTemplates],
+          templates: [...prev.templates, ...dedupedStarterTemplates],
           groups: [...prev.groups, ...newGroups],
         };
       });
@@ -4030,38 +4059,91 @@ async function handleDataPost(
     // א. שמירת ארוחות/מים/משקל ע"י מאמן בתצוגת מתאמן או עדכון תפריט מתאמן
     if (action === 'update-trainee-plan') {
       const traineeId = String(body.traineeId || '');
-      const dayType = (body.dayType as DayType) || 'workout';
-      const updatedTemplate = body.updatedTemplate as NutritionTemplate;
+      const dayType: DayType = body.dayType === 'rest' ? 'rest' : 'workout';
+      const rawUpdatedTemplate = body.updatedTemplate as NutritionTemplate | undefined;
       if (
-        !updatedTemplate ||
-        typeof updatedTemplate !== 'object' ||
-        !Array.isArray(updatedTemplate.meals)
+        !rawUpdatedTemplate ||
+        typeof rawUpdatedTemplate !== 'object' ||
+        !Array.isArray(rawUpdatedTemplate.meals)
       ) {
         return NextResponse.json({ error: 'תבנית תפריט לא תקינה' }, { status: 400 });
       }
-      const tolerancePercent = sanitizeNumber(body.tolerancePercent, 1, 30, 10);
+      const tolerancePercent = Math.round(
+        sanitizeNumber(body.tolerancePercent, 1, 30, 10)
+      );
+      const requestedSplit =
+        typeof body.enableWorkoutRestSplit === 'boolean'
+          ? body.enableWorkoutRestSplit
+          : undefined;
+      const syncUnifiedRest = Boolean(body.syncUnifiedRest);
 
       const access = await requireAccessibleTraineeForCoach(session, traineeId, {
         forbiddenMessage: 'אין הרשאה לערוך מתאמן זה',
       });
       if (!access.ok) return access.response;
 
+      if (
+        dayType === 'rest' &&
+        !access.trainee.enableWorkoutRestSplit &&
+        requestedSplit !== true
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              'פיצול יום אימון/מנוחה כבוי למתאמן זה — יש להפעיל פיצול לפני עריכת תפריט יום מנוחה',
+          },
+          { status: 400 }
+        );
+      }
+
+      const fallbackTpl =
+        dayType === 'workout'
+          ? access.trainee.workoutTemplate
+          : access.trainee.restTemplate;
+      const sanitized = sanitizeNutritionTemplate(rawUpdatedTemplate, {
+        requireName: true,
+        fallbackId: isValidTemplateId(fallbackTpl?.id)
+          ? fallbackTpl.id
+          : undefined,
+        fallbackName: fallbackTpl?.name,
+        forceDayType: dayType,
+        forcedOwnerCoachId: fallbackTpl?.ownerCoachId || session.id,
+        fallbackTolerance: tolerancePercent,
+      });
+      if (!sanitized.ok) {
+        return NextResponse.json({ error: sanitized.error }, { status: 400 });
+      }
+      const cleanTemplate = sanitized.template;
+
       let changedPlanSlots: string[] = [];
       let updatedTraineeSnapshot: TraineeProfile | null = null;
 
       const { next } = await updateTraineeAtomic(traineeId, (t) => {
+        const nextSplit =
+          requestedSplit !== undefined ? requestedSplit : t.enableWorkoutRestSplit;
         const prevTemplate =
           dayType === 'workout' ? t.workoutTemplate : t.restTemplate;
         changedPlanSlots = detectCoachChangedPlanMeals(
           prevTemplate,
-          updatedTemplate
+          cleanTemplate
         );
+        const mirrorUnifiedRest =
+          !nextSplit && dayType === 'workout' && syncUnifiedRest
+            ? {
+                restTemplate: JSON.parse(
+                  JSON.stringify(cleanTemplate)
+                ) as NutritionTemplate,
+              }
+            : {};
         return {
           ...t,
           tolerancePercent,
+          ...(requestedSplit !== undefined
+            ? { enableWorkoutRestSplit: requestedSplit }
+            : {}),
           ...(dayType === 'workout'
-            ? { workoutTemplate: updatedTemplate }
-            : { restTemplate: updatedTemplate }),
+            ? { workoutTemplate: cleanTemplate, ...mirrorUnifiedRest }
+            : { restTemplate: cleanTemplate }),
         };
       });
       updatedTraineeSnapshot = next;
@@ -4083,7 +4165,14 @@ async function handleDataPost(
           // ignore outside Vercel lifecycle
         }
       }
-      return NextResponse.json({ ok: true });
+      return NextResponse.json({
+        ok: true,
+        template: cleanTemplate,
+        tolerancePercent,
+        enableWorkoutRestSplit: Boolean(
+          updatedTraineeSnapshot?.enableWorkoutRestSplit
+        ),
+      });
     }
 
     // ב. שמירת יומן מתאמן מתוך תצוגת מאמן ("צפה כמתאמן")
@@ -4603,12 +4692,22 @@ async function handleDataPost(
         initialObservationDates.push(getTodayIso(i));
       }
 
-      const tpl =
-        state.templates.find(
-          (t) => t.id === templateId && canCoachViewTemplate(session, t)
-        ) ||
-        state.templates.find((t) => canCoachViewTemplate(session, t)) ||
-        DEFAULT_TEMPLATES[0];
+      const explicitTpl = templateId
+        ? state.templates.find((t) => t.id === templateId)
+        : undefined;
+      if (explicitTpl && !canCoachViewTemplate(session, explicitTpl)) {
+        return NextResponse.json(
+          { error: 'אין הרשאה להשתמש בטמפלייט זה' },
+          { status: 403 }
+        );
+      }
+      const rawTpl = explicitTpl || resolveDefaultTemplateForNewTrainee(state.templates);
+      const cleanTplRes = sanitizeNutritionTemplate(rawTpl, {
+        fallbackId: rawTpl.id,
+        fallbackName: rawTpl.name,
+        forcedOwnerCoachId: rawTpl.ownerCoachId,
+      });
+      const tpl = cleanTplRes.ok ? cleanTplRes.template : rawTpl;
 
       const newTrainee: TraineeProfile = {
         id: generateSecureId('trainee'),
@@ -4621,7 +4720,14 @@ async function handleDataPost(
         goal,
         currentWeight: 75,
         targetWeight: 70,
-        tolerancePercent: coachDefaults?.defaultTolerancePercent ?? 10,
+        tolerancePercent: Math.round(
+          sanitizeNumber(
+            coachDefaults?.defaultTolerancePercent ?? tpl.tolerancePercent,
+            1,
+            30,
+            10
+          )
+        ),
         primaryCoachId,
         sharedCoachIds: [],
         groupId,
@@ -4776,7 +4882,9 @@ async function handleDataPost(
     if (action === 'bulk-group-assign-template') {
       const groupId = String(body.groupId || '');
       const templateId = String(body.templateId || '');
-      const dayType = (body.dayType as DayType) || 'workout';
+      const dayType: DayType = body.dayType === 'rest' ? 'rest' : 'workout';
+      const enableSplitIfRest = Boolean(body.enableSplitIfRest);
+      const applyTemplateTolerance = Boolean(body.applyTemplateTolerance);
 
       const grp = state.groups.find((g) => g.id === groupId);
       if (!grp) {
@@ -4801,32 +4909,75 @@ async function handleDataPost(
 
       const groupTraineeIds = await getTraineeIdsInGroupOnServer(groupId);
       let updatedCount = 0;
+      const updatedTraineeIds: string[] = [];
       const bulkPushItems: CoachMealPushDispatchItem[] = [];
+      const sanitizedTplRes = sanitizeNutritionTemplate(tpl, {
+        fallbackId: tpl.id,
+        fallbackName: tpl.name,
+        forcedOwnerCoachId: tpl.ownerCoachId,
+      });
+      const baseTemplate: NutritionTemplate = sanitizedTplRes.ok
+        ? sanitizedTplRes.template
+        : tpl;
+      const tplTolerance = Math.round(
+        sanitizeNumber(baseTemplate.tolerancePercent, 1, 30, 10)
+      );
 
       await runBatched(groupTraineeIds, 6, async (tid) => {
         let changedSlotsForTrainee: string[] = [];
+        let didMutate = false;
         const { next } = await updateTraineeAtomic(tid, (t) => {
+          didMutate = false;
           if (t.groupId !== groupId || !canCoachAccessTrainee(session, t)) {
             return t;
           }
-          const cloned = JSON.parse(JSON.stringify(tpl)) as NutritionTemplate;
+          const cloned = JSON.parse(
+            JSON.stringify(baseTemplate)
+          ) as NutritionTemplate;
           const prevTemplate =
             dayType === 'workout' ? t.workoutTemplate : t.restTemplate;
           changedSlotsForTrainee = detectCoachChangedPlanMeals(
             prevTemplate,
             cloned
           );
-          updatedCount++;
-          return dayType === 'workout'
-            ? { ...t, workoutTemplate: cloned }
-            : { ...t, restTemplate: cloned };
+          didMutate = true;
+          const nextSplit =
+            dayType === 'rest' && enableSplitIfRest
+              ? true
+              : t.enableWorkoutRestSplit;
+          const mirrorUnifiedRest =
+            !nextSplit && dayType === 'workout'
+              ? {
+                  restTemplate: JSON.parse(
+                    JSON.stringify(cloned)
+                  ) as NutritionTemplate,
+                }
+              : {};
+          return {
+            ...t,
+            ...(applyTemplateTolerance ? { tolerancePercent: tplTolerance } : {}),
+            ...(dayType === 'rest' && enableSplitIfRest
+              ? { enableWorkoutRestSplit: true }
+              : {}),
+            ...(dayType === 'workout'
+              ? { workoutTemplate: cloned, ...mirrorUnifiedRest }
+              : { restTemplate: cloned }),
+          };
         });
-        if (next && changedSlotsForTrainee.length > 0) {
+        if (didMutate && next) {
+          updatedCount += 1;
+          updatedTraineeIds.push(tid);
+        }
+        if (
+          next &&
+          changedSlotsForTrainee.length > 0 &&
+          (dayType === 'workout' || Boolean(next.enableWorkoutRestSplit))
+        ) {
           bulkPushItems.push({
             trainee: next,
             coachName: session.name,
             title: `המאמן ${session.name} עדכן את התפריט שלך ✨`,
-            body: `הוקצה תפריט מעודכן (${tpl.name}) עבור ${
+            body: `הוקצה תפריט מעודכן (${baseTemplate.name}) עבור ${
               dayType === 'workout' ? 'יום אימון' : 'יום מנוחה'
             }`,
             screen: 'journal',
@@ -4844,7 +4995,15 @@ async function handleDataPost(
         }
       }
 
-      return NextResponse.json({ ok: true, updatedCount });
+      return NextResponse.json({
+        ok: true,
+        updatedCount,
+        updatedTraineeIds,
+        appliedTemplate: baseTemplate,
+        dayType,
+        enableSplitApplied: Boolean(enableSplitIfRest && dayType === 'rest'),
+        appliedTolerancePercent: applyTemplateTolerance ? tplTolerance : undefined,
+      });
     }
 
     // י. פעולה קבוצתית: שיתוף כל חברי הקבוצה שבבעלות המאמן עם מאמן שותף נוסף
@@ -5093,6 +5252,15 @@ async function handleDataPost(
       if (!incomingTpl || !incomingTpl.id || !Array.isArray(incomingTpl.meals)) {
         return NextResponse.json({ error: 'טמפלייט לא תקין' }, { status: 400 });
       }
+      if (
+        isReservedSystemTemplateId(incomingTpl.id) ||
+        !isValidTemplateId(incomingTpl.id)
+      ) {
+        return NextResponse.json(
+          { error: 'מזהה טמפלייט לא תקין או שמור למערכת' },
+          { status: 400 }
+        );
+      }
 
       const existing = state.templates.find((t) => t.id === incomingTpl.id);
       if (existing && !canCoachEditTemplate(session, existing)) {
@@ -5105,24 +5273,50 @@ async function handleDataPost(
         );
       }
 
-      const stampedTemplate: NutritionTemplate = {
-        ...incomingTpl,
-        ownerCoachId: existing
+      const sanitized = sanitizeNutritionTemplate(incomingTpl, {
+        requireName: true,
+        requireValidId: true,
+        forcedOwnerCoachId: existing
           ? existing.ownerCoachId || 'coach-admin'
           : session.id,
-      };
-
-      await updateServerMetaState((prev) => {
-        const exists = prev.templates.some((t) => t.id === stampedTemplate.id);
-        return {
-          ...prev,
-          templates: exists
-            ? prev.templates.map((t) =>
-                t.id === stampedTemplate.id ? stampedTemplate : t
-              )
-            : [...prev.templates, stampedTemplate],
-        };
       });
+      if (!sanitized.ok) {
+        return NextResponse.json({ error: sanitized.error }, { status: 400 });
+      }
+      let stampedTemplate = sanitized.template;
+
+      try {
+        await updateServerMetaState((prev) => {
+          const liveExisting = prev.templates.find(
+            (t) => t.id === stampedTemplate.id
+          );
+          if (liveExisting && !canCoachEditTemplate(session, liveExisting)) {
+            throw new Error('TEMPLATE_FORBIDDEN');
+          }
+          stampedTemplate = {
+            ...stampedTemplate,
+            ownerCoachId: liveExisting
+              ? liveExisting.ownerCoachId || 'coach-admin'
+              : session.id,
+          };
+          return {
+            ...prev,
+            templates: liveExisting
+              ? prev.templates.map((t) =>
+                  t.id === stampedTemplate.id ? stampedTemplate : t
+                )
+              : [...prev.templates, stampedTemplate],
+          };
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message === 'TEMPLATE_FORBIDDEN') {
+          return NextResponse.json(
+            { error: 'אין הרשאה לערוך טמפלייט זה' },
+            { status: 403 }
+          );
+        }
+        throw err;
+      }
 
       return NextResponse.json({ ok: true, template: stampedTemplate });
     }
@@ -5130,6 +5324,13 @@ async function handleDataPost(
     // טו. מחיקת טמפלייט אישי
     if (action === 'delete-template') {
       const templateId = String(body.templateId || '');
+      if (
+        !templateId ||
+        isReservedSystemTemplateId(templateId) ||
+        !isValidTemplateId(templateId)
+      ) {
+        return NextResponse.json({ error: 'מזהה טמפלייט לא תקין' }, { status: 400 });
+      }
       const existing = state.templates.find((t) => t.id === templateId);
       if (!existing) {
         return NextResponse.json({ error: 'טמפלייט לא נמצא' }, { status: 404 });
@@ -5140,7 +5341,36 @@ async function handleDataPost(
           { status: 403 }
         );
       }
-      await deleteTemplateOnServer(templateId);
+      if (isSystemOwnedTemplate(existing)) {
+        const remainingSystemTemplates = state.templates.filter(
+          (t) =>
+            t.id !== templateId &&
+            isSystemOwnedTemplate(t) &&
+            !isReservedSystemTemplateId(t.id)
+        );
+        if (remainingSystemTemplates.length === 0) {
+          return NextResponse.json(
+            { error: 'לא ניתן למחוק את התבנית המערכתית האחרונה במערכת' },
+            { status: 400 }
+          );
+        }
+      }
+      try {
+        await deleteTemplateOnServer(templateId, {
+          blockIfLastSystemTemplate: true,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message === 'LAST_SYSTEM_TEMPLATE') {
+          return NextResponse.json(
+            { error: 'לא ניתן למחוק את התבנית המערכתית האחרונה במערכת' },
+            { status: 400 }
+          );
+        }
+        if (err instanceof Error && err.message === 'TEMPLATE_NOT_FOUND') {
+          return NextResponse.json({ error: 'טמפלייט לא נמצא' }, { status: 404 });
+        }
+        throw err;
+      }
       return NextResponse.json({ ok: true });
     }
 

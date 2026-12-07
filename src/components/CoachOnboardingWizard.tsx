@@ -1,4 +1,4 @@
-﻿'use client';
+'use client';
 
 import React, { useState, useEffect } from 'react';
 import {
@@ -73,25 +73,25 @@ const STARTER_TEMPLATE_PRESETS: {
     dayType: 'workout',
     meals: [
       {
-        id: 'm1',
+        id: 'meal-1',
         name: 'ארוחת בוקר',
         timeHint: '08:00',
         targets: { calories: 350, protein: 30, carbs: 32, fat: 11 },
       },
       {
-        id: 'm2',
+        id: 'meal-2',
         name: 'ארוחת צהריים',
         timeHint: '13:30',
         targets: { calories: 480, protein: 42, carbs: 48, fat: 13 },
       },
       {
-        id: 'm3',
+        id: 'meal-3',
         name: 'נשנוש אחר הצהריים',
         timeHint: '17:00',
         targets: { calories: 220, protein: 22, carbs: 24, fat: 4 },
       },
       {
-        id: 'm4',
+        id: 'meal-4',
         name: 'ארוחת ערב',
         timeHint: '20:30',
         targets: { calories: 400, protein: 32, carbs: 30, fat: 17 },
@@ -105,25 +105,25 @@ const STARTER_TEMPLATE_PRESETS: {
     dayType: 'workout',
     meals: [
       {
-        id: 'm1',
+        id: 'meal-1',
         name: 'ארוחת בוקר',
         timeHint: '08:00',
         targets: { calories: 420, protein: 35, carbs: 40, fat: 13 },
       },
       {
-        id: 'm2',
+        id: 'meal-2',
         name: 'ארוחת צהריים',
         timeHint: '13:00',
         targets: { calories: 580, protein: 50, carbs: 65, fat: 13 },
       },
       {
-        id: 'm3',
+        id: 'meal-3',
         name: 'אחרי אימון',
         timeHint: '17:00',
         targets: { calories: 300, protein: 30, carbs: 35, fat: 4 },
       },
       {
-        id: 'm4',
+        id: 'meal-4',
         name: 'ארוחת ערב',
         timeHint: '20:30',
         targets: { calories: 550, protein: 45, carbs: 40, fat: 22 },
@@ -137,31 +137,31 @@ const STARTER_TEMPLATE_PRESETS: {
     dayType: 'workout',
     meals: [
       {
-        id: 'm1',
+        id: 'meal-1',
         name: 'ארוחת בוקר',
         timeHint: '07:30',
         targets: { calories: 550, protein: 38, carbs: 65, fat: 15 },
       },
       {
-        id: 'm2',
+        id: 'meal-2',
         name: 'ארוחת ביניים',
         timeHint: '10:30',
         targets: { calories: 380, protein: 30, carbs: 42, fat: 10 },
       },
       {
-        id: 'm3',
+        id: 'meal-3',
         name: 'ארוחת צהריים',
         timeHint: '13:30',
         targets: { calories: 720, protein: 55, carbs: 85, fat: 18 },
       },
       {
-        id: 'm4',
+        id: 'meal-4',
         name: 'אחרי אימון',
         timeHint: '17:30',
         targets: { calories: 380, protein: 32, carbs: 50, fat: 5 },
       },
       {
-        id: 'm5',
+        id: 'meal-5',
         name: 'ארוחת ערב',
         timeHint: '21:00',
         targets: { calories: 570, protein: 40, carbs: 52, fat: 22 },

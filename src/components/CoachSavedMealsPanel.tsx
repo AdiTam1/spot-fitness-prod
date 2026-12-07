@@ -35,6 +35,7 @@ import { ImageLightbox } from './ui/ImageLightbox';
 import { ServingToolsManagerModal } from './ServingToolsManagerModal';
 import { CustomFoodsLibraryPanel } from './CustomFoodsLibraryPanel';
 import type { CustomFoodsMutationResult } from './CustomFoodModal';
+import { getCombinedTraineeMealSlots } from '@/lib/mealSlots';
 
 interface CoachSavedMealsPanelProps {
   trainee: TraineeProfile;
@@ -262,15 +263,20 @@ export function CoachSavedMealsPanel({
     };
   }, [activeExpandedPreset, trainee.id, onSyncActiveChatThread]);
 
+  const combinedSlots = useMemo(
+    () => getCombinedTraineeMealSlots(trainee),
+    [trainee]
+  );
+
   const slotOptions = useMemo(() => {
     return [
       { value: '', label: 'ללא הוספה לאופציות מומלצות' },
-      ...(trainee.workoutTemplate?.meals || []).map((s) => ({
+      ...combinedSlots.map((s) => ({
         value: s.id,
-        label: `קדם כאופציה ב: ${s.name}`,
+        label: `קדם כאופציה ב: ${s.optionLabel}`,
       })),
     ];
-  }, [trainee.workoutTemplate]);
+  }, [combinedSlots]);
 
   const handleLegacySendReply = async (presetId: string) => {
     if (!onReplySavedMeal) return;
@@ -676,7 +682,10 @@ export function CoachSavedMealsPanel({
                         editingMessage={chatEditingMsg}
                         onCancelEdit={() => setChatEditingMsg(null)}
                         isCoach
-                        promoteSlotOptions={trainee.workoutTemplate?.meals || []}
+                        promoteSlotOptions={combinedSlots.map((s) => ({
+                          ...s,
+                          name: s.optionLabel,
+                        }))}
                         focusInputNonce={composerFocusNonce}
                         placeholder="כתוב תשובה למתאמן (ניתן לצטט מרכיבים למעלה או לצרף תמונה)..."
                         onInputFocusScroll={() => {

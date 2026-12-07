@@ -11,6 +11,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { TraineeProfile } from '@/types/nutrition';
+import { getCombinedTraineeMealSlots } from '@/lib/mealSlots';
 
 interface CoachPushModalProps {
   opened: boolean;
@@ -39,7 +40,7 @@ export function CoachPushModal({
     text: string;
   } | null>(null);
 
-  const mealSlots = trainee?.workoutTemplate?.meals || [];
+  const mealSlots = getCombinedTraineeMealSlots(trainee || undefined);
   const firstSlotId = mealSlots[0]?.id || 'breakfast';
   const lunchSlotId =
     mealSlots.find((m) => m.name.includes('צהר'))?.id ||
@@ -284,7 +285,7 @@ export function CoachPushModal({
               onChange={(val) => setTargetMealSlotId(val || firstSlotId)}
               data={mealSlots.map((m) => ({
                 value: m.id,
-                label: m.name,
+                label: m.optionLabel,
               }))}
             />
           )}
