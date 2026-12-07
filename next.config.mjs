@@ -42,6 +42,21 @@ const nextConfig = {
         headers: apkDownloadHeaders,
       },
       {
+        source: '/robots.txt',
+        headers: [
+          { key: 'Content-Type', value: 'text/plain; charset=utf-8' },
+          { key: 'Cache-Control', value: 'public, max-age=3600, s-maxage=86400' },
+        ],
+      },
+      {
+        // Public agent guide: static text, cached at the edge so repeated polling by agents/bots stays cheap.
+        source: '/llms.txt',
+        headers: [
+          { key: 'Content-Type', value: 'text/plain; charset=utf-8' },
+          { key: 'Cache-Control', value: 'public, max-age=3600, s-maxage=86400' },
+        ],
+      },
+      {
         source: '/sw.js',
         headers: [
           {

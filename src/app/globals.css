@@ -1458,3 +1458,16 @@ a.glass {
 }
 
 
+
+/* Visually hidden live region (screen readers and DOM readers still get it). See src/lib/agentStatus.ts. */
+.agent-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
