@@ -21,8 +21,10 @@
 ## Two ways to act
 
 1. The website, driven like a user (this guide, below).
-2. The MCP endpoint, for logging water only (last section). Prefer it for water when the user gave you a token:
-   it is exact and idempotent.
+2. The MCP endpoint, for logging water only (see "MCP endpoint"). Prefer it for water when the user connected
+   you with a personal token: it is exact and idempotent.
+
+Best results come from combining the two (see "Recommended: two agents together").
 
 ## Signing in (website)
 
@@ -118,25 +120,60 @@ Pitfalls:
 | Workout | "פעילות" | workout type buttons; the default set is "אימון כוח A", "אימון כוח B", "Full Body" (a coach can change the list) | Logs the chosen workout type for the selected day. |
 
 Each of these is saved through the app's edit queue, so `#agent-status` shows "saving" then "saved".
-Water is the only action available through the MCP endpoint.
+Water is the only action available through the MCP endpoint; everything else goes through the website.
 
 ## MCP endpoint (water only)
 
 - URL: https://fitness.spot-base.com/api/mcp
-- Transport: MCP over HTTP. Only POST is accepted; other methods answer 405.
-- Authentication: header `Authorization: Bearer <token>`. The token is created by the account owner and given to
-  you by them. It is tied to one trainee. It is never published here. Without a valid token the endpoint answers
-  401 (or 404 when the endpoint is switched off).
-- Tool `log_water` ("Log water intake"): adds water to today's total (Israel date). The amount is ADDED, not set.
+- Transport: MCP over HTTP (stateless). Only POST is accepted; other methods answer 405.
+- Authentication: header `Authorization: Bearer <token>`, set in the connector's secret / credential / vault field
+  of your own interface (never typed into the chat).
+- The token is a PERSONAL AGENT TOKEN. It starts with `spot_pat_`, belongs to one trainee and to one agent, and
+  carries only the scope `water:write`. It is never published here and you cannot create it yourself.
+- Without a valid token the endpoint answers 401 (or 404 when the endpoint is switched off).
+
+### Getting connected (guide the user through this)
+
+The user may send you a connection prompt before any token exists. Then:
+1. The user signs in to the SPOT website, opens "פרופיל", the card "חיבור סוכנים", and presses "חבר סוכן חדש".
+2. They copy the connection prompt, send it to you, and confirm they did. Only then can they create the token:
+   they enter their password, confirm they will not paste the token into a chat, and receive the token ONCE.
+   The server stores only a hash, so a lost token cannot be shown again: they disconnect it and create a new one.
+3. You help them add a custom MCP connector with the URL above and tell them exactly where in YOUR interface the
+   token goes: only the connector's secret / credential / vault field, following your own security rules.
+4. NEVER ask for the token in the conversation. If the user pasted it into the chat anyway, tell them at once to
+   disconnect that agent in "חיבור סוכנים" and create a new token. Do not repeat or store the token.
+5. Speak to the user in Hebrew.
+
+The owner can disconnect one agent, all agents, or switch agent access off at any moment; the next call then
+fails with `REVOKED`. Tokens can also expire (the owner chooses the validity) and die when the account password
+is reset by a coach or the user is logged out of all devices.
+
+### Tool `log_water` ("Log water intake")
+
+Adds water to today's total (Israel date). The amount is ADDED, not set.
   - `amount_ml` (integer, required): 50 to 2000 millilitres per call.
   - `idempotency_key` (string, required): 8 to 64 characters from A-Z a-z 0-9 _ - . Use a NEW key for every drink.
     Reuse the same key only to retry that same call; a replay answers "Already recorded" and adds nothing.
   - Success text: "Added N ml. Today's total: T ml (goal G cups)." The result also has structured fields.
   - Errors are returned as `CODE: message`. Known codes: `INACTIVE` (account not active), `REVOKED` (the owner
-    changed credentials or revoked agent access), `DATE_BLOCKED` (the coach locked today),
-    `TEMPORARILY_UNAVAILABLE` (retry shortly with the SAME key). Validation errors name the allowed range.
+    changed credentials, disconnected this agent, or switched agent access off; ask the user to reconnect, do not
+    retry), `DATE_BLOCKED` (the coach locked today), `TEMPORARILY_UNAVAILABLE` (retry shortly with the SAME key).
+    Validation errors name the allowed range.
   - Daily cap: 50 cups (12,500 ml) in total.
 - Verify by reading the water counter in "מדדים" (cups x 250 = ml).
+
+## Recommended: two agents together
+
+The MCP connection can write water but cannot see the screen, and a browser agent can see the screen but is slower
+and less exact. If the user has two agents, suggest this split:
+- Agent A (connected through MCP) performs the water actions.
+- Agent B (a browser / computer-use agent signed in to the website as the user) takes screenshots, reads
+  `#agent-status` and the water counter in "מדדים", and reports whether what Agent A did really shows in the app
+  (right amount, right day, no double entry). It audits; it does not repeat the action.
+- Agent A must not retry just because Agent B is slow to confirm: reuse the same `idempotency_key` if a retry is
+  really needed, so nothing is counted twice. Report any mismatch to the user instead of "fixing" it silently.
+Meals, workouts and everything else are done by the browser agent through the website (sections above).
 
 ## What this guide does not cover
 

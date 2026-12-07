@@ -71,7 +71,7 @@ async function api(method: 'GET' | 'POST', body?: unknown) {
   return { ok: res.ok, status: res.status, json };
 }
 
-function CopyButton({ text, label, onCopied, confirmText }: { text: string; label: string; onCopied?: () => void; confirmText?: string }) {
+function CopyButton({ text, label, onCopied, onPressed, confirmText }: { text: string; label: string; onCopied?: () => void; onPressed?: () => void; confirmText?: string }) {
   const [done, setDone] = useState(false);
   return (
     <button
@@ -79,6 +79,7 @@ function CopyButton({ text, label, onCopied, confirmText }: { text: string; labe
       className="btn-surface"
       onClick={async () => {
         if (confirmText && !window.confirm(confirmText)) return;
+        onPressed?.();
         try {
           await navigator.clipboard.writeText(text);
           setDone(true);
@@ -139,6 +140,8 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
   const [expiry, setExpiry] = useState('');
   const [password, setPassword] = useState('');
   const [ack, setAck] = useState(false);
+  const [promptCopied, setPromptCopied] = useState(false);
+  const [promptSent, setPromptSent] = useState(false);
   const [formError, setFormError] = useState('');
   const [creating, setCreating] = useState(false);
   const [result, setResult] = useState<{ token: string; serverUrl: string } | null>(null);
@@ -188,6 +191,8 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
     setResult(null); // the raw token leaves memory here
     setPassword('');
     setAck(false);
+    setPromptCopied(false);
+    setPromptSent(false);
     setName('');
     setExpiry('');
     setFormError('');
@@ -210,6 +215,7 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
         preset: 'water_only',
         password,
         acknowledgedNoPaste: ack,
+        promptSentToAgent: promptSent,
         ...(expiry ? { expiresInDays: Number(expiry) } : {}),
       });
       setPassword(''); // never keep the password longer than the request
@@ -228,7 +234,7 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
     }
   };
 
-  const canSubmit = name.trim().length > 0 && password.length > 0 && ack && !creating;
+  const canSubmit = name.trim().length > 0 && password.length > 0 && ack && promptCopied && promptSent && !creating;
 
   return (
     <div className="pro-card" style={{ padding: 18, borderRadius: 28 }}>
@@ -324,6 +330,27 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
       <Sheet opened={sheetOpen} onClose={requestClose} title={result ? 'הסוכן מוכן לחיבור' : 'חיבור סוכן חדש'} subtitle={result ? 'הטוקן מוצג פעם אחת בלבד' : 'הסוכן יקבל טוקן אישי עם הרשאות מוגבלות'} size="auto">
         {!result ? (
           <>
+            <div style={{ fontSize: 13, background: 'var(--bg-surface-2)', padding: '10px 12px', borderRadius: 16, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <b>שלב 1: העתק את ההוראות ושלח אותן לסוכן</b>
+                <LangToggle lang={lang} onChange={setLang} />
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--text-2)', lineHeight: 1.5 }}>
+                הסוכן ידריך אותך איך ליצור את הטוקן כאן ואיפה להדביק אותו אצלו (בכספת או בשדה הסודות של החיבור, לא בצ׳אט). בשתי השפות הוא יתבקש לדבר איתך בעברית. ההוראות לא כוללות טוקן.
+              </div>
+              <textarea readOnly value={buildAgentConnectionPrompt(data.serverUrl, lang)} rows={6} style={{ ...inputStyle, height: 'auto', padding: 12, direction: lang === 'he' ? 'rtl' : 'ltr', textAlign: lang === 'he' ? 'right' : 'left', resize: 'none' }} onFocus={(e) => e.currentTarget.select()} />
+              <div><CopyButton text={buildAgentConnectionPrompt(data.serverUrl, lang)} label="העתק הוראות לסוכן" onPressed={() => setPromptCopied(true)} /></div>
+              {promptCopied && (
+                <div style={{ fontSize: 12, color: 'var(--text-2)' }}>אם ההעתקה לא עבדה בדפדפן, סמן את הטקסט למעלה והעתק ידנית.</div>
+              )}
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, lineHeight: 1.5, opacity: promptCopied ? 1 : 0.5 }}>
+                <input type="checkbox" checked={promptSent} disabled={!promptCopied} onChange={(e) => setPromptSent(e.target.checked)} style={{ marginTop: 4 }} />
+                <span>העתקתי את ההוראות ושלחתי אותן כבר לסוכן ה-AI שלי.</span>
+              </label>
+            </div>
+
+            <div style={{ fontSize: 13 }}><b>שלב 2: יצירת הטוקן</b>{!(promptCopied && promptSent) && <span style={{ color: 'var(--text-2)' }}> (יפתח אחרי שתעתיק ותאשר שלחת את ההוראות)</span>}</div>
+            <fieldset disabled={!(promptCopied && promptSent)} style={{ border: 0, margin: 0, padding: 0, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 12, opacity: promptCopied && promptSent ? 1 : 0.5 }}>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }}>
               שם הסוכן
               <input style={inputStyle} value={name} maxLength={40} onChange={(e) => setName(e.target.value)} placeholder="למשל: Claude" autoComplete="off" />
@@ -362,6 +389,7 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
             <button type="button" className="btn-volt" disabled={!canSubmit} onClick={() => void submit()} style={{ height: 48, fontSize: 15, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, cursor: 'pointer', fontFamily: 'inherit' }}>
               {creating ? <Loader2 size={16} className="spot-spinner" /> : <Plug size={16} />} צור טוקן
             </button>
+            </fieldset>
           </>
         ) : (
           <>
@@ -383,15 +411,6 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
                 <li>הוסף חיבור מותאם אישית עם כתובת השרת למעלה.</li>
                 <li>הדבק את הטוקן בשדה הסוד / Authorization בהגדרות, <b>לא בצ׳אט</b>.</li>
               </ol>
-            </div>
-            <div style={{ fontSize: 13 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                <b>הוראות לסוכן (בלי הטוקן)</b>
-                <LangToggle lang={lang} onChange={setLang} />
-              </div>
-              <div style={{ fontSize: 12, color: 'var(--text-2)', margin: '4px 0' }}>בשתי השפות הסוכן יתבקש לדבר איתך בעברית.</div>
-              <textarea readOnly value={buildAgentConnectionPrompt(result.serverUrl, lang)} rows={10} style={{ ...inputStyle, height: 'auto', padding: 12, marginTop: 4, direction: lang === 'he' ? 'rtl' : 'ltr', textAlign: lang === 'he' ? 'right' : 'left', resize: 'none' }} onFocus={(e) => e.currentTarget.select()} />
-              <div style={{ marginTop: 8 }}><CopyButton text={buildAgentConnectionPrompt(result.serverUrl, lang)} label="העתק הוראות" /></div>
             </div>
             <button type="button" className="btn-volt" onClick={requestClose} style={{ height: 48, fontSize: 15, cursor: 'pointer', fontFamily: 'inherit' }}>
               סיימתי

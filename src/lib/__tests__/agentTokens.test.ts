@@ -42,7 +42,7 @@ function mk(url: string, method: string, headers: Record<string, string>, body?:
 const post = (body: unknown, c: string | null = cookie) =>
   mgmt.POST(mk('/api/agent-tokens', 'POST', c ? { cookie: c } : {}, body));
 const create = (extra: Record<string, unknown> = {}) =>
-  post({ action: 'create', name: 'Claude', preset: 'water_only', password: PASSWORD, acknowledgedNoPaste: true, ...extra });
+  post({ action: 'create', name: 'Claude', preset: 'water_only', password: PASSWORD, acknowledgedNoPaste: true, promptSentToAgent: true, ...extra });
 let rpcId = 0;
 const rpc = (method: string, params: unknown, token: string | null, ip?: string) =>
   mcp.POST(
@@ -87,6 +87,10 @@ describe('agent tokens: creation', () => {
   it('needs a session, the acknowledgement, a preset, and the account password', async () => {
     assert.equal((await post({ action: 'create' }, null)).status, 401);
     assert.equal((await create({ acknowledgedNoPaste: false })).status, 400);
+    const noPrompt = await create({ promptSentToAgent: false });
+    assert.equal(noPrompt.status, 400);
+    assert.equal((await noPrompt.json()).code, 'PROMPT_ACK_REQUIRED');
+    assert.equal((await create({ promptSentToAgent: undefined })).status, 400, 'a missing declaration is refused too');
     assert.equal((await create({ preset: 'everything' })).status, 400);
     const wrong = await create({ password: 'wrong-password' });
     assert.equal(wrong.status, 403);
@@ -102,7 +106,7 @@ describe('agent tokens: creation', () => {
     const body = await res.json();
     assert.match(body.token, /^spot_pat_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/);
     assert.ok(!body.connectionPrompt.includes(body.token), 'the prompt must never contain the token');
-    assert.match(body.connectionPrompt, /Do NOT ask me to paste the token/);
+    assert.match(body.connectionPrompt, /NEVER ask me to paste the token/);
     const listed = await list();
     assert.equal(listed.tokens.length, 1);
     assert.ok(!JSON.stringify(listed).includes(body.token.split('.')[1]));
@@ -281,14 +285,18 @@ describe('agent connection prompt', () => {
     const en = buildAgentConnectionPrompt(url, 'en');
     for (const p of [he, en]) {
       assert.ok(p.includes(url));
-      assert.ok(!/spot_pat_/.test(p), 'the prompt must never contain a token');
+      assert.ok(!/spot_pat_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{20,}/.test(p), 'the prompt must never contain a token');
       assert.ok(p.includes('log_water'));
       assert.ok(p.includes('idempotency_key'));
     }
     assert.match(he, /אל תבקש ממני להדביק את הטוקן בצ׳אט/);
     assert.match(he, /דבר איתי תמיד בעברית/);
-    assert.match(en, /Do NOT ask me to paste the token/);
+    assert.match(en, /NEVER ask me to paste the token/);
     assert.match(en, /Always talk to me in Hebrew/);
+    assert.match(he, /כספת|שדה המיועד לסודות/);
+    assert.match(he, /חיבור סוכנים/);
+    assert.match(en, /vault \/ secret/);
+    assert.match(en, /Never in the conversation/);
     assert.notEqual(he, en);
     assert.equal(buildAgentConnectionPrompt(url), en, 'English is the default');
     assert.equal(isAgentPromptLang('he') && isAgentPromptLang('en'), true);

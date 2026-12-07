@@ -3,7 +3,7 @@
  *
  * GET  -> list (never returns hashes or secrets)
  * POST -> { action: 'create' | 'revoke' | 'revoke-all' | 'set-access' }
- *   create requires: the account password again, the "I will not paste this token into any chat" acknowledgement,
+ *   create requires: the declaration that the connection prompt was copied and already sent to the agent, the account password again, the "I will not paste this token into any chat" acknowledgement,
  *   and a live trainee session. The raw token is returned exactly once.
  * Fails closed (404) unless MCP_AGENT_TOKENS_ENABLED === 'true'. Trainees only.
  */
@@ -93,6 +93,9 @@ export const POST = withTelemetryHandler('/api/agent-tokens', async (request: Ne
       const db = await consumePersistentRateLimitsSql({ actorKey: `agenttok:create:${who.id}`, hourLimit: 20, dayLimit: 60 });
       if (pwLocked(who.id) || (db.available && !db.allowed)) return json(429, { error: 'יותר מדי ניסיונות, נסה שוב מאוחר יותר' });
 
+      if (b.promptSentToAgent !== true) {
+        return json(400, { error: 'יש להעתיק את ההוראות, לשלוח אותן לסוכן ולאשר זאת לפני יצירת טוקן', code: 'PROMPT_ACK_REQUIRED' });
+      }
       if (b.acknowledgedNoPaste !== true) {
         return json(400, { error: 'יש לאשר שלא תכתוב את הטוקן בצ׳אט', code: 'ACK_REQUIRED' });
       }

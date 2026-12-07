@@ -44,7 +44,7 @@ function mk(url: string, method: string, cookieHdr?: string, body?: unknown, ext
 const cookieOf = (res: Response) => res.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))?.split(';')[0] || '';
 const login = async (email: string, password: string) => cookieOf(await session.POST(mk('/api/auth/session', 'POST', undefined, { action: 'login', email, password })));
 const post = (body: unknown) => mgmt.POST(mk('/api/agent-tokens', 'POST', cookie, body));
-const create = (name = 'Claude') => post({ action: 'create', name, preset: 'water_only', password: PASSWORD, acknowledgedNoPaste: true });
+const create = (name = 'Claude') => post({ action: 'create', name, preset: 'water_only', password: PASSWORD, acknowledgedNoPaste: true, promptSentToAgent: true });
 let rid = 0;
 const rpc = (method: string, params: unknown, token: string) =>
   mcp.POST(mk('/api/mcp', 'POST', undefined, { jsonrpc: '2.0', id: ++rid, method, params }, { accept: 'application/json, text/event-stream', authorization: `Bearer ${token}` }));
