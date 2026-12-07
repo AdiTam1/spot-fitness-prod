@@ -11,6 +11,7 @@
  */
 import crypto from 'node:crypto';
 import { getSingleTraineeFromServer, updateTraineeAtomic } from '@/lib/serverStore';
+import { isSupabaseConfigured, loadTraineeAgentAuthFromSupabase } from '@/lib/supabase';
 import type { AgentPreset, AgentScope, AgentTokenEntry, TraineeProfile } from '@/types/nutrition';
 
 export const AGENT_TOKEN_PREFIX = 'spot_pat_';
@@ -95,7 +96,14 @@ export type AgentAuthResult = { traineeId: string; entry: AgentTokenEntry };
 export async function authenticateAgentToken(token: string, now = Date.now()): Promise<AgentAuthResult | null> {
   const parsed = parseAgentToken(token);
   if (!parsed) return null;
-  const trainee = await getSingleTraineeFromServer(parsed.traineeId);
+  let trainee: Pick<TraineeProfile, 'id' | 'status' | 'sessionVersion' | 'agentTokens' | 'agentAccessDisabled'> | null | undefined;
+  if (isSupabaseConfigured) {
+    // Light read (no logs blob). A DB outage fails closed (null); only an unsupported select falls back to the full read.
+    const light = await loadTraineeAgentAuthFromSupabase(parsed.traineeId);
+    if (light.kind === 'ok') trainee = light.trainee;
+    else if (light.kind === 'unavailable') return null;
+  }
+  if (trainee === undefined) trainee = await getSingleTraineeFromServer(parsed.traineeId);
   if (!trainee) {
     findLiveAgentToken({ agentTokens: [], status: 'active', sessionVersion: 1 }, parsed.secret, now); // keep the work comparable
     return null;
@@ -149,7 +157,12 @@ export async function createAgentToken(
       outcome = { ok: false, code: 'INACTIVE' };
       return t;
     }
-    const list = prune(t.agentTokens || [], now.getTime());
+    // Tokens killed by a sessionVersion bump are dead for good: tombstone them so they neither count nor linger.
+    const sv = sessionVersionOf(t);
+    const swept = (t.agentTokens || []).map((e) =>
+      !e.revokedAt && e.sv !== sv ? { ...e, hash: '', revokedAt: now.toISOString() } : e
+    );
+    const list = prune(swept, now.getTime());
     if (list.filter((e) => entryIsLive(e, now.getTime())).length >= MAX_ACTIVE_AGENT_TOKENS) {
       outcome = { ok: false, code: 'LIMIT' };
       return t;
@@ -200,8 +213,10 @@ export async function setAgentAccessDisabled(traineeId: string, disabled: boolea
 }
 
 /** What the UI may see: never the hash. */
-export function publicAgentTokens(t: Pick<TraineeProfile, 'agentTokens'>, now = Date.now()) {
-  return (t.agentTokens || []).map((e) => ({
+export function publicAgentTokens(t: Pick<TraineeProfile, 'agentTokens' | 'sessionVersion'>, now = Date.now()) {
+  const sv = sessionVersionOf(t);
+  // A token whose pinned sessionVersion is stale (credential reset, force logout, ...) no longer works: do not show it as connected.
+  return (t.agentTokens || []).filter((e) => e.revokedAt || e.sv === sv).map((e) => ({
     id: e.id,
     name: e.name,
     scopes: e.scopes,

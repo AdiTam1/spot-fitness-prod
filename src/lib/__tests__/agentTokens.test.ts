@@ -242,7 +242,13 @@ describe('agent tokens: revocation when the account credentials change', () => {
     assert.equal((await rpc('tools/list', {}, token)).status, 401, 'token must die when the password was reset');
     cookie = await loginCookie(EMAIL, PASSWORD); // the trainee\'s own session was bumped too
     assert.equal((await rpc('tools/list', {}, token)).status, 401, 'logging in again does not resurrect it');
+    const listedAfter = (await list()).tokens.filter((t: { revokedAt?: string }) => !t.revokedAt);
+    assert.equal(listedAfter.some((t: { name: string }) => t.name === 'BeforeReset'), false, 'a token killed by the reset must not be listed as connected');
     assert.equal((await create({ name: 'AfterReset' })).status, 201, 'new tokens work after the reset');
+    assert.deepEqual(
+      (await list()).tokens.filter((t: { revokedAt?: string }) => !t.revokedAt).map((t: { name: string }) => t.name),
+      ['AfterReset']
+    );
     await post({ action: 'revoke-all' });
   });
 

@@ -1025,6 +1025,54 @@ function isMissingColumnOrSchemaError(err?: { code?: string; message?: string } 
   );
 }
 
+/**
+ * Light read for agent-token authentication: only the columns and the three profile-meta JSON paths needed
+ * (never the whole `logs` blob, which holds every day's meals). Returns `unsupported` when PostgREST rejects the
+ * JSON-path select so the caller can fall back to the full read instead of failing closed for everybody.
+ */
+export type AgentAuthRow = Pick<
+  TraineeProfile,
+  'id' | 'status' | 'sessionVersion' | 'agentTokens' | 'agentAccessDisabled'
+>;
+export async function loadTraineeAgentAuthFromSupabase(
+  traineeId: string
+): Promise<
+  | { kind: 'ok'; trainee: AgentAuthRow | null }
+  | { kind: 'unsupported' }
+  | { kind: 'unavailable' }
+> {
+  if (!supabase) return { kind: 'unsupported' };
+  try {
+    const res = await supabase
+      .from('trainees')
+      .select(
+        'id, status, session_version, tokens:logs->__profile_meta->agentTokens, off:logs->__profile_meta->agentAccessDisabled, metaSv:logs->__profile_meta->sessionVersion'
+      )
+      .eq('id', traineeId)
+      .maybeSingle();
+    if (res.error) {
+      return isMissingColumnOrSchemaError(res.error) || res.error.code === 'PGRST100'
+        ? { kind: 'unsupported' }
+        : { kind: 'unavailable' };
+    }
+    if (!res.data) return { kind: 'ok', trainee: null };
+    const row = res.data as unknown as Record<string, unknown>;
+    return {
+      kind: 'ok',
+      trainee: {
+        id: String(row.id),
+        status: row.status === 'paused' || row.status === 'pending' ? (row.status as AccountStatus) : 'active',
+        // Same rule as mapRowToTrainee: the larger of the column and the profile meta.
+        sessionVersion: Math.max(1, Number(row.session_version) || 1, Number(row.metaSv) || 1),
+        agentTokens: Array.isArray(row.tokens) ? (row.tokens as TraineeProfile['agentTokens']) : [],
+        agentAccessDisabled: row.off === true,
+      },
+    };
+  } catch {
+    return { kind: 'unavailable' };
+  }
+}
+
 export async function loadTraineeLiveAuthState(
   traineeId: string
 ): Promise<LiveAuthRecord | null> {
