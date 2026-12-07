@@ -283,3 +283,13 @@ Each item becomes a test unless marked (manual).
   Limits to state honestly: a prompt cannot make an agent connect by itself, the token still goes into the agent's own settings field; the checkbox is a speed bump,
   not a control. Real defenses stay: hashed storage, scopes (`water:write` only, the unanswered scope question defaults to the recommendation), one-click revoke,
   master switch, per-agent audit identity, rate limits.
+
+### Owner answers, round 3 (2026-12-07): permission presets approved
+Token creation offers plain-language presets, not raw scopes:
+1. "Water only" (default): `water:write`.
+2. "Food diary": read the diary + add meals and water (implemented later, one group at a time, each with its own security review).
+3. "Full access": every trainee-level group except password change, token management, account deletion, admin and cron. Red warning in the UI.
+4. "Custom" collapsed under "Advanced".
+Stored on the token as an explicit scope list (never a wildcard), so tools added later do not widen existing tokens.
+Stage 1 core ships preset 1 only; the scope model and UI are built to accept the others.
+Optional token expiry (e.g. 90 days) with a renewal reminder is allowed; IP allow-listing is not (shared agent egress IPs).
