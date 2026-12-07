@@ -207,12 +207,15 @@ export const POST = withTelemetryHandler('/api/mcp', async (request, ctx) =>
 );
 
 /** CORS preflight: answered without credentials; only allowlisted origins get CORS headers (others: 403). */
-export const OPTIONS = withTelemetryHandler('/api/mcp', async (request) => {
+export const OPTIONS = withTelemetryHandler('/api/mcp', async (request, ctx) => {
   if (!getPocConfig()) return json(404, { error: 'Not found' });
   if (!request.headers.get('origin')) {
     return new NextResponse(null, { status: 204, headers: { Allow: 'POST, OPTIONS', 'Cache-Control': 'no-store' } });
   }
-  if (!originAllowed(request)) return json(403, { error: 'Forbidden', reason: 'origin_not_allowed' });
+  if (!originAllowed(request)) {
+    ctx.setErrorCode('MCP_ORIGIN_REJECTED', `preflight origin not allowed: ${safeOrigin(request)}`);
+    return json(403, { error: 'Forbidden', reason: 'origin_not_allowed' });
+  }
   return withCors(
     request,
     new NextResponse(null, {
