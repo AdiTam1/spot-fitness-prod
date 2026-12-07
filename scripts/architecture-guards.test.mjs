@@ -308,6 +308,19 @@ describe('public agent guide (public/llms.txt) stays safe and truthful', () => {
     }
   });
 
+  it('is discoverable: layout link, status region pointer and robots.txt agree and leak nothing', () => {
+    assert.ok(readRepoFile('src/app/layout.tsx').includes("'text/plain': '/llms.txt'"));
+    assert.ok(readRepoFile('src/components/AgentStatusRegion.tsx').includes('data-agent-guide="/llms.txt"'));
+    const robots = readRepoFile('public/robots.txt');
+    assert.ok(robots.includes('https://fitness.spot-base.com/llms.txt'));
+    assert.ok(!/^\s*Disallow:\s*\S/m.test(robots), 'robots.txt must stay behaviour-neutral (no Disallow rules)');
+    assert.ok(!/\/(api|admin|coach|cron)\b/i.test(robots), 'robots.txt must not name internal routes');
+    const hosts = [...robots.matchAll(/https?:\/\/([^/\s)]+)/g)].map((m) => m[1]);
+    assert.deepEqual([...new Set(hosts)], ['fitness.spot-base.com']);
+    const mw = readRepoFile('src/middleware.ts');
+    assert.ok(mw.includes('llms.txt') && mw.includes('robots.txt'));
+  });
+
   it('keeps MCP limits in the guide equal to the code', () => {
     const water = readRepoFile('src/lib/mcpWater.ts');
     const num = (name) => Number(new RegExp(`${name} = (\\d+)`).exec(water)[1]);

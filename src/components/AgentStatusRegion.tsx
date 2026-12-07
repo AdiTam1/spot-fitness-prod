@@ -75,6 +75,7 @@ export default function AgentStatusRegion({ outboxPending, outboxDead, jobs }: P
       role="status"
       aria-live="polite"
       aria-atomic="true"
+      data-agent-guide="/llms.txt"
       data-agent-state={state}
       data-agent-pending={busy}
     >
