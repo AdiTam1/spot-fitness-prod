@@ -62,6 +62,9 @@ import {
   Scale,
   Ruler,
   ClipboardCheck,
+  ArrowUp,
+  ArrowDown,
+  BookmarkPlus,
 } from 'lucide-react';
 import {
   AccountStatus,
@@ -139,7 +142,10 @@ import {
   countLoggedMealsInDay,
   formatRecommendedOptionsText,
   getActiveTraineeTemplate,
+  getMacroCalorieDeviation,
   getOrphanedLoggedSlots,
+  isTraineePlanLikelyCustomized,
+  moveMealSlotInList,
   parseRecommendedOptionsText,
 } from '@/lib/mealSlots';
 import {
@@ -221,8 +227,9 @@ interface CoachDashboardViewProps {
     opts?: {
       enableSplitIfRest?: boolean;
       applyTemplateTolerance?: boolean;
+      skipCustomized?: boolean;
     }
-  ) => Promise<{ error?: string; updatedCount?: number }> | void;
+  ) => Promise<{ error?: string; updatedCount?: number; skippedCount?: number }> | void;
   onBulkGroupShareCoach: (groupId: string, targetCoachId: string) => Promise<{ error?: string }> | void;
   onManageObservationDays: (
     traineeId: string,
@@ -1021,6 +1028,18 @@ export function CoachDashboardView({
   );
   const [bulkDayType, setBulkDayType] = useState<DayType>('workout');
   const [bulkShareCoachId, setBulkShareCoachId] = useState<string>('');
+  const [bulkConfirmState, setBulkConfirmState] = useState<{
+    groupId: string;
+    groupName: string;
+    templateId: string;
+    templateName: string;
+    dayType: DayType;
+    enableSplitIfRest: boolean;
+    applyTemplateTolerance: boolean;
+    totalCount: number;
+    customNames: string[];
+  } | null>(null);
+  const [bulkSkipCustomized, setBulkSkipCustomized] = useState<boolean>(true);
 
   // מודאל עריכת פרטי התחברות למתאמן קיים
   const [credModalTrainee, setCredModalTrainee] =
@@ -1063,6 +1082,19 @@ export function CoachDashboardView({
   const [accountsFilter, setAccountsFilter] = useState<'all' | 'pending' | 'active' | 'paused'>('all');
   const [expandedAccountId, setExpandedAccountId] = useState<string | null>(null);
   const [tplScope, setTplScope] = useState<'all' | 'system' | 'mine' | 'foods'>('all');
+  const [tplSearchQuery, setTplSearchQuery] = useState<string>('');
+  const [tplDayTypeFilter, setTplDayTypeFilter] = useState<'all' | 'workout' | 'rest'>('all');
+  const [savePlanAsTplModal, setSavePlanAsTplModal] = useState<{
+    open: boolean;
+    name: string;
+    description: string;
+    dayType: DayType;
+  }>({
+    open: false,
+    name: '',
+    description: '',
+    dayType: 'workout',
+  });
   const coachAndGlobalFoods = React.useMemo(() => {
     const map = new Map<string, CustomFoodItem>();
     for (const f of [...myCoachCustomFoods, ...globalCustomFoods]) {
@@ -1738,6 +1770,14 @@ export function CoachDashboardView({
     }));
   };
 
+  const moveTemplateMealSlot = (index: number, delta: -1 | 1) => {
+    if (!canEditCurrentTemplate) return;
+    setEditableTemplate((prev) => ({
+      ...prev,
+      meals: moveMealSlotInList(prev.meals, index, delta),
+    }));
+  };
+
   const getTraineeStatus = (t: TraineeProfile) => {
     const log = t.logs[today];
     const tpl = getActiveTraineeTemplate(t, log?.dayType);
@@ -2055,6 +2095,64 @@ export function CoachDashboardView({
       ...prev,
       meals: prev.meals.filter((m) => m.id !== mealId),
     }));
+  };
+
+  const movePlanDraftMealSlot = (index: number, delta: -1 | 1) => {
+    setPlanDraft((prev) => ({
+      ...prev,
+      meals: moveMealSlotInList(prev.meals, index, delta),
+    }));
+  };
+
+  const openSavePlanAsTemplateModal = () => {
+    if (!selectedTrainee) return;
+    const flushed = flushPlanDraftSnapshot(planDraft, planToleranceDraft);
+    const effectiveDay: DayType = selectedTrainee.enableWorkoutRestSplit
+      ? editingDayType
+      : 'workout';
+    setSavePlanAsTplModal({
+      open: true,
+      name: `${flushed.template.name || selectedTrainee.name} (תבנית)`.slice(0, 80),
+      description:
+        flushed.template.description || `נוצר מתפריט ${selectedTrainee.name}`,
+      dayType: effectiveDay,
+    });
+  };
+
+  const handleConfirmSavePlanAsTemplate = () => {
+    if (!selectedTrainee) return;
+    const cleanName = savePlanAsTplModal.name.trim();
+    if (!cleanName) {
+      showToast('נא להזין שם לתבנית החדשה', true);
+      return;
+    }
+    const flushed = flushPlanDraftSnapshot(planDraft, planToleranceDraft);
+    const strippedMeals = flushed.template.meals.map((m) => ({
+      ...m,
+      targets: { ...m.targets },
+      ...(Array.isArray(m.recommendedOptions) && m.recommendedOptions.length > 0
+        ? { recommendedOptions: [...m.recommendedOptions] }
+        : {}),
+    }));
+    const newTpl: NutritionTemplate = {
+      id: `tpl-${Date.now()}`,
+      name: cleanName.slice(0, 80),
+      description: savePlanAsTplModal.description.trim().slice(0, 300),
+      dayType: savePlanAsTplModal.dayType,
+      tolerancePercent: flushed.tolerancePercent,
+      ownerCoachId: currentUser.id,
+      meals: strippedMeals,
+    };
+    void runBusy(
+      'save-plan-as-tpl',
+      async () => {
+        const res = await onSaveTemplate(newTpl);
+        if (res && typeof res === 'object' && res.error) return res;
+        setSavePlanAsTplModal((prev) => ({ ...prev, open: false }));
+        return res;
+      },
+      `התבנית "${newTpl.name}" נשמרה בספריית הטמפלייטים תחת "האישיים שלי"!`
+    );
   };
 
   const resetPlanDraft = () => {
@@ -3076,6 +3174,10 @@ export function CoachDashboardView({
                         type="button"
                         disabled={isBusy('bulk-assign')}
                         onClick={() => {
+                          if (groupMembers.length === 0) {
+                            showToast('אין מתאמנים בקבוצה זו כרגע', true);
+                            return;
+                          }
                           if (needsBulkSplitWarning && !bulkEnableSplitIfRest) {
                             showToast(
                               'למתאמנים בקבוצה זו תפריט אחיד. סמן הפעלת פיצול או בחר יום אימון.',
@@ -3083,22 +3185,36 @@ export function CoachDashboardView({
                             );
                             return;
                           }
-                          runBusy(
-                            'bulk-assign',
-                            () =>
-                              onBulkGroupAssignTemplate(
-                                activeGroupObj.id,
-                                bulkTplId,
-                                bulkDayType,
-                                {
-                                  enableSplitIfRest:
-                                    needsBulkSplitWarning &&
-                                    bulkEnableSplitIfRest,
-                                  applyTemplateTolerance: bulkApplyTolerance,
-                                }
-                              ),
-                            `הטמפלייט הוחל בהצלחה על כל מתאמני קבוצת "${activeGroupObj.name}"!`
-                          );
+                          const selectedBulkTpl =
+                            bulkTplList.find((t) => t.id === bulkTplId) ||
+                            bulkTplList[0];
+                          const customNames = groupMembers
+                            .filter((m) => {
+                              const relevantPlan =
+                                bulkDayType === 'workout'
+                                  ? m.workoutTemplate
+                                  : m.enableWorkoutRestSplit
+                                  ? m.restTemplate
+                                  : m.workoutTemplate;
+                              return isTraineePlanLikelyCustomized(
+                                relevantPlan,
+                                bulkTplList
+                              );
+                            })
+                            .map((m) => m.name);
+                          setBulkSkipCustomized(customNames.length > 0);
+                          setBulkConfirmState({
+                            groupId: activeGroupObj.id,
+                            groupName: activeGroupObj.name,
+                            templateId: bulkTplId,
+                            templateName: selectedBulkTpl?.name || 'טמפלייט',
+                            dayType: bulkDayType,
+                            enableSplitIfRest:
+                              needsBulkSplitWarning && bulkEnableSplitIfRest,
+                            applyTemplateTolerance: bulkApplyTolerance,
+                            totalCount: groupMembers.length,
+                            customNames,
+                          });
                         }}
                         className="btn-volt"
                         style={{
@@ -6339,7 +6455,7 @@ export function CoachDashboardView({
                     showToast(
                       nextSplit
                         ? 'נפתח למתאמן פיצול תפריט יום אימון / יום מנוחה'
-                        : 'הוגדר תפריט יומי אחיד למתאמן (ללא פיצול אימון/מנוחה)'
+                        : 'הוגדר תפריט יומי אחיד למתאמן (תפריט המנוחה נשמר ברקע במידה ותפעיל פיצול בעתיד)'
                     );
                   }
                 }}
@@ -6436,7 +6552,7 @@ export function CoachDashboardView({
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {planDraft.meals.map((meal: MealTemplateSlot) => {
+              {planDraft.meals.map((meal: MealTemplateSlot, index: number) => {
                 const effectiveDayType: DayType =
                   selectedTrainee.enableWorkoutRestSplit ? editingDayType : 'workout';
                 const planSlotScopeKey = `${selectedTrainee.id}:${effectiveDayType}:${meal.id}`;
@@ -6504,25 +6620,78 @@ export function CoachDashboardView({
                         updatePlanDraftMeal(meal.id, 'timeHint', normalized || '');
                       }}
                     />
-                    <button
-                      type="button"
-                      disabled={planDraft.meals.length <= 1}
-                      onClick={() => removeMealFromPlanDraft(meal.id)}
-                      style={{
-                        background: 'transparent',
-                        border: 'none',
-                        color:
-                          planDraft.meals.length <= 1
-                            ? 'var(--text-muted)'
-                            : '#ef4444',
-                        cursor:
-                          planDraft.meals.length <= 1 ? 'not-allowed' : 'pointer',
-                        padding: 4,
-                      }}
-                      title="הסר ארוחה מהתפריט"
-                    >
-                      <Trash2 size={14} />
-                    </button>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                      <button
+                        type="button"
+                        disabled={index === 0}
+                        onClick={() => movePlanDraftMealSlot(index, -1)}
+                        aria-label={`העלה את ${meal.name || 'הארוחה'} למעלה`}
+                        title="העלה סלוט למעלה"
+                        style={{
+                          background: 'transparent',
+                          border: 'none',
+                          color: index === 0 ? 'var(--text-muted)' : 'var(--text-2)',
+                          cursor: index === 0 ? 'not-allowed' : 'pointer',
+                          padding: 4,
+                          minWidth: 28,
+                          minHeight: 28,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          opacity: index === 0 ? 0.45 : 1,
+                        }}
+                      >
+                        <ArrowUp size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={index === planDraft.meals.length - 1}
+                        onClick={() => movePlanDraftMealSlot(index, 1)}
+                        aria-label={`הורד את ${meal.name || 'הארוחה'} למטה`}
+                        title="הורד סלוט למטה"
+                        style={{
+                          background: 'transparent',
+                          border: 'none',
+                          color:
+                            index === planDraft.meals.length - 1
+                              ? 'var(--text-muted)'
+                              : 'var(--text-2)',
+                          cursor:
+                            index === planDraft.meals.length - 1
+                              ? 'not-allowed'
+                              : 'pointer',
+                          padding: 4,
+                          minWidth: 28,
+                          minHeight: 28,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          opacity: index === planDraft.meals.length - 1 ? 0.45 : 1,
+                        }}
+                      >
+                        <ArrowDown size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={planDraft.meals.length <= 1}
+                        onClick={() => removeMealFromPlanDraft(meal.id)}
+                        aria-label={`הסר את ${meal.name || 'הארוחה'}`}
+                        style={{
+                          background: 'transparent',
+                          border: 'none',
+                          color:
+                            planDraft.meals.length <= 1
+                              ? 'var(--text-muted)'
+                              : '#ef4444',
+                          cursor:
+                            planDraft.meals.length <= 1 ? 'not-allowed' : 'pointer',
+                          padding: 4,
+                        }}
+                        title="הסר ארוחה מהתפריט"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
                   </div>
 
                   <div className="spot-macro-4-grid">
@@ -6610,6 +6779,83 @@ export function CoachDashboardView({
                       }
                     />
                   </div>
+                  {(() => {
+                    const liveCal = resolveNumericValue(
+                      numericDrafts[`planMeal:${planSlotScopeKey}:calories`],
+                      meal.targets.calories,
+                      { min: 0, integer: true }
+                    );
+                    const liveProt = resolveNumericValue(
+                      numericDrafts[`planMeal:${planSlotScopeKey}:protein`],
+                      meal.targets.protein,
+                      { min: 0, roundDecimals: 1 }
+                    );
+                    const liveCarbs = resolveNumericValue(
+                      numericDrafts[`planMeal:${planSlotScopeKey}:carbs`],
+                      meal.targets.carbs,
+                      { min: 0, roundDecimals: 1 }
+                    );
+                    const liveFat = resolveNumericValue(
+                      numericDrafts[`planMeal:${planSlotScopeKey}:fat`],
+                      meal.targets.fat,
+                      { min: 0, roundDecimals: 1 }
+                    );
+                    const macroDev = getMacroCalorieDeviation({
+                      calories: liveCal,
+                      protein: liveProt,
+                      carbs: liveCarbs,
+                      fat: liveFat,
+                    });
+                    if (!macroDev.isMismatch) return null;
+                    return (
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          flexWrap: 'wrap',
+                          marginTop: 8,
+                          padding: '6px 10px',
+                          borderRadius: 10,
+                          background: 'rgba(245, 158, 11, 0.12)',
+                          border: '1px solid rgba(245, 158, 11, 0.35)',
+                          fontSize: 11.5,
+                          color: '#f59e0b',
+                          fontWeight: 700,
+                        }}
+                      >
+                        <span>
+                          פער מאקרו↔קלוריות: 4P+4C+9F = {macroDev.expectedCalories} קק״ל (פער {macroDev.diffCalories})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            clearDraftEntriesByPrefixes([
+                              `planMeal:${planSlotScopeKey}:calories`,
+                            ]);
+                            updatePlanDraftMeal(
+                              meal.id,
+                              'calories',
+                              macroDev.expectedCalories
+                            );
+                          }}
+                          style={{
+                            background: 'rgba(245, 158, 11, 0.2)',
+                            border: '1px solid rgba(245, 158, 11, 0.45)',
+                            borderRadius: 8,
+                            color: '#f59e0b',
+                            fontWeight: 800,
+                            fontSize: 11,
+                            padding: '3px 8px',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          התאם ל-{macroDev.expectedCalories}
+                        </button>
+                      </div>
+                    );
+                  })()}
                   <div style={{ marginTop: 8 }}>
                     <TextInput
                       size="xs"
@@ -6684,6 +6930,22 @@ export function CoachDashboardView({
                   </div>
 
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      onClick={openSavePlanAsTemplateModal}
+                      className="btn-surface"
+                      style={{
+                        padding: '9px 12px',
+                        fontSize: 12.5,
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                      }}
+                    >
+                      <BookmarkPlus size={14} />
+                      <span>שמור כתבנית אישית</span>
+                    </button>
                     {isPlanDirty && (
                       <button
                         type="button"
@@ -7347,12 +7609,82 @@ export function CoachDashboardView({
             />
           ) : (
             <>
+              <div
+                style={{
+                  display: 'flex',
+                  gap: 8,
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <TextInput
+                  size="xs"
+                  placeholder="חפש טמפלייט או ארוחה..."
+                  leftSection={<Search size={14} />}
+                  style={{ flex: '1 1 200px' }}
+                  value={tplSearchQuery}
+                  onChange={(e) => setTplSearchQuery(e.currentTarget.value)}
+                />
+                <div style={{ display: 'flex', gap: 4 }}>
+                  {(
+                    [
+                      { value: 'all', label: 'כל הימים' },
+                      { value: 'workout', label: 'יום אימון' },
+                      { value: 'rest', label: 'יום מנוחה' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = tplDayTypeFilter === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setTplDayTypeFilter(opt.value)}
+                        style={{
+                          padding: '6px 10px',
+                          borderRadius: 999,
+                          fontSize: 12,
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          border: active
+                            ? '1px solid var(--accent-volt, #a3e635)'
+                            : '1px solid var(--line-2)',
+                          background: active
+                            ? 'rgba(163, 230, 53, 0.16)'
+                            : 'var(--surface-2)',
+                          color: active ? 'var(--text)' : 'var(--text-2)',
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
           {(() => {
+            const q = tplSearchQuery.trim().toLowerCase();
             const visibleTemplates = templates.filter((t) => {
               const isGlobal = !t.ownerCoachId || t.ownerCoachId === 'coach-admin';
-              if (tplScope === 'all') return true;
-              if (tplScope === 'system') return isGlobal;
-              return isSuperAdmin ? !isGlobal : t.ownerCoachId === currentUser.id;
+              if (tplScope === 'system' && !isGlobal) return false;
+              if (
+                tplScope === 'mine' &&
+                !(isSuperAdmin ? !isGlobal : t.ownerCoachId === currentUser.id)
+              ) {
+                return false;
+              }
+              if (tplDayTypeFilter !== 'all') {
+                const effDt = t.dayType === 'rest' ? 'rest' : 'workout';
+                if (effDt !== tplDayTypeFilter) return false;
+              }
+              if (q) {
+                const matchesMeta =
+                  t.name.toLowerCase().includes(q) ||
+                  (t.description || '').toLowerCase().includes(q);
+                const matchesMeal = (t.meals || []).some((m) =>
+                  (m.name || '').toLowerCase().includes(q)
+                );
+                if (!matchesMeta && !matchesMeal) return false;
+              }
+              return true;
             });
             if (visibleTemplates.length === 0) {
               return (
@@ -7363,13 +7695,34 @@ export function CoachDashboardView({
                     textAlign: 'center',
                     color: 'var(--text-2)',
                     fontSize: 13.5,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    gap: 10,
                   }}
                 >
-                  {tplScope === 'mine'
-                    ? isSuperAdmin
-                      ? 'אין עדיין טמפלייטים אישיים של מאמנים.'
-                      : 'אין לך עדיין טמפלייטים אישיים — לחץ על "+ טמפלייט חדש" או שכפל טמפלייט מערכתי.'
-                    : 'לא נמצאו טמפלייטים בסינון הנוכחי.'}
+                  <span>
+                    {q || tplDayTypeFilter !== 'all'
+                      ? 'לא נמצאו טמפלייטים התואמים לחיפוש או לסינון שנבחר.'
+                      : tplScope === 'mine'
+                      ? isSuperAdmin
+                        ? 'אין עדיין טמפלייטים אישיים של מאמנים.'
+                        : 'אין לך עדיין טמפלייטים אישיים — לחץ על "+ טמפלייט חדש" או שכפל טמפלייט מערכתי.'
+                      : 'לא נמצאו טמפלייטים בסינון הנוכחי.'}
+                  </span>
+                  {(q || tplDayTypeFilter !== 'all') && (
+                    <button
+                      type="button"
+                      className="btn-surface"
+                      onClick={() => {
+                        setTplSearchQuery('');
+                        setTplDayTypeFilter('all');
+                      }}
+                      style={{ padding: '6px 12px', fontSize: 12, cursor: 'pointer' }}
+                    >
+                      נקה חיפוש וסינון
+                    </button>
+                  )}
                 </div>
               );
             }
@@ -7832,25 +8185,84 @@ export function CoachDashboardView({
                       updateTemplateMealField(meal.id, 'timeHint', normalized || '');
                     }}
                   />
-                  <button
-                    type="button"
-                    disabled={
-                      !canEditCurrentTemplate ||
-                      editableTemplate.meals.length <= 1
-                    }
-                    onClick={() => removeMealSlotFromTemplate(meal.id)}
-                    className="btn-surface"
-                    style={{
-                      height: 36,
-                      width: 36,
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <Trash2 size={15} color="#ef4444" />
-                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                    <button
+                      type="button"
+                      disabled={!canEditCurrentTemplate || index === 0}
+                      onClick={() => moveTemplateMealSlot(index, -1)}
+                      aria-label={`העלה את ${meal.name || 'הארוחה'} למעלה`}
+                      title="העלה סלוט למעלה"
+                      className="btn-surface"
+                      style={{
+                        height: 36,
+                        width: 32,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        cursor:
+                          !canEditCurrentTemplate || index === 0
+                            ? 'not-allowed'
+                            : 'pointer',
+                        opacity: !canEditCurrentTemplate || index === 0 ? 0.4 : 1,
+                      }}
+                    >
+                      <ArrowUp size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        !canEditCurrentTemplate ||
+                        index === editableTemplate.meals.length - 1
+                      }
+                      onClick={() => moveTemplateMealSlot(index, 1)}
+                      aria-label={`הורד את ${meal.name || 'הארוחה'} למטה`}
+                      title="הורד סלוט למטה"
+                      className="btn-surface"
+                      style={{
+                        height: 36,
+                        width: 32,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        cursor:
+                          !canEditCurrentTemplate ||
+                          index === editableTemplate.meals.length - 1
+                            ? 'not-allowed'
+                            : 'pointer',
+                        opacity:
+                          !canEditCurrentTemplate ||
+                          index === editableTemplate.meals.length - 1
+                            ? 0.4
+                            : 1,
+                      }}
+                    >
+                      <ArrowDown size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        !canEditCurrentTemplate ||
+                        editableTemplate.meals.length <= 1
+                      }
+                      onClick={() => removeMealSlotFromTemplate(meal.id)}
+                      aria-label={`הסר את ${meal.name || 'הארוחה'}`}
+                      className="btn-surface"
+                      style={{
+                        height: 36,
+                        width: 36,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        cursor:
+                          !canEditCurrentTemplate ||
+                          editableTemplate.meals.length <= 1
+                            ? 'not-allowed'
+                            : 'pointer',
+                      }}
+                    >
+                      <Trash2 size={15} color="#ef4444" />
+                    </button>
+                  </div>
                 </div>
                 <div className="spot-macro-4-grid" style={{ alignItems: 'flex-end' }}>
                   <NumberInput
@@ -7935,6 +8347,85 @@ export function CoachDashboardView({
                     }
                   />
                 </div>
+
+                {(() => {
+                  const liveCal = resolveNumericValue(
+                    numericDrafts[`tplMeal:${editableTemplate.id}:${meal.id}:calories`],
+                    meal.targets.calories,
+                    { min: 0, integer: true }
+                  );
+                  const liveProt = resolveNumericValue(
+                    numericDrafts[`tplMeal:${editableTemplate.id}:${meal.id}:protein`],
+                    meal.targets.protein,
+                    { min: 0, roundDecimals: 1 }
+                  );
+                  const liveCarbs = resolveNumericValue(
+                    numericDrafts[`tplMeal:${editableTemplate.id}:${meal.id}:carbs`],
+                    meal.targets.carbs,
+                    { min: 0, roundDecimals: 1 }
+                  );
+                  const liveFat = resolveNumericValue(
+                    numericDrafts[`tplMeal:${editableTemplate.id}:${meal.id}:fat`],
+                    meal.targets.fat,
+                    { min: 0, roundDecimals: 1 }
+                  );
+                  const macroDev = getMacroCalorieDeviation({
+                    calories: liveCal,
+                    protein: liveProt,
+                    carbs: liveCarbs,
+                    fat: liveFat,
+                  });
+                  if (!macroDev.isMismatch) return null;
+                  return (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                        padding: '6px 10px',
+                        borderRadius: 10,
+                        background: 'rgba(245, 158, 11, 0.12)',
+                        border: '1px solid rgba(245, 158, 11, 0.35)',
+                        fontSize: 11.5,
+                        color: '#f59e0b',
+                        fontWeight: 700,
+                      }}
+                    >
+                      <span>
+                        פער מאקרו↔קלוריות: 4P+4C+9F = {macroDev.expectedCalories} קק״ל (פער {macroDev.diffCalories})
+                      </span>
+                      {canEditCurrentTemplate && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            clearDraftEntriesByPrefixes([
+                              `tplMeal:${editableTemplate.id}:${meal.id}:calories`,
+                            ]);
+                            updateTemplateMealField(
+                              meal.id,
+                              'calories',
+                              macroDev.expectedCalories
+                            );
+                          }}
+                          style={{
+                            background: 'rgba(245, 158, 11, 0.2)',
+                            border: '1px solid rgba(245, 158, 11, 0.45)',
+                            borderRadius: 8,
+                            color: '#f59e0b',
+                            fontWeight: 800,
+                            fontSize: 11,
+                            padding: '3px 8px',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          התאם ל-{macroDev.expectedCalories}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <TextInput
                   size="xs"
@@ -10151,6 +10642,185 @@ export function CoachDashboardView({
           </Modal>
         );
       })()}
+
+      <Modal
+        opened={Boolean(bulkConfirmState)}
+        onClose={() => {
+          if (!isBusy('bulk-assign')) setBulkConfirmState(null);
+        }}
+        title="אישור החלת טמפלייט לקבוצה"
+        centered
+        size="md"
+        zIndex={340}
+      >
+        {bulkConfirmState && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ fontSize: 13.5, lineHeight: 1.5 }}>
+              אתה עומד להחיל את הטמפלייט{' '}
+              <strong>&quot;{bulkConfirmState.templateName}&quot;</strong> על קבוצת{' '}
+              <strong>&quot;{bulkConfirmState.groupName}&quot;</strong> עבור{' '}
+              <strong>
+                {bulkConfirmState.dayType === 'workout' ? 'יום אימון' : 'יום מנוחה'}
+              </strong>{' '}
+              ({bulkConfirmState.totalCount} מתאמנים).
+            </div>
+
+            {bulkConfirmState.customNames.length > 0 && (
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 12,
+                  background: 'rgba(245, 158, 11, 0.12)',
+                  border: '1px solid rgba(245, 158, 11, 0.38)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  fontSize: 12.5,
+                }}
+              >
+                <div style={{ fontWeight: 800, color: '#f59e0b' }}>
+                  זוהו {bulkConfirmState.customNames.length} מתאמנים עם תוכנית אישית מותאמת:
+                </div>
+                <div style={{ color: 'var(--text-secondary)' }}>
+                  {bulkConfirmState.customNames.slice(0, 5).join(', ')}
+                  {bulkConfirmState.customNames.length > 5
+                    ? ` ועוד ${bulkConfirmState.customNames.length - 5}`
+                    : ''}
+                </div>
+                <Checkbox
+                  size="xs"
+                  checked={bulkSkipCustomized}
+                  onChange={(e) => setBulkSkipCustomized(e.currentTarget.checked)}
+                  label={`דלג על מתאמנים עם תוכנית מותאמת אישית (יעודכנו ${Math.max(
+                    0,
+                    bulkConfirmState.totalCount - bulkConfirmState.customNames.length
+                  )} מתאמנים)`}
+                />
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+              <Button
+                variant="subtle"
+                size="xs"
+                disabled={isBusy('bulk-assign')}
+                onClick={() => setBulkConfirmState(null)}
+              >
+                ביטול
+              </Button>
+              <Button
+                size="xs"
+                color="lime"
+                loading={isBusy('bulk-assign')}
+                onClick={() => {
+                  const snap = bulkConfirmState;
+                  const shouldSkip = snap.customNames.length > 0 && bulkSkipCustomized;
+                  void runBusy('bulk-assign', async () => {
+                    const res = await onBulkGroupAssignTemplate(
+                      snap.groupId,
+                      snap.templateId,
+                      snap.dayType,
+                      {
+                        enableSplitIfRest: snap.enableSplitIfRest,
+                        applyTemplateTolerance: snap.applyTemplateTolerance,
+                        skipCustomized: shouldSkip,
+                      }
+                    );
+                    if (res && typeof res === 'object' && res.error) return res;
+                    const updated =
+                      res && typeof res === 'object' && typeof res.updatedCount === 'number'
+                        ? res.updatedCount
+                        : undefined;
+                    const skipped =
+                      res && typeof res === 'object' && typeof res.skippedCount === 'number'
+                        ? res.skippedCount
+                        : 0;
+                    setBulkConfirmState(null);
+                    if (skipped > 0 && updated !== undefined) {
+                      showToast(
+                        updated === 0
+                          ? `כל ${skipped} המתאמנים בקבוצה בעלי תוכנית מותאמת ודולגו`
+                          : `הוחל על ${updated} מתאמנים (דולגו ${skipped} בעלי תוכנית מותאמת)`
+                      );
+                    } else {
+                      showToast(
+                        `הטמפלייט הוחל בהצלחה על ${updated ?? snap.totalCount} מתאמנים בקבוצת "${snap.groupName}"!`
+                      );
+                    }
+                    return res;
+                  });
+                }}
+              >
+                אשר והחל לקבוצה
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      <Modal
+        opened={savePlanAsTplModal.open}
+        onClose={() => {
+          if (!isBusy('save-plan-as-tpl')) {
+            setSavePlanAsTplModal((prev) => ({ ...prev, open: false }));
+          }
+        }}
+        title="שמירת תוכנית המתאמן כטמפלייט בספרייה"
+        centered
+        size="sm"
+        zIndex={340}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <TextInput
+            size="xs"
+            label="שם הטמפלייט"
+            value={savePlanAsTplModal.name}
+            onChange={(e) => {
+              const v = e.currentTarget.value;
+              setSavePlanAsTplModal((prev) => ({ ...prev, name: v }));
+            }}
+          />
+          <TextInput
+            size="xs"
+            label="תיאור ודגשים"
+            value={savePlanAsTplModal.description}
+            onChange={(e) => {
+              const v = e.currentTarget.value;
+              setSavePlanAsTplModal((prev) => ({ ...prev, description: v }));
+            }}
+          />
+          <Select
+            size="xs"
+            label="סוג יום ברירת מחדל לטמפלייט"
+            value={savePlanAsTplModal.dayType}
+            onChange={(v) =>
+              v && setSavePlanAsTplModal((prev) => ({ ...prev, dayType: v as DayType }))
+            }
+            data={[
+              { value: 'workout', label: 'יום אימון' },
+              { value: 'rest', label: 'יום מנוחה' },
+            ]}
+          />
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
+            <Button
+              variant="subtle"
+              size="xs"
+              disabled={isBusy('save-plan-as-tpl')}
+              onClick={() => setSavePlanAsTplModal((prev) => ({ ...prev, open: false }))}
+            >
+              ביטול
+            </Button>
+            <Button
+              size="xs"
+              color="lime"
+              loading={isBusy('save-plan-as-tpl')}
+              onClick={handleConfirmSavePlanAsTemplate}
+            >
+              שמור לספרייה
+            </Button>
+          </div>
+        </div>
+      </Modal>
 
       <ImageLightbox
         images={coachChatLightboxImages}

@@ -27,10 +27,12 @@ import {
 } from '@/lib/geminiClient';
 import {
   AiMealSuggestionOption,
+  DayType,
   LoggedFoodItem,
   MacroTargets,
   TraineeProfile,
 } from '@/types/nutrition';
+import { getActiveTraineeTemplate } from '@/lib/mealSlots';
 import { sumMacros } from '@/data/israeliFoodCatalog';
 import {
   buildTraineeAiContextLines,
@@ -595,6 +597,9 @@ export const POST = withTelemetryHandler('/api/ai/recommend-meal', async (reques
       targetMacros,
       remainingMacros,
       mealName,
+      mealSlotId,
+      dayType,
+      date,
       userFeedbackText,
       feedbackText,
       customApiKey,
@@ -604,6 +609,9 @@ export const POST = withTelemetryHandler('/api/ai/recommend-meal', async (reques
       targetMacros?: MacroTargets;
       remainingMacros?: MacroTargets;
       mealName?: string;
+      mealSlotId?: string;
+      dayType?: string;
+      date?: string;
       userFeedbackText?: string;
       feedbackText?: string;
       customApiKey?: string;
@@ -680,7 +688,7 @@ export const POST = withTelemetryHandler('/api/ai/recommend-meal', async (reques
     }
 
     // =========================================================================
-    // מסלול 2: יצירת 3 הצעות ארוחה המתחשבות ביתרת המאקרו + הערות מאמן + זיכרון למידה
+    // מסלול 2: יצירת 3 הצעות ארוחה המתחשבות ביתרת המאקרו + הנחיות תפריט + הערות מאמן + זיכרון למידה
     // =========================================================================
     const incomingMacros = targetMacros || remainingMacros;
     const safeTargets: MacroTargets = {
@@ -689,6 +697,42 @@ export const POST = withTelemetryHandler('/api/ai/recommend-meal', async (reques
       carbs: sanitizeNumber(incomingMacros?.carbs, 0, 350, 45),
       fat: sanitizeNumber(incomingMacros?.fat, 0, 150, 14),
     };
+
+    const cleanSlotId = sanitizeText(mealSlotId, 64);
+    const cleanDate =
+      typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())
+        ? date.trim()
+        : '';
+    const resolvedDayType: DayType = trainee.enableWorkoutRestSplit
+      ? dayType === 'rest' ||
+        (cleanDate && trainee.logs?.[cleanDate]?.dayType === 'rest')
+        ? 'rest'
+        : 'workout'
+      : 'workout';
+    const activeTpl = getActiveTraineeTemplate(trainee, resolvedDayType);
+    const matchedSlot = cleanSlotId
+      ? activeTpl.meals.find((s) => s.id === cleanSlotId)
+      : undefined;
+    const tolerancePct = Math.min(
+      30,
+      Math.max(1, Math.round(Number(trainee.tolerancePercent) || 10))
+    );
+    const slotRecommendedOptions = Array.isArray(matchedSlot?.recommendedOptions)
+      ? matchedSlot.recommendedOptions
+          .map((o) => sanitizeText(o, 180))
+          .filter(Boolean)
+          .slice(0, 12)
+      : [];
+
+    const resolvedMealName = sanitizeText(
+      matchedSlot?.name || mealName || 'הארוחה הבאה',
+      60
+    );
+    const dayModeLine = trainee.enableWorkoutRestSplit
+      ? resolvedDayType === 'rest'
+        ? 'יום מנוחה (פיצול אימון/מנוחה פעיל)'
+        : 'יום אימון (פיצול אימון/מנוחה פעיל)'
+      : 'תפריט יומי אחיד';
 
     const {
       contextLines,
@@ -701,14 +745,22 @@ export const POST = withTelemetryHandler('/api/ai/recommend-meal', async (reques
       includeSchedule: true,
     });
 
+    const coachSlotGuidanceBlock =
+      slotRecommendedOptions.length > 0
+        ? `\n- דוגמאות וכיווני ארוחה שהמאמן הגדיר בשרת לסלוט "${resolvedMealName}" (השתמש בהן כהשראה סגנונית ותזונתית אם אינן סותרות אלרגיות/איסורים/מגבלות, ואל תצטט אותן מילה במילה ב-whyItFits): ${slotRecommendedOptions.join(
+            ' | '
+          )}`
+        : '';
+
     if (apiKey) {
       const prompt = `אתה תזונאי ספורט מומחה בישראל.
-המתאמן מבקש 3 הצעות שונות עבור "${sanitizeText(mealName || 'הארוחה הבאה', 60)}".
+המתאמן מבקש 3 הצעות שונות עבור "${resolvedMealName}".
+סוג יום פעיל: ${dayModeLine} | טווח גמישות קלורית מהמאמן: ±${tolerancePct}%.
 היעד התזונתי שיש להשלים בארוחה זו:
 - קלוריות: ~${safeTargets.calories} קק"ל
 - חלבון: ~${safeTargets.protein} גרם
 - פחמימות: ~${safeTargets.carbs} גרם
-- שומן: ~${safeTargets.fat} גרם
+- שומן: ~${safeTargets.fat} גרם${coachSlotGuidanceBlock}
 
 פרופיל המטרה, שאלון ההתאמה, העדפות המתאמן, הנחיות המאמן וזיכרון הלמידה (חובה לציית להם בבחירת המרכיבים ב-100%, מבלי להזכיר אותם בטקסט התשובה למשתמש!):
 ${contextLines.join('\n') || 'ללא מגבלות מיוחדות'}

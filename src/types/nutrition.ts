@@ -23,6 +23,8 @@ export interface NutritionTemplate {
   tolerancePercent: number;
   meals: MealTemplateSlot[];
   ownerCoachId?: string;
+  sourceTemplateId?: string;
+  customizedAfterAssign?: boolean;
 }
 
 export interface FoodUnit {
@@ -1170,6 +1172,7 @@ export interface TraineePushHistoryEntry {
   sentByCoachName?: string;
   targetScreen?: 'meal' | 'journal' | 'saved-meals' | 'metrics' | 'profile' | 'app-update';
   targetMealSlotId?: string;
+  targetDayType?: DayType;
   targetDate?: string;
   presetId?: string;
   focusChat?: boolean;

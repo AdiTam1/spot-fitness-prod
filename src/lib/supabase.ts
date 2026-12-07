@@ -182,6 +182,30 @@ function mapRowToGroup(row: Record<string, unknown>): TraineeGroup {
   };
 }
 
+function mapRowToNutritionTemplate(
+  row: Record<string, unknown>
+): NutritionTemplate | null {
+  if (!row || typeof row !== 'object') return null;
+  const id = String(row.id || '').trim();
+  if (!id || id.toLowerCase().startsWith('__spot_system_')) return null;
+  const ownerCoachId =
+    typeof row.owner_coach_id === 'string' && row.owner_coach_id.trim()
+      ? row.owner_coach_id.trim()
+      : 'coach-admin';
+  return normalizeTemplateFallback({
+    id,
+    name:
+      typeof row.name === 'string' && row.name.trim()
+        ? row.name.trim()
+        : 'תפריט תזונה',
+    description: typeof row.description === 'string' ? row.description : '',
+    dayType: row.day_type === 'rest' ? 'rest' : 'workout',
+    tolerancePercent: row.tolerance_percent,
+    ownerCoachId,
+    meals: Array.isArray(row.meals) ? row.meals : [],
+  });
+}
+
 interface EmbeddedTraineeMeta {
   onboarding?: TraineeOnboardingData;
   activityTargets?: TraineeActivityTargets;
@@ -959,16 +983,8 @@ async function loadSupabaseStateInternal(
   const groups = Array.from(groupMap.values());
 
   const templates: NutritionTemplate[] = rawTemplates
-    .filter((row) => !String(row.id || '').startsWith('__spot_system_'))
-    .map((row) => ({
-      id: row.id,
-      name: row.name,
-      description: row.description || '',
-      dayType: row.day_type || 'workout',
-      tolerancePercent: Number(row.tolerance_percent) || 10,
-      ownerCoachId: String(row.owner_coach_id || 'coach-admin'),
-      meals: Array.isArray(row.meals) ? row.meals : [],
-    }));
+    .map((row) => mapRowToNutritionTemplate(row))
+    .filter((t): t is NutritionTemplate => t !== null);
 
   const trainees: TraineeProfile[] = Array.isArray(trRes.data)
     ? trRes.data.map((row) => mapRowToTrainee(row))
@@ -991,6 +1007,30 @@ async function loadSupabaseStateInternal(
     appUpdatePushHistory,
     readErrors,
   };
+}
+
+export async function loadUserTemplatesOnlyFromSupabase(): Promise<{
+  templates: NutritionTemplate[];
+  readErrors: string[];
+}> {
+  if (!supabase) {
+    return { templates: [], readErrors: [] };
+  }
+  const { data, error } = await supabase
+    .from('nutrition_templates')
+    .select('*')
+    .not('id', 'like', '__spot_system_%');
+  if (error) {
+    return {
+      templates: [],
+      readErrors: [formatSupabaseError('nutrition_templates', error)],
+    };
+  }
+  const rows = Array.isArray(data) ? data : [];
+  const templates = rows
+    .map((row) => mapRowToNutritionTemplate(row))
+    .filter((t): t is NutritionTemplate => t !== null);
+  return { templates, readErrors: [] };
 }
 
 export interface LiveAuthRecord {
@@ -1596,53 +1636,130 @@ export async function getTraineeSyncStampFromSupabase(
   }
 }
 
+export interface RosterSyncViewer {
+  role: 'admin' | 'coach';
+  coachId?: string;
+}
+
+export interface RosterSyncStampParts {
+  stamp: string;
+  coreDigest: string;
+  tplDigest: string;
+}
+
+export function parseRosterSyncVersion(
+  rawSince: string | null | undefined
+): { coreDigest: string; tplDigest: string } | null {
+  const s = String(rawSince || '').trim();
+  if (!s.startsWith('ro2:')) return null;
+  const parts = s.split(':');
+  if (parts.length !== 3 || !parts[1] || !parts[2]) return null;
+  return { coreDigest: parts[1], tplDigest: parts[2] };
+}
+
 /**
  * בדיקת שינויים קלת-משקל לדאשבורד מאמן/מנהל (~1.5KB מ-Supabase במקום מגה-בייטים בסנכרון סרק).
+ * מפרידה בין חותמת הליבה (מתאמנים/מאמנים/קבוצות/מטה) לחותמת הטמפלייטים המסוננת לפי הרשאות הצפייה.
  */
-export async function getRosterSyncStampFromSupabase(
-  previewTraineeId?: string
-): Promise<string | null> {
+export async function getRosterSyncStampPartsFromSupabase(
+  previewTraineeId?: string,
+  viewer?: RosterSyncViewer
+): Promise<RosterSyncStampParts | null> {
   if (!supabase) return null;
   try {
-    const [trRes, coachRes, grpRes, tplRes] = await Promise.all([
+    let hasOwnerCol = true;
+    const [trRes, coachRes, grpRes, firstTplRes] = await Promise.all([
       supabase.from('trainees').select('id, updated_at'),
       supabase.from('coaches').select('id, updated_at'),
       supabase.from('trainee_groups').select('id, updated_at'),
       supabase
         .from('nutrition_templates')
-        .select('id, updated_at')
+        .select('id, updated_at, owner_coach_id')
         .not('id', 'like', '__spot_system_food_%')
         .neq('id', SYSTEM_CLIENT_VERSIONS_TEMPLATE_ID),
     ]);
 
-    if (trRes.error || coachRes.error || grpRes.error || tplRes.error) {
+    let tplData: Record<string, unknown>[] | null =
+      firstTplRes.data as Record<string, unknown>[] | null;
+    let tplError = firstTplRes.error;
+    if (tplError && isMissingColumnOrSchemaError(tplError)) {
+      hasOwnerCol = false;
+      const retry = await supabase
+        .from('nutrition_templates')
+        .select('id, updated_at')
+        .not('id', 'like', '__spot_system_food_%')
+        .neq('id', SYSTEM_CLIENT_VERSIONS_TEMPLATE_ID);
+      tplData = retry.data as Record<string, unknown>[] | null;
+      tplError = retry.error;
+    }
+
+    if (trRes.error || coachRes.error || grpRes.error || tplError) {
       return null;
     }
 
     const trSig = serializeSyncTimestampRows(trRes.data);
     const coachSig = serializeSyncTimestampRows(coachRes.data);
     const grpSig = serializeSyncTimestampRows(grpRes.data);
-    const tplSig = serializeSyncTimestampRows(tplRes.data);
+
+    const allTplRows = Array.isArray(tplData) ? tplData : [];
+    const systemRows = allTplRows.filter((r) =>
+      String(r?.id || '').trim().toLowerCase().startsWith('__spot_system_')
+    );
+    const rawUserTplRows = allTplRows.filter(
+      (r) => !String(r?.id || '').trim().toLowerCase().startsWith('__spot_system_')
+    );
+    const visibleUserTplRows =
+      viewer?.role === 'coach' && viewer.coachId && hasOwnerCol
+        ? rawUserTplRows.filter((r) => {
+            const owner =
+              typeof r?.owner_coach_id === 'string' && r.owner_coach_id.trim()
+                ? r.owner_coach_id.trim()
+                : 'coach-admin';
+            return owner === 'coach-admin' || owner === viewer.coachId;
+          })
+        : rawUserTplRows;
+
+    const metaSig = serializeSyncTimestampRows(systemRows);
+    const tplSig = serializeSyncTimestampRows(visibleUserTplRows);
 
     if (
       trSig === null ||
       coachSig === null ||
       grpSig === null ||
+      metaSig === null ||
       tplSig === null
     ) {
       return null;
     }
 
-    return `ro:${computeSyncStampDigest([
+    const coreDigest = computeSyncStampDigest([
       trSig,
       coachSig,
       grpSig,
-      tplSig,
+      metaSig,
       `preview:${previewTraineeId || ''}`,
-    ])}`;
+    ]);
+    const tplDigest = computeSyncStampDigest([tplSig]);
+
+    return {
+      stamp: `ro2:${coreDigest}:${tplDigest}`,
+      coreDigest,
+      tplDigest,
+    };
   } catch {
     return null;
   }
+}
+
+export async function getRosterSyncStampFromSupabase(
+  previewTraineeId?: string,
+  viewer?: RosterSyncViewer
+): Promise<string | null> {
+  const parts = await getRosterSyncStampPartsFromSupabase(
+    previewTraineeId,
+    viewer
+  );
+  return parts?.stamp ?? null;
 }
 
 /**
@@ -2325,21 +2442,8 @@ export async function saveTemplatesToSupabase(templates: NutritionTemplate[]) {
     .from('nutrition_templates')
     .upsert(rows, { onConflict: 'id' });
   if (error) {
-    const legacyRows = templates.map((t) => ({
-      id: t.id,
-      name: t.name,
-      description: t.description,
-      day_type: t.dayType,
-      tolerance_percent: t.tolerancePercent,
-      meals: t.meals,
-      updated_at: new Date().toISOString(),
-    }));
-    const legacy = await supabase
-      .from('nutrition_templates')
-      .upsert(legacyRows, { onConflict: 'id' });
-    if (legacy.error) {
-      throw new Error(formatSupabaseError('nutrition_templates', legacy.error));
-    }
+    // Fail closed rather than writing without owner_coach_id (which would silently expose personal templates as coach-admin/system)
+    throw new Error(formatSupabaseError('nutrition_templates', error));
   }
 }
 

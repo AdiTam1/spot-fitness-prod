@@ -59,6 +59,7 @@ import {
   AiMealSuggestionOption,
   CustomFoodItem,
   DailyLog,
+  DayType,
   FoodCatalogItem,
   LoggedFoodItem,
   LoggedMealEntry,
@@ -429,6 +430,8 @@ interface AddMealDrawerProps {
   customFoods?: CustomFoodItem[];
   onCustomFoodsUpdated?: (res: CustomFoodsMutationResult) => void;
   selectedDate?: string;
+  dayType?: DayType;
+  isActiveSlotOrphan?: boolean;
   backgroundAiJobs?: PendingAiMealJob[];
   onStartBackgroundAiAnalysis?: (payload: {
     traineeId: string;
@@ -543,6 +546,8 @@ export function AddMealDrawer({
   customFoods = [],
   onCustomFoodsUpdated,
   selectedDate,
+  dayType,
+  isActiveSlotOrphan = false,
   backgroundAiJobs = [],
   onStartBackgroundAiAnalysis,
   onAcknowledgeAiJob,
@@ -3258,7 +3263,10 @@ export function AddMealDrawer({
         body: JSON.stringify({
           action: 'recommend',
           traineeId,
+          mealSlotId: mealSlot.id,
           mealName: mealSlot.name,
+          ...(dayType ? { dayType } : {}),
+          ...(selectedDate ? { date: selectedDate } : {}),
           targetMacros: remainingMacros,
           customApiKey: geminiApiKey,
         }),
@@ -5060,9 +5068,13 @@ export function AddMealDrawer({
                   <span aria-hidden>·</span>
                   <span>
                     {activeTab === 'hub' ? (
-                      `נרשם ל${mealSlot.name}`
+                      isActiveSlotOrphan
+                        ? `נרשם ל${mealSlot.name} (תפריט קודם)`
+                        : `נרשם ל${mealSlot.name}`
                     ) : isObservationDay ? (
                       'יום תשקיף'
+                    ) : isActiveSlotOrphan && mealSlot.targets.calories === 0 ? (
+                      'ארוחה מתפריט קודם'
                     ) : (
                       <>
                         יעד{' '}
@@ -8398,6 +8410,8 @@ export function AddMealDrawer({
                         <bdi className="ltr-num">{items.length}</bdi> מרכיבים
                         {isObservationDay ? (
                           ' · יום תשקיף'
+                        ) : isActiveSlotOrphan && mealSlot.targets.calories === 0 ? (
+                          ' · מתפריט קודם'
                         ) : (
                           <>
                             {' '}· יעד <bdi className="ltr-num">{mealSlot.targets.calories}</bdi>
@@ -8419,7 +8433,12 @@ export function AddMealDrawer({
                         { l: 'פחמימות', v: currentTotals.carbs, g: mealSlot.targets.carbs, c: 'var(--macro-carbs)' },
                         { l: 'שומן', v: currentTotals.fat, g: mealSlot.targets.fat, c: 'var(--macro-fat)' },
                       ] as const
-                    ).map((m) => (
+                    ).map((m) => {
+                      const hideTargets = Boolean(
+                        isObservationDay ||
+                          (isActiveSlotOrphan && mealSlot.targets.calories === 0)
+                      );
+                      return (
                       <div key={m.l} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, color: 'var(--text-2)' }}>
                           <span style={{ width: 7, height: 7, borderRadius: 9, background: m.c }} />
@@ -8430,7 +8449,7 @@ export function AddMealDrawer({
                             style={{
                               height: '100%',
                               width: `${
-                                isObservationDay
+                                hideTargets
                                   ? items.length > 0 && m.v > 0
                                     ? 50
                                     : 0
@@ -8444,14 +8463,15 @@ export function AddMealDrawer({
                         <span style={{ fontSize: 14, fontWeight: 600 }}>
                           <bdi dir="ltr" className="num-mono ltr-num">
                             {Math.round(m.v)}
-                            {!isObservationDay && (
+                            {!hideTargets && (
                               <span style={{ color: 'var(--text-3)', fontWeight: 500 }}> / {Math.round(m.g)}</span>
                             )}
                           </bdi>
                           <span style={{ color: 'var(--text-3)', fontWeight: 500 }}> ג׳</span>
                         </span>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
 

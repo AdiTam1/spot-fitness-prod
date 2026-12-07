@@ -55,6 +55,7 @@ export const POST = withTelemetryHandler('/api/push/send', async (request, ctx) 
       body?: string;
       targetScreen?: string;
       targetMealSlotId?: string;
+      targetDayType?: string;
       targetDate?: string;
     };
 
@@ -110,6 +111,12 @@ export const POST = withTelemetryHandler('/api/push/send', async (request, ctx) 
       ? body.targetScreen
       : 'journal') as 'meal' | 'journal' | 'metrics' | 'profile';
     const targetMealSlotId = sanitizeText(body.targetMealSlotId, 60) || undefined;
+    const targetDayType =
+      body.targetDayType === 'rest'
+        ? 'rest'
+        : body.targetDayType === 'workout'
+        ? 'workout'
+        : undefined;
     const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(body.targetDate || ''))
       ? String(body.targetDate)
       : getTodayIso();
@@ -124,6 +131,7 @@ export const POST = withTelemetryHandler('/api/push/send', async (request, ctx) 
       kind: 'coach',
       screen: targetScreen,
       mealSlotId: targetMealSlotId,
+      dayType: targetDayType,
       date: targetDate,
       origin: request.nextUrl.origin,
     });
@@ -136,6 +144,7 @@ export const POST = withTelemetryHandler('/api/push/send', async (request, ctx) 
       sentByCoachName: session.name,
       targetScreen,
       targetMealSlotId,
+      ...(targetDayType ? { targetDayType } : {}),
     };
 
     await updateTraineeAtomic(traineeId, (t) => {

@@ -70,8 +70,10 @@ import { getTodayIso, sumMacros } from '@/data/israeliFoodCatalog';
 import {
   collectDayConsumedItems,
   countLoggedMealsInDay,
+  findSlotsBecomingOrphanedOnDayTypeSwitch,
   getActiveTraineeTemplate,
   getOrphanedLoggedSlots,
+  resolveTraineeMealSlotForEditing,
 } from '@/lib/mealSlots';
 import { hasCompositeComponents } from '@/lib/compositeDishes';
 import { getMealChatSummary } from '@/lib/mealChat';
@@ -116,14 +118,6 @@ import { GlassButton } from './ui/GlassButton';
 import { GlassDock } from './ui/GlassDock';
 import { TimeWheel } from './ui/TimeWheel';
 import { ProgressRing } from './ui/ProgressRing';
-
-function findTraineeMealSlotById(trainee: TraineeProfile, mealSlotId: string) {
-  const allSlots = [
-    ...(trainee.workoutTemplate?.meals || []),
-    ...(trainee.restTemplate?.meals || []),
-  ];
-  return allSlots.find((s) => s.id === mealSlotId);
-}
 
 interface TraineeMobileViewProps {
   trainee: TraineeProfile;
@@ -320,6 +314,7 @@ interface TraineeMobileViewProps {
     traineeId: string;
     date: string;
     mealSlotId: string;
+    dayType?: DayType;
     initialTab?: string;
     openAdjustWithDraft?: boolean;
     openClarificationJobId?: string;
@@ -500,6 +495,11 @@ export function TraineeMobileView({
   const [externalOpenAdjustNonce, setExternalOpenAdjustNonce] = useState<number>(0);
   const [externalClarifyJobId, setExternalClarifyJobId] = useState<string | undefined>(undefined);
   const [calendarModalOpen, setCalendarModalOpen] = useState(false);
+  const [dayTypeSwitchConfirm, setDayTypeSwitchConfirm] = useState<{
+    nextDayType: DayType;
+    orphanedSlotNames: string[];
+  } | null>(null);
+  const [drawerTargetDayType, setDrawerTargetDayType] = useState<DayType | null>(null);
   const [waterSheetOpen, setWaterSheetOpen] = useState<null | 'add' | 'subtract'>(null);
   const waterLongPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const waterLongPressedRef = useRef(false);
@@ -623,15 +623,15 @@ export function TraineeMobileView({
     if (Number.isFinite(cy) && Number.isFinite(cm)) {
       setCalendarCursor({ year: cy, month: cm - 1 });
     }
-    const targetSlot =
-      findTraineeMealSlotById(
-        latestTraineeRef.current,
-        externalOpenMealRequest.mealSlotId
-      ) || {
-        id: externalOpenMealRequest.mealSlotId,
-        name: 'ארוחה',
-        targets: { calories: 0, protein: 0, carbs: 0, fat: 0 },
-      };
+    const { slot: targetSlot } = resolveTraineeMealSlotForEditing(
+      latestTraineeRef.current,
+      externalOpenMealRequest.mealSlotId,
+      {
+        date: externalOpenMealRequest.date,
+        dayType: externalOpenMealRequest.dayType,
+      }
+    );
+    setDrawerTargetDayType(externalOpenMealRequest.dayType || null);
     setExternalSavedPresetId(null);
     setExternalFocusSavedPresetChat(false);
     setDrawerFocusChat(Boolean(externalOpenMealRequest.focusChat));
@@ -1535,7 +1535,24 @@ export function TraineeMobileView({
                   role="radio"
                   aria-checked={on}
                   disabled={isBlockedDay}
-                  onClick={() => !isBlockedDay && onUpdateDayType(trainee.id, selectedDate, opt.id)}
+                  onClick={() => {
+                    if (isBlockedDay) return;
+                    const curType = dailyLog.dayType === 'rest' ? 'rest' : 'workout';
+                    if (opt.id === curType) return;
+                    const wouldOrphan = findSlotsBecomingOrphanedOnDayTypeSwitch(
+                      dailyLog,
+                      trainee,
+                      opt.id
+                    );
+                    if (wouldOrphan.length > 0) {
+                      setDayTypeSwitchConfirm({
+                        nextDayType: opt.id,
+                        orphanedSlotNames: wouldOrphan.map((s) => s.name),
+                      });
+                      return;
+                    }
+                    onUpdateDayType(trainee.id, selectedDate, opt.id);
+                  }}
                   style={{
                     height: 36,
                     padding: '0 14px',
@@ -3585,15 +3602,25 @@ export function TraineeMobileView({
               olderLogsInfo={olderLogsInfo}
               loadingOlderLogs={loadingOlderLogs}
               onLoadOlderLogs={onLoadOlderLogs}
-              onOpenMealFromHistory={(date, mealSlotId) => {
+              onOpenMealFromHistory={async (date, mealSlotId) => {
+                if (date && !latestTraineeRef.current.logs[date] && onLoadSpecificDate) {
+                  await onLoadSpecificDate(date);
+                }
                 setDrawerReturnTarget({ section: mobileSection, date: selectedDate });
                 setMobileSection('journal');
                 setSelectedDate(date);
-                const targetSlot = findTraineeMealSlotById(trainee, mealSlotId);
-                if (targetSlot) {
-                  setActiveMealSlot(targetSlot);
-                  setDrawerTab('meal-items');
+                const [cy, cm] = date.split('-').map(Number);
+                if (Number.isFinite(cy) && Number.isFinite(cm)) {
+                  setCalendarCursor({ year: cy, month: cm - 1 });
                 }
+                const { slot: targetSlot } = resolveTraineeMealSlotForEditing(
+                  latestTraineeRef.current,
+                  mealSlotId,
+                  { date }
+                );
+                setDrawerTargetDayType(null);
+                setActiveMealSlot(targetSlot);
+                setDrawerTab('meal-items');
               }}
             />
           </motion.div>
@@ -3738,6 +3765,7 @@ export function TraineeMobileView({
         onOpenMealChat={async ({
           date,
           mealSlotId,
+          dayType,
           focusChat,
           focusCoachEdits,
           highlightMessageId,
@@ -3764,12 +3792,12 @@ export function TraineeMobileView({
               setCalendarCursor({ year: cy, month: cm - 1 });
             }
           }
-          const targetSlot =
-            findTraineeMealSlotById(latestTraineeRef.current, mealSlotId) || {
-              id: mealSlotId,
-              name: 'ארוחה',
-              targets: { calories: 0, protein: 0, carbs: 0, fat: 0 },
-            };
+          const { slot: targetSlot } = resolveTraineeMealSlotForEditing(
+            latestTraineeRef.current,
+            mealSlotId,
+            { date, dayType }
+          );
+          setDrawerTargetDayType(dayType || null);
           setExternalSavedPresetId(null);
           setExternalFocusSavedPresetChat(false);
           setDrawerFocusChat(Boolean(focusChat));
@@ -3817,10 +3845,60 @@ export function TraineeMobileView({
         onMarkSingleRead={onMarkSingleNotificationRead}
       />
 
+      <Modal
+        opened={Boolean(dayTypeSwitchConfirm)}
+        onClose={() => setDayTypeSwitchConfirm(null)}
+        centered
+        size="sm"
+        radius="lg"
+        zIndex={320}
+        title={
+          <span style={{ fontWeight: 800, fontSize: 15 }}>
+            מעבר ל{dayTypeSwitchConfirm?.nextDayType === 'rest' ? 'יום מנוחה' : 'יום אימון'}
+          </span>
+        }
+      >
+        {dayTypeSwitchConfirm && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ fontSize: 13.5, lineHeight: 1.5, color: 'var(--text-2)' }}>
+              בארוחות הבאות כבר תועד תוכן היום והן אינן מופיעות בתפריט יום ה
+              {dayTypeSwitchConfirm.nextDayType === 'rest' ? 'מנוחה' : 'אימון'}:{' '}
+              <strong style={{ color: 'var(--text)' }}>
+                {dayTypeSwitchConfirm.orphanedSlotNames.join(', ')}
+              </strong>
+              . הארוחות יישמרו תחת &ldquo;ארוחות מתפריט קודם&rdquo; וימשיכו להיספר בסך היומי. לעבור בכל זאת?
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                className="btn-surface"
+                onClick={() => setDayTypeSwitchConfirm(null)}
+                style={{ flex: 1, height: 42, fontSize: 14, cursor: 'pointer' }}
+              >
+                ביטול
+              </button>
+              <button
+                type="button"
+                className="btn-volt"
+                onClick={() => {
+                  const next = dayTypeSwitchConfirm.nextDayType;
+                  setDayTypeSwitchConfirm(null);
+                  onUpdateDayType(trainee.id, selectedDate, next);
+                }}
+                style={{ flex: 1, height: 42, fontSize: 14, fontWeight: 700, cursor: 'pointer' }}
+              >
+                עבור לסוג יום זה
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
       <AddMealDrawer
         opened={Boolean(activeMealSlot)}
         onClose={() => {
           setActiveMealSlot(null);
+          setDrawerTargetDayType(null);
           setDrawerFocusChat(false);
           setDrawerFocusCoachEdits(false);
           setDrawerHighlightMsgId(null);
@@ -3833,7 +3911,42 @@ export function TraineeMobileView({
           }
         }}
         mealSlot={activeMealSlot}
-        mealSlotOptions={activeTemplate.meals}
+        {...(() => {
+          const effectiveDrawerDayType: DayType =
+            trainee.enableWorkoutRestSplit &&
+            (dailyLog.dayType === 'rest' ||
+              (!trainee.logs[selectedDate] && drawerTargetDayType === 'rest'))
+              ? 'rest'
+              : 'workout';
+          const effectiveDrawerTpl = getActiveTraineeTemplate(
+            trainee,
+            effectiveDrawerDayType
+          );
+          const effectiveDrawerOrphans = getOrphanedLoggedSlots(
+            dailyLog,
+            effectiveDrawerTpl,
+            trainee
+          );
+          const base = [...effectiveDrawerTpl.meals];
+          const seen = new Set(base.map((m) => m.id));
+          for (const o of effectiveDrawerOrphans) {
+            if (!seen.has(o.slot.id)) {
+              seen.add(o.slot.id);
+              base.push(o.slot);
+            }
+          }
+          if (activeMealSlot && !seen.has(activeMealSlot.id)) {
+            base.push(activeMealSlot);
+          }
+          return {
+            mealSlotOptions: base,
+            isActiveSlotOrphan: Boolean(
+              activeMealSlot &&
+                !effectiveDrawerTpl.meals.some((m) => m.id === activeMealSlot.id)
+            ),
+            dayType: effectiveDrawerDayType,
+          };
+        })()}
         onChangeMealSlot={(slot) => setActiveMealSlot(slot)}
         existingEntry={
           activeMealSlot ? dailyLog.meals[activeMealSlot.id] : undefined

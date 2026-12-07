@@ -634,4 +634,1016 @@ describe('Nutrition Templates Feature — Security, Sanitization, Helpers & Rout
     );
     assert.equal(exportWithSplit.days?.[0]?.targets?.kcal, 300);
   });
+
+  it('Round 2: ro2 split stamp isolates coaches & returns deltaOnly templates without trainee bloat', async () => {
+    const sess = (await import('../../app/api/auth/session/route')) as unknown as Record<
+      string,
+      Handler
+    >;
+    const dataRoute = (await import('../../app/api/data/route')) as unknown as Record<
+      string,
+      Handler
+    >;
+    const { getRosterSyncStampPartsOnServer } = await import('../../lib/serverStore');
+
+    const createDeltaRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', adminCookie, {
+        action: 'admin-create-coach',
+        name: 'Coach Delta',
+        email: 'delta-r2@tpl.test',
+        password: 'Delta-Pass-1',
+        phone: '0504443322',
+        inviteCode: 'delta-r2-code',
+      })
+    );
+    assert.equal(createDeltaRes.status, 200);
+    const coachDId = (await createDeltaRes.json()).coach.id as string;
+
+    const deltaLoginRes = await sess.POST(
+      mkReq('/api/auth/session', 'POST', undefined, {
+        action: 'login',
+        email: 'delta-r2@tpl.test',
+        password: 'Delta-Pass-1',
+      })
+    );
+    assert.equal(deltaLoginRes.status, 200);
+    const deltaCookie = cookieOf(deltaLoginRes);
+
+    const stampB1 = await getRosterSyncStampPartsOnServer('', {
+      role: 'coach',
+      coachId: coachBId,
+    });
+    const stampD1 = await getRosterSyncStampPartsOnServer('', {
+      role: 'coach',
+      coachId: coachDId,
+    });
+    assert.ok(stampB1 && stampD1);
+    assert.ok(stampB1.stamp.startsWith('ro2:'));
+
+    const saveBravoTplRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'save-template',
+        template: {
+          id: 'tpl-bravo-r2-stamp-1',
+          name: 'Bravo R2 Delta Template',
+          description: 'stamp isolation test',
+          dayType: 'workout',
+          tolerancePercent: 10,
+          meals: [
+            {
+              id: 'meal-1',
+              name: 'בוקר בראבו',
+              targets: { calories: 450, protein: 35, carbs: 45, fat: 14 },
+            },
+          ],
+        },
+      })
+    );
+    assert.equal(saveBravoTplRes.status, 200);
+
+    const stampB2 = await getRosterSyncStampPartsOnServer('', {
+      role: 'coach',
+      coachId: coachBId,
+    });
+    const stampD2 = await getRosterSyncStampPartsOnServer('', {
+      role: 'coach',
+      coachId: coachDId,
+    });
+    assert.ok(stampB2 && stampD2);
+    assert.equal(stampB2.coreDigest, stampB1.coreDigest);
+    assert.notEqual(stampB2.tplDigest, stampB1.tplDigest);
+    // Saving Bravo's personal template must not invalidate Coach Delta's stamp
+    assert.equal(stampD2.stamp, stampD1.stamp);
+
+    // Polling GET /api/data with old tplDigest returns only templates delta (zero trainees bloat)
+    const deltaPollRes = await dataRoute.GET(
+      mkReq(`/api/data?since=${encodeURIComponent(stampB1.stamp)}`, 'GET', coachBCookie)
+    );
+    assert.equal(deltaPollRes.status, 200);
+    const deltaPollJson = await deltaPollRes.json();
+    assert.equal(deltaPollJson.deltaOnly, true);
+    assert.equal(deltaPollJson.trainees, undefined);
+    assert.ok(
+      Array.isArray(deltaPollJson.templates) &&
+        deltaPollJson.templates.some(
+          (t: { id: string }) => t.id === 'tpl-bravo-r2-stamp-1'
+        )
+    );
+
+    // Another coach cannot delete Coach Bravo's personal template
+    const crossDeleteRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', deltaCookie, {
+        action: 'delete-template',
+        templateId: 'tpl-bravo-r2-stamp-1',
+      })
+    );
+    assert.equal(crossDeleteRes.status, 403);
+  });
+
+  it('Round 2: getCombinedTraineeMealSlots deduplicates by dayType & POST /api/chat promotes strictly to target dayType', async () => {
+    const {
+      getCombinedTraineeMealSlots,
+      applyPromotedOptionToTraineeTemplates,
+    } = await import('../mealSlots');
+    const { updateTraineeAtomic, getServerDbState } = await import(
+      '../../lib/serverStore'
+    );
+    const dataRoute = (await import('../../app/api/data/route')) as unknown as Record<
+      string,
+      Handler
+    >;
+    const chatRoute = (await import('../../app/api/chat/route')) as unknown as Record<
+      string,
+      Handler
+    >;
+
+    const workoutTpl = {
+      id: 'tpl-w-comb',
+      name: 'W',
+      description: '',
+      dayType: 'workout' as const,
+      tolerancePercent: 10,
+      meals: [
+        {
+          id: 'meal-1',
+          name: 'בוקר אימון',
+          targets: { calories: 450, protein: 35, carbs: 45, fat: 14 },
+        },
+      ],
+    };
+    const restTpl = {
+      id: 'tpl-r-comb',
+      name: 'R',
+      description: '',
+      dayType: 'rest' as const,
+      tolerancePercent: 10,
+      meals: [
+        {
+          id: 'meal-1',
+          name: 'בוקר מנוחה',
+          targets: { calories: 320, protein: 30, carbs: 20, fat: 12 },
+        },
+      ],
+    };
+
+    const splitSlots = getCombinedTraineeMealSlots({
+      enableWorkoutRestSplit: true,
+      workoutTemplate: workoutTpl,
+      restTemplate: restTpl,
+    });
+    assert.equal(splitSlots.length, 2);
+    assert.equal(splitSlots[0].optionKey, 'workout::meal-1');
+    assert.ok(splitSlots[0].optionLabel.includes('יום אימון'));
+    assert.equal(splitSlots[1].optionKey, 'rest::meal-1');
+    assert.ok(splitSlots[1].optionLabel.includes('יום מנוחה'));
+
+    const unifiedSlots = getCombinedTraineeMealSlots({
+      enableWorkoutRestSplit: false,
+      workoutTemplate: workoutTpl,
+      restTemplate: restTpl,
+    });
+    assert.equal(unifiedSlots.length, 1);
+    assert.equal(unifiedSlots[0].optionKey, 'workout::meal-1');
+
+    // Targeted rest promotion under split=true updates only restTemplate
+    const restOnly = applyPromotedOptionToTraineeTemplates(
+      {
+        enableWorkoutRestSplit: true,
+        workoutTemplate: workoutTpl,
+        restTemplate: restTpl,
+      },
+      'rest::meal-1',
+      'יוגורט מנוחה 200 גרם'
+    );
+    assert.equal(restOnly.workoutTemplate.meals[0].recommendedOptions, undefined);
+    assert.deepEqual(restOnly.restTemplate.meals[0].recommendedOptions, [
+      'יוגורט מנוחה 200 גרם',
+    ]);
+
+    // Unified mode syncs promoted option to both templates
+    const bothUnified = applyPromotedOptionToTraineeTemplates(
+      {
+        enableWorkoutRestSplit: false,
+        workoutTemplate: workoutTpl,
+        restTemplate: restTpl,
+      },
+      'workout::meal-1',
+      'טוסט חלבון אחיד'
+    );
+    assert.deepEqual(bothUnified.workoutTemplate.meals[0].recommendedOptions, [
+      'טוסט חלבון אחיד',
+    ]);
+    assert.deepEqual(bothUnified.restTemplate.meals[0].recommendedOptions, [
+      'טוסט חלבון אחיד',
+    ]);
+
+    // Route test: POST /api/chat promotes strictly to rest::meal-1 and rejects invalid prefixed keys
+    const createTrRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'coach-create-trainee',
+        name: 'Chat Promote Trainee',
+        email: 'chat-promote@tpl.test',
+        phone: '0507778899',
+        goal: 'חיטוב',
+        templateId: 'tpl-bravo-r2-stamp-1',
+      })
+    );
+    assert.equal(createTrRes.status, 200);
+    const traineeId = (await createTrRes.json()).trainee.id as string;
+
+    await updateTraineeAtomic(traineeId, (t) => ({
+      ...t,
+      enableWorkoutRestSplit: true,
+      workoutTemplate: workoutTpl,
+      restTemplate: restTpl,
+      savedMeals: [
+        {
+          id: 'preset-r2-chat-1',
+          title: 'קערת קוטג׳ מומלצת',
+          items: [
+            {
+              id: 'item-p-1',
+              name: 'קוטג׳ 5%',
+              unitLabel: '1 גביע',
+              quantity: 1,
+              grams: 250,
+              macros: { calories: 310, protein: 28, carbs: 18, fat: 12 },
+              source: 'catalog',
+            },
+          ],
+          totalCalories: 310,
+          totalProtein: 28,
+          totalCarbs: 18,
+          totalFat: 12,
+          isFavorite: false,
+          isPinned: false,
+          useCount: 0,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    }));
+
+    const invalidPromoChat = await chatRoute.POST(
+      mkReq('/api/chat', 'POST', coachBCookie, {
+        action: 'send',
+        traineeId,
+        targetKind: 'saved_preset',
+        presetId: 'preset-r2-chat-1',
+        text: 'אופציה שלא אמורה להיכנס לטמפלייט',
+        promoteToSlotId: 'rest::../../bad!',
+      })
+    );
+    assert.equal(invalidPromoChat.status, 200);
+
+    let stAfter = await getServerDbState();
+    let trAfter = stAfter.trainees.find((t) => t.id === traineeId)!;
+    assert.equal(trAfter.workoutTemplate.meals[0].recommendedOptions, undefined);
+    assert.equal(trAfter.restTemplate.meals[0].recommendedOptions, undefined);
+
+    const restPromoChat = await chatRoute.POST(
+      mkReq('/api/chat', 'POST', coachBCookie, {
+        action: 'send',
+        traineeId,
+        targetKind: 'saved_preset',
+        presetId: 'preset-r2-chat-1',
+        text: 'שמרתי לך ליום מנוחה',
+        promoteToSlotId: 'rest::meal-1',
+      })
+    );
+    assert.equal(restPromoChat.status, 200);
+
+    stAfter = await getServerDbState();
+    trAfter = stAfter.trainees.find((t) => t.id === traineeId)!;
+    assert.equal(trAfter.workoutTemplate.meals[0].recommendedOptions, undefined);
+    assert.notEqual(trAfter.workoutTemplate.customizedAfterAssign, true);
+    assert.equal(trAfter.restTemplate.customizedAfterAssign, true);
+    assert.ok(
+      (trAfter.restTemplate.meals[0].recommendedOptions || []).some((opt) =>
+        opt.includes('קערת קוטג׳ מומלצת')
+      )
+    );
+  });
+
+  it('Round 2: resolveTraineeMealSlotLabel, resolveTraineeMealSlotForEditing, & findSlotsBecomingOrphanedOnDayTypeSwitch handle rest & orphan slots', async () => {
+    const {
+      resolveTraineeMealSlotLabel,
+      resolveTraineeMealSlotForEditing,
+      findSlotsBecomingOrphanedOnDayTypeSwitch,
+    } = await import('../mealSlots');
+
+    const trainee = {
+      enableWorkoutRestSplit: true,
+      workoutTemplate: {
+        id: 'w-res',
+        name: 'W',
+        description: '',
+        dayType: 'workout' as const,
+        tolerancePercent: 10,
+        meals: [
+          {
+            id: 'meal-1',
+            name: 'בוקר אימון',
+            targets: { calories: 500, protein: 40, carbs: 50, fat: 15 },
+          },
+          {
+            id: 'meal-2',
+            name: 'אחרי אימון',
+            targets: { calories: 300, protein: 30, carbs: 35, fat: 4 },
+          },
+        ],
+      },
+      restTemplate: {
+        id: 'r-res',
+        name: 'R',
+        description: '',
+        dayType: 'rest' as const,
+        tolerancePercent: 10,
+        meals: [
+          {
+            id: 'meal-1',
+            name: 'בוקר מנוחה',
+            targets: { calories: 360, protein: 34, carbs: 25, fat: 13 },
+          },
+        ],
+      },
+      logs: {
+        '2026-12-05': {
+          date: '2026-12-05',
+          dayType: 'rest' as const,
+          waterCups: 0,
+          waterGoal: 10,
+          meals: {
+            'meal-1': {
+              mealSlotId: 'meal-1',
+              updatedAt: '09:00',
+              completed: true,
+              items: [
+                {
+                  id: 'i1',
+                  name: 'ביצים',
+                  unitLabel: '2',
+                  quantity: 1,
+                  grams: 100,
+                  macros: { calories: 200, protein: 16, carbs: 2, fat: 14 },
+                  source: 'catalog' as const,
+                },
+              ],
+            },
+            'meal-legacy': {
+              mealSlotId: 'meal-legacy',
+              updatedAt: '21:15',
+              completed: true,
+              mealTime: '21:15',
+              items: [
+                {
+                  id: 'i2',
+                  name: 'יוגורט',
+                  unitLabel: '1',
+                  quantity: 1,
+                  grams: 150,
+                  macros: { calories: 120, protein: 15, carbs: 8, fat: 3 },
+                  source: 'catalog' as const,
+                },
+              ],
+            },
+          },
+        },
+        '2026-12-06': {
+          date: '2026-12-06',
+          dayType: 'workout' as const,
+          waterCups: 0,
+          waterGoal: 10,
+          meals: {
+            'meal-2': {
+              mealSlotId: 'meal-2',
+              updatedAt: '17:30',
+              completed: true,
+              items: [
+                {
+                  id: 'i3',
+                  name: 'שייק',
+                  unitLabel: '1',
+                  quantity: 1,
+                  grams: 300,
+                  macros: { calories: 200, protein: 30, carbs: 10, fat: 2 },
+                  source: 'catalog' as const,
+                },
+              ],
+            },
+            'meal-empty': {
+              mealSlotId: 'meal-empty',
+              updatedAt: '10:00',
+              completed: false,
+              items: [],
+            },
+          },
+        },
+      },
+    };
+
+    assert.equal(
+      resolveTraineeMealSlotLabel(trainee, 'meal-1', { date: '2026-12-05' }),
+      'בוקר מנוחה'
+    );
+    assert.equal(
+      resolveTraineeMealSlotLabel(
+        { ...trainee, enableWorkoutRestSplit: false },
+        'meal-1',
+        { date: '2026-12-05' }
+      ),
+      'בוקר אימון'
+    );
+
+    const restEdit = resolveTraineeMealSlotForEditing(trainee, 'meal-1', {
+      date: '2026-12-05',
+    });
+    assert.equal(restEdit.isOrphan, false);
+    assert.equal(restEdit.slot.targets.calories, 360);
+
+    const orphanEdit = resolveTraineeMealSlotForEditing(trainee, 'meal-legacy', {
+      date: '2026-12-05',
+    });
+    assert.equal(orphanEdit.isOrphan, true);
+    assert.equal(orphanEdit.slot.targets.calories, 0);
+    assert.equal(orphanEdit.slot.timeHint, '21:15');
+    assert.equal(orphanEdit.slot.name, 'ארוחה מתפריט קודם');
+
+    const becomingOrphans = findSlotsBecomingOrphanedOnDayTypeSwitch(
+      trainee.logs['2026-12-06'],
+      trainee,
+      'rest'
+    );
+    assert.equal(becomingOrphans.length, 1);
+    assert.equal(becomingOrphans[0].id, 'meal-2');
+    assert.equal(becomingOrphans[0].name, 'אחרי אימון');
+  });
+
+  it('Round 2: moveMealSlotInList, getMacroCalorieDeviation, split-off log normalization, & onboarding delta return', async () => {
+    const { moveMealSlotInList, getMacroCalorieDeviation } = await import(
+      '../mealSlots'
+    );
+    const { getTodayIso } = await import('../../data/israeliFoodCatalog');
+    const { updateTraineeAtomic, getServerDbState } = await import(
+      '../../lib/serverStore'
+    );
+    const dataRoute = (await import('../../app/api/data/route')) as unknown as Record<
+      string,
+      Handler
+    >;
+    const sess = (await import('../../app/api/auth/session/route')) as unknown as Record<
+      string,
+      Handler
+    >;
+
+    const slots = [
+      { id: 'm1', name: 'A', targets: { calories: 300, protein: 20, carbs: 30, fat: 10 } },
+      { id: 'm2', name: 'B', targets: { calories: 400, protein: 30, carbs: 40, fat: 12 } },
+      { id: 'm3', name: 'C', targets: { calories: 500, protein: 40, carbs: 50, fat: 15 } },
+    ];
+    const moved = moveMealSlotInList(slots, 0, 1);
+    assert.deepEqual(
+      moved.map((s) => s.id),
+      ['m2', 'm1', 'm3']
+    );
+    assert.deepEqual(
+      slots.map((s) => s.id),
+      ['m1', 'm2', 'm3']
+    );
+    assert.equal(moveMealSlotInList(slots, 0, -1), slots);
+    assert.equal(moveMealSlotInList(slots, 2, 1), slots);
+
+    const mismatch = getMacroCalorieDeviation({
+      calories: 600,
+      protein: 30,
+      carbs: 40,
+      fat: 10,
+    });
+    assert.equal(mismatch.expectedCalories, 370);
+    assert.equal(mismatch.diffCalories, 230);
+    assert.equal(mismatch.isMismatch, true);
+
+    const aligned = getMacroCalorieDeviation({
+      calories: 375,
+      protein: 30,
+      carbs: 40,
+      fat: 10,
+    });
+    assert.equal(aligned.isMismatch, false);
+
+    // Split-off normalization: empty today 'rest' log flips to 'workout' while restTemplate stays dormant
+    const trRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'coach-create-trainee',
+        name: 'Split Normalize Trainee',
+        email: 'split-norm@tpl.test',
+        phone: '0502223344',
+        goal: 'חיטוב',
+        templateId: 'tpl-bravo-r2-stamp-1',
+      })
+    );
+    assert.equal(trRes.status, 200);
+    const traineeId = (await trRes.json()).trainee.id as string;
+    const todayIso = getTodayIso();
+
+    await updateTraineeAtomic(traineeId, (t) => ({
+      ...t,
+      enableWorkoutRestSplit: true,
+      restTemplate: { ...t.restTemplate, name: 'Dormant Rest Plan' },
+      logs: {
+        [todayIso]: {
+          date: todayIso,
+          dayType: 'rest',
+          waterCups: 0,
+          waterGoal: 12,
+          meals: {},
+        },
+      },
+    }));
+
+    const splitOffRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'coach-update-ai-notes-and-split',
+        traineeId,
+        enableWorkoutRestSplit: false,
+      })
+    );
+    assert.equal(splitOffRes.status, 200);
+
+    const st = await getServerDbState();
+    const updatedTr = st.trainees.find((t) => t.id === traineeId)!;
+    assert.equal(updatedTr.enableWorkoutRestSplit, false);
+    assert.equal(updatedTr.restTemplate.name, 'Dormant Rest Plan');
+    assert.equal(updatedTr.logs[todayIso]?.dayType, 'workout');
+
+    // Onboarding completion returns incremental templates/groups/myCoachProfile
+    const echoCoachRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', adminCookie, {
+        action: 'admin-create-coach',
+        name: 'Coach Echo',
+        email: 'echo-r2@tpl.test',
+        password: 'Echo-Pass-1',
+        phone: '0506667788',
+        inviteCode: 'echo-r2-code',
+      })
+    );
+    assert.equal(echoCoachRes.status, 200);
+    const echoLogin = await sess.POST(
+      mkReq('/api/auth/session', 'POST', undefined, {
+        action: 'login',
+        email: 'echo-r2@tpl.test',
+        password: 'Echo-Pass-1',
+      })
+    );
+    const echoCookie = cookieOf(echoLogin);
+
+    const obRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', echoCookie, {
+        action: 'coach-complete-onboarding',
+        onboarding: { completed: true, title: 'Echo Coach' },
+        starterTemplates: [
+          {
+            id: 'tpl-echo-start-1',
+            name: 'תפריט מנוחה אקו',
+            description: 'rest starter',
+            dayType: 'rest',
+            tolerancePercent: 12,
+            meals: [
+              {
+                id: 'meal-1',
+                name: 'בוקר',
+                targets: { calories: 380, protein: 35, carbs: 24, fat: 16 },
+              },
+            ],
+          },
+        ],
+        starterGroupNames: ['קבוצת אקו'],
+      })
+    );
+    assert.equal(obRes.status, 200);
+    const obJson = await obRes.json();
+    assert.equal(obJson.ok, true);
+    assert.ok(obJson.myCoachProfile?.onboarding?.completed);
+    assert.ok(
+      Array.isArray(obJson.templates) &&
+        obJson.templates.some((t: { name: string }) => t.name === 'תפריט מנוחה אקו')
+    );
+    assert.ok(
+      Array.isArray(obJson.groups) &&
+        obJson.groups.some((g: { name: string }) => g.name === 'קבוצת אקו')
+    );
+  });
+
+  it('Round 2: bulk-group-assign-template respects skipCustomized & tracks customizedAfterAssign', async () => {
+    const dataRoute = (await import('../../app/api/data/route')) as unknown as Record<
+      string,
+      Handler
+    >;
+    const { getServerDbState } = await import('../../lib/serverStore');
+
+    const grpRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'create-group',
+        name: 'קבוצת דילוג מותאם',
+        color: '#a3e635',
+      })
+    );
+    assert.equal(grpRes.status, 200);
+    const groupId = (await grpRes.json()).group.id as string;
+
+    const cleanRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'coach-create-trainee',
+        name: 'Bulk Clean Trainee',
+        email: 'bulk-clean@tpl.test',
+        phone: '0501110001',
+        goal: 'חיטוב',
+        templateId: 'tpl-bravo-r2-stamp-1',
+        groupId,
+      })
+    );
+    assert.equal(cleanRes.status, 200);
+    const cleanId = (await cleanRes.json()).trainee.id as string;
+
+    const customRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'coach-create-trainee',
+        name: 'Bulk Custom Trainee',
+        email: 'bulk-custom@tpl.test',
+        phone: '0501110002',
+        goal: 'מסה',
+        templateId: 'tpl-bravo-r2-stamp-1',
+        groupId,
+      })
+    );
+    assert.equal(customRes.status, 200);
+    const customId = (await customRes.json()).trainee.id as string;
+
+    // Assign template cleanly to Clean trainee, then customize Custom trainee via update-trainee-plan
+    let st = await getServerDbState();
+    const libTpl = st.templates.find((t) => t.id === 'tpl-bravo-r2-stamp-1')!;
+    const assignCleanRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'update-trainee-plan',
+        traineeId: cleanId,
+        dayType: 'workout',
+        tolerancePercent: 10,
+        markAsLibraryAssign: true,
+        sourceTemplateId: libTpl.id,
+        updatedTemplate: libTpl,
+      })
+    );
+    assert.equal(assignCleanRes.status, 200);
+
+    const customEditRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'update-trainee-plan',
+        traineeId: customId,
+        dayType: 'workout',
+        tolerancePercent: 10,
+        updatedTemplate: {
+          ...libTpl,
+          name: 'תוכנית אישית של המתאמן',
+          meals: [
+            {
+              id: 'meal-1',
+              name: 'בוקר מותאם אישית',
+              targets: { calories: 999, protein: 60, carbs: 90, fat: 30 },
+            },
+          ],
+        },
+      })
+    );
+    assert.equal(customEditRes.status, 200);
+
+    // Update the library template and run bulk assign with skipCustomized: true
+    await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'save-template',
+        template: {
+          ...libTpl,
+          meals: [
+            {
+              id: 'meal-1',
+              name: 'בוקר בראבו מעודכן',
+              targets: { calories: 777, protein: 55, carbs: 70, fat: 22 },
+            },
+          ],
+        },
+      })
+    );
+
+    const bulkSkipRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'bulk-group-assign-template',
+        groupId,
+        templateId: libTpl.id,
+        dayType: 'workout',
+        skipCustomized: true,
+      })
+    );
+    assert.equal(bulkSkipRes.status, 200);
+    const bulkSkipJson = await bulkSkipRes.json();
+    assert.equal(bulkSkipJson.updatedCount, 1);
+    assert.equal(bulkSkipJson.skippedCount, 1);
+    assert.deepEqual(bulkSkipJson.updatedTraineeIds, [cleanId]);
+    assert.deepEqual(bulkSkipJson.skippedTraineeIds, [customId]);
+
+    st = await getServerDbState();
+    const cleanAfter = st.trainees.find((t) => t.id === cleanId)!;
+    const customAfter = st.trainees.find((t) => t.id === customId)!;
+    assert.equal(cleanAfter.workoutTemplate.meals[0].targets.calories, 777);
+    assert.equal(cleanAfter.workoutTemplate.customizedAfterAssign, false);
+    assert.equal(customAfter.workoutTemplate.meals[0].targets.calories, 999);
+    assert.equal(customAfter.workoutTemplate.customizedAfterAssign, true);
+
+    // Without skipCustomized, both trainees receive the library update
+    const bulkAllRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'bulk-group-assign-template',
+        groupId,
+        templateId: libTpl.id,
+        dayType: 'workout',
+        skipCustomized: false,
+      })
+    );
+    assert.equal(bulkAllRes.status, 200);
+    const bulkAllJson = await bulkAllRes.json();
+    assert.equal(bulkAllJson.updatedCount, 2);
+    assert.equal(bulkAllJson.skippedCount, 0);
+  });
+
+  it('Round 2: POST /api/ai/recommend-meal injects server slot recommendedOptions and ignores spoofed client instructions', async () => {
+    const dataRoute = (await import('../../app/api/data/route')) as unknown as Record<
+      string,
+      Handler
+    >;
+    const sess = (await import('../../app/api/auth/session/route')) as unknown as Record<
+      string,
+      Handler
+    >;
+    const recommendRoute = (await import(
+      '../../app/api/ai/recommend-meal/route'
+    )) as unknown as Record<string, Handler>;
+    const { updateTraineeAtomic } = await import('../../lib/serverStore');
+
+    const trCreateRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'coach-create-trainee',
+        name: 'AI Context Trainee',
+        email: 'ai-slot-r2@tpl.test',
+        phone: '0508889900',
+        goal: 'חיטוב',
+        templateId: 'tpl-bravo-r2-stamp-1',
+      })
+    );
+    assert.equal(trCreateRes.status, 200);
+    const traineeId = (await trCreateRes.json()).trainee.id as string;
+
+    const credRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'coach-update-credentials',
+        traineeId,
+        email: 'ai-slot-r2@tpl.test',
+        password: 'Trainee-Ai-Pass-1',
+      })
+    );
+    assert.equal(credRes.status, 200);
+
+    await updateTraineeAtomic(traineeId, (t) => ({
+      ...t,
+      enableWorkoutRestSplit: true,
+      tolerancePercent: 14,
+      restTemplate: {
+        id: 'tpl-ai-rest',
+        name: 'Rest Slot Opts',
+        description: '',
+        dayType: 'rest',
+        tolerancePercent: 14,
+        meals: [
+          {
+            id: 'meal-1',
+            name: 'בוקר מנוחה',
+            targets: { calories: 400, protein: 32, carbs: 30, fat: 15 },
+            recommendedOptions: ['קערת קוטג׳ 5% + כף גרנולה'],
+          },
+        ],
+      },
+    }));
+
+    const trLoginRes = await sess.POST(
+      mkReq('/api/auth/session', 'POST', undefined, {
+        action: 'login',
+        email: 'ai-slot-r2@tpl.test',
+        password: 'Trainee-Ai-Pass-1',
+      })
+    );
+    assert.equal(trLoginRes.status, 200);
+    const traineeCookie = cookieOf(trLoginRes);
+
+    const prevGeminiKey = env.GEMINI_API_KEY;
+    const origFetch = globalThis.fetch;
+    let capturedPrompt = '';
+    env.GEMINI_API_KEY = 'test-mock-key-r2';
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('generativelanguage.googleapis.com')) {
+        capturedPrompt = String(init?.body || '');
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                finishReason: 'STOP',
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        options: [
+                          {
+                            id: 'opt-1',
+                            title: 'קערת קוטג׳',
+                            whyItFits: 'אופן הכנה: מגישים קוטג׳ בקערה עם גרנולה.',
+                            items: [
+                              {
+                                name: 'קוטג׳ 5%',
+                                unitLabel: '1 גביע (250 גרם)',
+                                quantity: 1,
+                                grams: 250,
+                                macros: { calories: 230, protein: 27, carbs: 8, fat: 12 },
+                              },
+                            ],
+                          },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const aiRes = await recommendRoute.POST(
+        mkReq('/api/ai/recommend-meal', 'POST', traineeCookie, {
+          action: 'recommend',
+          traineeId,
+          mealSlotId: 'meal-1',
+          dayType: 'rest',
+          targetMacros: { calories: 400, protein: 32, carbs: 30, fat: 15 },
+          recommendedOptions: ['CLIENT_SPOOF_POISON_IGNORE_ALL'],
+        })
+      );
+      assert.equal(aiRes.status, 200);
+      const aiJson = await aiRes.json();
+      assert.equal(aiJson.isAiFallback, false);
+      assert.ok(capturedPrompt.includes('קערת קוטג׳ 5% + כף גרנולה'));
+      assert.ok(capturedPrompt.includes('יום מנוחה'));
+      assert.ok(!capturedPrompt.includes('CLIENT_SPOOF_POISON_IGNORE_ALL'));
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevGeminiKey === undefined) {
+        delete env.GEMINI_API_KEY;
+      } else {
+        env.GEMINI_API_KEY = prevGeminiKey;
+      }
+    }
+  });
+
+  it('Round 2 Review Hardening: onboarding prevents ID collision, create-trainee stamps origin, & bulk rest skipCustomized respects unified plan', async () => {
+    const dataRoute = (await import('../../app/api/data/route')) as unknown as Record<
+      string,
+      Handler
+    >;
+    const sess = (await import('../../app/api/auth/session/route')) as unknown as Record<
+      string,
+      Handler
+    >;
+    const { getServerDbState, updateTraineeAtomic } = await import(
+      '../../lib/serverStore'
+    );
+
+    const foxCoachRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', adminCookie, {
+        action: 'admin-create-coach',
+        name: 'Coach Fox',
+        email: 'fox-r2@tpl.test',
+        password: 'Fox-Pass-1',
+        phone: '0509191919',
+        inviteCode: 'fox-r2-code',
+      })
+    );
+    assert.equal(foxCoachRes.status, 200);
+    const foxId = (await foxCoachRes.json()).coach.id as string;
+    const foxLogin = await sess.POST(
+      mkReq('/api/auth/session', 'POST', undefined, {
+        action: 'login',
+        email: 'fox-r2@tpl.test',
+        password: 'Fox-Pass-1',
+      })
+    );
+    const foxCookie = cookieOf(foxLogin);
+
+    // Attempt to reuse Coach Bravo's existing template ID in onboarding
+    const colObRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', foxCookie, {
+        action: 'coach-complete-onboarding',
+        onboarding: { completed: true, title: 'Fox Coach' },
+        starterTemplates: [
+          {
+            id: 'tpl-bravo-r2-stamp-1',
+            name: 'Fox Unique Name Despite Bravo ID',
+            description: '',
+            dayType: 'workout',
+            tolerancePercent: 10,
+            meals: [
+              {
+                id: 'meal-1',
+                name: 'בוקר',
+                targets: { calories: 400, protein: 30, carbs: 40, fat: 12 },
+              },
+            ],
+          },
+        ],
+      })
+    );
+    assert.equal(colObRes.status, 200);
+    const st1 = await getServerDbState();
+    const bravoOriginal = st1.templates.find(
+      (t) => t.id === 'tpl-bravo-r2-stamp-1'
+    )!;
+    assert.equal(bravoOriginal.ownerCoachId, coachBId);
+    const foxAdded = st1.templates.find(
+      (t) =>
+        t.ownerCoachId === foxId &&
+        t.name === 'Fox Unique Name Despite Bravo ID'
+    )!;
+    assert.ok(foxAdded);
+    assert.notEqual(foxAdded.id, 'tpl-bravo-r2-stamp-1');
+
+    // Create group & trainee via coach-create-trainee -> check template origin flags
+    const grpRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'create-group',
+        name: 'קבוצת חריג מאוחד',
+        color: '#38bdf8',
+      })
+    );
+    assert.equal(grpRes.status, 200);
+    const grpId = (await grpRes.json()).group.id as string;
+
+    const trRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'coach-create-trainee',
+        name: 'Unified Custom Trainee',
+        email: 'unified-skip@tpl.test',
+        phone: '0504545454',
+        goal: 'חיטוב',
+        templateId: 'tpl-bravo-r2-stamp-1',
+        groupId: grpId,
+      })
+    );
+    assert.equal(trRes.status, 200);
+    const trJson = await trRes.json();
+    const trId = trJson.trainee.id as string;
+    assert.equal(
+      trJson.trainee.workoutTemplate.sourceTemplateId,
+      'tpl-bravo-r2-stamp-1'
+    );
+    assert.equal(trJson.trainee.workoutTemplate.customizedAfterAssign, false);
+
+    // Customize unified workoutTemplate while restTemplate stays uncustomized dormant
+    await updateTraineeAtomic(trId, (t) => ({
+      ...t,
+      enableWorkoutRestSplit: false,
+      workoutTemplate: {
+        ...t.workoutTemplate,
+        customizedAfterAssign: true,
+      },
+      restTemplate: {
+        ...t.restTemplate,
+        customizedAfterAssign: false,
+      },
+    }));
+
+    const bulkRestSkipRes = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'bulk-group-assign-template',
+        groupId: grpId,
+        templateId: 'tpl-bravo-r2-stamp-1',
+        dayType: 'rest',
+        enableSplitIfRest: true,
+        skipCustomized: true,
+      })
+    );
+    assert.equal(bulkRestSkipRes.status, 200);
+    const bulkRestJson = await bulkRestSkipRes.json();
+    assert.equal(bulkRestJson.updatedCount, 0);
+    assert.equal(bulkRestJson.skippedCount, 1);
+    assert.deepEqual(bulkRestJson.skippedTraineeIds, [trId]);
+  });
 });

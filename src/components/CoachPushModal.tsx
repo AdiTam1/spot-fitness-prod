@@ -10,8 +10,11 @@ import {
   CheckCircle2,
   Loader2,
 } from 'lucide-react';
-import { TraineeProfile } from '@/types/nutrition';
-import { getCombinedTraineeMealSlots } from '@/lib/mealSlots';
+import { DayType, TraineeProfile } from '@/types/nutrition';
+import {
+  decodeCombinedSlotKey,
+  getCombinedTraineeMealSlots,
+} from '@/lib/mealSlots';
 
 interface CoachPushModalProps {
   opened: boolean;
@@ -33,7 +36,7 @@ export function CoachPushModal({
   const [targetScreen, setTargetScreen] = useState<
     'meal' | 'journal' | 'metrics' | 'profile'
   >('meal');
-  const [targetMealSlotId, setTargetMealSlotId] = useState<string>('');
+  const [targetMealSlotKey, setTargetMealSlotKey] = useState<string>('');
   const [sending, setSending] = useState(false);
   const [feedback, setFeedback] = useState<{
     ok: boolean;
@@ -41,11 +44,11 @@ export function CoachPushModal({
   } | null>(null);
 
   const mealSlots = getCombinedTraineeMealSlots(trainee || undefined);
-  const firstSlotId = mealSlots[0]?.id || 'breakfast';
-  const lunchSlotId =
-    mealSlots.find((m) => m.name.includes('צהר'))?.id ||
-    mealSlots[1]?.id ||
-    firstSlotId;
+  const firstSlotKey = mealSlots[0]?.optionKey || 'workout::breakfast';
+  const lunchSlotKey =
+    mealSlots.find((m) => m.name.includes('צהר'))?.optionKey ||
+    mealSlots[1]?.optionKey ||
+    firstSlotKey;
 
   const activeTraineeId = trainee?.id || '';
   const activeTraineeName = trainee?.name || '';
@@ -55,9 +58,9 @@ export function CoachPushModal({
     setTitle(`תזכורת עבור ${activeTraineeName}`);
     setBody(`${activeTraineeName}, עדיין לא הזנת ארוחת בוקר — היכנסי עכשיו`);
     setTargetScreen('meal');
-    setTargetMealSlotId(firstSlotId);
+    setTargetMealSlotKey(firstSlotKey);
     setFeedback(null);
-  }, [activeTraineeId, activeTraineeName, opened, firstSlotId]);
+  }, [activeTraineeId, activeTraineeName, opened, firstSlotKey]);
 
   if (!trainee) return null;
 
@@ -82,14 +85,14 @@ export function CoachPushModal({
       title: `בוקר טוב ${trainee.name}!`,
       body: `${trainee.name}, עדיין לא הזנת ארוחת בוקר — היכנסי עכשיו`,
       screen: 'meal' as const,
-      slotId: firstSlotId,
+      slotId: firstSlotKey,
     },
     {
       label: 'תיעוד צהריים',
       title: `תזכורת צהריים — ${trainee.name}`,
       body: `${trainee.name}, אל תשכחי לתעד את ארוחת הצהריים ביומן`,
       screen: 'meal' as const,
-      slotId: lunchSlotId,
+      slotId: lunchSlotKey,
     },
     {
       label: 'מים וצעדים להיום',
@@ -112,6 +115,14 @@ export function CoachPushModal({
     setSending(true);
     setFeedback(null);
     try {
+      const decodedTarget =
+        targetScreen === 'meal' && targetMealSlotKey
+          ? decodeCombinedSlotKey(targetMealSlotKey)
+          : { slotId: '', dayType: undefined };
+      const cleanDayType: DayType | undefined =
+        decodedTarget.dayType === 'rest' || decodedTarget.dayType === 'workout'
+          ? decodedTarget.dayType
+          : undefined;
       const res = await fetch('/api/push/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -120,7 +131,9 @@ export function CoachPushModal({
           title: title.trim(),
           body: body.trim(),
           targetScreen,
-          targetMealSlotId: targetScreen === 'meal' ? targetMealSlotId : undefined,
+          targetMealSlotId:
+            targetScreen === 'meal' ? decodedTarget.slotId : undefined,
+          targetDayType: targetScreen === 'meal' ? cleanDayType : undefined,
           targetDate: todayIso,
         }),
       });
@@ -225,7 +238,7 @@ export function CoachPushModal({
                   setTitle(p.title);
                   setBody(p.body);
                   setTargetScreen(p.screen);
-                  if (p.slotId) setTargetMealSlotId(p.slotId);
+                  if (p.slotId) setTargetMealSlotKey(p.slotId);
                 }}
                 className="btn-surface"
                 style={{
@@ -281,10 +294,10 @@ export function CoachPushModal({
           {targetScreen === 'meal' && (
             <Select
               label="איזו ארוחה לפתוח?"
-              value={targetMealSlotId}
-              onChange={(val) => setTargetMealSlotId(val || firstSlotId)}
+              value={targetMealSlotKey}
+              onChange={(val) => setTargetMealSlotKey(val || firstSlotKey)}
               data={mealSlots.map((m) => ({
-                value: m.id,
+                value: m.optionKey,
                 label: m.optionLabel,
               }))}
             />
