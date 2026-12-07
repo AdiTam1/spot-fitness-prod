@@ -8,6 +8,7 @@
  * rejected rather than silently ignored. Water is stored in cups (1 cup = 250 ml, 2 decimals), capped at
  * 50 cups/day exactly like the app UI and /api/data.
  */
+import { checkAgentCall } from '@/lib/mcpGuard';
 import { updateTraineeAtomic } from '@/lib/serverStore';
 import type { DailyLog, TraineeProfile } from '@/types/nutrition';
 
@@ -92,35 +93,10 @@ export async function logWaterForTrainee(
     outcome = null; // the updater can run again after a CAS conflict
     const curDay: DailyLog | undefined = t.logs?.[date];
 
-    if (t.status !== 'active') {
-      outcome = { ok: false, code: 'INACTIVE', message: 'Account is not active' };
+    const denied = checkAgentCall(t, opts, 'water:write', now.getTime());
+    if (denied) {
+      outcome = { ok: false, code: denied.code, message: denied.message };
       return t;
-    }
-    if (
-      opts.requiredSessionVersion !== undefined &&
-      Math.max(1, Number(t.sessionVersion) || 1) !== opts.requiredSessionVersion
-    ) {
-      outcome = {
-        ok: false,
-        code: 'REVOKED',
-        message: 'Agent access was revoked (the account credentials changed)',
-      };
-      return t;
-    }
-    if (opts.agentToken) {
-      const e = (t.agentTokens || []).find((x) => x.id === opts.agentToken!.id);
-      const live =
-        e &&
-        !e.revokedAt &&
-        e.hash === opts.agentToken.hash &&
-        !(e.expiresAt && Date.parse(e.expiresAt) <= now.getTime()) &&
-        t.agentAccessDisabled !== true &&
-        e.sv === Math.max(1, Number(t.sessionVersion) || 1) &&
-        e.scopes.includes('water:write');
-      if (!live) {
-        outcome = { ok: false, code: 'REVOKED', message: 'Agent access was revoked' };
-        return t;
-      }
     }
     if ((t.blockedDates || []).includes(date)) {
       outcome = {

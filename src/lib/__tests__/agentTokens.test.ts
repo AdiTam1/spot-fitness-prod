@@ -92,6 +92,8 @@ describe('agent tokens: creation', () => {
     assert.equal((await noPrompt.json()).code, 'PROMPT_ACK_REQUIRED');
     assert.equal((await create({ promptSentToAgent: undefined })).status, 400, 'a missing declaration is refused too');
     assert.equal((await create({ preset: 'everything' })).status, 400);
+    assert.equal((await create({ preset: 'constructor' })).status, 400, 'prototype keys are not presets');
+    assert.equal((await create({ preset: '__proto__' })).status, 400);
     const wrong = await create({ password: 'wrong-password' });
     assert.equal(wrong.status, 403);
     assert.equal((await wrong.json()).code, 'BAD_PASSWORD');

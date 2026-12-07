@@ -201,9 +201,9 @@ async function handlePost(request: NextRequest, ctx: ApiTelemetryContext): Promi
         targetTraineeId: traineeId,
         metadata: {
           ...(agent ? { agentId: agent.entry.id, agentName: agent.entry.name } : { agent: 'static-token' }),
-          ...(result && result.ok
+          ...(result && 'ok' in result && result.ok
             ? { addedMl: result.addedMl, replayed: result.replayed }
-            : result && !result.ok
+            : result && 'code' in result && result.code
               ? { code: result.code }
               : {}),
         },

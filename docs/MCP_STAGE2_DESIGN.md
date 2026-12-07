@@ -1,6 +1,6 @@
 # MCP stage 2 — read/write tools for trainee and coach (DRAFT for owner review)
 
-Status: planning only. No code. Stage 1 (personal agent tokens, `water:write`) is the base.
+Status: phases 2a + 2b (trainee read/write) IMPLEMENTED behind `MCP_AGENT_TOKENS_ENABLED`; 2c/2d (coach) NOT started and need the owner's decisions below. Stage 1 (personal agent tokens, `water:write`) is the base.
 
 ## Goal (owner)
 Expose all read and write actions of the app through MCP, for trainees and for coaches.

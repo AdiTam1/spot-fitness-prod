@@ -1276,8 +1276,8 @@ export interface AuthSessionUser {
 }
 
 
-export type AgentScope = 'water:write';
-export type AgentPreset = 'water_only';
+export type AgentScope = 'water:write' | 'diary:read' | 'diary:write' | 'foods:read';
+export type AgentPreset = 'water_only' | 'diary_read' | 'food_diary';
 
 /** One personal agent token. `hash` is sha256(secret) in hex; the raw token is shown once at creation and never stored. */
 export interface AgentTokenEntry {
