@@ -106,7 +106,7 @@ describe('scope gating', () => {
     const [w, r, f] = [W, R, F];
     assert.deepEqual(await toolNames(w.token), ['log_water']);
     assert.deepEqual(await toolNames(r.token), ['export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'search_food']);
-    assert.deepEqual(await toolNames(f.token), ['add_cardio_session', 'add_food_item', 'export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'log_body', 'log_metrics', 'log_water', 'remove_cardio_session', 'remove_food_item', 'restore_meal_history', 'search_food', 'set_meal_time', 'update_food_item']);
+    assert.deepEqual(await toolNames(f.token), ['add_cardio_session', 'add_food_item', 'export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'log_body', 'log_metrics', 'log_saved_meal', 'log_water', 'remove_cardio_session', 'remove_food_item', 'restore_meal_history', 'search_food', 'set_meal_time', 'update_food_item']);
   });
 
   it('a read-only token cannot call a write tool even by name', async () => {

@@ -32,6 +32,7 @@ import {
 import {
   MAX_SEARCH_RESULTS,
   addFoodItemForAgent,
+  logSavedMealForAgent,
   getDayForAgent,
   getRangeSummaryForAgent,
   logMetricsForAgent,
@@ -61,6 +62,7 @@ export type McpToolName =
   | 'search_food'
   | 'add_food_item'
   | 'remove_food_item'
+  | 'log_saved_meal'
   | 'log_metrics'
   | 'get_meal_history'
   | 'get_steps'
@@ -443,7 +445,7 @@ function registerDiaryTools(
       'search_food',
       {
         title: 'Search foods by name or barcode',
-        description: `Search the public food catalog and the user's personal foods by name, or look up a product by barcode (digits). Returns catalog_id, per-100g values and units. For a PHOTO of a barcode, read the digits yourself from the image and pass them as barcode: the server does not decode images. Prefer add_food_item with a catalog_id over free per-100g values. ${DATA_NOTE}`,
+        description: `Search the public food catalog and the user's personal foods by name and by meaning (a descriptive query like "something sweet with protein" works), or look up a product by barcode (digits). Returns catalog_id, per-100g values and units, plus the user's own saved meals that fit (saved_meals; log one with log_saved_meal). When a saved meal fits, offer it first: it is what the user really eats. For a PHOTO of a barcode, read the digits yourself from the image and pass them as barcode: the server does not decode images. Prefer add_food_item with a catalog_id over free per-100g values. ${DATA_NOTE}`,
         inputSchema: {
           query: z.string().max(80).optional().describe('Food name, Hebrew or English'),
           barcode: z.string().max(20).optional().describe('Barcode digits (EAN/UPC), 6-14 digits'),
@@ -483,6 +485,29 @@ function registerDiaryTools(
         guarded('add_food_item', deps, async () =>
           asToolResult('add_food_item', await addFoodItemForAgent(traineeId, args, ctx), deps, (r) =>
             r.replayed ? 'Already recorded.' : `Added. Meal total: ${(r.slot_totals as { calories: number }).calories} kcal; day total: ${(r.day_consumed as { calories: number }).calories} kcal. item_id: ${r.item_id}`
+          )
+        )
+    );
+    server.registerTool(
+      'log_saved_meal',
+      {
+        title: 'Log one of the user\'s saved meals',
+        description:
+          'Add one of the user\'s saved meals (search_food returns them in saved_meals, matched by name and by meaning) to a meal slot, like the app\'s "add saved meal" button: a saved dish becomes one composite item, a saved meal adds all its items. servings scales it (0.5 = half). Confirm the saved meal, portion and meal with the user first; the change is added to the meal history.',
+        inputSchema: {
+          saved_meal_id: z.string().min(1).max(60).describe('saved_meal_id from search_food.saved_meals'),
+          meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots'),
+          idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC),
+          date: z.string().optional().describe(DATE_DESC),
+          servings: z.number().min(0.25).max(5).optional().describe('Portion of the saved meal (default 1)'),
+          meal_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional().describe('HH:MM it was eaten'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async (args) =>
+        guarded('log_saved_meal', deps, async () =>
+          asToolResult('log_saved_meal', await logSavedMealForAgent(traineeId, args, ctx), deps, (r) =>
+            r.replayed ? 'Already recorded.' : `Added ${(r.added as unknown[]).length} item(s). Meal total: ${(r.slot_totals as { calories: number }).calories} kcal; day total: ${(r.day_consumed as { calories: number }).calories} kcal.`
           )
         )
     );

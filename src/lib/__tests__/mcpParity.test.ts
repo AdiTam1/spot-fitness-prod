@@ -97,7 +97,7 @@ const TOOL_SCOPES: Record<string, string[]> = {
   log_water: ['water:write'],
   get_day: ['diary:read'], get_range_summary: ['diary:read'], get_meal_history: ['diary:read'], get_steps: ['diary:read'], get_body_overview: ['diary:read'], export_meals: ['diary:read'],
   search_food: ['foods:read'],
-  add_food_item: ['diary:write'], remove_food_item: ['diary:write'], log_metrics: ['diary:write'], update_food_item: ['diary:write'], set_meal_time: ['diary:write'],
+  add_food_item: ['diary:write'], log_saved_meal: ['diary:write'], remove_food_item: ['diary:write'], log_metrics: ['diary:write'], update_food_item: ['diary:write'], set_meal_time: ['diary:write'],
   restore_meal_history: ['diary:write'], add_cardio_session: ['diary:write'], remove_cardio_session: ['diary:write'], log_body: ['diary:write'],
   get_preferences: ['prefs:read'],
   set_favorite_food: ['prefs:write'], upsert_serving_tool: ['prefs:write'], delete_serving_tool: ['prefs:write'], upsert_custom_unit: ['prefs:write'], delete_custom_unit: ['prefs:write'],

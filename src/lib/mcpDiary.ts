@@ -22,9 +22,12 @@ import { getActiveTraineeTemplate, resolveTraineeMealSlotForEditing } from '@/li
 import { appendMealHistoryEntry } from '@/lib/mealHistory';
 import { getCardioSessions } from '@/lib/cardio';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
+import { cloneFoodItemWithFreshIds, groupItemsAsCompositeDish, scaleCompositeDishByFactor } from '@/lib/compositeDishes';
 import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL } from '@/lib/itemLimits';
 import { fetchFoodCatalogItemByIdSql } from '@/lib/supabase';
 import { searchSqlAndCachedCatalog } from '@/lib/scrapers/scraperStore';
+import { shouldEscalateToSemanticSearch } from '@/lib/foodSynonyms';
+import { nameMatches, queryVectorLiteral, rankPersonal, semanticSession } from '@/lib/mcpSemantic';
 import { barcodesEqual, normalizeBarcodeInput } from '@/lib/barcode';
 import { findExactBarcodeMatchesDb } from '@/lib/barcodeSearchServer';
 import { lookupLiveBarcodeMatches } from '@/lib/barcodeLookup';
@@ -37,6 +40,7 @@ import type {
   LoggedFoodItem,
   LoggedMealEntry,
   MacroTargets,
+  SavedMealPreset,
   TraineeProfile,
 } from '@/types/nutrition';
 
@@ -288,6 +292,20 @@ export async function getRangeSummaryForAgent(
   };
 }
 
+/** A saved meal (the trainee's own preset) as search_food returns it; log it with log_saved_meal. */
+function projectSavedMeal(p: SavedMealPreset, score: number, match: string) {
+  return {
+    saved_meal_id: p.id,
+    title: safeText(p.title, 90),
+    kind: p.presetKind === 'dish' ? 'dish' : 'meal',
+    items: p.items.slice(0, 12).map((i) => ({ name: safeText(i.name, 60), grams: Math.round(Number(i.grams) || 0) })),
+    items_count: p.items.length,
+    totals: totalsOf(p.items),
+    score: Math.round(score * 100) / 100,
+    match,
+  };
+}
+
 function projectCatalogItem(it: FoodCatalogItem) {
   return {
     catalog_id: String(it.id),
@@ -320,12 +338,12 @@ export async function searchFoodForAgent(
   if (!t) return fail('NOT_FOUND', 'Trainee not found');
   const denied = checkAgentCall(t, ctx, 'foods:read', now.getTime());
   if (denied) return guardFail(denied);
-  const mine = (t.customFoods || []).filter((c) =>
-    rawBarcode ? barcodesEqual(c.barcode, rawBarcode) : safeText(c.name, 140).toLowerCase().includes(query.toLowerCase())
-  );
-  const customOut = mine.slice(0, limit).map((c) => ({ ...projectCatalogItem(c as unknown as FoodCatalogItem), custom: true }));
   try {
     if (rawBarcode) {
+      const customOut = (t.customFoods || [])
+        .filter((c) => barcodesEqual(c.barcode, rawBarcode))
+        .slice(0, limit)
+        .map((c) => ({ ...projectCatalogItem(c as unknown as FoodCatalogItem), custom: true }));
       const session = { id: t.id, email: t.email, name: t.name, role: 'trainee' as const, status: t.status };
       let found = await findExactBarcodeMatchesDb(session, rawBarcode);
       let source = 'database';
@@ -342,10 +360,40 @@ export async function searchFoodForAgent(
         note: found.length === 0 && customOut.length === 0 ? 'No product with this barcode. Ask the user for the product name or per-100g values from the label.' : undefined,
       };
     }
-    const res = await searchSqlAndCachedCatalog({ query, limit: Math.max(8, limit) });
+    // Same approach as the app's search: lexical first, then the semantic (vector) hybrid when the lexical answer is weak
+    // or the query is descriptive. The trainee's own saved meals and personal foods are ranked by name AND meaning.
+    const sem = semanticSession(traineeId, query);
+    const presets = (t.savedMeals || []).filter((p) => p && Array.isArray(p.items) && p.items.length > 0);
+    const customs = t.customFoods || [];
+    const lexical = await searchSqlAndCachedCatalog({ query, limit: Math.max(8, limit) });
+    const lexItems = lexical.items.filter((i) => i?.per100g);
+    const escalate = shouldEscalateToSemanticSearch({
+      query,
+      lexicalStrongHits: lexItems.filter((i) => nameMatches(query, i.name || '')).length,
+      lexicalTotalHits: lexItems.length,
+      isBarcode: false,
+    });
+    const qv = escalate || presets.length > 0 || customs.length > 0 ? await queryVectorLiteral(sem) : null;
+    let catalogItems = lexItems;
+    let semantic = false;
+    if (qv && escalate) {
+      const hybrid = await searchSqlAndCachedCatalog({ query, limit: Math.max(8, limit), queryEmbeddingText: qv.literal, semanticWeight: 1.0 }).catch(() => null);
+      if (hybrid?.usedSemanticRrf && hybrid.items.length > 0) {
+        semantic = true;
+        const seen = new Set<string>();
+        catalogItems = [...hybrid.items, ...lexItems].filter((i) => i?.per100g && !seen.has(i.id) && Boolean(seen.add(i.id)));
+      }
+    }
+    const [rankedCustoms, rankedPresets] = await Promise.all([
+      rankPersonal(sem, qv?.vec ?? null, customs, (c) => safeText(c.name, 140), limit),
+      rankPersonal(sem, qv?.vec ?? null, presets, (p) => `${safeText(p.title, 90)} | ${p.items.slice(0, 12).map((i) => safeText(i.name, 60)).join(', ')}`, Math.min(limit, 10)),
+    ]);
+    const customOut = rankedCustoms.map((r) => ({ ...projectCatalogItem(r.entry as unknown as FoodCatalogItem), custom: true, match: r.match }));
     return {
       ok: true as const,
-      results: [...customOut, ...res.items.filter((i) => i?.per100g).map(projectCatalogItem)].slice(0, limit),
+      results: [...customOut, ...catalogItems.map(projectCatalogItem)].slice(0, limit),
+      saved_meals: rankedPresets.map((r) => projectSavedMeal(r.entry, r.score, r.match)),
+      semantic,
     };
   } catch {
     return fail('UNAVAILABLE', 'Food search is temporarily unavailable');
@@ -589,6 +637,90 @@ export async function addFoodItemForAgent(
             meal_slot_id: slotId,
             item_id: itemId,
             added: projectItem(stamped),
+            slot_totals: totalsOf(nextItems),
+            day_consumed: dayTotalsAll(nextDay),
+            replayed: false,
+          },
+        };
+      },
+    }
+  );
+}
+
+/**
+ * Logs one of the trainee's saved meals (presets) into a meal, the way the app's "add saved meal" button does: a dish
+ * preset with several items becomes one composite dish, a meal preset adds its items; every item gets fresh ids and keeps
+ * `sourcePresetId`. `servings` scales the whole preset (0.25-5).
+ */
+export async function logSavedMealForAgent(
+  traineeId: string,
+  input: { saved_meal_id: string; date?: string; meal_slot_id: string; servings?: number; meal_time?: string; idempotency_key: string },
+  ctx: AgentCallContext,
+  now: Date = new Date()
+) {
+  const date = input.date ?? israelDateKey(now);
+  const slotId = safeText(input.meal_slot_id, 60);
+  const presetId = safeText(input.saved_meal_id, 60);
+  if (!slotId || !presetId) return fail('INVALID_INPUT', 'saved_meal_id (from search_food.saved_meals) and meal_slot_id (from get_day.slots) are required');
+  const servings = input.servings === undefined ? 1 : Number(input.servings);
+  if (!Number.isFinite(servings) || servings < 0.25 || servings > 5) return fail('INVALID_INPUT', 'servings must be between 0.25 and 5');
+  if (input.meal_time !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(input.meal_time)) return fail('INVALID_INPUT', 'meal_time must be HH:MM');
+  const action = `mcp.log_saved_meal:${fingerprint([date, slotId, presetId, servings, input.meal_time ?? ''])}`;
+  return agentWrite<{ date: string; meal_slot_id: string; saved_meal_id: string; added: ReturnType<typeof projectItem>[]; slot_totals: MacroTargets; day_consumed: MacroTargets; replayed: boolean }>(
+    traineeId,
+    ctx,
+    now,
+    {
+      key: input.idempotency_key,
+      action,
+      date,
+      replay: (t) => ({
+        ok: true,
+        date,
+        meal_slot_id: slotId,
+        saved_meal_id: presetId,
+        added: [],
+        slot_totals: totalsOf(t.logs?.[date]?.meals?.[slotId]?.items || []),
+        day_consumed: dayTotalsAll(t.logs?.[date]),
+        replayed: true,
+      }),
+      apply: (t) => {
+        const preset = (t.savedMeals || []).find((p) => p && p.id === presetId);
+        if (!preset || !Array.isArray(preset.items) || preset.items.length === 0) return fail('NOT_FOUND', 'No such saved meal (use search_food and its saved_meals)');
+        const day = t.logs?.[date] ?? emptyDay(t, date);
+        const existing = day.meals?.[slotId];
+        const { isOrphan } = resolveTraineeMealSlotForEditing(t, slotId, { date, dayType: day.dayType });
+        if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee today (see get_day.slots)');
+        const source =
+          preset.presetKind === 'dish' && preset.items.length > 1
+            ? [groupItemsAsCompositeDish(preset.items, preset.title, { sourcePresetId: preset.id })]
+            : preset.items;
+        const added = source.map((it) => {
+          const cloned = cloneFoodItemWithFreshIds(it, 'mcp-pre', { sourcePresetId: preset.id });
+          const scaled = servings === 1 ? cloned : scaleCompositeDishByFactor(cloned, servings);
+          return { ...scaled, ...(input.meal_time ? { itemTime: input.meal_time } : {}) } as LoggedFoodItem;
+        });
+        const prevItems = existing?.items || [];
+        if (prevItems.length + added.length > MAX_ITEMS_PER_MEAL) return fail('MEAL_FULL', 'This meal would exceed the maximum number of items');
+        const nextItems = clampLoggedItems([...prevItems, ...added]);
+        const { history } = appendMealHistoryEntry(existing, nextItems, {
+          kind: 'manual_add',
+          actorId: t.id,
+          actorName: t.name,
+          actorRole: 'trainee',
+          summary: `נוספה ארוחה שמורה דרך סוכן AI: ${safeText(preset.title, 60)}${servings !== 1 ? ` x${servings}` : ''}`,
+        });
+        const meal: LoggedMealEntry = { ...(existing ?? { mealSlotId: slotId, items: [], updatedAt: '' }), mealSlotId: slotId, items: nextItems, history, updatedAt: now.toISOString() };
+        const nextDay: DailyLog = { ...day, meals: { ...(day.meals || {}), [slotId]: meal } };
+        const savedMeals = (t.savedMeals || []).map((p) => (p.id === preset.id ? { ...p, lastUsedAt: now.toISOString() } : p));
+        return {
+          next: { ...t, savedMeals, logs: { ...(t.logs || {}), [date]: nextDay } },
+          result: {
+            ok: true,
+            date,
+            meal_slot_id: slotId,
+            saved_meal_id: preset.id,
+            added: nextItems.slice(prevItems.length).map(projectItem),
             slot_totals: totalsOf(nextItems),
             day_consumed: dayTotalsAll(nextDay),
             replayed: false,
