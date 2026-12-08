@@ -1,10 +1,24 @@
 /**
  * Workout types a trainee may log. The coach chooses them (activityTargets.workoutTypes); when the list is empty the app
- * offers DEFAULT_WORKOUT_TYPES. Server-side checks (MCP, /api/data) read the list from here.
+ * offers DEFAULT_WORKOUT_TYPES. This file is the ONLY place that spells the default list: the trainee and coach screens,
+ * /api/data, the DB loader and the MCP tools all import it (an architecture guard fails the build if a copy appears).
  */
 import type { TraineeProfile } from '@/types/nutrition';
 
 export const DEFAULT_WORKOUT_TYPES: readonly string[] = ['אימון כוח A', 'אימון כוח B', 'Full Body'];
+
+/** Quick-add chips in the coach's activity settings: the defaults first, then more common types. */
+export const WORKOUT_TYPE_SUGGESTIONS: readonly string[] = [
+  ...DEFAULT_WORKOUT_TYPES.slice(0, 2),
+  'אימון כוח C',
+  ...DEFAULT_WORKOUT_TYPES.slice(2),
+  'פלג גוף עליון',
+  'פלג גוף תחתון',
+  'Push (דחיפה)',
+  'Pull (משיכה)',
+  'Legs (רגליים)',
+  'פילאטיס / ליבה',
+];
 
 export function allowedWorkoutTypes(t: Pick<TraineeProfile, 'activityTargets'>): string[] {
   const own = (t.activityTargets?.workoutTypes || []).filter((x) => typeof x === 'string' && x.trim());

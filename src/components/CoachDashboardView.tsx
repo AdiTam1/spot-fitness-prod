@@ -1,5 +1,7 @@
 'use client';
 
+import { defaultActivityTargets } from '@/lib/activityDefaults';
+import { WORKOUT_TYPE_SUGGESTIONS } from '@/lib/workoutTypes';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { GlassDock } from './ui/GlassDock';
 import { SegmentedPill } from './ui/SegmentedPill';
@@ -392,18 +394,7 @@ const GROUP_COLOR_SWATCHES = [
   { label: 'סגול פרימיום', value: '#a855f7' },
 ];
 
-const WORKOUT_TYPE_PRESETS = [
-  'אימון כוח A',
-  'אימון כוח B',
-  'אימון כוח C',
-  'Full Body',
-  'פלג גוף עליון',
-  'פלג גוף תחתון',
-  'Push (דחיפה)',
-  'Pull (משיכה)',
-  'Legs (רגליים)',
-  'פילאטיס / ליבה',
-];
+const WORKOUT_TYPE_PRESETS = WORKOUT_TYPE_SUGGESTIONS;
 
 interface CoachInboxItem {
   key: string;
@@ -4310,13 +4301,7 @@ export function CoachDashboardView({
             {/* שורת שליטה מהירה בימי תשקיף למאמן */}
             {(() => {
               const act = {
-                weeklyWorkoutsTarget: 4,
-                workoutTypes: ['אימון כוח A', 'אימון כוח B', 'Full Body'],
-                weeklyCardioTarget: 3,
-                cardioMode: 'both' as const,
-                cardioTargetMinutes: 35,
-                dailySleepTargetHours: 7.5,
-                dailyStepsTarget: 8000,
+                ...defaultActivityTargets(),
                 ...(selectedTrainee.activityTargets || {}),
               };
 

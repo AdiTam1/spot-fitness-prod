@@ -1,3 +1,4 @@
+import { defaultActivityTargets } from '@/lib/activityDefaults';
 import { runInBackground } from './backgroundWork';
 import crypto from 'crypto';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
@@ -299,18 +300,10 @@ export function mapRowToTrainee(row: Record<string, unknown>): TraineeProfile {
       ? (row.activity_targets as TraineeActivityTargets)
       : undefined;
 
-  const defaultActivityTargets: TraineeActivityTargets = {
-    weeklyWorkoutsTarget: 4,
-    workoutTypes: ['אימון כוח A', 'אימון כוח B', 'Full Body'],
-    weeklyCardioTarget: 3,
-    cardioMode: 'both',
-    cardioTargetMinutes: 35,
-    dailySleepTargetHours: 7.5,
-    dailyStepsTarget: 8000,
-  };
+  const defaultTargets: TraineeActivityTargets = defaultActivityTargets();
 
   const activityTargets: TraineeActivityTargets = {
-    ...defaultActivityTargets,
+    ...defaultTargets,
     ...(embeddedMeta.activityTargets || rowActivityTargets || {}),
     dailyStepsTarget:
       embeddedMeta.activityTargets?.dailyStepsTarget ??

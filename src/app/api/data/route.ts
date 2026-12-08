@@ -71,6 +71,7 @@ import {
   detectTraineeActivityEvents,
 } from '@/lib/coachAlertEngine';
 import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
+import { DEFAULT_WORKOUT_TYPES } from '@/lib/workoutTypes';
 import { revertDisallowedTraineeLogChanges, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
 import {
   buildPlanMealChangeSummary,
@@ -3894,7 +3895,7 @@ async function handleDataPost(
               .map((w: unknown) => sanitizeText(w, 40))
               .filter(Boolean)
               .slice(0, 15)
-          : ['אימון כוח A', 'אימון כוח B', 'Full Body'],
+          : [...DEFAULT_WORKOUT_TYPES],
         weeklyCardioTarget: sanitizeNumber(
           incoming.weeklyCardioTarget,
           0,

@@ -1,5 +1,7 @@
 'use client';
 
+import { defaultActivityTargets } from '@/lib/activityDefaults';
+import { allowedWorkoutTypes } from '@/lib/workoutTypes';
 import { ResilientImage } from './ui/ResilientImage';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { readViewState, writeViewState } from '@/lib/viewState';
@@ -1905,14 +1907,7 @@ export function TraineeMobileView({
 
             {/* Activity Tab (04): weekly orange rings + unified card + Steps Modal trigger */}
             {journalSubTab === 'activity' && (() => {
-              const actTargets = trainee.activityTargets || {
-                weeklyWorkoutsTarget: 4,
-                workoutTypes: ['אימון כוח A', 'אימון כוח B', 'Full Body'],
-                weeklyCardioTarget: 3,
-                cardioMode: 'both' as const,
-                cardioTargetMinutes: 35,
-                dailySleepTargetHours: 7.5,
-              };
+              const actTargets = trainee.activityTargets || defaultActivityTargets();
               const workoutsThisWeek = weekDays.filter((wd) => trainee.logs[wd.iso]?.workoutLog?.completed).length;
               const cardioWeek = cardioTotalsForLogs(trainee.logs, weekDays.map((wd) => wd.iso));
               const weekCardioTargetMinutes = getWeeklyCardioMinutesTarget(actTargets);
@@ -1936,7 +1931,7 @@ export function TraineeMobileView({
                 { key: 'z', label: 'שינה', value: `${sleepDaysMet}/7`, current: sleepDaysMet, target: 7 },
               ];
 
-              const workoutTypes = actTargets.workoutTypes.length > 0 ? actTargets.workoutTypes : ['אימון כוח A', 'אימון כוח B', 'Full Body'];
+              const workoutTypes = allowedWorkoutTypes({ activityTargets: actTargets });
               const stepSleep = (delta: number) => {
                 if (isBlockedDay) return;
                 const base = todaySleep ?? actTargets.dailySleepTargetHours;

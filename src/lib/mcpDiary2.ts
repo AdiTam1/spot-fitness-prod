@@ -27,6 +27,7 @@ import {
 import { israelDateKey } from '@/lib/mcpWater';
 import { appendMealHistoryEntry, stripTransientCoachBadges } from '@/lib/mealHistory';
 import { acknowledgeCoachEdits, coachEditGate } from '@/lib/mcpCoachEdits';
+import { allowedWorkoutTypes } from '@/lib/workoutTypes';
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
 import { buildCardioLog, getCardioSessions, isCardioIntensity, newCardioSessionId } from '@/lib/cardio';
@@ -478,7 +479,7 @@ export async function getBodyOverviewForAgent(traineeId: string, input: { date?:
     activity_targets: a
       ? {
           weekly_workouts: a.weeklyWorkoutsTarget,
-          workout_types: (a.workoutTypes || []).slice(0, 20).map((x) => safeText(x, 40)),
+          workout_types: allowedWorkoutTypes(t).slice(0, 20).map((x) => safeText(x, 40)),
           weekly_cardio_sessions: a.weeklyCardioTarget,
           cardio_mode: a.cardioMode,
           weekly_cardio_minutes: a.weeklyCardioMinutesTarget ?? null,
