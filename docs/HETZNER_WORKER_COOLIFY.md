@@ -104,6 +104,28 @@ docker exec <container> node scripts/catalog-sync-worker.mjs --direct --off-dump
 - **כרטיס "בריאות Worker הלילי"**, שורה "ייבוא Open Food Facts (Dump חודשי)": סטטוס (רץ עכשיו / תקין / נכשל / נראה תקוע / לא עודכן 45 ימים), מתי רץ, ומספרי הריצה (נשמרו / ישראליים / נדחו). הייבוא כותב דופק התקדמות כל כמה דקות (שורת `openfoodfacts_dump` ב-`scraper_sync_checkpoints`), ולכן אפשר לעקוב בזמן אמת, ושורה שלא התעדכנה 30 דקות מסומנת כתקועה.
 - **כרטיס "דוגמאות שדולגו"**: דוגמאות לכל סיבת דחייה (עד 10 לכל סיבה, כי הדאשבורד שומר בסך הכול 30 דוגמאות לכל סיבה על פני כל המקורות) והספירה המלאה לפי סיבה. ניתן לסמן "אל תשמור שוב" לכותרות.
 
+## אינדוקס ארוחות שמורות ומזון אישי (חיפוש סמנטי)
+המשימה מכינה מראש embeddings לכל הארוחות השמורות והמזונות האישיים של כל המתאמנים הפעילים, ושומרת אותם באותה טבלת קאש שהחיפוש בממשק וב-MCP קורא ממנה (`search_query_embeddings`). בלי המשימה הם נוצרים בהדרגה, עד 4 בכל חיפוש. טקסט שכבר קיים בקאש לא נשלח שוב ל-Gemini, ולכן ריצה יומית מוסיפה רק ארוחות חדשות או ארוחות שנערכו. המשימה לא נוגעת במכסת החיפוש של המתאמנים ולא עוברת דרך Vercel.
+
+Scheduled Task:
+
+| שדה | ערך |
+| :--- | :--- |
+| Name | `personal-embeddings-daily` |
+| Command | `node scripts/catalog-sync-worker.mjs --personal-embeddings` |
+| Frequency | `30 2 * * *` (כל יום 02:30 UTC, לפני הסנכרון הלילי) |
+| Timeout (seconds) | `2400` (המשימה עוצרת לבד אחרי 30 דקות, וממשיכה למחרת) |
+
+הרצה ראשונה: קודם ספירה בלבד, בלי קריאות ל-Gemini (ב-SSH), ואז הרצה אמיתית (או `Execute Now` במשימה):
+```bash
+docker exec <container> node scripts/catalog-sync-worker.mjs --personal-embeddings --dry-run
+docker exec <container> node scripts/catalog-sync-worker.mjs --personal-embeddings
+```
+בסוף מודפס סיכום: `trainees`, `texts`, `alreadyCached`, `created`, `missing` (ב-dry-run), `failed`, `stoppedBecause`.
+- `done`: הכל מכוסה. `max_new` / `time`: הגיע לתקרה (`--max-new=3000`, `--max-minutes=30`), והריצה הבאה ממשיכה.
+- `gemini_cooldown`: Gemini החזיר 429 או חריגת מכסה. עוצר בלי להציף, וממשיך בריצה הבאה.
+- `not_configured`: חסר `GEMINI_API_KEY` בסביבת ה-worker. `db_error`: בעיית חיבור ל-Supabase.
+
 ## פתרון תקלות
 - `exit 2` + `[worker-config]`: חסר/שגוי משתנה סביבה.
 - OOM: העלה `--max-old-space-size` ל-`384` ב-`Dockerfile.worker` (שורת `ENV NODE_OPTIONS`) ופרוס מחדש.

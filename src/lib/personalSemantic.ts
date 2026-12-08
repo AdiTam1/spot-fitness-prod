@@ -91,7 +91,7 @@ async function mayCreate(b: Budget): Promise<boolean> {
 }
 
 async function vectorFor(text: string, b: Budget, allowCreate: boolean): Promise<{ v: Float32Array; lit: string } | null> {
-  const key = normalizeSemanticQueryText(text).slice(0, 300);
+  const key = embedKey(text);
   if (key.length < 2) return null;
   const hit = ramVectors.get(key);
   if (hit) return hit;
@@ -108,6 +108,25 @@ async function vectorFor(text: string, b: Budget, allowCreate: boolean): Promise
   } catch {
     return null;
   }
+}
+
+/**
+ * The ONE text a saved meal / personal food is embedded under, shared by the app search, MCP and the worker backfill so
+ * the same entry always hits the same cache row (title up to 90 chars, the first 12 item names up to 60 chars each).
+ */
+export function savedMealEmbedText(title: string, itemNames: readonly string[]): string {
+  return `${String(title || '').slice(0, 90)} | ${itemNames.slice(0, 12).map((n) => String(n || '').slice(0, 60)).join(', ')}`;
+}
+/** Same text from item names that are already cut and joined the same way (the get_trainee_saved_meal_texts RPC). */
+export function savedMealEmbedTextFromJoined(title: string, joinedItemNames: string): string {
+  return `${String(title || '').slice(0, 90)} | ${joinedItemNames}`;
+}
+export function customFoodEmbedText(name: string): string {
+  return String(name || '').slice(0, 140);
+}
+/** The cache key of a text (what the DB cache row is stored under). */
+export function embedKey(text: string): string {
+  return normalizeSemanticQueryText(text).slice(0, 300);
 }
 
 export type SemanticSession = { budget: Budget; query: string };
@@ -171,7 +190,7 @@ export async function savedMealMatchesForSearch(
     if (!texts || texts.length === 0) return [];
     const s = semanticSession(traineeId, query);
     const qv = await queryVectorLiteral(s);
-    const ranked = await rankPersonal(s, qv?.vec ?? null, texts, (e) => `${e.title} | ${e.itemNames}`, 5);
+    const ranked = await rankPersonal(s, qv?.vec ?? null, texts, (e) => savedMealEmbedTextFromJoined(e.title, e.itemNames), 5);
     return ranked.map((r) => ({ id: r.entry.id, score: Math.round(r.score * 100) / 100 }));
   })().catch(() => [] as { id: string; score: number }[]);
   return Promise.race([run, new Promise<{ id: string; score: number }[]>((r) => setTimeout(() => r([]), budgetMs))]);

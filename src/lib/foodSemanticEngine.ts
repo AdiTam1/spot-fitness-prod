@@ -91,6 +91,11 @@ function getRewriteCache(): Map<string, { terms: string[]; expiresAt: number }> 
   return globalThis.__spotScraperRewriteCache;
 }
 
+/** True while Gemini told us to back off (429/quota): batch jobs stop instead of hammering it. */
+export function isQueryEmbedInCooldown(): boolean {
+  return isEmbedInCooldown();
+}
+
 function isEmbedInCooldown(): boolean {
   return Boolean(
     globalThis.__spotEmbedCooldownUntil &&

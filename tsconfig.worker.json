@@ -11,6 +11,7 @@
   },
   "include": [
     "src/workers/catalogSyncEntry.ts",
-    "src/workers/offDumpEntry.ts"
+    "src/workers/offDumpEntry.ts",
+    "src/workers/personalEmbeddingsEntry.ts"
   ]
 }

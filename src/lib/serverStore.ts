@@ -721,7 +721,8 @@ export async function getTraineeSavedMealTexts(traineeId: string): Promise<Saved
   if (!t) return null;
   return (t.savedMeals || [])
     .filter((p) => p && p.id)
-    .map((p) => ({ id: p.id, title: String(p.title || ''), itemNames: (p.items || []).slice(0, 12).map((i) => String(i.name || '')).join(', ') }));
+    // cut like the RPC (title 90, names 60) so the embedding text matches savedMealEmbedText
+    .map((p) => ({ id: p.id, title: String(p.title || '').slice(0, 90), itemNames: (p.items || []).slice(0, 12).map((i) => String(i.name || '').slice(0, 60)).join(', ') }));
 }
 
 export async function getSingleTraineeFromServer(

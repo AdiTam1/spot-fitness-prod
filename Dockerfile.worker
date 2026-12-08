@@ -32,4 +32,5 @@ ENV NODE_OPTIONS="--max-old-space-size=256"
 # Idle by default: the sync is triggered by a Coolify Scheduled Task (docker exec). If the default CMD were the
 # sync itself, a finished container would be restarted by Coolify and re-run the whole sync in a loop.
 # One-off manual run:  docker run --rm --env-file .env <image> node scripts/catalog-sync-worker.mjs --direct
+# Saved-meal / personal-food embeddings (daily task + one-off):  node scripts/catalog-sync-worker.mjs --personal-embeddings
 CMD ["sleep", "infinity"]

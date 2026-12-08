@@ -28,7 +28,7 @@ import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL } from '@/lib/itemLimits';
 import { fetchFoodCatalogItemByIdSql } from '@/lib/supabase';
 import { searchSqlAndCachedCatalog } from '@/lib/scrapers/scraperStore';
 import { shouldEscalateToSemanticSearch } from '@/lib/foodSynonyms';
-import { nameMatches, queryVectorLiteral, rankPersonal, semanticSession } from '@/lib/personalSemantic';
+import { customFoodEmbedText, nameMatches, queryVectorLiteral, rankPersonal, savedMealEmbedText, semanticSession } from '@/lib/personalSemantic';
 import { barcodesEqual, normalizeBarcodeInput } from '@/lib/barcode';
 import { findExactBarcodeMatchesDb } from '@/lib/barcodeSearchServer';
 import { lookupLiveBarcodeMatches } from '@/lib/barcodeLookup';
@@ -394,8 +394,8 @@ export async function searchFoodForAgent(
       }
     }
     const [rankedCustoms, rankedPresets] = await Promise.all([
-      rankPersonal(sem, qv?.vec ?? null, customs, (c) => safeText(c.name, 140), limit),
-      rankPersonal(sem, qv?.vec ?? null, presets, (p) => `${safeText(p.title, 90)} | ${p.items.slice(0, 12).map((i) => safeText(i.name, 60)).join(', ')}`, Math.min(limit, 10)),
+      rankPersonal(sem, qv?.vec ?? null, customs, (c) => customFoodEmbedText(c.name), limit),
+      rankPersonal(sem, qv?.vec ?? null, presets, (p) => savedMealEmbedText(p.title, p.items.map((i) => i.name)), Math.min(limit, 10)),
     ]);
     const customOut = rankedCustoms.map((r) => ({ ...projectCatalogItem(r.entry as unknown as FoodCatalogItem), custom: true, match: r.match }));
     return {

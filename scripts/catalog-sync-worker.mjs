@@ -23,6 +23,9 @@
  *                                (~14 GB gz streamed, niced; replaces the rate-limited OFF API crawl).
  *                                Extras: --max-minutes=150  --dry-run  --limit=N (stop after N Israeli products)
  *                                Pair the nightly task with SPOT_SKIP_OFF_API=1 to skip the OFF API step.
+ *   --personal-embeddings        Embed every active trainee's saved meals and personal foods into the shared search cache
+ *                                (semantic saved-meal search). Re-runs only embed new/changed texts.
+ *                                Extras: --max-new=3000  --max-minutes=30  --dry-run (count what is missing)
  *
  * Env (direct mode):
  *   SUPABASE_URL                 Public HTTPS URL (https://fitness-db.spot-base.com) — no /rest/v1 suffix
@@ -77,6 +80,9 @@ function parseArgs(argv) {
     maxImageBatches: 160,
     maxEmbedBatches: 40,
     offDump: false,
+    personalEmbeddings: false,
+    maxNew: 3000,
+    maxMinutesSet: false,
     dryRun: false,
     maxMinutes: 150,
     limit: 0,
@@ -84,8 +90,13 @@ function parseArgs(argv) {
   for (const arg of argv.slice(2)) {
     if (arg === '--direct') opts.direct = true;
     else if (arg === '--off-dump') opts.offDump = true;
+    else if (arg === '--personal-embeddings') opts.personalEmbeddings = true;
+    else if (arg.startsWith('--max-new=')) opts.maxNew = Math.max(1, Number(arg.slice(10)) || 3000);
     else if (arg === '--dry-run') opts.dryRun = true;
-    else if (arg.startsWith('--max-minutes=')) opts.maxMinutes = Math.max(1, Number(arg.slice(14)) || 150);
+    else if (arg.startsWith('--max-minutes=')) {
+      opts.maxMinutes = Math.max(1, Number(arg.slice(14)) || 150);
+      opts.maxMinutesSet = true;
+    }
     else if (arg.startsWith('--limit=')) opts.limit = Math.max(0, Number(arg.slice(8)) || 0);
     else if (arg === '--force') opts.force = true;
     else if (arg === '--skip-catalog') opts.skipCatalog = true;
@@ -120,7 +131,8 @@ function registerBuildWorkerAliasHook() {
 function ensureWorkerCompiled() {
   const entryJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'catalogSyncEntry.js');
   const offDumpJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'offDumpEntry.js');
-  if (fs.existsSync(entryJs) && fs.existsSync(offDumpJs)) return entryJs;
+  const personalJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'personalEmbeddingsEntry.js');
+  if (fs.existsSync(entryJs) && fs.existsSync(offDumpJs) && fs.existsSync(personalJs)) return entryJs;
 
   console.log('[worker-boot] Compiling TypeScript worker via tsc -p tsconfig.worker.json...');
   const tscBin = path.join(
@@ -313,6 +325,22 @@ async function main() {
 
   if (opts.apiUrl && !opts.direct) {
     await runHttpApiBatchLoop(opts);
+    return;
+  }
+
+  if (opts.personalEmbeddings) {
+    assertDirectModeEnv();
+    ensureWorkerCompiled();
+    registerBuildWorkerAliasHook();
+    const require = Module.createRequire(import.meta.url);
+    const { runPersonalEmbeddingsBackfill } = require(path.join(REPO_ROOT, 'build-worker', 'workers', 'personalEmbeddingsEntry.js'));
+    const result = await runPersonalEmbeddingsBackfill({
+      maxNew: opts.maxNew,
+      maxMinutes: opts.maxMinutesSet ? opts.maxMinutes : 30,
+      dryRun: opts.dryRun,
+    });
+    console.log('[personal-embeddings] Complete:', JSON.stringify(result, null, 2));
+    if (['db_error', 'too_many_failures', 'not_configured'].includes(result.stoppedBecause)) process.exitCode = 1;
     return;
   }
 

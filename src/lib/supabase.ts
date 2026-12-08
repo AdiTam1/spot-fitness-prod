@@ -4300,6 +4300,38 @@ export async function getCachedQueryEmbeddingTextSql(
 }
 
 /**
+ * Worker only: writes one row of the shared query-embedding cache and WAITS for it (getOrCreateQueryEmbeddingText writes in
+ * the background, which a batch job that exits right after would lose).
+ */
+export async function upsertCachedQueryEmbeddingAwaited(queryNorm: string, raw: string, vectorText: string): Promise<boolean> {
+  if (!supabase || !queryNorm) return false;
+  const { error } = await supabase.rpc('upsert_cached_query_embedding', {
+    p_query_norm: queryNorm,
+    p_query_raw: raw.trim().slice(0, 160),
+    p_vector_text: vectorText,
+  });
+  return !error;
+}
+
+/** Worker only: active trainee ids, one page at a time (id + status columns only, never the heavy logs). */
+export async function listActiveTraineeIdsPage(offset: number, pageSize = 500): Promise<{ ids: string[]; rows: number } | null> {
+  if (!supabase) return null;
+  const { data, error } = await supabase
+    .from('trainees')
+    .select('id, status')
+    .order('id', { ascending: true })
+    .range(offset, offset + pageSize - 1);
+  if (error) return null;
+  const rows = Array.isArray(data) ? data : [];
+  // `rows` (before the status filter) tells the caller whether another page exists.
+  const ids = rows
+    .filter((r) => (r as { status?: unknown }).status === 'active')
+    .map((r) => String((r as { id?: unknown }).id || ''))
+    .filter(Boolean);
+  return { ids, rows: rows.length };
+}
+
+/**
  * משיג או יוצר Embedding לשאילתת חיפוש אחת ושומר אותו אסינכרונית בקאש DB משותף לכל המשתמשים.
  */
 export async function getOrCreateQueryEmbeddingText(
