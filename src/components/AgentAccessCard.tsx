@@ -30,12 +30,13 @@ interface ListResponse {
   serverUrl: string;
 }
 
-const PRESET_LABELS: Record<string, string> = { water_only: 'מים בלבד', diary_read: 'קריאת יומן', food_diary: 'יומן מלא (קריאה וכתיבה)' };
-type PresetId = 'water_only' | 'diary_read' | 'food_diary';
+const PRESET_LABELS: Record<string, string> = { water_only: 'מים בלבד', diary_read: 'קריאת יומן', food_diary: 'יומן מלא (קריאה וכתיבה)', full_access: 'גישה מלאה' };
+type PresetId = 'water_only' | 'diary_read' | 'food_diary' | 'full_access';
 const PRESET_OPTIONS: { id: PresetId; title: string; desc: string }[] = [
   { id: 'water_only', title: 'מים בלבד', desc: 'הסוכן יוכל רק להוסיף מים ליומן של היום. הוא לא יראה את הנתונים שלך.' },
   { id: 'diary_read', title: 'קריאת יומן', desc: 'הסוכן יראה את היומן שלך (ארוחות, מים, משקל, יעדים) ויחפש במאגר המזון, אבל לא ישנה שום דבר.' },
   { id: 'food_diary', title: 'יומן מלא (קריאה וכתיבה)', desc: 'קריאה, וגם הוספה והסרה של אוכל, מים, משקל, שינה ואימון, להיום ועד 14 ימים אחורה. לא משנה סיסמה, תוכנית או הגדרות, ולא מוחק חשבון. כל שינוי באוכל נשמר בהיסטוריית הארוחה וניתן לבטל אותו.' },
+  { id: 'full_access', title: 'גישה מלאה', desc: 'כל מה שביומן המלא, ובנוסף מועדפים, כלי הגשה ויחידות מידה, מוצרים אישיים והגדרות התראות (הפעלת התראות רק אם אישרת אותן במכשיר). עדיין בלי שינוי סיסמה, ניהול סוכנים או מחיקת חשבון.' },
 ];
 const EXPIRY_OPTIONS = [
   { value: '', label: 'ללא תפוגה' },

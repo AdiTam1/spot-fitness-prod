@@ -40,7 +40,7 @@ function mk(url: string, method: string, headers: Record<string, string>, body?:
   if (body !== undefined) h['content-type'] = 'application/json';
   return new NextRequest(`http://localhost${url}`, { method, headers: h, body: body !== undefined ? JSON.stringify(body) : undefined });
 }
-async function newToken(preset: 'water_only' | 'diary_read' | 'food_diary'): Promise<{ token: string; id: string }> {
+async function newToken(preset: 'water_only' | 'diary_read' | 'food_diary' | 'full_access'): Promise<{ token: string; id: string }> {
   const r = await mgmt.POST(
     mk('/api/agent-tokens', 'POST', { cookie }, { action: 'create', name: preset, preset, password: PASSWORD, acknowledgedNoPaste: true, promptSentToAgent: true })
   );
@@ -416,6 +416,97 @@ describe('editing, history, cardio, steps, body, export', () => {
   it('read-only tokens cannot use the new write tools', async () => {
     for (const [name, args] of [['update_food_item', { meal_slot_id: 'slot-b', item_id: 'x', grams: 5 }], ['set_meal_time', { meal_slot_id: 'slot-b', meal_time: '08:00' }], ['log_body', { weight_kg: 70 }], ['add_cardio_session', { intensity: 'slow-walk', duration_minutes: 20 }]] as const) {
       const res = await call(R.token, name, { ...args, idempotency_key: key() });
+      assert.ok(res.isError || res.error, `${name}: ${res.raw}`);
+    }
+  });
+});
+
+describe('preferences, personal foods, barcode, push prefs (full access)', () => {
+  let P: { token: string; id: string };
+  before(async () => {
+    await mgmt.POST(mk('/api/agent-tokens', 'POST', { cookie }, { action: 'revoke-all' }));
+    P = await newToken('full_access');
+  });
+
+  it('full_access lists the preference tools; food_diary does not', async () => {
+    const names = await toolNames(P.token);
+    for (const n of ['get_preferences', 'set_favorite_food', 'upsert_serving_tool', 'delete_serving_tool', 'upsert_custom_unit', 'delete_custom_unit', 'upsert_custom_food', 'delete_custom_food', 'set_push_prefs', 'update_food_item', 'log_body']) {
+      assert.ok(names.includes(n), n);
+    }
+    const f = await newToken('food_diary');
+    assert.ok(!(await toolNames(f.token)).includes('get_preferences'));
+    assert.ok(!(await toolNames(f.token)).includes('upsert_custom_food'));
+  });
+
+  it('personal foods: create, search by name and barcode, log, edit, delete (and clean the favorite)', async () => {
+    const mkFood = await call(P.token, 'upsert_custom_food', { name: 'Protein bar test', calories: 200, protein: 20, carbs: 20, fat: 6, input_mode: 'serving', serving_label: 'bar', serving_grams: 50, barcode: '7290000000001', idempotency_key: key() });
+    assert.equal(mkFood.isError, false, mkFood.raw);
+    const id = mkFood.data!.food.id as string;
+    assert.equal(mkFood.data!.food.per_100g.calories, 400, 'per-serving values are converted to per 100 g');
+    const byName = await call(P.token, 'search_food', { query: 'Protein bar' });
+    assert.equal(byName.data!.results[0].catalog_id, id);
+    assert.equal(byName.data!.results[0].custom, true);
+    const byCode = await call(P.token, 'search_food', { barcode: '7290000000001' });
+    assert.equal(byCode.isError, false, byCode.raw);
+    assert.equal(byCode.data!.results[0].catalog_id, id);
+    assert.equal((await call(P.token, 'search_food', { barcode: 'abc' })).isError, true);
+    assert.equal((await call(P.token, 'search_food', {})).isError, true);
+    const add = await call(P.token, 'add_food_item', { meal_slot_id: 'slot-b', grams: 50, catalog_id: id, idempotency_key: key() });
+    assert.equal(add.isError, false, add.raw);
+    assert.equal(add.data!.added.calories, 200);
+    assert.equal((await call(P.token, 'set_favorite_food', { food_id: id, favorite: true, idempotency_key: key() })).isError, false);
+    const edit = await call(P.token, 'upsert_custom_food', { id, name: 'Protein bar test', calories: 220, protein: 20, carbs: 20, fat: 6, input_mode: 'serving', serving_label: 'bar', serving_grams: 50, idempotency_key: key() });
+    assert.equal(edit.data!.food.per_100g.calories, 440);
+    const prefs = await call(P.token, 'get_preferences', {});
+    assert.equal(prefs.data!.favorites[0].name, 'Protein bar test');
+    assert.equal((await call(P.token, 'delete_custom_food', { id, idempotency_key: key() })).isError, false);
+    const after = await call(P.token, 'get_preferences', {});
+    assert.equal(after.data!.custom_foods.length, 0);
+    assert.equal(after.data!.favorites.length, 0, 'the favorite goes with the food');
+    assert.match((await call(P.token, 'delete_custom_food', { id, idempotency_key: key() })).text, /NOT_FOUND/);
+    assert.equal((await call(P.token, 'upsert_custom_food', { name: 'x', calories: 1, protein: 0, carbs: 0, fat: 0, idempotency_key: key() })).isError, true, 'too-short name');
+  });
+
+  it('favorites need a real food; serving tools and units can be created, edited and deleted', async () => {
+    assert.equal((await call(P.token, 'set_favorite_food', { food_id: 'no-such-food-id', favorite: true, idempotency_key: key() })).isError, true);
+    assert.equal((await call(P.token, 'set_favorite_food', { food_id: catalogId, favorite: true, idempotency_key: key() })).isError, false);
+    const tool = await call(P.token, 'upsert_serving_tool', { name: 'Blue bowl', kind: 'bowl', volume_ml: 400, idempotency_key: key() });
+    assert.equal(tool.isError, false, tool.raw);
+    const toolId = tool.data!.tool.id as string;
+    const renamed = await call(P.token, 'upsert_serving_tool', { id: toolId, name: 'Big blue bowl', kind: 'bowl', volume_ml: 500, idempotency_key: key() });
+    assert.equal(renamed.data!.tool.volume_ml, 500);
+    assert.match((await call(P.token, 'upsert_serving_tool', { id: 'nope', name: 'x', idempotency_key: key() })).text, /NOT_FOUND/);
+    const unit = await call(P.token, 'upsert_custom_unit', { unit_name: 'big scoop', grams: 45, serving_tool_id: toolId, idempotency_key: key() });
+    assert.equal(unit.isError, false, unit.raw);
+    assert.equal((await call(P.token, 'upsert_custom_unit', { unit_name: 'bad', grams: 45, serving_tool_id: 'missing', idempotency_key: key() })).isError, true);
+    assert.equal((await call(P.token, 'upsert_custom_unit', { unit_name: 'bad', grams: 99999, idempotency_key: key() })).isError, true);
+    assert.equal((await call(P.token, 'delete_serving_tool', { id: toolId, idempotency_key: key() })).isError, false);
+    const prefs = await call(P.token, 'get_preferences', {});
+    assert.equal(prefs.data!.serving_tools.length, 0);
+    assert.equal(prefs.data!.custom_units[0].serving_tool_id, null, 'the unit keeps its grams but loses the link');
+    assert.equal((await call(P.token, 'delete_custom_unit', { id: unit.data!.unit.id, idempotency_key: key() })).isError, false);
+    assert.equal((await call(P.token, 'get_preferences', {})).data!.custom_units.length, 0);
+  });
+
+  it('notifications: turning on is refused without an allowed device; turning off always works', async () => {
+    const PN = await newToken('full_access'); // per-token rate limit: fresh token
+    const on = await call(PN.token, 'set_push_prefs', { coach_messages: true, idempotency_key: key() });
+    assert.match(on.text, /NOT_ENABLED_ON_DEVICE/);
+    const off = await call(PN.token, 'set_push_prefs', { coach_messages: false, ai_meal_ready: false, idempotency_key: key() });
+    assert.equal(off.isError, false, off.raw);
+    assert.equal(off.data!.push.coach_messages, false);
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, fcmTokens: [{ token: 'x'.repeat(30), createdAt: new Date().toISOString() } as never] }));
+    const ok = await call(PN.token, 'set_push_prefs', { coach_messages: true, idempotency_key: key() });
+    assert.equal(ok.isError, false, ok.raw);
+    assert.equal(ok.data!.push.coach_messages, true);
+    assert.equal((await call(PN.token, 'get_preferences', {})).data!.push.device_push_enabled, true);
+    { const r3 = await call(PN.token, 'set_push_prefs', { idempotency_key: key() }); assert.equal(r3.isError, true, r3.raw); }
+  });
+
+  it('a food_diary token cannot touch preferences even by name', async () => {
+    const f = await newToken('food_diary');
+    for (const [name, args] of [['get_preferences', {}], ['set_favorite_food', { food_id: catalogId, favorite: true }], ['upsert_custom_food', { name: 'abc', calories: 1, protein: 0, carbs: 0, fat: 0 }], ['set_push_prefs', { coach_messages: false }]] as const) {
+      const res = await call(f.token, name, { ...args, idempotency_key: key() });
       assert.ok(res.isError || res.error, `${name}: ${res.raw}`);
     }
   });

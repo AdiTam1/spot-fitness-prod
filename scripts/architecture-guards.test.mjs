@@ -234,7 +234,8 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
     const storeCode = stripComments(readRepoFile('src/lib/scrapers/scraperStore.ts'));
     assert.equal(/\bMAX_CATALOG_ITEMS\b/.test(storeCode), false);
 
-    const customFoodCode = stripComments(readRepoFile('src/app/api/food/custom/route.ts'));
+    // the item builder (with its image checks) lives in a shared lib so the MCP tools use the same validation
+    const customFoodCode = stripComments(readRepoFile('src/app/api/food/custom/route.ts') + '\n' + readRepoFile('src/lib/customFoodBuild.ts'));
     assert.ok(customFoodCode.includes('extractMediaPathFromUrl('));
 
     const sbCode = stripComments(readRepoFile('src/lib/supabase.ts'));

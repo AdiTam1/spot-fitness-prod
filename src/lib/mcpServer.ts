@@ -6,6 +6,17 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
+  deleteCustomFoodForAgent,
+  deleteCustomUnitForAgent,
+  deleteServingToolForAgent,
+  getPrefsForAgent,
+  setFavoriteForAgent,
+  setPushPrefsForAgent,
+  upsertCustomFoodForAgent,
+  upsertCustomUnitForAgent,
+  upsertServingToolForAgent,
+} from '@/lib/mcpPrefs';
+import {
   addCardioSessionForAgent,
   exportMealsForAgent,
   getBodyOverviewForAgent,
@@ -51,7 +62,16 @@ export type McpToolName =
   | 'restore_meal_history'
   | 'add_cardio_session'
   | 'remove_cardio_session'
-  | 'log_body';
+  | 'log_body'
+  | 'get_preferences'
+  | 'set_favorite_food'
+  | 'upsert_serving_tool'
+  | 'delete_serving_tool'
+  | 'upsert_custom_unit'
+  | 'delete_custom_unit'
+  | 'upsert_custom_food'
+  | 'delete_custom_food'
+  | 'set_push_prefs';
 
 export interface McpServerDeps {
   /** Revocation pin, see logWaterForTrainee. */
@@ -254,21 +274,150 @@ function registerDiaryTools(
       async (a) => guarded('export_meals', deps, async () => asToolResult('export_meals', await exportMealsForAgent(traineeId, a, ctx), deps, (r) => `${(r.days as unknown[]).length} days with meals.`))
     );
   }
+  if (scopes.includes('prefs:read')) {
+    server.registerTool(
+      'get_preferences',
+      {
+        title: 'Favorites, serving tools, units, personal foods, notifications',
+        description: `The user's favorite foods, serving tools (plates, bowls, cups...), custom units, personal foods, and notification settings (with whether any device allowed push). ${DATA_NOTE}`,
+        inputSchema: {},
+        annotations: readOnly,
+      },
+      async () => guarded('get_preferences', deps, async () => asToolResult('get_preferences', await getPrefsForAgent(traineeId, ctx), deps, () => 'Preferences.'))
+    );
+  }
+  if (scopes.includes('prefs:write')) {
+    const wAnn2 = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+    const IDEM2 = z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC);
+    server.registerTool(
+      'set_favorite_food',
+      {
+        title: 'Add or remove a favorite food',
+        description: 'Mark a food (catalog_id from search_food, or a personal food id) as favorite, or remove it. At most 50 favorites.',
+        inputSchema: { food_id: z.string().min(1).max(120), favorite: z.boolean(), idempotency_key: IDEM2 },
+        annotations: wAnn2,
+      },
+      async (a) => guarded('set_favorite_food', deps, async () => asToolResult('set_favorite_food', await setFavoriteForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already recorded.' : `Saved. ${r.favorites_count} favorites.`)))
+    );
+    server.registerTool(
+      'upsert_serving_tool',
+      {
+        title: 'Create or edit a serving tool (plate, bowl, cup...)',
+        description: 'Create a serving tool, or edit one by id (from get_preferences). kind: plate | bowl | box | cup | spoon | custom. Used by the app to estimate portions.',
+        inputSchema: {
+          id: z.string().max(60).optional().describe('Omit to create'),
+          name: z.string().min(1).max(60),
+          kind: z.enum(['plate', 'bowl', 'box', 'cup', 'spoon', 'custom']).optional(),
+          diameter_cm: z.number().min(2).max(60).optional(),
+          depth_cm: z.number().min(0.5).max(40).optional(),
+          volume_ml: z.number().min(5).max(5000).optional(),
+          default_food_grams: z.number().min(1).max(3000).optional(),
+          notes: z.string().max(180).optional(),
+          idempotency_key: IDEM2,
+        },
+        annotations: wAnn2,
+      },
+      async (a) => guarded('upsert_serving_tool', deps, async () => asToolResult('upsert_serving_tool', await upsertServingToolForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already recorded.' : 'Saved.')))
+    );
+    server.registerTool(
+      'delete_serving_tool',
+      {
+        title: 'Delete a serving tool',
+        description: 'Delete a serving tool by id. Units that used it keep their grams. Confirm with the user first.',
+        inputSchema: { id: z.string().min(1).max(60), idempotency_key: IDEM2 },
+        annotations: { ...wAnn2, destructiveHint: true },
+      },
+      async (a) => guarded('delete_serving_tool', deps, async () => asToolResult('delete_serving_tool', await deleteServingToolForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already deleted.' : 'Deleted.')))
+    );
+    server.registerTool(
+      'upsert_custom_unit',
+      {
+        title: 'Create or edit a custom unit of measure',
+        description: 'A named unit with its weight in grams (e.g. "slice" = 30 g), optionally for foods whose name contains food_name_keyword, optionally tied to a serving tool. Edit by id (from get_preferences).',
+        inputSchema: {
+          id: z.string().max(60).optional().describe('Omit to create'),
+          unit_name: z.string().min(1).max(60),
+          grams: z.number().min(1).max(3000),
+          food_name_keyword: z.string().max(60).optional(),
+          serving_tool_id: z.string().max(60).optional(),
+          notes: z.string().max(140).optional(),
+          idempotency_key: IDEM2,
+        },
+        annotations: wAnn2,
+      },
+      async (a) => guarded('upsert_custom_unit', deps, async () => asToolResult('upsert_custom_unit', await upsertCustomUnitForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already recorded.' : 'Saved.')))
+    );
+    server.registerTool(
+      'delete_custom_unit',
+      {
+        title: 'Delete a custom unit',
+        description: 'Delete a custom unit by id. Confirm with the user first.',
+        inputSchema: { id: z.string().min(1).max(60), idempotency_key: IDEM2 },
+        annotations: { ...wAnn2, destructiveHint: true },
+      },
+      async (a) => guarded('delete_custom_unit', deps, async () => asToolResult('delete_custom_unit', await deleteCustomUnitForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already deleted.' : 'Deleted.')))
+    );
+    server.registerTool(
+      'upsert_custom_food',
+      {
+        title: 'Create or edit a personal food',
+        description: 'A food only this user sees (not shared with other trainees; sharing is a coach feature). input_mode "per100g": calories/protein/carbs/fat are per 100 g. input_mode "serving": they are per ONE serving of serving_grams (serving_label e.g. "bar"). Edit by id (from get_preferences). Then use its id as catalog_id in add_food_item.',
+        inputSchema: {
+          id: z.string().max(80).optional().describe('Omit to create'),
+          name: z.string().min(2).max(140),
+          brand: z.string().max(70).optional(),
+          category: z.string().max(60).optional(),
+          barcode: z.string().max(20).optional(),
+          input_mode: z.enum(['per100g', 'serving']).optional(),
+          calories: z.number().min(0).max(10000),
+          protein: z.number().min(0).max(1000),
+          carbs: z.number().min(0).max(1000),
+          fat: z.number().min(0).max(1000),
+          serving_label: z.string().max(50).optional(),
+          serving_grams: z.number().min(1).max(5000).optional(),
+          idempotency_key: IDEM2,
+        },
+        annotations: wAnn2,
+      },
+      async (a) => guarded('upsert_custom_food', deps, async () => asToolResult('upsert_custom_food', await upsertCustomFoodForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already recorded.' : 'Saved.')))
+    );
+    server.registerTool(
+      'delete_custom_food',
+      {
+        title: 'Delete a personal food',
+        description: 'Delete a personal food by id. Meals already logged keep their values. Confirm with the user first.',
+        inputSchema: { id: z.string().min(1).max(80), idempotency_key: IDEM2 },
+        annotations: { ...wAnn2, destructiveHint: true },
+      },
+      async (a) => guarded('delete_custom_food', deps, async () => asToolResult('delete_custom_food', await deleteCustomFoodForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already deleted.' : 'Deleted.')))
+    );
+    server.registerTool(
+      'set_push_prefs',
+      {
+        title: 'Change notification settings',
+        description: 'Turn kinds of notifications on or off: ai_meal_ready, coach_messages, coach_meal_changes. Turning ON is refused (NOT_ENABLED_ON_DEVICE) unless the user already allowed notifications on a device in the app; turning OFF is always possible.',
+        inputSchema: { ai_meal_ready: z.boolean().optional(), coach_messages: z.boolean().optional(), coach_meal_changes: z.boolean().optional(), idempotency_key: IDEM2 },
+        annotations: wAnn2,
+      },
+      async (a) => guarded('set_push_prefs', deps, async () => asToolResult('set_push_prefs', await setPushPrefsForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already recorded.' : 'Saved.')))
+    );
+  }
   if (scopes.includes('foods:read')) {
     server.registerTool(
       'search_food',
       {
-        title: 'Search the food catalog',
-        description: `Search the public food catalog (no personal data). Returns catalog_id, per-100g values and units. Prefer add_food_item with a catalog_id over free per-100g values. ${DATA_NOTE}`,
+        title: 'Search foods by name or barcode',
+        description: `Search the public food catalog and the user's personal foods by name, or look up a product by barcode (digits). Returns catalog_id, per-100g values and units. For a PHOTO of a barcode, read the digits yourself from the image and pass them as barcode: the server does not decode images. Prefer add_food_item with a catalog_id over free per-100g values. ${DATA_NOTE}`,
         inputSchema: {
-          query: z.string().min(2).max(80).describe('Food name, Hebrew or English'),
+          query: z.string().max(80).optional().describe('Food name, Hebrew or English'),
+          barcode: z.string().max(20).optional().describe('Barcode digits (EAN/UPC), 6-14 digits'),
           limit: z.number().int().min(1).max(10).optional().describe('Max results (default 5)'),
         },
         annotations: readOnly,
       },
-      async ({ query, limit }) =>
+      async ({ query, barcode, limit }) =>
         guarded('search_food', deps, async () =>
-          asToolResult('search_food', await searchFoodForAgent(traineeId, { query, limit }, ctx), deps, (r) => `${(r.results as unknown[]).length} results.`)
+          asToolResult('search_food', await searchFoodForAgent(traineeId, { query, barcode, limit }, ctx), deps, (r) => `${(r.results as unknown[]).length} results.`)
         )
     );
   }

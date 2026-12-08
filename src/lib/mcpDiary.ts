@@ -20,8 +20,12 @@ import { getCardioSessions } from '@/lib/cardio';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
 import { fetchFoodCatalogItemByIdSql } from '@/lib/supabase';
 import { searchSqlAndCachedCatalog } from '@/lib/scrapers/scraperStore';
+import { barcodesEqual, normalizeBarcodeInput } from '@/lib/barcode';
+import { findExactBarcodeMatchesDb } from '@/lib/barcodeSearchServer';
+import { lookupLiveBarcodeMatches } from '@/lib/barcodeLookup';
 import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
 import type {
+  AgentScope,
   DailyLog,
   DayType,
   FoodCatalogItem,
@@ -46,6 +50,7 @@ export type DiaryErrorCode =
   | 'DATE_BLOCKED'
   | 'UNKNOWN_SLOT'
   | 'NOT_OPEN'
+  | 'NOT_ENABLED_ON_DEVICE'
   | 'MEAL_FULL'
   | 'IDEMPOTENCY_CONFLICT'
   | 'UNAVAILABLE';
@@ -117,7 +122,8 @@ export function dayTotalsAll(day: DailyLog | undefined): MacroTargets {
 export async function loadForRead(
   traineeId: string,
   ctx: AgentCallContext,
-  now: Date
+  now: Date,
+  scope: AgentScope = 'diary:read'
 ): Promise<{ ok: true; t: TraineeProfile } | DiaryFail> {
   let t: TraineeProfile | null | undefined;
   try {
@@ -126,7 +132,7 @@ export async function loadForRead(
     return fail('UNAVAILABLE', 'Temporarily unavailable');
   }
   if (!t) return fail('NOT_FOUND', 'Trainee not found');
-  const denied = checkAgentCall(t, ctx, 'diary:read', now.getTime());
+  const denied = checkAgentCall(t, ctx, scope, now.getTime());
   if (denied) return guardFail(denied);
   return { ok: true, t };
 }
@@ -264,14 +270,16 @@ function projectCatalogItem(it: FoodCatalogItem) {
 
 export async function searchFoodForAgent(
   traineeId: string,
-  input: { query: string; limit?: number },
+  input: { query?: string; barcode?: string; limit?: number },
   ctx: AgentCallContext,
   now: Date = new Date()
 ) {
+  const rawBarcode = input.barcode ? normalizeBarcodeInput(input.barcode) : null;
+  if (input.barcode && !rawBarcode) return fail('INVALID_INPUT', 'barcode must be 6-14 digits (read the digits from the picture yourself; the server does not decode images)');
   const query = safeText(input.query, 80);
-  if (query.length < 2) return fail('INVALID_INPUT', 'query must be at least 2 characters');
+  if (!rawBarcode && query.length < 2) return fail('INVALID_INPUT', 'Give query (2+ characters) or barcode');
   const limit = Math.min(MAX_SEARCH_RESULTS, Math.max(1, Math.floor(Number(input.limit) || 5)));
-  // Scope check needs the live trainee; the catalog itself holds no personal data.
+  // Scope check needs the live trainee; the public catalog holds no personal data, custom foods are the trainee's own.
   let t: TraineeProfile | null | undefined;
   try {
     t = await getSingleTraineeFromServer(traineeId);
@@ -281,9 +289,33 @@ export async function searchFoodForAgent(
   if (!t) return fail('NOT_FOUND', 'Trainee not found');
   const denied = checkAgentCall(t, ctx, 'foods:read', now.getTime());
   if (denied) return guardFail(denied);
+  const mine = (t.customFoods || []).filter((c) =>
+    rawBarcode ? barcodesEqual(c.barcode, rawBarcode) : safeText(c.name, 140).toLowerCase().includes(query.toLowerCase())
+  );
+  const customOut = mine.slice(0, limit).map((c) => ({ ...projectCatalogItem(c as unknown as FoodCatalogItem), custom: true }));
   try {
+    if (rawBarcode) {
+      const session = { id: t.id, email: t.email, name: t.name, role: 'trainee' as const, status: t.status };
+      let found = await findExactBarcodeMatchesDb(session, rawBarcode);
+      let source = 'database';
+      if (found.length === 0) {
+        const live = await lookupLiveBarcodeMatches(rawBarcode);
+        found = live.items || [];
+        source = found.length ? 'live lookup' : 'none';
+      }
+      return {
+        ok: true as const,
+        barcode: rawBarcode,
+        source,
+        results: [...customOut, ...found.filter((i) => i?.per100g).slice(0, limit).map(projectCatalogItem)].slice(0, limit),
+        note: found.length === 0 && customOut.length === 0 ? 'No product with this barcode. Ask the user for the product name or per-100g values from the label.' : undefined,
+      };
+    }
     const res = await searchSqlAndCachedCatalog({ query, limit: Math.max(8, limit) });
-    return { ok: true as const, results: res.items.filter((i) => i?.per100g).slice(0, limit).map(projectCatalogItem) };
+    return {
+      ok: true as const,
+      results: [...customOut, ...res.items.filter((i) => i?.per100g).map(projectCatalogItem)].slice(0, limit),
+    };
   } catch {
     return fail('UNAVAILABLE', 'Food search is temporarily unavailable');
   }
@@ -305,7 +337,9 @@ export async function agentWrite<T extends object>(
   p: {
     key: string;
     action: string;
-    date: string;
+    scope?: AgentScope;
+    /** Omit for writes that are not tied to a day (preferences, custom foods...). */
+    date?: string;
     apply: (t: TraineeProfile) => { next: TraineeProfile; result: DiaryResult<T> } | DiaryFail;
     replay: (t: TraineeProfile) => DiaryResult<T>;
   }
@@ -313,20 +347,22 @@ export async function agentWrite<T extends object>(
   if (typeof p.key !== 'string' || !MCP_IDEMPOTENCY_KEY_RE.test(p.key)) {
     return fail('INVALID_INPUT', 'idempotency_key is required: 8-64 chars of A-Z a-z 0-9 _ -');
   }
-  if (!isValidDateKey(p.date)) return fail('INVALID_INPUT', 'date must be YYYY-MM-DD');
-  if (p.date > israelDateKey(now)) return fail('INVALID_INPUT', 'Future dates cannot be logged');
-  if (p.date < addDays(israelDateKey(now), -MAX_RANGE_DAYS)) {
-    return fail('INVALID_INPUT', `Only the last ${MAX_RANGE_DAYS} days can be changed`);
+  if (p.date !== undefined) {
+    if (!isValidDateKey(p.date)) return fail('INVALID_INPUT', 'date must be YYYY-MM-DD');
+    if (p.date > israelDateKey(now)) return fail('INVALID_INPUT', 'Future dates cannot be logged');
+    if (p.date < addDays(israelDateKey(now), -MAX_RANGE_DAYS)) {
+      return fail('INVALID_INPUT', `Only the last ${MAX_RANGE_DAYS} days can be changed`);
+    }
   }
   let outcome: TxOutcome<T> = null;
   const { prev } = await updateTraineeAtomic(traineeId, (t: TraineeProfile) => {
     outcome = null; // the updater can re-run after a CAS conflict
-    const denied = checkAgentCall(t, ctx, 'diary:write', now.getTime());
+    const denied = checkAgentCall(t, ctx, p.scope ?? 'diary:write', now.getTime());
     if (denied) {
       outcome = guardFail(denied);
       return t;
     }
-    if ((t.blockedDates || []).includes(p.date)) {
+    if (p.date !== undefined && (t.blockedDates || []).includes(p.date)) {
       outcome = fail('DATE_BLOCKED', 'This date is locked for editing by the coach');
       return t;
     }
@@ -362,9 +398,14 @@ export function emptyDay(t: TraineeProfile, date: string): DailyLog {
   return { date, dayType: 'workout', waterCups: 0, waterGoal: 12, weightKg: t.currentWeight, meals: {} };
 }
 
-async function resolveCatalog(id: string): Promise<FoodCatalogItem | null> {
+export async function resolveCatalog(id: string, traineeId?: string): Promise<FoodCatalogItem | null> {
   const clean = String(id || '').trim().slice(0, 120);
   if (!clean) return null;
+  if (traineeId && clean.startsWith('cfood')) {
+    const t = await getSingleTraineeFromServer(traineeId);
+    const mine = t?.customFoods?.find((c) => c.id === clean);
+    if (mine) return mine as unknown as FoodCatalogItem;
+  }
   const local = ISRAELI_FOOD_CATALOG.find((x) => x.id === clean);
   if (local) return local;
   try {
@@ -415,7 +456,7 @@ export async function addFoodItemForAgent(
   let per100: MacroTargets;
   let catalogId: string | undefined;
   if (input.catalog_id) {
-    const cat = await resolveCatalog(input.catalog_id);
+    const cat = await resolveCatalog(input.catalog_id, traineeId);
     if (!cat || !cat.per100g) return fail('INVALID_INPUT', 'catalog_id was not found (use search_food)');
     name = safeText(cat.name, 80);
     per100 = { calories: cat.per100g.calories, protein: cat.per100g.protein, carbs: cat.per100g.carbs, fat: cat.per100g.fat };
