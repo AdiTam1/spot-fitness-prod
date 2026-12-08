@@ -236,7 +236,7 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
 
     // the item builder (with its image checks) lives in a shared lib so the MCP tools use the same validation
     const customFoodCode = stripComments(readRepoFile('src/app/api/food/custom/route.ts') + '\n' + readRepoFile('src/lib/customFoodBuild.ts'));
-    assert.ok(customFoodCode.includes('extractMediaPathFromUrl('));
+    assert.ok(customFoodCode.includes('isOwnMediaViewUrl(') && customFoodCode.includes('extractMediaPathFromUrl'));
 
     const sbCode = stripComments(readRepoFile('src/lib/supabase.ts'));
     assert.ok(sbCode.includes("error.code === 'PGRST116'"));

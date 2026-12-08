@@ -72,7 +72,7 @@ import {
 } from '@/lib/coachAlertEngine';
 import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
 import { DEFAULT_WORKOUT_TYPES, catalogFor, dedupeWorkoutTypes, mergeWorkoutCatalog, stampRenamedWorkoutLogs, stampWorkoutLog } from '@/lib/workoutTypes';
-import { revertDisallowedTraineeLogChanges, stampWorkoutTypeIds, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
+import { guardMeasurementsHistory, guardWeeklyCheckIns, guardWeightHistory, revertDisallowedTraineeLogChanges, stampWorkoutTypeIds, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
 import {
   buildPlanMealChangeSummary,
   detectCoachChangedLoggedMeals,
@@ -108,6 +108,7 @@ import {
 } from '@/lib/mealChat';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
 import { MAX_RECIPE_YIELD_GRAMS } from '@/lib/itemLimits';
+import { sanitizeTraineeOnboarding } from '@/lib/traineeOnboardingSanitize';
 import { MAX_MEALS_PER_DAY, filterTraineePhotoUrls, guardItemCoachMarks, guardMealTime, guardPhotoStore, isAllowedTraineePhotoUrl } from '@/lib/traineeMealGuard';
 import { appendOverrideEvents, reconcileIncomingLogs } from '@/lib/staleLogsGuard';
 import { sortIsoWeighIns } from '@/lib/weightHistory';
@@ -268,6 +269,40 @@ function preserveSavedMealsChat(
       ...(prev?.chatReadState !== undefined ? { chatReadState: prev.chatReadState } : {}),
     };
   });
+}
+
+const stableJson = (v: unknown): string =>
+  JSON.stringify(v, (_k, val) =>
+    val && typeof val === 'object' && !Array.isArray(val)
+      ? Object.fromEntries(Object.entries(val as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : val
+  );
+
+/**
+ * The full save used to store the trainee's saved meals as sent (only the chat was protected). A preset that differs
+ * from the stored one now goes through the same builder as the dedicated preset actions (title, item bounds, photo
+ * count/size, coach question stays the stored one); an unchanged preset is kept as is, so nothing is re-stamped.
+ */
+function sanitizeIncomingSavedMeals(
+  existingSaved: SavedMealPreset[] | undefined,
+  incomingSaved: SavedMealPreset[] | undefined
+): SavedMealPreset[] | undefined {
+  const withChat = preserveSavedMealsChat(existingSaved, incomingSaved);
+  if (!Array.isArray(withChat) || !Array.isArray(incomingSaved)) return withChat;
+  const prevById = new Map((existingSaved || []).map((m) => [m.id, m]));
+  const out: SavedMealPreset[] = [];
+  for (const preset of withChat) {
+    if (!preset || typeof preset !== 'object' || !preset.id) continue;
+    const prev = prevById.get(preset.id);
+    if (prev && stableJson(preset) === stableJson(prev)) {
+      out.push(prev);
+      continue;
+    }
+    const built = buildSanitizedSavedPreset(preset, prev);
+    if (built) out.push(built);
+    else if (prev) out.push(prev);
+  }
+  return out;
 }
 
 function recordTraineeMealDiffsToHistory(
@@ -812,7 +847,7 @@ function sanitizeSingleLoggedItem(
       ? { sourcePresetId: sanitizeText(obj.sourcePresetId, 60) }
       : {}),
     ...(obj.recipeYieldGrams !== undefined && Number(obj.recipeYieldGrams) > 0
-      ? { recipeYieldGrams: sanitizeNumber(obj.recipeYieldGrams, 1, 20000, 0) }
+      ? { recipeYieldGrams: sanitizeNumber(obj.recipeYieldGrams, 1, MAX_RECIPE_YIELD_GRAMS, 0) }
       : {}),
     ...(sanitizedComponents ? { components: sanitizedComponents } : {}),
   };
@@ -3495,24 +3530,26 @@ async function handleDataPost(
           ),
           weightHistory:
             !todayBlocked && Array.isArray(traineeInput.weightHistory)
-              ? sortIsoWeighIns(sanitizeWeightHistory(traineeInput.weightHistory.slice(-400))).slice(-60)
+              ? sortIsoWeighIns(
+                  guardWeightHistory(existing, existing.weightHistory, sanitizeWeightHistory(traineeInput.weightHistory.slice(-400)), getTodayIso())
+                ).slice(-60)
               : existing.weightHistory,
           measurementsHistory:
             !todayBlocked && Array.isArray(traineeInput.measurementsHistory)
-              ? sanitizeMeasurementsHistory(traineeInput.measurementsHistory.slice(-60))
+              ? guardMeasurementsHistory(existing, existing.measurementsHistory, sanitizeMeasurementsHistory(traineeInput.measurementsHistory.slice(-60)), getTodayIso())
               : existing.measurementsHistory,
           weeklyCheckIns: Array.isArray(traineeInput.weeklyCheckIns)
-            ? sanitizeWeeklyCheckIns(traineeInput.weeklyCheckIns.slice(-52))
+            ? guardWeeklyCheckIns(existing, existing.weeklyCheckIns, sanitizeWeeklyCheckIns(traineeInput.weeklyCheckIns.slice(-52)), getTodayIso())
             : existing.weeklyCheckIns,
-          onboarding: traineeInput.onboarding || existing.onboarding,
+          onboarding: sanitizeTraineeOnboarding(traineeInput.onboarding, existing.onboarding),
           favoriteFoodIds: Array.isArray(traineeInput.favoriteFoodIds)
-            ? traineeInput.favoriteFoodIds.slice(0, 50)
+            ? Array.from(new Set(traineeInput.favoriteFoodIds.map((x: unknown) => sanitizeText(x, 80)).filter(Boolean))).slice(0, 50)
             : existing.favoriteFoodIds,
           mealCardShortcuts:
             traineeInput.mealCardShortcuts !== undefined
               ? sanitizeMealShortcuts(traineeInput.mealCardShortcuts)
               : existing.mealCardShortcuts,
-          savedMeals: preserveSavedMealsChat(
+          savedMeals: sanitizeIncomingSavedMeals(
             existing.savedMeals,
             traineeInput.savedMeals
           ),
@@ -4423,7 +4460,7 @@ async function handleDataPost(
           measurementsHistory: Array.isArray(traineeInput.measurementsHistory)
             ? traineeInput.measurementsHistory
             : t.measurementsHistory,
-          onboarding: traineeInput.onboarding || t.onboarding,
+          onboarding: sanitizeTraineeOnboarding(traineeInput.onboarding, t.onboarding),
           favoriteFoodIds: Array.isArray(traineeInput.favoriteFoodIds)
             ? traineeInput.favoriteFoodIds
             : t.favoriteFoodIds,

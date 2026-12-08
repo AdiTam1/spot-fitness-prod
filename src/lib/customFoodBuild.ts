@@ -3,6 +3,7 @@ import { extractMediaPathFromUrl } from '@/lib/mediaServer';
 import { generateSecureId, sanitizeNumber, sanitizeText } from '@/lib/serverAuth';
 import { computePer100gFromServing } from '@/lib/customFoods';
 import { MAX_UNIT_GRAMS } from '@/lib/itemLimits';
+import { isOwnMediaViewUrl } from '@/lib/traineeMealGuard';
 import type { CustomFoodItem, CustomFoodScope, FoodUnit, MacroTargets } from '@/types/nutrition';
 
 function sanitizeUnitsList(
@@ -111,7 +112,7 @@ export function buildSanitizedCustomFood(
       imageDataUrl = undefined;
     } else if (typeof rawImg === 'string') {
       const cleaned = rawImg.trim();
-      const isStorageViewUrl = Boolean(extractMediaPathFromUrl(cleaned));
+      const isStorageViewUrl = isOwnMediaViewUrl(cleaned, extractMediaPathFromUrl);
       if (
         !isStorageViewUrl &&
         (cleaned.length > 260_000 ||

@@ -5,7 +5,7 @@
 import { addDaysIso, getResolvedTraineeDateRange, isDateActiveForTrainee, isMetricScheduledForDate, isTodayObservationRestricted } from '@/lib/dateUtils';
 import { matchWorkoutType, stampWorkoutLog } from '@/lib/workoutTypes';
 import { MAX_MEALS_PER_DAY } from '@/lib/traineeMealGuard';
-import type { TraineeProfile } from '@/types/nutrition';
+import type { BodyMeasurementEntry, TraineeProfile, WeeklyCheckInEntry } from '@/types/nutrition';
 
 type DailyLog = TraineeProfile['logs'][string];
 
@@ -126,4 +126,65 @@ export function revertDisallowedTraineeLogChanges(
     if (next !== day) out[dateKey] = next;
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// weightHistory / measurementsHistory / weeklyCheckIns saved through the full-save path
+// ---------------------------------------------------------------------------------------------------------------------
+
+type HistoryPolicyContext = Pick<TraineeProfile, 'blockedDates' | 'activeDateRange' | 'observationDates' | 'logs' | 'restrictToObservationDaysWhenTodayIsObservation' | 'metricsSchedule'>;
+
+const ISO_DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+/** Markers the app itself writes: the start label, "today" at onboarding, and the onboarding timestamp. */
+const isMarkerDate = (d: string) => d === 'התחלה' || d === 'היום' || /^\d{4}-\d{2}-\d{2}T[\d:.+\-Z]{4,40}$/.test(d);
+
+function scheduleClosed(t: HistoryPolicyContext, key: 'weight' | 'measurements' | 'weeklyCheckIn'): boolean {
+  return (t.metricsSchedule?.[key]?.mode ?? (key === 'weeklyCheckIn' ? 'hidden' : 'interval')) === 'hidden';
+}
+
+function guardEntries<T>(
+  prev: readonly T[] | undefined,
+  next: readonly T[],
+  keyOf: (e: T) => string,
+  dateOf: (e: T) => string,
+  allowed: (e: T, date: string) => boolean,
+  acceptMarkers: boolean
+): T[] {
+  const prevByKey = new Map((prev || []).map((e) => [keyOf(e), e]));
+  const out: T[] = [];
+  for (const entry of next) {
+    const old = prevByKey.get(keyOf(entry));
+    if (old && JSON.stringify(old) === JSON.stringify(entry)) {
+      out.push(entry);
+      continue;
+    }
+    const date = dateOf(entry);
+    const ok = ISO_DATE_ONLY.test(date) ? allowed(entry, date) : acceptMarkers && isMarkerDate(date);
+    if (ok) out.push(entry);
+    else if (old) out.push(old);
+  }
+  return out;
+}
+
+/**
+ * Weigh-ins: a new or changed ISO-dated entry needs an open weigh-in day (the app saves it for the selected day) inside
+ * the coach's date window. Non-date text is accepted only as the app's own markers. Deletions are the trainee's own.
+ */
+export function guardWeightHistory<T extends { date: string }>(existing: HistoryPolicyContext, prev: readonly T[] | undefined, next: readonly T[], todayIso: string): T[] {
+  return guardEntries(prev, next, (e) => e.date, (e) => e.date, (_e, date) => !traineeWeightWriteError(existing, date) && !traineeDateWriteError(existing, date, todayIso), true);
+}
+
+/**
+ * Measurements and weekly check-ins are saved by the app with TODAY's date although the screen opens on the selected
+ * day, so the exact day cannot be enforced without refusing real saves. What is enforced: the coach switched the
+ * feature off ('hidden'), a sane date, and the date window.
+ */
+export function guardMeasurementsHistory(existing: HistoryPolicyContext, prev: readonly BodyMeasurementEntry[] | undefined, next: readonly BodyMeasurementEntry[], todayIso: string): BodyMeasurementEntry[] {
+  const closed = scheduleClosed(existing, 'measurements');
+  return guardEntries(prev, next, (e) => e.date, (e) => e.date, (_e, date) => !closed && !traineeDateWriteError(existing, date, todayIso), false);
+}
+
+export function guardWeeklyCheckIns(existing: HistoryPolicyContext, prev: readonly WeeklyCheckInEntry[] | undefined, next: readonly WeeklyCheckInEntry[], todayIso: string): WeeklyCheckInEntry[] {
+  const closed = scheduleClosed(existing, 'weeklyCheckIn');
+  return guardEntries(prev, next, (e) => e.id, (e) => e.date, (_e, date) => !closed && !traineeDateWriteError(existing, date, todayIso), false);
 }

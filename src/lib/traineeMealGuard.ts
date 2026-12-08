@@ -107,3 +107,17 @@ export function guardPhotoStore(store: LoggedMealEntry['photoStore'], alreadySto
   const entries = Object.entries(store as Record<string, unknown>).filter(([, v]) => isAllowedTraineePhotoUrl(v, alreadyStored)).slice(0, 20);
   return Object.fromEntries(entries) as LoggedMealEntry['photoStore'];
 }
+
+/**
+ * A link to OUR media proxy (`/api/media/view?path=…`), relative or on one of our hosts. `extractMediaPathFromUrl` alone
+ * accepts ANY host that ends in that path, which would let a foreign URL pass as "storage".
+ */
+export function isOwnMediaViewUrl(raw: string, extractPath: (u: string) => string | null): boolean {
+  const u = raw.trim();
+  if (!extractPath(u)) return false;
+  if (u.startsWith('/')) return true;
+  const host = hostOf(u);
+  if (!host || !/^https:\/\//i.test(u)) return false;
+  const { exact, suffixes } = allowedPhotoHosts();
+  return exact.has(host) || suffixes.some((x) => host.endsWith(x));
+}
