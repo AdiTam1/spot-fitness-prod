@@ -45,7 +45,7 @@ import {
   type LogWaterResult,
 } from '@/lib/mcpWater';
 import { getImageForAgent, uploadImageForAgent } from '@/lib/mcpMedia';
-import { analyzeMealForAgent, commitAiAnalysisForAgent } from '@/lib/mcpAi';
+import { analyzeMealForAgent, commitAiAnalysisForAgent, learnFoodPreferenceForAgent, recommendMealForAgent, searchFoodByBarcodePhotoForAgent } from '@/lib/mcpAi';
 
 export type McpToolName =
   | 'log_water'
@@ -77,7 +77,10 @@ export type McpToolName =
   | 'upload_image'
   | 'get_image'
   | 'analyze_meal'
-  | 'commit_ai_analysis';
+  | 'commit_ai_analysis'
+  | 'search_food_by_barcode_photo'
+  | 'recommend_meal'
+  | 'learn_food_preference';
 
 export interface McpServerDeps {
   /** Revocation pin, see logWaterForTrainee. */
@@ -641,6 +644,45 @@ function registerAiMediaTools(
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },
       async (a) => guarded('analyze_meal', deps, async () => asToolResult('analyze_meal', await analyzeMealForAgent(traineeId, a, ctx), deps, (r) => `${(r.items as unknown[]).length} items proposed. ${r.note}`))
+    );
+    if (scopes.includes('foods:read')) {
+      server.registerTool(
+        'search_food_by_barcode_photo',
+        {
+          title: 'Find a product from a barcode photo',
+          description:
+            'Reads the barcode digits from a photo (image_id from upload_image), verifies the check digit and returns the same results as search_food with barcode. Uses the user\'s AI quota. If it cannot read the digits it says so; then ask for a sharper close-up or read the digits yourself.',
+          inputSchema: { image_id: z.string().min(10).max(200), limit: z.number().int().min(1).max(10).optional() },
+          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        },
+        async (a) => guarded('search_food_by_barcode_photo', deps, async () => asToolResult('search_food_by_barcode_photo', await searchFoodByBarcodePhotoForAgent(traineeId, a, ctx), deps, (r) => `Barcode ${r.barcode_read}: ${(r.results as unknown[] | undefined)?.length ?? 0} results.`))
+      );
+    }
+    server.registerTool(
+      'recommend_meal',
+      {
+        title: 'Recommend a meal',
+        description:
+          "Meal suggestions from the app's own recommender (uses the coach's menu guidance, the user's learned food preferences and the remaining macros). Give meal_slot_id (from get_day) to aim at that meal's targets, or target_macros. Returns up to 3 options; nothing is saved. To save one, call commit_ai_analysis with that option's analysis_id after the user chose it.",
+        inputSchema: {
+          meal_slot_id: z.string().max(60).optional(),
+          date: z.string().optional().describe(DATE_DESC),
+          meal_name: z.string().max(60).optional(),
+          target_macros: z.object({ calories: z.number(), protein: z.number(), carbs: z.number(), fat: z.number() }).optional(),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      async (a) => guarded('recommend_meal', deps, async () => asToolResult('recommend_meal', await recommendMealForAgent(traineeId, a, ctx), deps, (r) => `${(r.options as unknown[]).length} options. ${r.note}`))
+    );
+    server.registerTool(
+      'learn_food_preference',
+      {
+        title: 'Remember a food preference',
+        description: 'Saves a food preference or dislike the user stated (for example "I do not eat fish") so future recommendations respect it. Only what the user actually said, in their words.',
+        inputSchema: { text: z.string().min(3).max(300) },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async (a) => guarded('learn_food_preference', deps, async () => asToolResult('learn_food_preference', await learnFoodPreferenceForAgent(traineeId, a, ctx), deps, (r) => `Saved: ${r.learned_rule}`))
     );
     if (scopes.includes('diary:write')) {
       server.registerTool(

@@ -18,10 +18,14 @@ import { appendMealHistoryEntry } from '@/lib/mealHistory';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import {
-  agentWrite, dayTotalsAll, emptyDay, fail, fingerprint, loadForRead, projectItem, r1, safeText, totalsOf,
+  agentWrite, dayTotalsAll, emptyDay, fail, fingerprint, isValidDateKey, loadForRead, projectItem, r1, safeText, totalsOf,
   type DiaryResult,
 } from '@/lib/mcpDiary';
-import { imageViewUrl, ownImagePath } from '@/lib/mcpMedia';
+import { imageViewUrl, loadStoredImage, ownImagePath } from '@/lib/mcpMedia';
+import { searchFoodForAgent } from '@/lib/mcpDiary';
+import { consumeRoleRateLimit, refundRoleRateLimit } from '@/lib/roleRateLimit';
+import { cleanGeminiKey, callGeminiJson, GEMINI_VISION_MODELS } from '@/lib/geminiClient';
+import { normalizeBarcodeInput } from '@/lib/barcode';
 
 const MAX_IMAGES = 4;
 const MAX_TEXT = 600;
@@ -84,6 +88,31 @@ function view(c: CompactItem, i: number) {
   };
 }
 
+
+/** Calls one of the app's own route handlers in-process with a short-lived session minted for this trainee. */
+async function callAppRoute(
+  t: TraineeProfile,
+  path: string,
+  load: () => Promise<{ POST: (req: NextRequest) => Promise<Response> | Response }>,
+  payload: unknown
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  const session = signSessionToken({ id: t.id, email: t.email, name: t.name, role: 'trainee', status: 'active', sv: Math.max(1, Number(t.sessionVersion) || 1) });
+  const req = new NextRequest(`http://internal.invalid${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: `${SESSION_COOKIE_NAME}=${session}`, 'x-forwarded-for': '127.0.0.1' },
+    body: JSON.stringify(payload),
+  });
+  const { POST } = await load();
+  const res = await POST(req);
+  let json: Record<string, unknown> = {};
+  try {
+    json = (await res.json()) as Record<string, unknown>;
+  } catch {
+    // non-JSON answer
+  }
+  return { status: res.status, json };
+}
+
 export interface AnalyzeInput { text?: string; image_ids?: string[] }
 
 export async function analyzeMealForAgent(
@@ -107,21 +136,10 @@ export async function analyzeMealForAgent(
   }
   if (!text && urls.length === 0) return fail('INVALID_INPUT', 'Give text, image_ids, or both');
 
-  const session = signSessionToken({ id: t.id, email: t.email, name: t.name, role: 'trainee', status: 'active', sv: Math.max(1, Number(t.sessionVersion) || 1) });
-  const body = JSON.stringify({ mode: 'analyze', ...(text ? { textPrompt: text } : {}), ...(urls.length ? { imageDataUrls: urls } : {}) });
-  const req = new NextRequest('http://internal.invalid/api/ai/analyze-meal', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', cookie: `${SESSION_COOKIE_NAME}=${session}`, 'x-forwarded-for': '127.0.0.1' },
-    body,
+  const res = await callAppRoute(t, '/api/ai/analyze-meal', () => import('@/app/api/ai/analyze-meal/route'), {
+    mode: 'analyze', ...(text ? { textPrompt: text } : {}), ...(urls.length ? { imageDataUrls: urls } : {}),
   });
-  const { POST } = await import('@/app/api/ai/analyze-meal/route');
-  const res = await POST(req);
-  let json: Record<string, unknown> = {};
-  try {
-    json = (await res.json()) as Record<string, unknown>;
-  } catch {
-    // non-JSON answer
-  }
+  const json = res.json;
   if (res.status === 429) return fail('UNAVAILABLE', safeText(json.error, 200) || 'AI quota reached for now. Try again later or add the foods with search_food.');
   if (res.status >= 400) {
     const msg = safeText(json.error, 240) || 'The analysis failed';
@@ -212,3 +230,136 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
   );
 }
 
+
+
+export interface RecommendInput {
+  meal_slot_id?: string;
+  date?: string;
+  target_macros?: { calories: number; protein: number; carbs: number; fat: number };
+  meal_name?: string;
+}
+
+export async function recommendMealForAgent(traineeId: string, input: RecommendInput, ctx: AgentCallContext, now: Date = new Date()) {
+  const loaded = await loadForRead(traineeId, ctx, now, 'ai:use');
+  if (!loaded.ok) return loaded;
+  const t = loaded.t;
+  const date = input.date ?? israelDateKey(now);
+  if (!isValidDateKey(date)) return fail('INVALID_INPUT', 'date must be YYYY-MM-DD');
+  let target = input.target_macros;
+  let slotName = safeText(input.meal_name, 60);
+  const slotId = safeText(input.meal_slot_id, 60);
+  if (slotId) {
+    const day = t.logs?.[date];
+    const { slot } = resolveTraineeMealSlotForEditing(t, slotId, { date, dayType: day?.dayType });
+    if (slot) {
+      slotName = slotName || safeText(slot.name, 60);
+      target = target ?? (slot.targets as MacroTargets | undefined);
+    }
+  }
+  if (target) {
+    const n = (v: unknown, max: number) => Math.max(0, Math.min(max, Number(v) || 0));
+    target = { calories: n(target.calories, 2500), protein: n(target.protein, 250), carbs: n(target.carbs, 350), fat: n(target.fat, 150) };
+  }
+  const res = await callAppRoute(t, '/api/ai/recommend-meal', () => import('@/app/api/ai/recommend-meal/route'), {
+    action: 'recommend', traineeId: t.id, ...(target ? { targetMacros: target } : {}),
+    ...(slotName ? { mealName: slotName } : {}), ...(slotId ? { mealSlotId: slotId } : {}), date,
+  });
+  if (res.status === 429) return fail('UNAVAILABLE', safeText(res.json.error, 200) || 'Recommendation quota reached for now.');
+  if (res.status >= 400) return fail(res.status < 500 ? 'INVALID_INPUT' : 'UNAVAILABLE', safeText(res.json.error, 240) || 'The recommendation failed');
+  const options = (Array.isArray(res.json.options) ? (res.json.options as Array<Record<string, unknown>>) : []).slice(0, 4).map((o, i) => {
+    const items = (Array.isArray(o.items) ? (o.items as LoggedFoodItem[]) : []).slice(0, MAX_ITEMS_PER_MEAL).map((x) => compact(x));
+    return {
+      option: i + 1,
+      title: safeText(o.title, 120),
+      why_it_fits: safeText(o.whyItFits, 240),
+      items: items.map(view),
+      totals: totalsOf(items.map((c) => ({ macros: c.m }) as LoggedFoodItem)),
+      analysis_id: items.length ? signScopedBlob(PROPOSAL_SCOPE, { tid: t.id, photo: false, items, at: now.getTime() } satisfies Proposal, PROPOSAL_TTL_S) : undefined,
+    };
+  });
+  return {
+    ok: true as const,
+    options,
+    target: target ?? null,
+    engine: safeText(res.json.engine, 40),
+    is_fallback: Boolean(res.json.isAiFallback),
+    summary: safeText(res.json.appliedContextSummary, 300),
+    note: "Nothing was saved. Offer the options to the user; to save one, call commit_ai_analysis with that option's analysis_id.",
+  };
+}
+
+export async function learnFoodPreferenceForAgent(traineeId: string, input: { text: string }, ctx: AgentCallContext, now: Date = new Date()) {
+  const loaded = await loadForRead(traineeId, ctx, now, 'ai:use');
+  if (!loaded.ok) return loaded;
+  const text = safeText(input.text, 300);
+  if (text.length < 3) return fail('INVALID_INPUT', 'text must describe a food preference (3-300 characters)');
+  const res = await callAppRoute(loaded.t, '/api/ai/recommend-meal', () => import('@/app/api/ai/recommend-meal/route'), {
+    action: 'learn-preference', traineeId, userFeedbackText: text,
+  });
+  if (res.status === 429) return fail('UNAVAILABLE', 'Quota reached for now.');
+  if (res.status >= 400) return fail('INVALID_INPUT', safeText(res.json.error, 200) || 'Could not save the preference');
+  return { ok: true as const, learned_rule: safeText(res.json.learnedRule, 200), rules_count: Array.isArray(res.json.aiLearnedPreferences) ? (res.json.aiLearnedPreferences as unknown[]).length : undefined };
+}
+
+
+/** GTIN check digit (EAN-8 / UPC-A / EAN-13 / GTIN-14). */
+export function hasValidGtinChecksum(code: string): boolean {
+  if (!/^\d+$/.test(code) || ![8, 12, 13, 14].includes(code.length)) return false;
+  const d = code.split('').map(Number);
+  const check = d.pop()!;
+  const sum = d.reverse().reduce((a, v, i) => a + v * (i % 2 === 0 ? 3 : 1), 0);
+  return (10 - (sum % 10)) % 10 === check;
+}
+
+type BarcodeReader = (image: { buffer: Buffer; mime: string }) => Promise<string | null>;
+let barcodeReaderOverride: BarcodeReader | null = null;
+export function setBarcodeReaderForTests(r: BarcodeReader | null) {
+  barcodeReaderOverride = r;
+}
+
+async function readBarcodeDigits(image: { buffer: Buffer; mime: string }): Promise<string | null> {
+  if (barcodeReaderOverride) return barcodeReaderOverride(image);
+  const apiKey = cleanGeminiKey(process.env.GEMINI_API_KEY);
+  if (!apiKey) return null;
+  const res = await callGeminiJson(
+    apiKey,
+    [
+      { text: 'Read the product barcode number (the digits printed under the bars: EAN-13, EAN-8 or UPC-A) from this photo. Return JSON only: {"digits": "<digits only, empty string if you cannot read every digit with certainty>"}. Never guess a digit.' },
+      { inlineData: { data: image.buffer.toString('base64'), mimeType: image.mime } },
+    ],
+    GEMINI_VISION_MODELS,
+    { perAttemptTimeoutMs: 15_000, totalBudgetMs: 30_000, usageModule: 'mcp-barcode-photo' }
+  );
+  const digits = typeof res.parsed?.digits === 'string' ? res.parsed.digits : '';
+  return normalizeBarcodeInput(digits);
+}
+
+/** Finds a product from a PHOTO of its barcode: the server reads the digits (charged to the AI quota), checks the check digit, then runs the normal barcode search. */
+export async function searchFoodByBarcodePhotoForAgent(traineeId: string, input: { image_id: string; limit?: number }, ctx: AgentCallContext, now: Date = new Date()) {
+  const loaded = await loadForRead(traineeId, ctx, now, 'ai:use');
+  if (!loaded.ok) return loaded;
+  const path = ownImagePath(traineeId, input.image_id);
+  if (!path) return fail('INVALID_INPUT', 'image_id must be an id returned by upload_image');
+  const stored = await loadStoredImage(path);
+  if (!stored) return fail('NOT_FOUND', 'Image not found');
+  const user = { id: traineeId, role: 'trainee' as const };
+  const quota = await consumeRoleRateLimit(user, 'ai_analyze', 'persistent');
+  if (!quota.allowed) return fail('UNAVAILABLE', safeText(quota.messageHe, 200) || 'AI quota reached for now. Read the digits yourself and call search_food with barcode.');
+  let digits: string | null = null;
+  try {
+    digits = await readBarcodeDigits(stored);
+  } catch {
+    digits = null;
+  }
+  if (!digits) {
+    await refundRoleRateLimit(user, 'ai_analyze').catch(() => undefined);
+    return fail('NOT_FOUND', 'Could not read a barcode from this photo. Ask the user for a sharper close-up of the digits, or read them yourself and call search_food with barcode.');
+  }
+  if (!hasValidGtinChecksum(digits)) {
+    await refundRoleRateLimit(user, 'ai_analyze').catch(() => undefined);
+    return fail('NOT_FOUND', `The digits read from the photo (${digits}) fail the barcode check digit, so the reading is probably wrong. Ask for a sharper photo.`);
+  }
+  const found = await searchFoodForAgent(traineeId, { barcode: digits, limit: input.limit }, ctx, now);
+  if (!found.ok) return found;
+  return { ...found, barcode_read: digits };
+}

@@ -171,4 +171,47 @@ describe('MCP images and AI analysis', () => {
     assert.match((await call(A.token, 'analyze_meal', {})).text, /INVALID_INPUT/);
     assert.match((await call(A.token, 'analyze_meal', { text: 'x'.repeat(601) })).raw, /600|too_big|too long|maxLength/i);
   });
+
+  it('recommend_meal proposes options (nothing saved) and an option can be committed', async () => {
+    const A = A2;
+    const rec = await call(A.token, 'recommend_meal', { meal_slot_id: slotId });
+    assert.equal(rec.isError, false, rec.raw);
+    const opts = rec.data!.options as Array<{ analysis_id?: string; items: unknown[] }>;
+    assert.ok(opts.length >= 1 && opts[0].analysis_id, rec.raw.slice(0, 300));
+    const c = await call(A.token, 'commit_ai_analysis', { analysis_id: opts[0].analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    assert.equal(c.isError, false, c.raw);
+    assert.equal((c.data!.added as unknown[]).length, opts[0].items.length);
+  });
+
+  it('learn_food_preference answers cleanly and the food_diary token cannot call it', async () => {
+    const r = await call(A1.token, 'learn_food_preference', { text: 'אני לא אוכל דגים' });
+    assert.ok(r.status === 200 && (r.isError ? /INVALID_INPUT|UNAVAILABLE/.test(r.text) : true), r.raw);
+    const f = await call(F.token, 'recommend_meal', {});
+    assert.ok(f.isError || f.error, f.raw);
+  });
+
+  it('barcode photo: the server reads the digits, verifies the check digit, then searches', async () => {
+    const A3 = await newToken('full_access');
+    const ai = await import('../mcpAi');
+    const body12 = '729000000123';
+    const sum = body12.split('').reverse().reduce((a, v, i) => a + Number(v) * (i % 2 === 0 ? 3 : 1), 0);
+    const code = body12 + String((10 - (sum % 10)) % 10);
+    assert.ok(ai.hasValidGtinChecksum(code));
+    assert.ok(!ai.hasValidGtinChecksum(code.slice(0, 12) + '9'));
+    const food = await call(A3.token, 'upsert_custom_food', { name: 'Barcode photo food', calories: 100, protein: 5, carbs: 10, fat: 3, input_mode: 'per100g', barcode: code, idempotency_key: key() });
+    assert.equal(food.isError, false, food.raw);
+    const up = await call(A3.token, 'upload_image', { data_base64: png });
+    const id = up.data!.image_id as string;
+    ai.setBarcodeReaderForTests(async () => code);
+    const hit = await call(A3.token, 'search_food_by_barcode_photo', { image_id: id });
+    assert.equal(hit.isError, false, hit.raw);
+    assert.equal(hit.data!.barcode_read, code);
+    assert.equal((hit.data!.results as Array<{ name: string }>)[0].name, 'Barcode photo food');
+    ai.setBarcodeReaderForTests(async () => code.slice(0, 12) + '9');
+    assert.match((await call(A3.token, 'search_food_by_barcode_photo', { image_id: id })).text, /check digit/);
+    ai.setBarcodeReaderForTests(async () => null);
+    assert.match((await call(A3.token, 'search_food_by_barcode_photo', { image_id: id })).text, /NOT_FOUND/);
+    ai.setBarcodeReaderForTests(null);
+    { const fr = await call(F.token, 'search_food_by_barcode_photo', { image_id: id }); assert.ok(fr.isError || fr.error, fr.raw); }
+  });
 });
