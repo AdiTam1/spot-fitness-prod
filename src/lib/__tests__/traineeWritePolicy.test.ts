@@ -136,10 +136,18 @@ describe('/api/data enforces the same rules (no UI needed)', () => {
     assert.equal(bad.status, 403);
     assert.equal((await post({ action: 'patch-day-metrics', date: today(), patch: { workoutLog: { completed: true, workoutType: 'אימון פונקציונלי' } } })).status, 200);
     await store.updateTraineeAtomic(A.id, (t) => ({ ...t, metricsSchedule: { weight: { mode: 'hidden' } } as never }));
+    const before = (await store.getSingleTraineeFromServer(A.id))!.logs?.[today()]?.weightKg;
     const w = await post({ action: 'patch-day-metrics', date: today(), patch: { weightKg: 71 } });
-    assert.equal(w.status, 403);
-    assert.match((await w.json()).error, /שקילה/);
+    assert.equal(w.status, 200, 'a closed weigh-in day ignores the weight instead of refusing the patch');
+    assert.equal((await store.getSingleTraineeFromServer(A.id))!.logs?.[today()]?.weightKg, before, 'weight not changed');
     assert.equal((await post({ action: 'patch-day-metrics', date: today(), patch: { sleepHours: 7 } })).status, 200, 'other fields still work');
+    // The real client: the first water tap of a NEW day carries weightKg = its own (unrounded / stale) currentWeight.
+    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, currentWeight: 80.25, logs: Object.fromEntries(Object.entries(t.logs || {}).filter(([k]) => k !== back(1))) }));
+    const tap = await post({ action: 'patch-day-metrics', date: back(1), patch: { waterCups: 3, weightKg: 80.25, dayType: 'workout' } });
+    assert.equal(tap.status, 200, 'water on a closed weigh-in day is saved');
+    const day = (await store.getSingleTraineeFromServer(A.id))!.logs?.[back(1)];
+    assert.equal(day?.waterCups, 3);
+    assert.equal(day?.weightKg, 80.25, 'weight stays the stored one');
   });
 
   it('upsert-meal-slot and rollback-meal-history refuse days outside the window', async () => {

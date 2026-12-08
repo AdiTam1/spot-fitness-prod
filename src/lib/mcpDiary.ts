@@ -43,7 +43,7 @@ import type {
 export const MAX_RANGE_DAYS = 14;
 export const MAX_GRAMS_PER_ITEM = MAX_ITEM_GRAMS;
 export const MAX_KCAL_PER_ITEM = MAX_ITEM_KCAL;
-export const MAX_SEARCH_RESULTS = 10;
+export const MAX_SEARCH_RESULTS = 25;
 const MCP_IDEMPOTENCY_WINDOW = 50;
 const WATER_CUP_ML = 250;
 

@@ -104,8 +104,10 @@ export function guardMealTime(raw: unknown, stored: string | undefined): string 
 
 export function guardPhotoStore(store: LoggedMealEntry['photoStore'], alreadyStored?: ReadonlySet<string>): LoggedMealEntry['photoStore'] {
   if (!store || typeof store !== 'object') return store;
-  const entries = Object.entries(store as Record<string, unknown>).filter(([, v]) => isAllowedTraineePhotoUrl(v, alreadyStored)).slice(0, 20);
-  return Object.fromEntries(entries) as LoggedMealEntry['photoStore'];
+  const all = Object.entries(store as Record<string, unknown>);
+  const entries = all.filter(([, v]) => isAllowedTraineePhotoUrl(v, alreadyStored)).slice(0, 20);
+  // same object when nothing was dropped, so callers can tell a guarded value from a legit one by identity
+  return entries.length === all.length ? store : (Object.fromEntries(entries) as LoggedMealEntry['photoStore']);
 }
 
 /**

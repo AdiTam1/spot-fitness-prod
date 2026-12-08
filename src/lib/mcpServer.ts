@@ -30,6 +30,7 @@ import {
   updateFoodItemForAgent,
 } from '@/lib/mcpDiary2';
 import {
+  MAX_SEARCH_RESULTS,
   addFoodItemForAgent,
   getDayForAgent,
   getRangeSummaryForAgent,
@@ -446,7 +447,7 @@ function registerDiaryTools(
         inputSchema: {
           query: z.string().max(80).optional().describe('Food name, Hebrew or English'),
           barcode: z.string().max(20).optional().describe('Barcode digits (EAN/UPC), 6-14 digits'),
-          limit: z.number().int().min(1).max(10).optional().describe('Max results (default 5)'),
+          limit: z.number().int().min(1).max(MAX_SEARCH_RESULTS).optional().describe(`Max results (default 5, up to ${MAX_SEARCH_RESULTS}). Ask for more when the name is generic or several brands/variants fit, then pick or ask the user.`),
         },
         annotations: readOnly,
       },

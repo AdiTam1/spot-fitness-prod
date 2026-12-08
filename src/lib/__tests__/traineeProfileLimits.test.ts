@@ -148,7 +148,7 @@ describe('trainee-self-update stores bounded profile data', () => {
   it('onboarding and favorites are bounded', async () => {
     const res = await save({
       onboarding: { completed: true, measurementsCompleted: false, goal: 'ש'.repeat(5000), scheduleAndNotes: 'n'.repeat(9999), dietaryPreferences: ['a', 'b'], favoriteMustHaveFoods: [], dislikedOrAllergies: [], eatingChallenges: [], evil: 'x'.repeat(100000) },
-      favoriteFoodIds: ['f1', 'f1', 123, null, 'y'.repeat(500), ...Array.from({ length: 200 }, (_, i) => `g${i}`)],
+      favoriteFoodIds: ['f1', 'f1', 123, null, 'y'.repeat(500), 'foodiepedia-p-' + 'a'.repeat(80), ...Array.from({ length: 200 }, (_, i) => `g${i}`)],
     });
     assert.equal(res.status, 200);
     const t = await stored();
@@ -157,7 +157,8 @@ describe('trainee-self-update stores bounded profile data', () => {
     assert.equal('evil' in t.onboarding, false);
     assert.equal(t.favoriteFoodIds.length, 50);
     assert.equal(t.favoriteFoodIds.filter((x: string) => x === 'f1').length, 1);
-    assert.ok(t.favoriteFoodIds.every((x: unknown) => typeof x === 'string' && (x as string).length <= 80));
+    assert.ok(t.favoriteFoodIds.every((x: unknown) => typeof x === 'string' && (x as string).length <= 120));
+    assert.ok(t.favoriteFoodIds.includes('foodiepedia-p-' + 'a'.repeat(80)), 'a long catalog id (94 chars) is kept whole');
   });
 
   it('saved meals: a changed preset is bounded, an unchanged one is not re-stamped, the coach question stays the stored one', async () => {

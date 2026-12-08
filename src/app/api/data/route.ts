@@ -349,7 +349,11 @@ function recordTraineeMealDiffsToHistory(
         !prevMeal?.history?.some((p) => p.id === cleanClientHist[0].id);
 
       // trainee-only guards (see traineeMealGuard.ts): coach marks on items, photo count/size/scheme
-      const finalNextItems = guardItemCoachMarks(clampLoggedItems(nextMeal?.items), prevMeal?.items);
+      // An unchanged meal is stored as it is: the limits must not rewrite (and log a trainee edit on) an old meal nobody
+      // touched that predates them. Only what the client actually changed is clamped.
+      const itemsUnchanged =
+        Array.isArray(nextMeal?.items) && Array.isArray(prevMeal?.items) && (nextMeal!.items === prevMeal!.items || stableJson(nextMeal!.items) === stableJson(prevMeal!.items));
+      const finalNextItems = itemsUnchanged ? nextMeal!.items : guardItemCoachMarks(clampLoggedItems(nextMeal?.items), prevMeal?.items);
       const storedPhotoUrls = new Set<string>([...resolveMealPhotos(prevMeal), ...Object.values(prevMeal?.photoStore || {})]);
       const nextMealPhotos = filterTraineePhotoUrls(resolveMealPhotos(nextMeal), storedPhotoUrls);
       const prevMealPhotos = resolveMealPhotos(prevMeal);
@@ -385,10 +389,20 @@ function recordTraineeMealDiffsToHistory(
               if (t === undefined) delete (rest as { mealTime?: string }).mealTime;
               else rest.mealTime = t;
             }
-            if (rest.photoStore) rest.photoStore = guardPhotoStore(rest.photoStore, new Set<string>([...resolveMealPhotos(prevMeal), ...Object.values(prevMeal?.photoStore || {})]));
+            if (rest.photoStore) rest.photoStore = guardPhotoStore(rest.photoStore, storedPhotoUrls);
             return rest;
           })()
         : undefined;
+      // Did a trainee guard drop or change something in the photo / time fields? Then the cleaned meal must be stored
+      // even when nothing else changed (otherwise the raw meal, foreign photo included, would be kept as sent).
+      const rawPhotoCount = resolveMealPhotos(nextMeal).length;
+      const photosGuarded =
+        Boolean(nextMeal) &&
+        (rawPhotoCount !== nextMealPhotos.length ||
+          (typeof nextMeal?.photoDataUrl === 'string' && nextMeal.photoDataUrl !== '' && !isAllowedTraineePhotoUrl(nextMeal.photoDataUrl, storedPhotoUrls)));
+      const fieldsGuarded =
+        Boolean(nextMeal && cleanNextMeal) &&
+        (cleanNextMeal!.mealTime !== nextMeal!.mealTime || cleanNextMeal!.photoStore !== nextMeal!.photoStore);
 
       const baseMeal: LoggedMealEntry = cleanNextMeal
         ? {
@@ -496,12 +510,13 @@ function recordTraineeMealDiffsToHistory(
           nextMeal.chat !== prevMeal?.chat ||
           nextMeal.chatReadState !== prevMeal?.chatReadState ||
           nextMeal.chatSummary !== undefined;
-        if (historyChanged || itemsChanged || feedbackChanged || chatTouchedOrMissing) {
+        if (historyChanged || itemsChanged || feedbackChanged || chatTouchedOrMissing || photosGuarded || fieldsGuarded) {
           nextMeals[slotId] = {
             ...cleanNextMeal,
             items: finalNextItems,
             ...keepStoredCoachFeedback(prevMeal),
             ...keepStoredMealChat(prevMeal),
+            ...(photosGuarded ? { photoDataUrl: baseMeal.photoDataUrl, photoDataUrls: baseMeal.photoDataUrls } : {}),
             history: mergedHist,
           };
           dayMutated = true;
@@ -2812,6 +2827,7 @@ async function handleDataPost(
 
       let blockedRejected = false;
       let policyError = '';
+      let weightLocked = false;
       let replayedByDbIdem = false;
 
       const { prev: prevSnap, next: nextSnap } = await updateTraineeAtomic(
@@ -2819,6 +2835,7 @@ async function handleDataPost(
         (t) => {
           blockedRejected = false;
           policyError = '';
+          weightLocked = false;
           replayedByDbIdem = false;
           if (idemScopeKey && hasTraineeDbIdempotencyKey(t, idemScopeKey)) {
             replayedByDbIdem = true;
@@ -2843,11 +2860,11 @@ async function handleDataPost(
 
         if (session.role === 'trainee') {
           // Coach schedule and workout list: the UI hides what is closed, the server refuses it too.
-          if ('weightKg' in rawPatch && rawPatch.weightKg !== null && rawPatch.weightKg !== undefined) {
-            const incomingW = Math.round(sanitizeNumber(rawPatch.weightKg, 25, 300, curDay.weightKg || t.currentWeight) * 10) / 10;
-            if (incomingW !== curDay.weightKg) {
-              policyError = traineeWeightWriteError(t, dateKey) || '';
-            }
+          // A closed weigh-in day: the weight field is IGNORED (stored value kept), the rest of the patch still applies.
+          // The client fills weightKg into every new day it creates (from its own, possibly stale or unrounded,
+          // currentWeight), so refusing the whole patch would lose a plain water tap; the UI hides the weight input there.
+          if ('weightKg' in rawPatch && traineeWeightWriteError(t, dateKey)) {
+            weightLocked = true;
           }
           const rawWlType = (rawPatch.workoutLog as Record<string, unknown> | null | undefined)?.workoutType;
           if (!policyError && rawWlType) {
@@ -2880,7 +2897,7 @@ async function handleDataPost(
             sanitizeNumber(rawPatch.waterGoal, 4, 30, curDay.waterGoal || 12)
           );
         }
-        if ('weightKg' in rawPatch) {
+        if ('weightKg' in rawPatch && !weightLocked) {
           if (rawPatch.weightKg === null || rawPatch.weightKg === undefined) {
             delete nextDay.weightKg;
           } else {
@@ -3543,7 +3560,7 @@ async function handleDataPost(
             : existing.weeklyCheckIns,
           onboarding: sanitizeTraineeOnboarding(traineeInput.onboarding, existing.onboarding),
           favoriteFoodIds: Array.isArray(traineeInput.favoriteFoodIds)
-            ? Array.from(new Set(traineeInput.favoriteFoodIds.map((x: unknown) => sanitizeText(x, 80)).filter(Boolean))).slice(0, 50)
+            ? Array.from(new Set(traineeInput.favoriteFoodIds.map((x: unknown) => sanitizeText(x, 120)).filter(Boolean))).slice(0, 50)
             : existing.favoriteFoodIds,
           mealCardShortcuts:
             traineeInput.mealCardShortcuts !== undefined

@@ -173,6 +173,38 @@ describe('/api/data trainee input limits', () => {
     assert.deepEqual(mixed.saved.photoDataUrls, ['https://fitness-media.spot-base.com/ok.png', '/api/media/view?path=a%2Fb.jpg']);
   });
 
+  it('photos and mealTime are guarded also when the items did not change (no history entry is written)', async () => {
+    const first = await upsert('same-1', {});
+    const items = first.saved.items;
+    const hist = first.saved.history;
+    // The official client adds its OWN history event to each save; the server then writes no diff entry of its own.
+    const ownEvent = { ...hist[0], id: 'client-ev-' + Date.now() };
+    const r = await post({ action: 'upsert-meal-slot', date: today, mealSlotId: 'same-1', meal: { mealSlotId: 'same-1', items, history: [ownEvent, ...hist], mealTime: '99:99<x>', photoDataUrls: ['https://tracker.example/pixel.png', 'https://fitness-media.spot-base.com/ok.png'], photoStore: { a: 'https://tracker.example/p2.png' } } });
+    assert.equal(r.status, 200);
+    const saved = (await meals())['same-1'];
+    assert.deepEqual(saved.photoDataUrls, ['https://fitness-media.spot-base.com/ok.png']);
+    assert.notEqual(saved.photoDataUrl, 'https://tracker.example/pixel.png');
+    assert.equal(saved.mealTime, undefined);
+    assert.deepEqual(Object.values(saved.photoStore || {}), []);
+  });
+
+  it('an old stored item above today\'s limits is not rewritten when the trainee did not touch it', async () => {
+    await upsert('old-1', {});
+    const huge = { id: 'old-item', name: 'סיר', grams: 9000, macros: { calories: 15000, protein: 1, carbs: 1, fat: 1 } };
+    await store.updateTraineeAtomic(id, (t) => ({ ...t, logs: { ...t.logs, [today]: { ...t.logs[today], meals: { ...t.logs[today].meals, 'old-1': { ...t.logs[today].meals['old-1'], items: [huge] } } } } } as never));
+    const stored = (await meals())['old-1'];
+    const r = await post({ action: 'upsert-meal-slot', date: today, mealSlotId: 'old-1', meal: { ...stored, items: JSON.parse(JSON.stringify(stored.items)) } });
+    assert.equal(r.status, 200);
+    const after = (await meals())['old-1'];
+    assert.equal(after.items[0].grams, 9000);
+    assert.equal(after.items[0].macros.calories, 15000);
+    assert.equal((after.history || []).length, (stored.history || []).length, 'no trainee edit is logged');
+    // a real change to it is clamped
+    const changed = await post({ action: 'upsert-meal-slot', date: today, mealSlotId: 'old-1', meal: { ...stored, items: [{ ...huge, grams: 9500 }] } });
+    assert.equal(changed.status, 200);
+    assert.ok((await meals())['old-1'].items[0].grams <= 5000);
+  });
+
   it('a trainee cannot mark an item as coach-edited', async () => {
     const { saved } = await upsert('mk-1', { items: [item({ coachBadge: 'edited', coachEditedBy: 'המאמן', coachPrevSummary: 'x' })] });
     assert.equal(saved.items[0].coachBadge, undefined);
