@@ -131,5 +131,6 @@ export function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ['/((?!_next/static|_next/image|favicon.ico|downloads/).*)'],
+  // llms.txt and robots.txt are static public files: skipping it keeps agent polling from invoking the middleware.
+  matcher: ['/((?!_next/static|_next/image|favicon.ico|llms.txt|robots.txt|downloads/).*)'],
 };

@@ -589,6 +589,9 @@ function adjustMealFallback(
   return next;
 }
 
+/** A background job whose last heartbeat is younger than this is considered to be running in another request. */
+const BG_JOB_DUPLICATE_WINDOW_MS = 15_000;
+
 export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request, ctx) => {
   const aiStartedAt = Date.now();
   let telemetryMode = 'analyze';
@@ -1218,7 +1221,9 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
 
       let wasPreCancelled = false;
       let existingCompletedJob: PendingAiMealJob | null = null;
+      let duplicateInFlight = false;
       await updateTraineeAtomic(authorizedBgJob.targetTraineeId, (t) => {
+        duplicateInFlight = false; // the updater can run again after a CAS conflict
         const cleaned = normalizePendingAiJobs(t.pendingAiJobs).jobs;
         const existingSelf = cleaned.find((j) => j.id === authorizedBgJob!.id);
         if (existingSelf?.acknowledged) {
@@ -1227,6 +1232,15 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
         }
         if (existingSelf?.status === 'completed') {
           existingCompletedJob = existingSelf;
+          return { ...t, pendingAiJobs: cleaned };
+        }
+        // The same job is already being analysed by another copy of this request (client auto-retry while the first
+        // request is still running): do not pay for a second AI call, the first copy writes the result.
+        if (
+          existingSelf?.status === 'processing' &&
+          Date.now() - Date.parse(existingSelf.lastHeartbeatAt || existingSelf.startedAt) < BG_JOB_DUPLICATE_WINDOW_MS
+        ) {
+          duplicateInFlight = true;
           return { ...t, pendingAiJobs: cleaned };
         }
         const prevJobs = cleaned.filter(
@@ -1247,6 +1261,11 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
           syncedJob: stripBase64FromResponseJob(existingCompletedJob),
           items: [],
         });
+      }
+      if (duplicateInFlight) {
+        // 202: accepted earlier, still running. The client keeps its job as "processing" and picks the result up
+        // from the server state (its job poll), so this is neither a failure nor a second analysis.
+        return NextResponse.json({ inProgress: true, items: [] }, { status: 202 });
       }
     }
 
@@ -1402,6 +1421,18 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
           ? cleaned.find((j) => j.id === targetJobId)
           : undefined;
         if (existingSelf?.acknowledged && !params.isClarifyResponse) {
+          cancelledBeforeSave = true;
+          return { ...t, pendingAiJobs: cleaned };
+        }
+        // The same background job delivered twice at once (client auto-retry after a 502/503/504 while the first
+        // request is still running) passes the start-of-request "already completed" check in both copies. The
+        // atomic update is the only place that sees the first copy's result, so the result is applied once here.
+        if (
+          authorizedBgJob &&
+          existingSelf?.status === 'completed' &&
+          !params.isClarifyResponse &&
+          !params.overrideJobId
+        ) {
           cancelledBeforeSave = true;
           return { ...t, pendingAiJobs: cleaned };
         }

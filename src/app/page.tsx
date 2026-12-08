@@ -90,6 +90,7 @@ import {
 import { TraineeMobileView } from '@/components/TraineeMobileView';
 import { buildTraineeNotificationFeed } from '@/components/TraineeNotificationsSheet';
 import { PendingApprovalView } from '@/components/PendingApprovalView';
+import AgentStatusRegion from '@/components/AgentStatusRegion';
 import { CoachDashboardView } from '@/components/CoachDashboardView';
 import { AuthGateView } from '@/components/AuthGateView';
 import { CoachOnboardingWizard } from '@/components/CoachOnboardingWizard';
@@ -4126,6 +4127,11 @@ export default function HomePage() {
 
         if (abortController.signal.aborted) return;
         const data = res ? await res.json().catch(() => ({})) : {};
+        if (res?.status === 202 && data?.inProgress) {
+          // Another copy of this job is still running on the server. Keep the local job as "processing": the job
+          // poll below adopts the server's result (completed or failed) when it lands.
+          return;
+        }
         if (data?.cancelled) {
           setLocalBgJobs((prev) => prev.filter((j) => j.id !== jobId));
           return;
@@ -6025,6 +6031,14 @@ export default function HomePage() {
             רענן עכשיו
           </button>
         </div>
+      )}
+
+      {currentUser && (
+        <AgentStatusRegion
+          outboxPending={pendingOutboxCount}
+          outboxDead={deadLetterOutboxCount}
+          jobs={loggedInTraineeProfile ? mergeTraineeBgJobs(loggedInTraineeProfile) : []}
+        />
       )}
 
       {isOffline && (

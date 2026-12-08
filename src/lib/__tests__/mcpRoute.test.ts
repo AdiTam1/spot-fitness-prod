@@ -197,6 +197,20 @@ describe('/api/mcp hardening', () => {
     delete env.MCP_POC_ALLOWED_ORIGINS;
   });
 
+  it('the new MCP_ALLOWED_ORIGINS name works, merges with the legacy name, and unlisted origins stay rejected', async () => {
+    const tl = { jsonrpc: '2.0', id: ++rpcId, method: 'tools/list', params: {} };
+    env.MCP_ALLOWED_ORIGINS = 'https://new.example';
+    env.MCP_POC_ALLOWED_ORIGINS = 'https://old.example';
+    try {
+      assert.equal((await post({ ...tl, id: ++rpcId }, { origin: 'https://new.example' })).status, 200);
+      assert.equal((await post({ ...tl, id: ++rpcId }, { origin: 'https://old.example' })).status, 200);
+      assert.equal((await post({ ...tl, id: ++rpcId }, { origin: 'https://evil.example' })).status, 403);
+    } finally {
+      delete env.MCP_ALLOWED_ORIGINS;
+      delete env.MCP_POC_ALLOWED_ORIGINS;
+    }
+  });
+
   it('answers 413 for an oversized body and 400 for malformed JSON', async () => {
     const big = await post(null, {}, JSON.stringify({ pad: 'x'.repeat(20 * 1024) }));
     assert.equal(big.status, 413);

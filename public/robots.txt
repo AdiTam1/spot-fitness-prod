@@ -1,0 +1,4 @@
+# Crawlers are not restricted by this file (same as having no robots.txt).
+# Guide for AI agents that act for a signed-in user: https://fitness.spot-base.com/llms.txt
+User-agent: *
+Allow: /

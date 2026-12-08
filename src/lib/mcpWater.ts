@@ -58,6 +58,8 @@ export async function logWaterForTrainee(
     now?: Date;
     /** When set, the trainee's current sessionVersion must equal it. A password change or "log out everywhere" bumps it, which revokes the agent token. */
     requiredSessionVersion?: number;
+    /** Personal agent token that authorised this call; re-validated inside the write so a revoke is immediate. */
+    agentToken?: { id: string; hash: string };
   } = {}
 ): Promise<LogWaterResult> {
   const now = opts.now ?? new Date();
@@ -104,6 +106,21 @@ export async function logWaterForTrainee(
         message: 'Agent access was revoked (the account credentials changed)',
       };
       return t;
+    }
+    if (opts.agentToken) {
+      const e = (t.agentTokens || []).find((x) => x.id === opts.agentToken!.id);
+      const live =
+        e &&
+        !e.revokedAt &&
+        e.hash === opts.agentToken.hash &&
+        !(e.expiresAt && Date.parse(e.expiresAt) <= now.getTime()) &&
+        t.agentAccessDisabled !== true &&
+        e.sv === Math.max(1, Number(t.sessionVersion) || 1) &&
+        e.scopes.includes('water:write');
+      if (!live) {
+        outcome = { ok: false, code: 'REVOKED', message: 'Agent access was revoked' };
+        return t;
+      }
     }
     if ((t.blockedDates || []).includes(date)) {
       outcome = {
@@ -177,10 +194,22 @@ export async function logWaterForTrainee(
       { key: idempotencyKey, action, at: new Date().toISOString() },
     ].slice(-MCP_IDEMPOTENCY_WINDOW);
 
+    // lastUsedAt rides on a write that happens anyway; throttled so it is not rewritten on every call.
+    const agentTokens =
+      opts.agentToken && t.agentTokens
+        ? t.agentTokens.map((e) =>
+            e.id === opts.agentToken!.id &&
+            (!e.lastUsedAt || now.getTime() - Date.parse(e.lastUsedAt) > 10 * 60 * 1000)
+              ? { ...e, lastUsedAt: now.toISOString() }
+              : e
+          )
+        : t.agentTokens;
+
     return {
       ...t,
       logs: { ...(t.logs || {}), [date]: nextDay },
       recentMcpIdempotencyKeys: keys,
+      ...(agentTokens ? { agentTokens } : {}),
     };
   });
 

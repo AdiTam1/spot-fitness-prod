@@ -21,6 +21,12 @@ describe('trainee idempotency keys survive a Supabase save/load round trip', () 
     const keys = [{ key: 'mcp:water:abc12345', action: 'mcp.log_water:500', at: '2026-12-07T10:00:00.000Z' }];
     assert.deepEqual(roundTrip({ recentMcpIdempotencyKeys: keys }).recentMcpIdempotencyKeys, keys);
   });
+  it('agentTokens and the master switch persist', () => {
+    const agentTokens = [{ id: 'a1', name: 'Claude', hash: 'ab'.repeat(32), scopes: ['water:write' as const], preset: 'water_only' as const, sv: 3, createdAt: '2026-12-07T10:00:00.000Z' }];
+    const t = roundTrip({ agentTokens, agentAccessDisabled: true });
+    assert.deepEqual(t.agentTokens, agentTokens);
+    assert.equal(t.agentAccessDisabled, true);
+  });
   it('a row without the fields still loads (backward compatible)', () => {
     const t = roundTrip({});
     assert.ok(!t.recentIdempotencyKeys || t.recentIdempotencyKeys.length === 0);

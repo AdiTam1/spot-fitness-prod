@@ -24,6 +24,7 @@ import { checkRateLimit, getClientIp } from '@/lib/serverAuth';
 import { consumePersistentRateLimitsSql } from '@/lib/supabase';
 import { readJsonBounded } from '@/lib/boundedBody';
 import { createMcpServer } from '@/lib/mcpServer';
+import { agentTokensEnabled, authenticateAgentToken, AGENT_TOKEN_PREFIX, type AgentAuthResult } from '@/lib/agentTokens';
 import { withTelemetryHandler, type ApiTelemetryContext } from '@/lib/telemetry/withApiTelemetry';
 
 export const dynamic = 'force-dynamic';
@@ -68,7 +69,10 @@ function getPocConfig(): { token: string; traineeId: string; sessionVersion?: nu
 function originAllowed(request: NextRequest): boolean {
   const origin = request.headers.get('origin');
   if (!origin) return true;
-  const allowed = (process.env.MCP_POC_ALLOWED_ORIGINS || '')
+  // MCP_ALLOWED_ORIGINS is the current name; the stage-0 name MCP_POC_ALLOWED_ORIGINS is still read so existing deployments keep working.
+  const allowed = [process.env.MCP_ALLOWED_ORIGINS, process.env.MCP_POC_ALLOWED_ORIGINS]
+    .filter(Boolean)
+    .join(',')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
@@ -83,7 +87,7 @@ function safeOrigin(request: NextRequest): string {
 const CORS_ALLOW_HEADERS = 'authorization, content-type, accept, mcp-protocol-version, mcp-session-id, last-event-id';
 
 /**
- * CORS only for explicitly allowlisted origins (MCP_POC_ALLOWED_ORIGINS). Never wildcard, never credentials:
+ * CORS only for explicitly allowlisted origins (MCP_ALLOWED_ORIGINS, legacy MCP_POC_ALLOWED_ORIGINS). Never wildcard, never credentials:
  * the token travels in the Authorization header, not in cookies.
  */
 function withCors(request: NextRequest, response: NextResponse): NextResponse {
@@ -114,7 +118,8 @@ const rpcError = (status: number, code: number, message: string) =>
 
 async function handlePost(request: NextRequest, ctx: ApiTelemetryContext): Promise<NextResponse> {
   const config = getPocConfig();
-  if (!config) return json(404, { error: 'Not found' });
+  const patEnabled = agentTokensEnabled();
+  if (!config && !patEnabled) return json(404, { error: 'Not found' });
 
   if (!originAllowed(request)) {
     ctx.setErrorCode('MCP_ORIGIN_REJECTED', `origin not allowed: ${safeOrigin(request)}`);
@@ -122,9 +127,24 @@ async function handlePost(request: NextRequest, ctx: ApiTelemetryContext): Promi
   }
 
   const ip = getClientIp(request);
-  const tokenId = sha256(config.token).toString('hex').slice(0, 32);
 
-  if (!bearerMatches(request, config.token)) {
+  // Personal agent token (stage 1) takes precedence when the presented bearer has its prefix.
+  const presented = /^Bearer\s+(\S+)$/i.exec(request.headers.get('authorization') || '')?.[1] || '';
+  let agent: AgentAuthResult | null = null;
+  if (patEnabled && presented.startsWith(AGENT_TOKEN_PREFIX)) {
+    agent = await authenticateAgentToken(presented);
+  }
+  const staticOk = !agent && config ? bearerMatches(request, config.token) : false;
+  const principalId = agent ? agent.entry.id : config ? sha256(config.token).toString('hex').slice(0, 32) : 'none';
+  const tokenId = principalId;
+
+  if (!agent && !staticOk) {
+    // A request WITHOUT any credential is plain discovery (shared cloud egress IPs probe like this): answer 401 without
+    // counting it against the IP, so one noisy client cannot lock out everybody behind the same address.
+    if (!presented) {
+      ctx.setErrorCode('MCP_UNAUTHORIZED', 'missing bearer token');
+      return json(401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+    }
     // Only FAILED attempts are counted against the IP, so a legitimate client that shares an IP with an
     // attacker is never locked out. Two layers: per-process memory (fast) and the shared DB limiter.
     const mem = checkRateLimit(`mcp-poc-fail:${ip}`, FAILED_AUTH_MAX, FAILED_AUTH_WINDOW_SEC);
@@ -140,7 +160,8 @@ async function handlePost(request: NextRequest, ctx: ApiTelemetryContext): Promi
     ctx.setErrorCode('MCP_UNAUTHORIZED', 'invalid bearer token');
     return json(401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
   }
-  ctx.setActor({ id: config.traineeId, role: 'trainee' });
+  const traineeId = agent ? agent.traineeId : config!.traineeId;
+  ctx.setActor({ id: traineeId, role: 'trainee' });
 
   const limit = checkRateLimit(`mcp-poc:${tokenId}`, 30, 60);
   if (!limit.allowed) {
@@ -168,20 +189,24 @@ async function handlePost(request: NextRequest, ctx: ApiTelemetryContext): Promi
     return rpcError(400, -32600, 'Batch requests are not supported');
   }
 
-  const server = createMcpServer(config.traineeId, {
-    requiredSessionVersion: config.sessionVersion,
+  const server = createMcpServer(traineeId, {
+    requiredSessionVersion: agent ? undefined : config!.sessionVersion,
+    agentToken: agent ? { id: agent.entry.id, hash: agent.entry.hash } : undefined,
+    scopes: agent ? agent.entry.scopes : undefined,
     onToolResult: ({ tool, status, result }) =>
       ctx.recordAudit({
         category: 'mcp',
         action: `mcp.${tool}`,
         status,
-        targetTraineeId: config.traineeId,
-        metadata:
-          result && result.ok
+        targetTraineeId: traineeId,
+        metadata: {
+          ...(agent ? { agentId: agent.entry.id, agentName: agent.entry.name } : { agent: 'static-token' }),
+          ...(result && result.ok
             ? { addedMl: result.addedMl, replayed: result.replayed }
             : result && !result.ok
               ? { code: result.code }
-              : undefined,
+              : {}),
+        },
       }),
     onInternalError: (error) => console.error('[mcp] tool failed:', error),
   });
@@ -207,12 +232,15 @@ export const POST = withTelemetryHandler('/api/mcp', async (request, ctx) =>
 );
 
 /** CORS preflight: answered without credentials; only allowlisted origins get CORS headers (others: 403). */
-export const OPTIONS = withTelemetryHandler('/api/mcp', async (request) => {
-  if (!getPocConfig()) return json(404, { error: 'Not found' });
+export const OPTIONS = withTelemetryHandler('/api/mcp', async (request, ctx) => {
+  if (!getPocConfig() && !agentTokensEnabled()) return json(404, { error: 'Not found' });
   if (!request.headers.get('origin')) {
     return new NextResponse(null, { status: 204, headers: { Allow: 'POST, OPTIONS', 'Cache-Control': 'no-store' } });
   }
-  if (!originAllowed(request)) return json(403, { error: 'Forbidden', reason: 'origin_not_allowed' });
+  if (!originAllowed(request)) {
+    ctx.setErrorCode('MCP_ORIGIN_REJECTED', `preflight origin not allowed: ${safeOrigin(request)}`);
+    return json(403, { error: 'Forbidden', reason: 'origin_not_allowed' });
+  }
   return withCors(
     request,
     new NextResponse(null, {

@@ -42,6 +42,8 @@ export const metadata: Metadata = {
   description:
     'פלטפורמת מעקב תזונה, ארוחות ופענוח AI מתקדם למאמנים ומתאמנים',
   manifest: '/manifest.json',
+  // Points agents that read the page HTML to the public guide (see public/llms.txt).
+  alternates: { types: { 'text/plain': '/llms.txt' } },
   icons: {
     icon: [
       { url: '/favicon.ico', sizes: 'any' },

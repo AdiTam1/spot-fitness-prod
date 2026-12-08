@@ -357,6 +357,8 @@ function formatDrawerDateLabel(selectedDate?: string): { dayTag: string; shortDa
 interface AddMealDrawerProps {
   opened: boolean;
   onClose: () => void;
+  /** Called right after a background AI job was started and the drawer closed: the host shows the journal. */
+  onAiJobStarted?: () => void;
   mealSlot: MealTemplateSlot | null;
   /** All meal slots of the active day — drives the meal-type segmented control on the hub. */
   mealSlotOptions?: MealTemplateSlot[];
@@ -518,6 +520,7 @@ interface AddMealDrawerProps {
 export function AddMealDrawer({
   opened,
   onClose,
+  onAiJobStarted,
   mealSlot,
   existingEntry,
   favoriteIds,
@@ -3133,6 +3136,23 @@ export function AddMealDrawer({
         textPrompt: promptToUse,
         contextParams: fullContextParams,
       });
+      // The job now owns this input and its result is saved by the server. Clear it so that once the job finishes
+      // and the button unlocks, a second click cannot submit the same text/photos again and append them twice.
+      // A failed job restores the input from the saved failed draft when the drawer is reopened.
+      if (mode === 'text') {
+        setFreeTextPrompt('');
+      } else {
+        setPhotoItems([]);
+        setPhotoNote('');
+      }
+      // Leave the drawer: the journal shows the job's progress (background banner) and the meal card, so the user is
+      // not left on a page where the same action looks available again. Stay if the user has other unsaved edits
+      // (rows, quantities, meal time, description): closing would drop them without a word. While the job runs the
+      // drawer already shows its own "you can leave meanwhile" panel, so no extra hint is needed.
+      if (!hasNonInputEdits) {
+        onClose();
+        onAiJobStarted?.();
+      }
       return;
     }
 
@@ -3763,6 +3783,22 @@ export function AddMealDrawer({
     mealTime,
     mealSlot?.timeHint,
   ]);
+
+  // Unsaved edits other than the photos/note an AI job takes over. Decides whether the drawer may close itself.
+  const hasNonInputEdits = useMemo(() => {
+    if (hasPendingItemFieldEdits) return true;
+    const initialItems = existingEntry?.items || [];
+    if (items.length !== initialItems.length) return true;
+    for (let idx = 0; idx < items.length; idx++) {
+      const cur = items[idx];
+      const base = initialItems[idx];
+      if (!cur || !base || !areLoggedItemsEquivalent(cur, base)) return true;
+    }
+    if (mealDescription !== null && mealDescription.trim() !== (existingEntry?.photoNote || '').trim()) return true;
+    const baselineTime = normalizeHhMmTime(existingEntry?.mealTime || mealSlot?.timeHint || '') || '';
+    const currentTime = normalizeHhMmTime(mealTime || mealSlot?.timeHint || '') || '';
+    return currentTime !== baselineTime;
+  }, [existingEntry, items, mealDescription, hasPendingItemFieldEdits, mealTime, mealSlot?.timeHint]);
 
   if (!mealSlot) return null;
 
@@ -8165,6 +8201,8 @@ export function AddMealDrawer({
                       (photoItems.length === 0 && !photoDataUrl && !photoNote.trim())
                     }
                     onClick={() => runAiAnalysis('photo')}
+                    data-agent-action="meal.analyze.photo"
+                    aria-busy={isSlotBgProcessing || aiLoading}
                     className="btn-volt"
                     style={{
                       flex: 1,
@@ -8294,6 +8332,8 @@ export function AddMealDrawer({
                     type="button"
                     disabled={isSlotBgProcessing || aiLoading || !freeTextPrompt.trim()}
                     onClick={() => runAiAnalysis('text')}
+                    data-agent-action="meal.analyze.text"
+                    aria-busy={isSlotBgProcessing || aiLoading}
                     className="btn-volt"
                     style={{
                       flex: 1,
@@ -9563,6 +9603,8 @@ export function AddMealDrawer({
                   disabled={savingMeal || !hasMealChanges}
                   title={!hasMealChanges ? 'הוסף, הסר או ערוך פריט כדי לשמור שינויים' : undefined}
                   onClick={() => void handleSaveMealAndClose()}
+                  data-agent-action="meal.save"
+                  aria-busy={savingMeal}
                   className="btn-volt"
                   style={{
                     flex: 1,
@@ -9644,6 +9686,8 @@ export function AddMealDrawer({
               disabled={savingMeal || !hasMealChanges}
               title={!hasMealChanges ? 'אין שינויים לשמירה' : undefined}
               onClick={() => void handleSaveMealAndClose()}
+              data-agent-action="meal.save"
+              aria-busy={savingMeal}
               className="btn-volt"
               style={{
                 flex: 1,
