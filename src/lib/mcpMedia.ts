@@ -10,7 +10,9 @@ import type { AgentScope } from '@/types/nutrition';
 import { checkRateLimit, generateSecureId } from '@/lib/serverAuth';
 import { getTodayIso } from '@/data/israeliFoodCatalog';
 import { consumePersistentRateLimitsSql, isSupabaseConfigured, supabase } from '@/lib/supabase';
-import { getR2Config, uploadR2Object } from '@/lib/r2Storage';
+import { deleteR2Object, getR2Config, uploadR2Object } from '@/lib/r2Storage';
+import { updateTraineeAtomic } from '@/lib/serverStore';
+import { runInBackground } from '@/lib/backgroundWork';
 import {
   MAX_MEAL_MEDIA_BYTES,
   MEAL_MEDIA_BUCKET,
@@ -59,6 +61,7 @@ export async function imageBudgetOk(traineeId: string, kind: 'up' | 'view'): Pro
 export interface AgentMediaBackend {
   put(path: string, buf: Buffer, mime: string): Promise<boolean>;
   get(path: string): Promise<{ buffer: Buffer; mime: string } | null>;
+  remove(path: string): Promise<void>;
 }
 let backendOverride: AgentMediaBackend | null = null;
 export function setAgentMediaBackendForTests(b: AgentMediaBackend | null) {
@@ -77,6 +80,16 @@ async function putToStorage(path: string, buf: Buffer, mime: string): Promise<bo
   if (!bucket.ok || !isSupabaseConfigured || !supabase) return false;
   const { error } = await supabase.storage.from(MEAL_MEDIA_BUCKET).upload(path, buf, { contentType: mime, upsert: false });
   return !error;
+}
+
+async function removeFromStorage(path: string): Promise<void> {
+  if (!isValidMediaObjectPath(path)) return;
+  if (backendOverride) return backendOverride.remove(path);
+  const cfg = getR2Config();
+  if (cfg.privateConfigured && cfg.privateDriver !== 'minio') await deleteR2Object(cfg.privateBucket, path).catch(() => undefined);
+  if (cfg.privateDriver !== 'r2' && isSupabaseConfigured && supabase) {
+    await supabase.storage.from(MEAL_MEDIA_BUCKET).remove([path]).catch(() => undefined);
+  }
 }
 
 export async function loadStoredImage(path: string): Promise<{ buffer: Buffer; mime: string } | null> {
@@ -122,6 +135,7 @@ export async function uploadImageForAgent(
   const path = `trainees/${traineeId}/${kind}/${date}/${generateSecureId('img')}.${extFromMediaMimeType(normalised.mime)}`;
   if (!isValidMediaObjectPath(path)) return fail('UNAVAILABLE', 'Could not allocate an image id');
   if (!(await putToStorage(path, normalised.buffer, normalised.mime))) return fail('UNAVAILABLE', 'Image storage is unavailable right now');
+  await registerUploadAndSweep(traineeId, path, now);
   return { ok: true, image_id: path, bytes: normalised.buffer.length, mime_type: normalised.mime };
 }
 
@@ -166,3 +180,58 @@ export function imageViewUrl(path: string): string {
 }
 
 
+
+
+// ───────────────────────────── cleanup of unused uploads ─────────────────────────────
+// Uploads for analysis / barcode reading ("general") are never attached to anything, so they are deleted after a day.
+// Uploads meant for a meal or a chat message are deleted after a week UNLESS the trainee's diary still refers to them.
+// No global scan: every upload records itself in the trainee's own `agentUploads` list (max 100) and sweeps that list.
+const GENERAL_TTL_MS = 24 * 3600 * 1000;
+const ATTACHABLE_TTL_MS = 7 * 24 * 3600 * 1000;
+const MAX_TRACKED_UPLOADS = 100;
+
+export function isGeneralUpload(path: string): boolean {
+  return path.includes(`/${AGENT_UPLOAD_KIND}/`);
+}
+
+export function referencedInDiary(logsJson: string, path: string): boolean {
+  return logsJson.includes(path) || logsJson.includes(encodeURIComponent(path));
+}
+
+/** Pure decision used by the sweep (and tested): which tracked uploads to delete, which to just stop tracking, which to keep. */
+export function planUploadSweep(
+  entries: { path: string; at: string }[],
+  logsJson: string,
+  nowMs: number
+): { keep: { path: string; at: string }[]; remove: string[] } {
+  const keep: { path: string; at: string }[] = [];
+  const remove: string[] = [];
+  const sorted = [...entries].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  const overflow = Math.max(0, sorted.length - MAX_TRACKED_UPLOADS);
+  sorted.forEach((e, i) => {
+    const age = nowMs - Date.parse(e.at);
+    const general = isGeneralUpload(e.path);
+    const expired = (general ? age > GENERAL_TTL_MS : age > ATTACHABLE_TTL_MS) || i < overflow;
+    if (!expired) return void keep.push(e);
+    if (general || !referencedInDiary(logsJson, e.path)) remove.push(e.path);
+    // referenced attachable uploads simply leave the list: the diary owns them now
+  });
+  return { keep, remove };
+}
+
+async function registerUploadAndSweep(traineeId: string, path: string, now: Date): Promise<void> {
+  try {
+    let toDelete: string[] = [];
+    await updateTraineeAtomic(traineeId, (t) => {
+      toDelete = [];
+      const entries = [...(t.agentUploads || []), { path, at: now.toISOString() }];
+      const needsLogs = entries.some((e) => !isGeneralUpload(e.path) && now.getTime() - Date.parse(e.at) > ATTACHABLE_TTL_MS);
+      const plan = planUploadSweep(entries, needsLogs ? JSON.stringify(t.logs || {}) : '', now.getTime());
+      toDelete = plan.remove;
+      return { ...t, agentUploads: plan.keep };
+    });
+    if (toDelete.length) runInBackground(Promise.all(toDelete.map((p) => removeFromStorage(p))));
+  } catch {
+    // best effort: a failed sweep must never fail the upload
+  }
+}

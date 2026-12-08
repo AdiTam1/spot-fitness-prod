@@ -244,6 +244,7 @@ interface EmbeddedTraineeMeta {
   recentMcpIdempotencyKeys?: TraineeProfile['recentMcpIdempotencyKeys'];
   agentTokens?: TraineeProfile['agentTokens'];
   agentAccessDisabled?: boolean;
+  agentUploads?: TraineeProfile['agentUploads'];
 }
 
 export function mapRowToTrainee(row: Record<string, unknown>): TraineeProfile {
@@ -450,6 +451,7 @@ export function mapRowToTrainee(row: Record<string, unknown>): TraineeProfile {
       : [],
     agentTokens: Array.isArray(embeddedMeta.agentTokens) ? embeddedMeta.agentTokens : [],
     agentAccessDisabled: embeddedMeta.agentAccessDisabled === true,
+    agentUploads: Array.isArray(embeddedMeta.agentUploads) ? embeddedMeta.agentUploads : [],
     sessionVersion: Math.max(
       1,
       Number(row.session_version) || 1,
@@ -2567,6 +2569,7 @@ export function packTraineeLogsWithMeta(t: TraineeProfile) {
       recentMcpIdempotencyKeys: t.recentMcpIdempotencyKeys || [],
       agentTokens: t.agentTokens || [],
       agentAccessDisabled: t.agentAccessDisabled === true,
+      agentUploads: t.agentUploads || [],
     },
   };
 }

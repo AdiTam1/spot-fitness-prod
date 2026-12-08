@@ -27,6 +27,10 @@ describe('trainee idempotency keys survive a Supabase save/load round trip', () 
     assert.deepEqual(t.agentTokens, agentTokens);
     assert.equal(t.agentAccessDisabled, true);
   });
+  it('agentUploads (images waiting for cleanup) persist', () => {
+    const agentUploads = [{ path: 'trainees/trainee-x/agent_upload/2026-12-07/img-abcd1234.jpg', at: '2026-12-07T10:00:00.000Z' }];
+    assert.deepEqual(roundTrip({ agentUploads }).agentUploads, agentUploads);
+  });
   it('a row without the fields still loads (backward compatible)', () => {
     const t = roundTrip({});
     assert.ok(!t.recentIdempotencyKeys || t.recentIdempotencyKeys.length === 0);

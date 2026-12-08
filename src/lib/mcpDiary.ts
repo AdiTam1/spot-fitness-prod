@@ -338,6 +338,8 @@ export async function agentWrite<T extends object>(
     key: string;
     action: string;
     scope?: AgentScope;
+    /** Further scopes the token must hold too (e.g. photo tools change the diary, so they need diary:write as well). */
+    alsoScopes?: AgentScope[];
     /** Omit for writes that are not tied to a day (preferences, custom foods...). */
     date?: string;
     apply: (t: TraineeProfile) => { next: TraineeProfile; result: DiaryResult<T> } | DiaryFail;
@@ -357,7 +359,10 @@ export async function agentWrite<T extends object>(
   let outcome: TxOutcome<T> = null;
   const { prev } = await updateTraineeAtomic(traineeId, (t: TraineeProfile) => {
     outcome = null; // the updater can re-run after a CAS conflict
-    const denied = checkAgentCall(t, ctx, p.scope ?? 'diary:write', now.getTime());
+    const denied =
+      checkAgentCall(t, ctx, p.scope ?? 'diary:write', now.getTime()) ??
+      (p.alsoScopes || []).map((s) => checkAgentCall(t, ctx, s, now.getTime())).find(Boolean) ??
+      null;
     if (denied) {
       outcome = guardFail(denied);
       return t;

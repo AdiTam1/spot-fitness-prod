@@ -80,6 +80,7 @@ before(async () => {
   media.setAgentMediaBackendForTests({
     put: async (p, b, m) => { blobs.set(p, { buffer: b, mime: m }); return true; },
     get: async (p) => blobs.get(p) ?? null,
+    remove: async (p) => { blobs.delete(p); },
   });
   const sharp = (await import('sharp')).default;
   png = (await sharp({ create: { width: 16, height: 16, channels: 3, background: '#c33' } }).png().toBuffer()).toString('base64');

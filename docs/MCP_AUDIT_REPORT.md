@@ -48,11 +48,11 @@ steps editing, day type, water goal, saved-preset chats, personal-food image, an
 7. Barcode photo: a reading that fails the GTIN check digit now refunds the AI quota and says why (before it could charge for a wrong read).
 8. Earlier in this work (already fixed): preset prototype-key 500, origin env rename, tool-gating by scope.
 
-Still open (documented in `docs/GAPS.md` H24/H25): uploaded-but-unused images are never deleted (needs a cleanup job);
-the guard is checked at the start of an in-process chat/AI call and not again inside it (a revocation in those few
+Cleanup of unused uploads (added after the audit): every upload is recorded in the trainee's own `agentUploads` list (max 100, server-owned). Each later upload sweeps that list: analysis uploads (`general`) are deleted after 24 hours, meal/chat uploads after 7 days unless the diary still refers to them. No global scan. Limit: a trainee who never uploads again keeps the leftovers of their last uploads (at most 40 a day, normally under 400 KB each). `add_meal_photo` accepts only uploads made with purpose `meal`, and the photo write tools now also need `diary:write`.
+
+Still open (documented in `docs/GAPS.md` H24/H25): the guard is checked at the start of an in-process chat/AI call and not again inside it (a revocation in those few
 milliseconds still lets that one call finish); messages sent through MCP look like ordinary trainee messages to the coach
-(the audit log records the agent name); `media:write` alone can attach photos to meals (no preset grants it without
-`diary:write`); reads load the whole trainee row (H22); the in-memory 30 calls/minute limiter is per instance (the DB
+(the audit log records the agent name); reads load the whole trainee row (H22); the in-memory 30 calls/minute limiter is per instance (the DB
 limiter 600/hour and 5000/day per token is shared).
 
 ## 4. Vercel limits and the free plan

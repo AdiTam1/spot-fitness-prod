@@ -74,7 +74,7 @@ export async function addMealPhotoForAgent(
   const th = thread(input, now);
   if ('ok' in th) return th;
   const path = ownImagePath(traineeId, input.image_id);
-  if (!path) return fail('INVALID_INPUT', 'image_id must be an id returned by upload_image');
+  if (!path || !path.startsWith(`trainees/${traineeId}/meal/`)) return fail('INVALID_INPUT', 'image_id must come from upload_image with purpose "meal" (images uploaded for analysis are deleted after a day)');
   const url = imageViewUrl(path);
   const note = input.photo_note === undefined ? undefined : safeText(input.photo_note, 300);
   const { date, slotId } = th;
@@ -82,6 +82,7 @@ export async function addMealPhotoForAgent(
     key: input.idempotency_key,
     action: `mcp.add_meal_photo:${fingerprint([date, slotId, path, note ?? ''])}`,
     scope: 'media:write',
+    alsoScopes: ['diary:write'],
     date,
     replay: (t) => ({ ok: true, date, meal_slot_id: slotId, photo_count: resolveMealPhotos(t.logs?.[date]?.meals?.[slotId]).length, replayed: true }),
     apply: (t) => {
@@ -112,6 +113,7 @@ export async function removeMealPhotoForAgent(
     key: input.idempotency_key,
     action: `mcp.remove_meal_photo:${fingerprint([date, slotId, index])}`,
     scope: 'media:write',
+    alsoScopes: ['diary:write'],
     date,
     replay: (t) => ({ ok: true, date, meal_slot_id: slotId, photo_count: resolveMealPhotos(t.logs?.[date]?.meals?.[slotId]).length, replayed: true }),
     apply: (t) => {
@@ -148,6 +150,7 @@ export async function setMealPhotoNoteForAgent(
     key: input.idempotency_key,
     action: `mcp.set_meal_photo_note:${fingerprint([date, slotId, note])}`,
     scope: 'media:write',
+    alsoScopes: ['diary:write'],
     date,
     replay: () => ({ ok: true, date, meal_slot_id: slotId, replayed: true }),
     apply: (t) => {

@@ -624,7 +624,7 @@ function registerAiMediaTools(
           'Hand over one image of the user (a meal photo, a nutrition label, a barcode) as base64 and get back an image_id for analyze_meal and other tools. Send the image once, not again for every call. JPEG, PNG, WebP or HEIC, up to about 3 MB (downscale first, 1280 px on the long side is plenty). Up to 30 uploads per hour. The server checks the real file type; the declared type is ignored.',
         inputSchema: {
           data_base64: z.string().min(100).describe('Base64 of the image bytes (a data: URL is also accepted)'),
-          purpose: z.enum(['general', 'chat', 'meal']).optional().describe('general (default): for analysis and barcode reading. chat: an image you will attach to a message to the coach. meal: a photo to attach to a logged meal. The purpose cannot be changed later; upload again for another use.'),
+          purpose: z.enum(['general', 'chat', 'meal']).optional().describe('general (default): for analysis and barcode reading, deleted after a day. chat: an image you will attach to a message to the coach. meal: a photo to attach to a logged meal. The purpose cannot be changed later; upload again for another use.'),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
       },
@@ -847,7 +847,7 @@ function registerChatPhotoTools(
         })
     );
   }
-  if (scopes.includes('media:write')) {
+  if (scopes.includes('media:write') && scopes.includes('diary:write')) {
     server.registerTool(
       'add_meal_photo',
       {

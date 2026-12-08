@@ -1263,6 +1263,8 @@ export interface TraineeProfile {
   agentTokens?: AgentTokenEntry[];
   /** Master switch: when true every agent token of this trainee is refused (instant "disconnect all"). */
   agentAccessDisabled?: boolean;
+  /** Images an agent uploaded recently (path + time): lets the server delete unused ones later. Server-owned, never sent to clients. */
+  agentUploads?: { path: string; at: string }[];
   createdAt?: string;
 }
 

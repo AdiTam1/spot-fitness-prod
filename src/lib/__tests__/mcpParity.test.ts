@@ -102,7 +102,7 @@ const TOOL_SCOPES: Record<string, string[]> = {
   get_preferences: ['prefs:read'],
   set_favorite_food: ['prefs:write'], upsert_serving_tool: ['prefs:write'], delete_serving_tool: ['prefs:write'], upsert_custom_unit: ['prefs:write'], delete_custom_unit: ['prefs:write'],
   upsert_custom_food: ['prefs:write'], delete_custom_food: ['prefs:write'], set_push_prefs: ['prefs:write'],
-  upload_image: ['media:write'], add_meal_photo: ['media:write'], remove_meal_photo: ['media:write'], set_meal_photo_note: ['media:write'],
+  upload_image: ['media:write'], add_meal_photo: ['media:write', 'diary:write'], remove_meal_photo: ['media:write', 'diary:write'], set_meal_photo_note: ['media:write', 'diary:write'],
   get_image: ['media:read'], get_meal_photos: ['media:read'], get_meal_photo: ['media:read'],
   analyze_meal: ['ai:use'], recommend_meal: ['ai:use'], learn_food_preference: ['ai:use'],
   search_food_by_barcode_photo: ['ai:use', 'foods:read'], commit_ai_analysis: ['ai:use', 'diary:write'],
@@ -125,6 +125,7 @@ before(async () => {
   media.setAgentMediaBackendForTests({
     put: async (p, b, m) => { blobs.set(p, { buffer: b, mime: m }); return true; },
     get: async (p) => blobs.get(p) ?? null,
+    remove: async (p) => { blobs.delete(p); },
   });
   const sharp = (await import('sharp')).default;
   png = (await sharp({ create: { width: 16, height: 16, channels: 3, background: '#39c' } }).png().toBuffer()).toString('base64');
@@ -329,6 +330,65 @@ describe('emergency switch for image traffic', () => {
     } finally {
       delete env.MCP_MEDIA_DISABLED;
     }
+  });
+});
+
+describe('photo tools change the diary, so they need diary:write too', () => {
+  it('a token with media:write but without diary:write does not get add/remove/note photo tools', async () => {
+    const x = await makeUser();
+    await store.updateTraineeAtomic(x.id, (t) => ({ ...t, agentTokens: (t.agentTokens || []).map((e) => ({ ...e, scopes: e.scopes.filter((s) => s !== 'diary:write') })) }));
+    const names = await toolNames(x.token);
+    assert.ok(names.includes('upload_image') && names.includes('get_meal_photo'));
+    for (const t of ['add_meal_photo', 'remove_meal_photo', 'set_meal_photo_note', 'add_food_item']) assert.ok(!names.includes(t), t);
+  });
+  it('attaching needs an upload made for a meal; analysis uploads cannot be attached', async () => {
+    const x = await makeUser();
+    await addFood(x);
+    const general = await call(x.token, 'upload_image', { data_base64: png });
+    const r = await call(x.token, 'add_meal_photo', { meal_slot_id: slotId, image_id: general.data!.image_id, idempotency_key: key() });
+    assert.match(r.text, /INVALID_INPUT.*purpose "meal"/);
+  });
+});
+
+describe('cleanup of unused uploads', () => {
+  it('plan: general after a day, attachable after a week unless the diary uses it, overflow trimmed', async () => {
+    const { planUploadSweep } = await import('../mcpMedia');
+    const now = Date.parse('2026-12-10T12:00:00Z');
+    const iso = (h: number) => new Date(now - h * 3600_000).toISOString();
+    const g = (n: string) => `trainees/t1/agent_upload/2026-12-01/img-${n}.jpg`;
+    const m = (n: string) => `trainees/t1/meal/2026-12-01/img-${n}.jpg`;
+    const plan = planUploadSweep(
+      [{ path: g('new1'), at: iso(2) }, { path: g('old1'), at: iso(30) }, { path: m('used'), at: iso(24 * 8) }, { path: m('orphan'), at: iso(24 * 8) }, { path: m('fresh'), at: iso(24 * 2) }],
+      `{"photo":"/api/media/view?path=${encodeURIComponent(m('used'))}"}`,
+      now
+    );
+    assert.deepEqual(plan.remove.sort(), [g('old1'), m('orphan')].sort());
+    assert.deepEqual(plan.keep.map((e) => e.path).sort(), [g('new1'), m('fresh')].sort());
+    const many = Array.from({ length: 105 }, (_, i) => ({ path: g(`x${String(i).padStart(3, '0')}`), at: iso(1 + i / 1000) }));
+    assert.equal(planUploadSweep(many, '', now).keep.length, 100);
+  });
+  it('an upload sweeps the trainee\'s stale images and keeps the used and the fresh ones', async () => {
+    const x = await makeUser();
+    const old = new Date(Date.now() - 30 * 3600_000).toISOString();
+    const week = new Date(Date.now() - 9 * 86400_000).toISOString();
+    const gOld = `trainees/${x.id}/agent_upload/2026-11-01/img-oldgeneral.jpg`;
+    const mUsed = `trainees/${x.id}/meal/2026-11-01/img-usedmeal01.jpg`;
+    const mOrphan = `trainees/${x.id}/meal/2026-11-01/img-orphanmeal.jpg`;
+    for (const p of [gOld, mUsed, mOrphan]) blobs.set(p, { buffer: Buffer.from(png, 'base64'), mime: 'image/png' });
+    await store.updateTraineeAtomic(x.id, (t) => ({
+      ...t,
+      agentUploads: [{ path: gOld, at: old }, { path: mUsed, at: week }, { path: mOrphan, at: week }],
+      logs: { ...t.logs, '2026-11-01': { date: '2026-11-01', dayType: 'workout', waterCups: 0, waterGoal: 12, meals: { [slotId]: { mealSlotId: slotId, items: [], photoDataUrls: [`/api/media/view?path=${encodeURIComponent(mUsed)}`], updatedAt: '' } } } as never },
+    }));
+    const up = await call(x.token, 'upload_image', { data_base64: png });
+    assert.equal(up.isError, false, up.raw);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(!blobs.has(gOld), 'stale general upload deleted');
+    assert.ok(!blobs.has(mOrphan), 'unused meal upload deleted');
+    assert.ok(blobs.has(mUsed), 'a photo the diary still uses is kept');
+    assert.ok(blobs.has(up.data!.image_id as string), 'the new upload is kept');
+    const list = ((await store.getSingleTraineeFromServer(x.id))!.agentUploads || []).map((e) => e.path);
+    assert.deepEqual(list, [up.data!.image_id]);
   });
 });
 
