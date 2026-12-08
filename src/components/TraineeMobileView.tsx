@@ -2336,6 +2336,8 @@ export function TraineeMobileView({
                                   // overflowWrap:anywhere makes the min-content width one letter; without a floor the
                                   // badge next to it squeezes the name into a column of letters
                                   minWidth: '5em',
+                                  // grows into the row (the number stays beside it); only a badge wraps below
+                                  flex: '1 1 5em',
                                 }}
                               >
                                 {slot.name}
