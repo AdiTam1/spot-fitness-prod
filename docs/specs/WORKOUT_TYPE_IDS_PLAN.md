@@ -1,6 +1,6 @@
 # Plan: stable ids for workout types (NOT executed)
 
-Status: implemented. Phases 1-3 DONE (helpers; server stamping + coach catalog merge; readers: trainee chip by id, coach rename control, export, MCP `workout_type_ids` and day views, alert detector, architecture guard). Phase 4 (lazy backfill) deliberately NOT done: decide only after weeks of production data.
+Status: implemented. Phases 1-3 DONE (helpers; server stamping + coach catalog merge; readers: trainee chip by id, coach rename control, export, MCP `workout_type_ids` and day views, alert detector, architecture guard). Phase 4 DONE in a different form than first planned: NOT a bulk or lazy backfill (days are rarely rewritten, a bulk job is what the iron rules warn against) but a rename-time backfill: `stampRenamedWorkoutLogs` ties the trainee's pre-id days (old label, no id) to the type inside the same atomic update as the rename, the last moment the old label is still known. Days of a type that is renamed BEFORE this release, or logged with free text, stay label-only.
 
 ## 1. Verdict first
 

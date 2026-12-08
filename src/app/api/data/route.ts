@@ -71,7 +71,7 @@ import {
   detectTraineeActivityEvents,
 } from '@/lib/coachAlertEngine';
 import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
-import { DEFAULT_WORKOUT_TYPES, catalogFor, dedupeWorkoutTypes, mergeWorkoutCatalog, stampWorkoutLog } from '@/lib/workoutTypes';
+import { DEFAULT_WORKOUT_TYPES, catalogFor, dedupeWorkoutTypes, mergeWorkoutCatalog, stampRenamedWorkoutLogs, stampWorkoutLog } from '@/lib/workoutTypes';
 import { revertDisallowedTraineeLogChanges, stampWorkoutTypeIds, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
 import {
   buildPlanMealChangeSummary,
@@ -3952,9 +3952,11 @@ async function handleDataPost(
 
       let savedTargets = nextTargets as typeof nextTargets & { workoutTypeCatalog?: { id: string; label: string }[] };
       await updateTraineeAtomic(traineeId, (t) => {
-        const catalog = mergeWorkoutCatalog(catalogFor(t), incomingTypes);
+        const prevCatalog = catalogFor(t);
+        const catalog = mergeWorkoutCatalog(prevCatalog, incomingTypes);
         savedTargets = { ...nextTargets, workoutTypes: catalog.map((e) => e.label), workoutTypeCatalog: catalog };
-        return { ...t, activityTargets: savedTargets };
+        // A rename ties the days logged before ids existed (old label, no id) to the type, while the old label is still known.
+        return { ...t, activityTargets: savedTargets, logs: stampRenamedWorkoutLogs(t.logs, prevCatalog, catalog) ?? t.logs };
       });
 
       return NextResponse.json({ ok: true, activityTargets: savedTargets });

@@ -217,3 +217,35 @@ export function stampWorkoutLog(t: CatalogHolder, stored: DailyWorkoutLog | unde
   const hit = resolveWorkoutType(t, { label });
   return hit ? { ...rest, workoutTypeId: hit.id } : rest;
 }
+
+/**
+ * Rename-time backfill. The moment a type is renamed is the last moment the old label can still be tied to the type,
+ * so days logged before ids existed (no `workoutTypeId`, label == the OLD label) get the id now. Only that trainee's days,
+ * only matching days, nothing else changes. Returns the same object when nothing matches.
+ */
+export function stampRenamedWorkoutLogs<L extends Record<string, { workoutLog?: DailyWorkoutLog } | undefined>>(
+  logs: L | undefined,
+  prevCatalog: readonly WorkoutTypeCatalogEntry[],
+  nextCatalog: readonly WorkoutTypeCatalogEntry[]
+): L | undefined {
+  if (!logs) return logs;
+  const nextById = new Map(nextCatalog.map((e) => [e.id, e]));
+  const oldLabelToId = new Map<string, string>();
+  for (const prev of prevCatalog) {
+    const next = nextById.get(prev.id);
+    if (next && normalizeWorkoutLabel(next.label) !== normalizeWorkoutLabel(prev.label)) {
+      oldLabelToId.set(normalizeWorkoutLabel(prev.label), prev.id);
+    }
+  }
+  if (oldLabelToId.size === 0) return logs;
+  let out: L | null = null;
+  for (const [dateKey, day] of Object.entries(logs)) {
+    const wl = day?.workoutLog;
+    if (!wl || wl.workoutTypeId || typeof wl.workoutType !== 'string') continue;
+    const id = oldLabelToId.get(normalizeWorkoutLabel(wl.workoutType));
+    if (!id) continue;
+    out = out || ({ ...logs } as L);
+    (out as Record<string, unknown>)[dateKey] = { ...day, workoutLog: { ...wl, workoutTypeId: id } };
+  }
+  return out || logs;
+}
