@@ -104,8 +104,8 @@ import {
 } from '@/lib/pushDispatcher';
 import {
   buildMealAlertEvent,
-  notifySubscribedCoachesForEvents,
 } from '@/lib/coachAlertEngine';
+import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
 import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 import { finalizeAiRouteResponse } from '@/lib/telemetry/aiTelemetry';
 import { resolveVisibleCustomCatalogForActor } from '@/lib/customFoodsServer';
@@ -1681,7 +1681,8 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
             date: finishedJob.date,
           });
           tasks.push(
-            notifySubscribedCoachesForEvents({
+            enqueueCoachAlerts({
+            source: 'app',
               trainee: latestTrainee,
               events: [mealEvent],
               origin: request.nextUrl.origin,

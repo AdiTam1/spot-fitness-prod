@@ -109,3 +109,12 @@ docker exec <container> node scripts/catalog-sync-worker.mjs --direct --off-dump
 - OOM: העלה `--max-old-space-size` ל-`384` ב-`Dockerfile.worker` (שורת `ENV NODE_OPTIONS`) ופרוס מחדש.
 - Locked by another worker: Lease של 10 דקות מריצה קודמת, ויפוג מעצמו.
 - הרצה חד-פעמית עם `--force` (עוקף דילוגי 30 יום ו-Cooldown של שופרסל): `node scripts/catalog-sync-worker.mjs --direct --force`.
+
+## התראות מאמן מאוחדות (Coach alert batching)
+כשהמשתנה `COACH_ALERT_BATCHING=true` ב-Vercel, התראות על פעילות מתאמן נאספות ונשלחות כהתראה אחת מאוחדת: 3 דקות אחרי הפעולה הראשונה מהאפליקציה, 5 דקות מסוכן AI. Vercel Hobby מריץ Cron פעם ביום בלבד, לכן צריך משימה שקוראת פעם בדקה:
+1. הרץ את המיגרציה `supabase/migrations/20261209_coach_alert_queue.sql` על ה-DB.
+2. ב-Coolify צור Scheduled Task חדש (כל דקה, `* * * * *`) עם הפקודה:
+   `curl -fsS -H "Authorization: Bearer $CRON_SECRET" https://fitness.spot-base.com/api/cron/coach-alerts`
+   (`CRON_SECRET` זהה לערך שמוגדר ב-Vercel.)
+3. רק אחרי ששני השלבים עובדים: הגדר `COACH_ALERT_BATCHING=true` ב-Vercel ופרוס מחדש.
+בדיקה: תשובה `{"ok":true,"claimed":N,"sent":N}`. בלי המשימה, ההתראות לא הולכות לאיבוד אבל מתעכבות: כל פעולה חדשה שמצטרפת לתור מוציאה את מה שכבר הגיע זמנו, וה-Cron היומי של הטלמטריה מנקה את השאר.

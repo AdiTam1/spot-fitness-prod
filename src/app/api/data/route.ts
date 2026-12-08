@@ -69,8 +69,8 @@ import {
 } from '@/lib/mealSlots';
 import {
   detectTraineeActivityEvents,
-  notifySubscribedCoachesForEvents,
 } from '@/lib/coachAlertEngine';
+import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
 import {
   buildPlanMealChangeSummary,
   detectCoachChangedLoggedMeals,
@@ -2948,7 +2948,8 @@ async function handleDataPost(
       if (session.role === 'trainee' && prevSnap && nextSnap) {
         const events = detectTraineeActivityEvents(prevSnap, nextSnap);
         if (events.length > 0) {
-          const notifyTask = notifySubscribedCoachesForEvents({
+          const notifyTask = enqueueCoachAlerts({
+            source: 'app',
             trainee: nextSnap,
             events,
             origin: request.nextUrl.origin,
@@ -3303,7 +3304,8 @@ async function handleDataPost(
         if (session.role === 'trainee') {
           const events = detectTraineeActivityEvents(prevSnap, nextSnap);
           if (events.length > 0) {
-            const notifyTask = notifySubscribedCoachesForEvents({
+            const notifyTask = enqueueCoachAlerts({
+            source: 'app',
               trainee: nextSnap,
               events,
               origin: request.nextUrl.origin,
@@ -3476,7 +3478,8 @@ async function handleDataPost(
           nextTraineeSnapshot
         );
         if (events.length > 0) {
-          const notifyTask = notifySubscribedCoachesForEvents({
+          const notifyTask = enqueueCoachAlerts({
+            source: 'app',
             trainee: nextTraineeSnapshot,
             events,
             origin: request.nextUrl.origin,
