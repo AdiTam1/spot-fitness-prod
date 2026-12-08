@@ -107,6 +107,7 @@ import {
   materializeLegacyPresetChatOnWrite,
 } from '@/lib/mealChat';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
+import { MAX_MEALS_PER_DAY, filterTraineePhotoUrls, guardItemCoachMarks, guardMealTime, guardPhotoStore, isAllowedTraineePhotoUrl } from '@/lib/traineeMealGuard';
 import { appendOverrideEvents, reconcileIncomingLogs } from '@/lib/staleLogsGuard';
 import { sortIsoWeighIns } from '@/lib/weightHistory';
 import { sanitizeCustomUnits, sanitizeServingTools } from '@/lib/servingToolsSanitize';
@@ -311,8 +312,9 @@ function recordTraineeMealDiffsToHistory(
         cleanClientHist.length > 0 &&
         !prevMeal?.history?.some((p) => p.id === cleanClientHist[0].id);
 
-      const finalNextItems = clampLoggedItems(nextMeal?.items);
-      const nextMealPhotos = resolveMealPhotos(nextMeal);
+      // trainee-only guards (see traineeMealGuard.ts): coach marks on items, photo count/size/scheme
+      const finalNextItems = guardItemCoachMarks(clampLoggedItems(nextMeal?.items), prevMeal?.items);
+      const nextMealPhotos = filterTraineePhotoUrls(resolveMealPhotos(nextMeal));
       const prevMealPhotos = resolveMealPhotos(prevMeal);
       const explicitPhotoArrayProvided = Array.isArray(nextMeal?.photoDataUrls);
       const mergedMealPhotos = explicitPhotoArrayProvided
@@ -322,7 +324,7 @@ function recordTraineeMealDiffsToHistory(
             .slice(0, 16);
       const mergedPrimaryPhoto = explicitPhotoArrayProvided
         ? nextMealPhotos[0]
-        : nextMeal?.photoDataUrl ||
+        : (isAllowedTraineePhotoUrl(nextMeal?.photoDataUrl) ? nextMeal?.photoDataUrl : undefined) ||
           prevMeal?.photoDataUrl ||
           mergedMealPhotos[0];
 
@@ -332,8 +334,21 @@ function recordTraineeMealDiffsToHistory(
               chat: _dropChat,
               chatReadState: _dropReadState,
               chatSummary: _dropSummary,
+              // coaches are the only authors of feedback; a stored one is carried over below (keepStoredCoachFeedback)
+              coachFeedback: _dropFb,
+              coachFeedbackAuthor: _dropFbAuthor,
+              coachFeedbackAt: _dropFbAt,
               ...rest
             } = nextMeal;
+            void _dropFb;
+            void _dropFbAuthor;
+            void _dropFbAt;
+            if (rest.mealTime !== undefined) {
+              const t = guardMealTime(rest.mealTime, prevMeal?.mealTime);
+              if (t === undefined) delete (rest as { mealTime?: string }).mealTime;
+              else rest.mealTime = t;
+            }
+            if (rest.photoStore) rest.photoStore = guardPhotoStore(rest.photoStore);
             return rest;
           })()
         : undefined;
@@ -2810,7 +2825,9 @@ async function handleDataPost(
         if (rawPatch.dayType === 'workout' || rawPatch.dayType === 'rest') {
           nextDay.dayType = rawPatch.dayType;
         }
-        if (typeof rawPatch.isObservationDay === 'boolean') {
+        // Observation days belong to the coach (observationDates / coach-manage-observation-days): a trainee setting the
+        // flag on a day would hide it from the stats (or lift the logging lock). No trainee screen sends it.
+        if (typeof rawPatch.isObservationDay === 'boolean' && session.role !== 'trainee') {
           nextDay.isObservationDay = rawPatch.isObservationDay;
         }
         if ('waterCups' in rawPatch && rawPatch.waterCups !== null) {
@@ -2820,7 +2837,8 @@ async function handleDataPost(
               sanitizeNumber(rawPatch.waterCups, 0, 50, curDay.waterCups || 0) * 100
             ) / 100;
         }
-        if ('waterGoal' in rawPatch && rawPatch.waterGoal !== null) {
+        // The daily water goal is not a trainee setting either (no trainee screen edits it).
+        if ('waterGoal' in rawPatch && rawPatch.waterGoal !== null && session.role !== 'trainee') {
           nextDay.waterGoal = Math.round(
             sanitizeNumber(rawPatch.waterGoal, 4, 30, curDay.waterGoal || 12)
           );
@@ -3070,6 +3088,15 @@ async function handleDataPost(
             }
           }
           const storedMeal = t.logs?.[dateKey]?.meals?.[mealSlotId];
+          if (
+            session.role === 'trainee' &&
+            !storedMeal &&
+            Object.keys(t.logs?.[dateKey]?.meals || {}).length >= MAX_MEALS_PER_DAY
+          ) {
+            policyError = 'יותר מדי ארוחות ביום אחד';
+            blockedRejected = true;
+            return t;
+          }
           const conflictNowIso = new Date().toISOString();
           const conflictActor = {
             id: session.id,

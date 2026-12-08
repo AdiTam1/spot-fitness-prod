@@ -89,6 +89,17 @@ export function revertDisallowedTraineeLogChanges(
       continue;
     }
     let next = day;
+    // coach-owned day fields: the trainee's copy never changes them (see patch-day-metrics)
+    if (next.isObservationDay !== stored?.isObservationDay) {
+      const { isObservationDay: _o, ...rest } = next;
+      void _o;
+      next = stored?.isObservationDay !== undefined ? { ...rest, isObservationDay: stored.isObservationDay } : (rest as typeof day);
+    }
+    // the goal is 12 cups everywhere (emptyDay in the UI and server); a new day cannot start with another one
+    const goal = stored?.waterGoal ?? 12;
+    if (next.waterGoal !== undefined && next.waterGoal !== goal) {
+      next = { ...next, waterGoal: goal };
+    }
     const wt = day.workoutLog?.workoutType;
     if (wt && traineeWorkoutTypeError(existing, wt, stored?.workoutLog?.workoutType)) {
       const { workoutLog: _drop, ...rest } = next;

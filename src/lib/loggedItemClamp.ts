@@ -2,6 +2,8 @@ import type { LoggedFoodItem } from '@/types/nutrition';
 
 /** Upper bounds that no real logged item reaches; they only stop absurd/garbage client values from being stored. */
 export const MAX_ITEMS_PER_MEAL = 100;
+/** Longest item name stored (the UI and AI produce a few dozen characters); longer ones are cut, not rejected. */
+export const MAX_ITEM_NAME_CHARS = 200;
 const LIMITS = {
   grams: 50_000,
   quantity: 10_000,
@@ -32,6 +34,11 @@ function clampItem(item: LoggedFoodItem, depth: number): LoggedFoodItem {
       next[key] = r.value;
       changed = true;
     }
+  }
+
+  if (typeof next.name === 'string' && next.name.length > MAX_ITEM_NAME_CHARS) {
+    next.name = next.name.slice(0, MAX_ITEM_NAME_CHARS);
+    changed = true;
   }
 
   const macros = next.macros as Record<string, unknown> | undefined;
