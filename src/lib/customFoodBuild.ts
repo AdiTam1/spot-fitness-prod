@@ -2,6 +2,7 @@
 import { extractMediaPathFromUrl } from '@/lib/mediaServer';
 import { generateSecureId, sanitizeNumber, sanitizeText } from '@/lib/serverAuth';
 import { computePer100gFromServing } from '@/lib/customFoods';
+import { MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import type { CustomFoodItem, CustomFoodScope, FoodUnit, MacroTargets } from '@/types/nutrition';
 
 function sanitizeUnitsList(
@@ -14,7 +15,7 @@ function sanitizeUnitsList(
 
   const pushUnit = (labelRaw: string, gramsRaw: number) => {
     const label = sanitizeText(labelRaw, 70);
-    const grams = Math.round(sanitizeNumber(gramsRaw, 1, 5000, 0));
+    const grams = Math.round(sanitizeNumber(gramsRaw, 1, MAX_UNIT_GRAMS, 0));
     if (!label || grams <= 0) return;
     const key = `${label.toLowerCase()}:${grams}`;
     if (seen.has(key)) return;
@@ -24,7 +25,7 @@ function sanitizeUnitsList(
 
   if (defaultServingLabel && defaultServingGrams && defaultServingGrams > 0) {
     const cleanLbl = sanitizeText(defaultServingLabel, 50);
-    const roundedG = Math.round(sanitizeNumber(defaultServingGrams, 1, 5000, 100));
+    const roundedG = Math.round(sanitizeNumber(defaultServingGrams, 1, MAX_UNIT_GRAMS, 100));
     const displayLabel = cleanLbl.includes('גרם')
       ? cleanLbl
       : `${cleanLbl} (${roundedG} גרם)`;
@@ -69,7 +70,7 @@ export function buildSanitizedCustomFood(
   let defaultServingGrams: number | undefined;
 
   if (inputMode === 'serving') {
-    const sGrams = sanitizeNumber(body.defaultServingGrams ?? body.servingGrams, 1, 5000, 0);
+    const sGrams = sanitizeNumber(body.defaultServingGrams ?? body.servingGrams, 1, MAX_UNIT_GRAMS, 0);
     if (sGrams <= 0) {
       return { error: 'בהזנה לפי מנה יש להזין משקל מנה תקין בגרמים (1 עד 5000)' };
     }
@@ -91,7 +92,7 @@ export function buildSanitizedCustomFood(
       fat: Math.round(sanitizeNumber(rawMacros.fat, 0, 100, 0) * 100) / 100,
     };
     const optLabel = sanitizeText(body.defaultServingLabel ?? body.servingLabel, 50);
-    const optGrams = sanitizeNumber(body.defaultServingGrams ?? body.servingGrams, 0, 5000, 0);
+    const optGrams = sanitizeNumber(body.defaultServingGrams ?? body.servingGrams, 0, MAX_UNIT_GRAMS, 0);
     if (optLabel && optGrams > 0) {
       defaultServingLabel = optLabel;
       defaultServingGrams = Math.round(optGrams);

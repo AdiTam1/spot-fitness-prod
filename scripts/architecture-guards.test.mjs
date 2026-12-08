@@ -342,6 +342,12 @@ describe('Architecture guards: one definition of the default workout types', () 
       .filter((f) => /['"`]wt_|strength_a|['"`]full_body['"`]/.test(stripComments(readRepoFile(f))));
     assert.deepEqual(offenders, [], `Use catalogFor / mergeWorkoutCatalog / stampWorkoutLog: ${offenders.join(', ')}`);
   });
+  it('keeps the item size limits in src/lib/itemLimits.ts only (no 3000 / 5000 / 50000 g literals next to grams or serving units)', () => {
+    const offenders = walkTsFiles('src')
+      .filter((f) => f !== 'src/lib/itemLimits.ts' && !f.includes('__tests__') && !f.includes('/scrapers/'))
+      .filter((f) => /(grams|Grams|GRAMS|gramsNum|UNIT_MAX_G|unitGrams)[^\n;]{0,60}\b(3000|5000|50000|50_000)\b/.test(stripComments(readRepoFile(f))));
+    assert.deepEqual(offenders, [], `Import MAX_ITEM_GRAMS / MAX_UNIT_GRAMS from src/lib/itemLimits.ts: ${offenders.join(', ')}`);
+  });
   it('keeps the default activity targets in src/lib/activityDefaults.ts only', () => {
     const offenders = walkTsFiles('src').filter((f) => f !== 'src/lib/activityDefaults.ts').filter((f) => /cardioTargetMinutes:\s*35/.test(stripComments(readRepoFile(f))));
     assert.deepEqual(offenders, [], `Use defaultActivityTargets(): ${offenders.join(', ')}`);

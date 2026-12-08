@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { NextRequest } from 'next/server';
 import { guardItemCoachMarks, guardMealTime, isAllowedTraineePhotoUrl, MAX_MEALS_PER_DAY, MAX_MEAL_PHOTOS } from '../traineeMealGuard';
+import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL, MAX_ITEM_MACRO_GRAMS, MAX_ITEM_QUANTITY } from '../itemLimits';
 import { revertDisallowedTraineeLogChanges } from '../traineeWritePolicy';
 import { clampLoggedItems, MAX_ITEM_NAME_CHARS } from '../loggedItemClamp';
 
@@ -24,14 +25,41 @@ env.COACH_PASSWORD = 'Admin-Pass-1';
 env.COACH_INVITE_CODE = 'limits-invite';
 
 describe('guards (pure)', () => {
-  it('photo urls: small inline images, our media links and https pass; other schemes and blobs do not', () => {
+  it('photo urls: small inline images, our media links and https links to OUR hosts pass; everything else does not', () => {
     assert.equal(isAllowedTraineePhotoUrl('data:image/jpeg;base64,AAAA'), true);
     assert.equal(isAllowedTraineePhotoUrl('/api/media/view?path=trainees%2Fx%2Fa.jpg'), true);
-    assert.equal(isAllowedTraineePhotoUrl('https://cdn.example/x.png'), true);
-    for (const bad of ['javascript:alert(1)', 'http://x/y.png', 'data:text/html;base64,AAAA', 'data:image/svg+xml;base64,AAAA', '', 5, null]) {
+    assert.equal(isAllowedTraineePhotoUrl('https://fitness-media.spot-base.com/x.png'), true);
+    assert.equal(isAllowedTraineePhotoUrl('https://fitness.spot-base.com/api/media/view?path=a%2Fb.jpg'), true);
+    assert.equal(isAllowedTraineePhotoUrl('https://abcd.supabase.co/storage/v1/object/sign/x.jpg'), true);
+    assert.equal(isAllowedTraineePhotoUrl('https://acc.r2.cloudflarestorage.com/b/x.jpg'), true);
+    for (const bad of ['javascript:alert(1)', 'http://fitness.spot-base.com/x.png', 'https://evil.example/x.png', 'https://fitness.spot-base.com.evil.example/x.png', 'https://evilsupabase.co/x.png', 'https://x.example/api/media/view?path=a', 'data:text/html;base64,AAAA', 'data:image/svg+xml;base64,AAAA', '', 5, null]) {
       assert.equal(isAllowedTraineePhotoUrl(bad), false, String(bad));
     }
     assert.equal(isAllowedTraineePhotoUrl('data:image/jpeg;base64,' + 'A'.repeat(1_600_000)), false);
+  });
+  it('a photo already stored on the meal is never dropped (old meals keep their photos), but a script scheme still is', () => {
+    const stored = new Set(['https://old-host.example/legacy.jpg', 'data:image/jpeg;base64,' + 'A'.repeat(1_700_000), 'javascript:alert(1)']);
+    assert.equal(isAllowedTraineePhotoUrl('https://old-host.example/legacy.jpg', stored), true);
+    assert.equal(isAllowedTraineePhotoUrl([...stored][1], stored), true);
+    assert.equal(isAllowedTraineePhotoUrl('javascript:alert(1)', stored), false);
+    assert.equal(isAllowedTraineePhotoUrl('https://old-host.example/legacy.jpg'), false, 'not stored -> not allowed');
+  });
+  it('one set of item limits', () => {
+    assert.deepEqual([MAX_ITEM_GRAMS, MAX_ITEM_KCAL, MAX_ITEM_MACRO_GRAMS, MAX_ITEM_QUANTITY], [5000, 10000, 5000, 1000]);
+    const big = [{ id: 'a', name: 'x', grams: 60000, quantity: 5000, macros: { calories: 90000, protein: 9000, carbs: 7000, fat: 6000 } }] as never;
+    const c = clampLoggedItems(big)[0] as any;
+    assert.deepEqual([c.grams, c.quantity, c.macros.calories, c.macros.protein, c.macros.carbs, c.macros.fat], [5000, 1000, 10000, 5000, 5000, 5000]);
+    const edge = [{ id: 'a', name: 'x', grams: 5000, quantity: 1000, macros: { calories: 10000, protein: 5000, carbs: 5000, fat: 5000 } }] as never;
+    assert.equal(clampLoggedItems(edge), edge, 'values at the limit are untouched');
+  });
+  it('full save: new meal slots beyond the cap are dropped, stored ones stay', () => {
+    const mk = (n: number, prefix: string) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`${prefix}${i}`, { mealSlotId: `${prefix}${i}`, items: [] }]));
+    const existing = { logs: { '2026-12-08': { date: '2026-12-08', waterGoal: 12, meals: mk(38, 's') } }, activeDateRange: { pastDays: 5, futureDays: 0 } } as never;
+    const incoming = { '2026-12-08': { date: '2026-12-08', waterGoal: 12, meals: { ...mk(38, 's'), ...mk(30, 'new') } } } as never;
+    const out = revertDisallowedTraineeLogChanges(existing, incoming, '2026-12-08') as any;
+    const keys = Object.keys(out['2026-12-08'].meals);
+    assert.equal(keys.length, MAX_MEALS_PER_DAY);
+    assert.equal(keys.filter((k) => k.startsWith('s')).length, 38, 'all stored meals kept');
   });
   it('mealTime: HH:MM normalised, junk falls back to the stored value', () => {
     assert.equal(guardMealTime('7:05', undefined), '07:05');
@@ -141,8 +169,8 @@ describe('/api/data trainee input limits', () => {
     assert.equal((await upsert('lim-3', { mealTime: '7:05' })).saved.mealTime, '07:05');
     const many = Array.from({ length: 50 }, (_, i) => 'data:image/jpeg;base64,' + String(i).padStart(6, '0') + 'A'.repeat(500));
     assert.equal((await upsert('lim-4', { photoDataUrls: many })).saved.photoDataUrls.length, MAX_MEAL_PHOTOS);
-    const mixed = await upsert('lim-5', { photoDataUrls: ['javascript:alert(1)', 'http://evil.example/x.png', 'data:image/jpeg;base64,' + 'A'.repeat(3_000_000), 'https://cdn.example/ok.png', '/api/media/view?path=a%2Fb.jpg'] });
-    assert.deepEqual(mixed.saved.photoDataUrls, ['https://cdn.example/ok.png', '/api/media/view?path=a%2Fb.jpg']);
+    const mixed = await upsert('lim-5', { photoDataUrls: ['javascript:alert(1)', 'http://evil.example/x.png', 'https://evil.example/x.png', 'data:image/jpeg;base64,' + 'A'.repeat(3_000_000), 'https://fitness-media.spot-base.com/ok.png', '/api/media/view?path=a%2Fb.jpg'] });
+    assert.deepEqual(mixed.saved.photoDataUrls, ['https://fitness-media.spot-base.com/ok.png', '/api/media/view?path=a%2Fb.jpg']);
   });
 
   it('a trainee cannot mark an item as coach-edited', async () => {

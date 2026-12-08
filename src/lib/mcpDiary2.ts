@@ -32,6 +32,7 @@ import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
 import { buildCardioLog, getCardioSessions, isCardioIntensity, newCardioSessionId } from '@/lib/cardio';
 import { isMetricScheduledForDate } from '@/lib/dateUtils';
+import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL } from '@/lib/itemLimits';
 import { sanitizeMeasurementsHistory, sanitizeWeeklyCheckIns, sanitizeWeightHistory } from '@/lib/traineeHistorySanitize';
 import type {
   BodyMeasurementEntry,
@@ -44,8 +45,6 @@ import type {
 } from '@/types/nutrition';
 
 const MAX_EXPORT_DAYS = 31;
-const MAX_GROUP_GRAMS = 20000;
-const MAX_GROUP_KCAL = 15000;
 
 // ───────────────────────── editing an existing item ─────────────────────────
 
@@ -133,9 +132,8 @@ function patchOneItem(it: LoggedFoodItem, p: ItemPatch): LoggedFoodItem | string
     next.inputConfidence = 'reported';
   }
   const leaf = !next.components?.length;
-  const maxKcal = leaf ? MAX_KCAL_PER_ITEM : MAX_GROUP_KCAL;
-  if (next.macros.calories > maxKcal) return `calories cannot exceed ${maxKcal}`;
-  if (next.grams > (leaf ? 3000 : MAX_GROUP_GRAMS)) return 'grams is too large';
+  if (next.macros.calories > MAX_ITEM_KCAL) return `calories cannot exceed ${MAX_ITEM_KCAL}`;
+  if (next.grams > MAX_ITEM_GRAMS) return `grams cannot exceed ${MAX_ITEM_GRAMS}`;
   if (leaf && next.grams > 0 && next.macros.protein + next.macros.carbs + next.macros.fat > next.grams * 1.05) {
     return 'protein + carbs + fat cannot exceed the weight of the item';
   }

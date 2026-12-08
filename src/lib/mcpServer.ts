@@ -5,6 +5,7 @@
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { MAX_ITEM_GRAMS, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import {
   deleteCustomFoodForAgent,
   deleteCustomUnitForAgent,
@@ -345,7 +346,7 @@ function registerDiaryTools(
           diameter_cm: z.number().min(2).max(60).optional(),
           depth_cm: z.number().min(0.5).max(40).optional(),
           volume_ml: z.number().min(5).max(5000).optional(),
-          default_food_grams: z.number().min(1).max(3000).optional(),
+          default_food_grams: z.number().min(1).max(MAX_UNIT_GRAMS).optional(),
           notes: z.string().max(180).optional(),
           idempotency_key: IDEM2,
         },
@@ -371,7 +372,7 @@ function registerDiaryTools(
         inputSchema: {
           id: z.string().max(60).optional().describe('Omit to create'),
           unit_name: z.string().min(1).max(60),
-          grams: z.number().min(1).max(3000),
+          grams: z.number().min(1).max(MAX_UNIT_GRAMS),
           food_name_keyword: z.string().max(60).optional(),
           serving_tool_id: z.string().max(60).optional(),
           notes: z.string().max(140).optional(),
@@ -408,7 +409,7 @@ function registerDiaryTools(
           carbs: z.number().min(0).max(1000),
           fat: z.number().min(0).max(1000),
           serving_label: z.string().max(50).optional(),
-          serving_grams: z.number().min(1).max(5000).optional(),
+          serving_grams: z.number().min(1).max(MAX_UNIT_GRAMS).optional(),
           idempotency_key: IDEM2,
         },
         annotations: wAnn2,
@@ -464,7 +465,7 @@ function registerDiaryTools(
           'Add ONE food item to a meal slot of a day (today or up to 14 days back). Use a catalog_id from search_food when possible; the server computes the macros from per-100g values and grams. Without a catalog match give name + per_100g. Always confirm the food, grams and meal with the user first. The change is added to the meal history so the user can undo it in the app.',
         inputSchema: {
           meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots'),
-          grams: z.number().min(1).max(3000).describe('Weight of the portion in grams, as eaten'),
+          grams: z.number().min(1).max(MAX_ITEM_GRAMS).describe('Weight of the portion in grams, as eaten'),
           idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC),
           date: z.string().optional().describe(DATE_DESC),
           catalog_id: z.string().max(120).optional().describe('catalog_id from search_food (preferred)'),

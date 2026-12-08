@@ -22,6 +22,7 @@ import { getActiveTraineeTemplate, resolveTraineeMealSlotForEditing } from '@/li
 import { appendMealHistoryEntry } from '@/lib/mealHistory';
 import { getCardioSessions } from '@/lib/cardio';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
+import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL } from '@/lib/itemLimits';
 import { fetchFoodCatalogItemByIdSql } from '@/lib/supabase';
 import { searchSqlAndCachedCatalog } from '@/lib/scrapers/scraperStore';
 import { barcodesEqual, normalizeBarcodeInput } from '@/lib/barcode';
@@ -40,8 +41,8 @@ import type {
 } from '@/types/nutrition';
 
 export const MAX_RANGE_DAYS = 14;
-export const MAX_GRAMS_PER_ITEM = 3000;
-export const MAX_KCAL_PER_ITEM = 5000;
+export const MAX_GRAMS_PER_ITEM = MAX_ITEM_GRAMS;
+export const MAX_KCAL_PER_ITEM = MAX_ITEM_KCAL;
 export const MAX_SEARCH_RESULTS = 10;
 const MCP_IDEMPOTENCY_WINDOW = 50;
 const WATER_CUP_ML = 250;

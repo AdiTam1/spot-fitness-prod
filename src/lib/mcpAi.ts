@@ -16,6 +16,7 @@ import { israelDateKey } from '@/lib/mcpWater';
 import type { AgentCallContext } from '@/lib/mcpGuard';
 import { appendMealHistoryEntry } from '@/lib/mealHistory';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
+import { MAX_ITEM_GRAMS } from '@/lib/itemLimits';
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import {
   agentWrite, dayTotalsAll, dayWindow, emptyDay, fail, fingerprint, isValidDateKey, loadForRead, NO_DAYS, projectItem, r1, safeText, totalsOf,
@@ -50,7 +51,7 @@ function macros(m: Partial<MacroTargets> | undefined): MacroTargets {
 function compact(it: LoggedFoodItem, depth = 0): CompactItem {
   return {
     n: safeText(it.name, 80) || 'פריט',
-    g: Math.max(1, Math.min(3000, Math.round(Number(it.grams) || 0))),
+    g: Math.max(1, Math.min(MAX_ITEM_GRAMS, Math.round(Number(it.grams) || 0))),
     m: macros(it.macros),
     ...(it.per100g ? { p: macros(it.per100g) } : {}),
     ...(it.matchedCatalogId ? { c: String(it.matchedCatalogId).slice(0, 80) } : {}),

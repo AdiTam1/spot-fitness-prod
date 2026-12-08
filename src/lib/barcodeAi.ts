@@ -1,4 +1,5 @@
 import { recordAiUsage } from '@/lib/aiUsageLog';
+import { MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import { cleanGeminiKey } from '@/lib/geminiClient';
 import { isValidMacroSet, mergeUniqueUnits } from '@/lib/scrapers/helpers';
 import { isEnergyConsistent } from '@/lib/catalogIntegrity';
@@ -255,7 +256,7 @@ export function urlMatchesGrounding(url: string, sources: GroundingSource[]): bo
 }
 
 const UNIT_MIN_G = 0.5;
-const UNIT_MAX_G = 3000;
+const UNIT_MAX_G = MAX_UNIT_GRAMS;
 
 export function normalizeAiUnits(rawUnits: unknown, basis: 'per100g' | 'per100ml'): FoodUnit[] {
   const suffix = basis === 'per100ml' ? 'מ״ל' : 'גרם';

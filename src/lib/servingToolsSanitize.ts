@@ -1,5 +1,6 @@
 /** Validation of a trainee's serving tools (plates, bowls...) and custom units. Shared by /api/data and the MCP tools. */
 import { generateSecureId, sanitizeNumber, sanitizeText } from '@/lib/serverAuth';
+import { MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import type { ReferenceObjectKind, ServingToolKind, TraineeCustomUnit, TraineeServingTool } from '@/types/nutrition';
 
 const ALLOWED_TOOL_KINDS = new Set<ServingToolKind>([
@@ -51,7 +52,7 @@ export function sanitizeServingTools(raw: unknown): TraineeServingTool[] {
             : undefined,
         defaultFoodGrams:
           obj.defaultFoodGrams !== undefined
-            ? sanitizeNumber(obj.defaultFoodGrams, 1, 3000, 0) || undefined
+            ? sanitizeNumber(obj.defaultFoodGrams, 1, MAX_UNIT_GRAMS, 0) || undefined
             : undefined,
         notes: obj.notes ? sanitizeText(obj.notes, 180) : undefined,
         measuredByAi: Boolean(obj.measuredByAi),
@@ -79,7 +80,7 @@ export function sanitizeCustomUnits(raw: unknown): TraineeCustomUnit[] {
         foodNameKeyword: obj.foodNameKeyword
           ? sanitizeText(obj.foodNameKeyword, 60)
           : undefined,
-        grams: sanitizeNumber(obj.grams, 1, 3000, 100),
+        grams: sanitizeNumber(obj.grams, 1, MAX_UNIT_GRAMS, 100),
         servingToolId: obj.servingToolId
           ? sanitizeText(obj.servingToolId, 60)
           : undefined,

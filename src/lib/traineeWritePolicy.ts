@@ -4,6 +4,7 @@
  */
 import { addDaysIso, getResolvedTraineeDateRange, isDateActiveForTrainee, isMetricScheduledForDate, isTodayObservationRestricted } from '@/lib/dateUtils';
 import { matchWorkoutType, stampWorkoutLog } from '@/lib/workoutTypes';
+import { MAX_MEALS_PER_DAY } from '@/lib/traineeMealGuard';
 import type { TraineeProfile } from '@/types/nutrition';
 
 type DailyLog = TraineeProfile['logs'][string];
@@ -99,6 +100,17 @@ export function revertDisallowedTraineeLogChanges(
     const goal = stored?.waterGoal ?? 12;
     if (next.waterGoal !== undefined && next.waterGoal !== goal) {
       next = { ...next, waterGoal: goal };
+    }
+    // meals per day: stored meals always stay, new slots are accepted only up to the cap (same rule as upsert-meal-slot)
+    const incomingSlots = Object.keys(next.meals || {});
+    if (incomingSlots.length > MAX_MEALS_PER_DAY) {
+      const storedSlots = new Set(Object.keys(stored?.meals || {}));
+      const keep = new Set<string>(incomingSlots.filter((k) => storedSlots.has(k)));
+      for (const k of incomingSlots) {
+        if (keep.size >= Math.max(MAX_MEALS_PER_DAY, storedSlots.size)) break;
+        keep.add(k);
+      }
+      next = { ...next, meals: Object.fromEntries(Object.entries(next.meals).filter(([k]) => keep.has(k))) };
     }
     const wt = day.workoutLog?.workoutType;
     if (wt && traineeWorkoutTypeError(existing, wt, stored?.workoutLog?.workoutType)) {

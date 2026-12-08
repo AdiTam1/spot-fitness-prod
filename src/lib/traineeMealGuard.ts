@@ -16,18 +16,56 @@ export const MAX_MEALS_PER_DAY = 40;
 
 const INLINE_IMAGE_RE = /^data:image\/(?:jpeg|jpg|png|webp|gif|heic|heif);base64,/i;
 
-/** Inline images of a sane size, our own `/api/media/view` links, and https links. Anything else (javascript:, http:, huge blobs) is dropped. */
-export function isAllowedTraineePhotoUrl(raw: unknown): raw is string {
-  if (typeof raw !== 'string') return false;
-  const u = raw.trim();
-  if (!u || u.length > MAX_INLINE_PHOTO_CHARS) return false;
-  if (u.startsWith('data:')) return INLINE_IMAGE_RE.test(u);
-  if (u.startsWith('/api/media/view')) return u.length < 2000;
-  return /^https:\/\//i.test(u) && u.length < 2000;
+const hostOf = (raw: string | undefined | null): string | null => {
+  if (!raw) return null;
+  try {
+    return new URL(/^https?:\/\//i.test(raw.trim()) ? raw.trim() : `https://${raw.trim()}`).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+};
+
+/** Hosts that may serve a meal photo: our app, our storage (Supabase / R2), read from the same env the CSP uses. */
+export function allowedPhotoHosts(env: Record<string, string | undefined> = process.env): { exact: Set<string>; suffixes: string[] } {
+  const exact = new Set<string>(['fitness.spot-base.com', 'fitness-media.spot-base.com']);
+  for (const v of [
+    env.SUPABASE_URL,
+    env.NEXT_PUBLIC_SUPABASE_URL,
+    env.NEXT_PUBLIC_R2_PUBLIC_URL,
+    env.NEXT_PUBLIC_APP_URL,
+    env.APP_URL,
+    env.VERCEL_URL,
+    env.VERCEL_PROJECT_PRODUCTION_URL,
+  ]) {
+    const h = hostOf(v);
+    if (h) exact.add(h);
+  }
+  return { exact, suffixes: ['.supabase.co', '.supabase.in', '.r2.cloudflarestorage.com'] };
 }
 
-export function filterTraineePhotoUrls(urls: readonly string[]): string[] {
-  return urls.filter(isAllowedTraineePhotoUrl).slice(0, MAX_MEAL_PHOTOS);
+/**
+ * Inline images of a sane size, our own `/api/media/view` links, and https links to OUR hosts only (a trainee-chosen
+ * foreign URL would be loaded by the coach's browser and tell the trainee when the coach looked).
+ * `alreadyStored` lets a URL that is already saved on the meal through, so an old meal never loses a photo.
+ */
+export function isAllowedTraineePhotoUrl(raw: unknown, alreadyStored?: ReadonlySet<string>): raw is string {
+  if (typeof raw !== 'string') return false;
+  const u = raw.trim();
+  if (!u) return false;
+  // already on the meal: keep it whatever its size or host (an old meal never loses a photo), but never a script scheme
+  if (alreadyStored?.has(raw) && (INLINE_IMAGE_RE.test(u) || /^(https:\/\/|\/api\/media\/view)/i.test(u))) return true;
+  if (u.length > MAX_INLINE_PHOTO_CHARS) return false;
+  if (u.startsWith('data:')) return INLINE_IMAGE_RE.test(u);
+  if (u.startsWith('/api/media/view')) return u.length < 2000;
+  if (!/^https:\/\//i.test(u) || u.length >= 2000) return false;
+  const host = hostOf(u);
+  if (!host) return false;
+  const { exact, suffixes } = allowedPhotoHosts();
+  return exact.has(host) || suffixes.some((s) => host.endsWith(s));
+}
+
+export function filterTraineePhotoUrls(urls: readonly string[], alreadyStored?: ReadonlySet<string>): string[] {
+  return urls.filter((u) => isAllowedTraineePhotoUrl(u, alreadyStored)).slice(0, MAX_MEAL_PHOTOS);
 }
 
 const COACH_MARK_KEYS = ['coachBadge', 'coachPrevSummary', 'coachEditedAt', 'coachEditedBy'] as const;
@@ -64,8 +102,8 @@ export function guardMealTime(raw: unknown, stored: string | undefined): string 
   return normalizeHhMmTime(raw) ?? stored;
 }
 
-export function guardPhotoStore(store: LoggedMealEntry['photoStore']): LoggedMealEntry['photoStore'] {
+export function guardPhotoStore(store: LoggedMealEntry['photoStore'], alreadyStored?: ReadonlySet<string>): LoggedMealEntry['photoStore'] {
   if (!store || typeof store !== 'object') return store;
-  const entries = Object.entries(store as Record<string, unknown>).filter(([, v]) => isAllowedTraineePhotoUrl(v)).slice(0, 20);
+  const entries = Object.entries(store as Record<string, unknown>).filter(([, v]) => isAllowedTraineePhotoUrl(v, alreadyStored)).slice(0, 20);
   return Object.fromEntries(entries) as LoggedMealEntry['photoStore'];
 }

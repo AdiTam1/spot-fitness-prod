@@ -2,6 +2,7 @@
 
 import { ResilientImage } from './ui/ResilientImage';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL, MAX_ITEM_MACRO_GRAMS, MAX_ITEM_QUANTITY, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import {
   Drawer,
   Modal,
@@ -2555,7 +2556,7 @@ export function AddMealDrawer({
     if (!inlineUnitName.trim() || !onManageToolsAndUnits || !selectedFood) return;
     const parsedUnitGrams = parseOptionalDecimal(inlineUnitGrams);
     if (parsedUnitGrams === undefined || parsedUnitGrams <= 0) return;
-    const gramsNum = Math.max(1, Math.min(3000, Math.round(parsedUnitGrams)));
+    const gramsNum = Math.max(1, Math.min(MAX_UNIT_GRAMS, Math.round(parsedUnitGrams)));
     setSavingInlineUnit(true);
     try {
       const nextUnit: TraineeCustomUnit = {
@@ -2631,8 +2632,16 @@ export function AddMealDrawer({
     if (parsedGrams === undefined || parsedGrams <= 0) {
       return false;
     }
+    if (parsedGrams > MAX_ITEM_GRAMS) {
+      setAiSummary({ msg: `המשקל המקסימלי לפריט אחד הוא ${MAX_ITEM_GRAMS} גרם`, isError: true });
+      return false;
+    }
     const totalGrams = Math.max(0.1, Math.round(parsedGrams * 10) / 10);
     const parsedQuantity = parseOptionalDecimal(quantity);
+    if (parsedQuantity !== undefined && parsedQuantity > MAX_ITEM_QUANTITY) {
+      setAiSummary({ msg: `מספר המנות המקסימלי לפריט אחד הוא ${MAX_ITEM_QUANTITY}`, isError: true });
+      return false;
+    }
     const safeQuantity =
       selectedUnitLabel === 'custom-grams'
         ? 1
@@ -3794,6 +3803,22 @@ export function AddMealDrawer({
     }
 
     const finalItems = resolveItemsWithDrafts();
+    const oversized = finalItems.find(
+      (it) =>
+        it.grams > MAX_ITEM_GRAMS ||
+        it.macros.calories > MAX_ITEM_KCAL ||
+        it.macros.protein > MAX_ITEM_MACRO_GRAMS ||
+        it.macros.carbs > MAX_ITEM_MACRO_GRAMS ||
+        it.macros.fat > MAX_ITEM_MACRO_GRAMS
+    );
+    if (oversized) {
+      setEditingItemId(oversized.id);
+      setAiSummary({
+        msg: `הערכים של "${oversized.name}" גדולים מדי (מקסימום ${MAX_ITEM_GRAMS} גרם, ${MAX_ITEM_KCAL} קק"ל לפריט)`,
+        isError: true,
+      });
+      return;
+    }
 
     saveLockRef.current = true;
     setSavingMeal(true);
@@ -7974,7 +7999,7 @@ export function AddMealDrawer({
                           if (Number.isFinite(parsed) && parsed >= 0) {
                             setContextParams({
                               ...contextParams,
-                              netFoodWeightGrams: Math.min(5000, Math.round(parsed)),
+                              netFoodWeightGrams: Math.min(MAX_ITEM_GRAMS, Math.round(parsed)),
                             });
                           }
                         }}
@@ -9882,7 +9907,7 @@ export function AddMealDrawer({
                       label="גרם"
                       placeholder="100"
                       min={1}
-                      max={3000}
+                      max={MAX_UNIT_GRAMS}
                       clampBehavior="none"
                       value={inlineUnitGrams}
                       onChange={setInlineUnitGrams}

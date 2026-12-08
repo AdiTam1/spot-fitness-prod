@@ -5,6 +5,7 @@
 import type { AgentCallContext } from '@/lib/mcpGuard';
 import { agentWrite, fail, loadForRead, NO_DAYS, resolveCatalog, safeText } from '@/lib/mcpDiary';
 import { buildSanitizedCustomFood } from '@/lib/customFoodBuild';
+import { MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import { sanitizeCustomUnits, sanitizeServingTools } from '@/lib/servingToolsSanitize';
 import type { CustomFoodItem, TraineeCustomUnit, TraineePushPreferences, TraineeServingTool } from '@/types/nutrition';
 
@@ -141,7 +142,7 @@ export async function upsertCustomUnitForAgent(
   ctx: AgentCallContext,
   now: Date = new Date()
 ) {
-  if (!(Number.isFinite(input.grams) && input.grams >= 1 && input.grams <= 3000)) return fail('INVALID_INPUT', 'grams must be between 1 and 3000');
+  if (!(Number.isFinite(input.grams) && input.grams >= 1 && input.grams <= MAX_UNIT_GRAMS)) return fail('INVALID_INPUT', `grams must be between 1 and ${MAX_UNIT_GRAMS}`);
   const cleaned = sanitizeCustomUnits([{ id: input.id, unitName: input.unit_name, grams: input.grams, foodNameKeyword: input.food_name_keyword, servingToolId: input.serving_tool_id, notes: input.notes }]);
   if (!cleaned.length) return fail('INVALID_INPUT', 'unit_name is required');
   const unit = cleaned[0];

@@ -1,6 +1,7 @@
 ﻿'use client';
 
 import React, { useEffect, useState } from 'react';
+import { MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import { Modal, NumberInput, Select, TextInput, Textarea } from '@mantine/core';
 import {
   Camera,
@@ -263,7 +264,7 @@ export function ServingToolsManagerModal({
       setErrorBanner('נא להזין משקל תקין בגרם ליחידה');
       return;
     }
-    const gramsNum = Math.max(1, Math.min(3000, Math.round(parsedGrams)));
+    const gramsNum = Math.max(1, Math.min(MAX_UNIT_GRAMS, Math.round(parsedGrams)));
     setSaving(true);
     setErrorBanner(null);
     try {
@@ -840,7 +841,7 @@ export function ServingToolsManagerModal({
                 value={unitGrams}
                 onChange={setUnitGrams}
                 min={1}
-                max={3000}
+                max={MAX_UNIT_GRAMS}
                 step={5}
                 clampBehavior="none"
               />

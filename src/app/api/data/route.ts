@@ -107,6 +107,7 @@ import {
   materializeLegacyPresetChatOnWrite,
 } from '@/lib/mealChat';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
+import { MAX_RECIPE_YIELD_GRAMS } from '@/lib/itemLimits';
 import { MAX_MEALS_PER_DAY, filterTraineePhotoUrls, guardItemCoachMarks, guardMealTime, guardPhotoStore, isAllowedTraineePhotoUrl } from '@/lib/traineeMealGuard';
 import { appendOverrideEvents, reconcileIncomingLogs } from '@/lib/staleLogsGuard';
 import { sortIsoWeighIns } from '@/lib/weightHistory';
@@ -314,7 +315,8 @@ function recordTraineeMealDiffsToHistory(
 
       // trainee-only guards (see traineeMealGuard.ts): coach marks on items, photo count/size/scheme
       const finalNextItems = guardItemCoachMarks(clampLoggedItems(nextMeal?.items), prevMeal?.items);
-      const nextMealPhotos = filterTraineePhotoUrls(resolveMealPhotos(nextMeal));
+      const storedPhotoUrls = new Set<string>([...resolveMealPhotos(prevMeal), ...Object.values(prevMeal?.photoStore || {})]);
+      const nextMealPhotos = filterTraineePhotoUrls(resolveMealPhotos(nextMeal), storedPhotoUrls);
       const prevMealPhotos = resolveMealPhotos(prevMeal);
       const explicitPhotoArrayProvided = Array.isArray(nextMeal?.photoDataUrls);
       const mergedMealPhotos = explicitPhotoArrayProvided
@@ -324,7 +326,7 @@ function recordTraineeMealDiffsToHistory(
             .slice(0, 16);
       const mergedPrimaryPhoto = explicitPhotoArrayProvided
         ? nextMealPhotos[0]
-        : (isAllowedTraineePhotoUrl(nextMeal?.photoDataUrl) ? nextMeal?.photoDataUrl : undefined) ||
+        : (isAllowedTraineePhotoUrl(nextMeal?.photoDataUrl, storedPhotoUrls) ? nextMeal?.photoDataUrl : undefined) ||
           prevMeal?.photoDataUrl ||
           mergedMealPhotos[0];
 
@@ -348,7 +350,7 @@ function recordTraineeMealDiffsToHistory(
               if (t === undefined) delete (rest as { mealTime?: string }).mealTime;
               else rest.mealTime = t;
             }
-            if (rest.photoStore) rest.photoStore = guardPhotoStore(rest.photoStore);
+            if (rest.photoStore) rest.photoStore = guardPhotoStore(rest.photoStore, new Set<string>([...resolveMealPhotos(prevMeal), ...Object.values(prevMeal?.photoStore || {})]));
             return rest;
           })()
         : undefined;
@@ -869,7 +871,7 @@ function buildSanitizedSavedPreset(
         : existing?.presetKind,
     recipeYieldGrams:
       raw.recipeYieldGrams !== undefined && Number(raw.recipeYieldGrams) > 0
-        ? sanitizeNumber(raw.recipeYieldGrams, 1, 20000, 0)
+        ? sanitizeNumber(raw.recipeYieldGrams, 1, MAX_RECIPE_YIELD_GRAMS, 0)
         : existing?.recipeYieldGrams,
     items,
     totalCalories: Math.round(totals.calories),

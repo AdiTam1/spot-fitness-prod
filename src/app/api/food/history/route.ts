@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import { checkRateLimit, sanitizeText, verifyCsrfOrigin } from '@/lib/serverAuth';
 import {
@@ -115,7 +116,7 @@ export const POST = withTelemetryHandler('/api/food/history', async (request: Ne
                     typeof u.label === 'string' &&
                     Number.isFinite(Number(u.grams)) &&
                     Number(u.grams) > 0 &&
-                    Number(u.grams) <= 5000
+                    Number(u.grams) <= MAX_UNIT_GRAMS
                 )
                 .map((u) => ({
                   label: sanitizeText(u.label, 60),

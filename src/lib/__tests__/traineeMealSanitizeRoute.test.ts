@@ -3,6 +3,7 @@
  * client sends its own history event (the usual case), and must leave normal saves untouched.
  */
 import { after, before, describe, it } from 'node:test';
+import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL } from '../itemLimits';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -91,8 +92,8 @@ describe('upsert-meal-slot sanitation (trainee)', () => {
     assert.equal(res.status, 200);
     const m = await meal('m-bad');
     assert.equal(m.items.length, 1, 'null item removed');
-    assert.equal(m.items[0].grams, 50_000);
-    assert.equal(m.items[0].macros.calories, 100_000);
+    assert.equal(m.items[0].grams, MAX_ITEM_GRAMS);
+    assert.equal(m.items[0].macros.calories, MAX_ITEM_KCAL);
     assert.deepEqual(m.history.map((e: any) => e.id), ['mh-bad-1']);
   });
 
