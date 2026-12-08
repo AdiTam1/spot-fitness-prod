@@ -6,6 +6,7 @@ import { ResilientImage } from './ui/ResilientImage';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { readViewState, writeViewState } from '@/lib/viewState';
 import { titleClampStyle } from './ui/titleClamp';
+import { CoachEditedMark } from './ui/CoachEditedMark';
 import { Modal } from '@mantine/core';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -737,6 +738,13 @@ export function TraineeMobileView({
     return () => observer.disconnect();
   }, [mobileSection, selectedDate, journalSubTab]);
 
+  // Every hook must run before the onboarding early return below: a hook that runs only after onboarding is finished
+  // crashed the page ("Rendered more hooks than during the previous render") the moment the wizard was completed.
+  const { items: notificationFeedItems, unreadCount: bellUnreadCount } = useMemo(
+    () => buildTraineeNotificationFeed(trainee, olderUnreadChatAlerts),
+    [trainee, olderUnreadChatAlerts]
+  );
+
   // אם המתאמן מתחבר בפעם הראשונה וטרם השלים Onboarding -> מציג את אשף ה-Onboarding
   if (
     (!trainee.onboarding?.completed && !isCoachPreview) ||
@@ -912,11 +920,6 @@ export function TraineeMobileView({
     }
     return best?.slot || firstUnlogged;
   };
-
-  const { items: notificationFeedItems, unreadCount: bellUnreadCount } = useMemo(
-    () => buildTraineeNotificationFeed(trainee, olderUnreadChatAlerts),
-    [trainee, olderUnreadChatAlerts]
-  );
 
   const openMealDrawer = (
     slot: MealTemplateSlot,
@@ -2322,8 +2325,7 @@ export function TraineeMobileView({
                             </span>
                           )}
                           <span style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
-                            {/* wraps: a long coach badge goes to its own line instead of squeezing the meal name letter by letter */}
-                            <span style={{ display: 'flex', alignItems: 'center', gap: '4px 8px', flexWrap: 'wrap' }}>
+                            <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                               <span className="num-mono" style={{ fontSize: 12, color: 'var(--text-3)' }}>
                                 {String(idx + 1).padStart(2, '0')}
                               </span>
@@ -2336,30 +2338,14 @@ export function TraineeMobileView({
                                   // overflowWrap:anywhere makes the min-content width one letter; without a floor the
                                   // badge next to it squeezes the name into a column of letters
                                   minWidth: '5em',
-                                  // grows into the row (the number stays beside it); only a badge wraps below
-                                  flex: '1 1 5em',
+                                  // shrinks before anything else but never below 5em; the coach pencil sits right after it
+                                  flex: '0 1 auto',
                                 }}
                               >
                                 {slot.name}
                               </span>
                               {entry?.coachEditState?.unreadBadges && (
-                                <span
-                                  style={{
-                                    fontSize: 11,
-                                    fontWeight: 800,
-                                    padding: '2px 8px',
-                                    borderRadius: 999,
-                                    background: 'var(--sel-bg)',
-                                    color: 'var(--sel-text)',
-                                    border: '1px solid var(--sel-border)',
-                                    maxWidth: '100%',
-                                    whiteSpace: 'nowrap',
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis',
-                                  }}
-                                >
-                                  נערך ע״י {entry.coachEditState.lastCoachName}
-                                </span>
+                                <CoachEditedMark coachName={entry.coachEditState.lastCoachName} />
                               )}
                             </span>
                             <span

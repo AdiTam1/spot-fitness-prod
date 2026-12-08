@@ -353,3 +353,15 @@ describe('Architecture guards: one definition of the default workout types', () 
     assert.deepEqual(offenders, [], `Use defaultActivityTargets(): ${offenders.join(', ')}`);
   });
 });
+
+describe('Architecture guards: React hook order', () => {
+  it('TraineeMobileView calls no hook after its onboarding early return (that crashed the page when onboarding finished)', () => {
+    const code = stripComments(readRepoFile('src/components/TraineeMobileView.tsx'));
+    const start = code.indexOf('export function TraineeMobileView');
+    const ret = code.indexOf('<TraineeOnboardingWizard', start);
+    assert.ok(start >= 0 && ret > start, 'component or onboarding return not found');
+    // top-level statements of the component body are indented by exactly two spaces
+    const after = code.slice(ret).split('\n').filter((l) => /^ {2}(const|let|var)?[^\n]*\buse[A-Z]\w*\(/.test(l) && !/^ {3}/.test(l));
+    assert.deepEqual(after, [], 'Move these hooks above the onboarding early return');
+  });
+});
