@@ -643,6 +643,9 @@ export interface LogMetricsInput {
   workout?: { completed: boolean; type?: string; duration_minutes?: number };
 }
 
+/** Same default the trainee UI, /api/data and supabase.ts use when the coach set no workout types. */
+const DEFAULT_WORKOUT_TYPES = ['אימון כוח A', 'אימון כוח B', 'Full Body'];
+
 export async function logMetricsForAgent(
   traineeId: string,
   input: LogMetricsInput,
@@ -684,7 +687,17 @@ export async function logMetricsForAgent(
       if (w !== undefined) nextDay.weightKg = Math.round(w * 10) / 10;
       if (sl !== undefined) nextDay.sleepHours = Math.round(sl * 10) / 10;
       if (workout !== undefined) {
-        const type = safeText(workout.type, 60);
+        let type = safeText(workout.type, 60);
+        if (type) {
+          // Same list the trainee's UI offers: the coach's workoutTypes, or the app default when empty.
+          const allowed = (t.activityTargets?.workoutTypes || []).filter((x) => typeof x === 'string' && x.trim());
+          const list = allowed.length > 0 ? allowed : DEFAULT_WORKOUT_TYPES;
+          const canonical = list.find((x) => x.trim().toLowerCase() === type.trim().toLowerCase());
+          if (!canonical) {
+            return fail('INVALID_INPUT', `workout.type "${type}" is not one of this trainee's workout types: ${list.map((x) => safeText(x, 40)).join(', ')}. Use one of them, or omit type.`);
+          }
+          type = safeText(canonical, 60);
+        }
         nextDay.workoutLog = {
           completed: workout.completed,
           ...(type ? { workoutType: type } : {}),

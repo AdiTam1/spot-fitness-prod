@@ -231,6 +231,34 @@ describe('writes', () => {
     assert.equal((await call(f.token, 'log_metrics', { idempotency_key: key(), weight_kg: 5 })).isError, true);
     assert.equal((await call(f.token, 'log_metrics', { idempotency_key: key() })).isError, true);
   });
+
+  it('log_metrics only accepts workout types the trainee has (coach list, or the app default)', async () => {
+    const f = F;
+    const setTypes = (workoutTypes: string[]) =>
+      store.updateTraineeAtomic(traineeId, (t) => ({
+        ...t,
+        activityTargets: { ...(t.activityTargets || ({} as never)), workoutTypes } as never,
+      }));
+    const today = new Date().toISOString().slice(0, 10);
+    const logToday = (workout: Record<string, unknown>) => call(f.token, 'log_metrics', { idempotency_key: key(), date: today, workout });
+
+    await setTypes(['אימון פונקציונלי']);
+    const bad = await logToday({ completed: true, type: 'אימון כוח' });
+    assert.equal(bad.isError, true, bad.raw);
+    assert.match(bad.text, /INVALID_INPUT/);
+    assert.match(bad.text, /אימון פונקציונלי/, 'the error lists the allowed types');
+    const good = await logToday({ completed: true, type: '  אימון פונקציונלי ' });
+    assert.equal(good.isError, false, good.raw);
+    assert.equal(good.data!.workout.type, 'אימון פונקציונלי');
+    // logging only weight leaves the stored workout (and its type) untouched
+    assert.equal((await call(f.token, 'log_metrics', { idempotency_key: key(), date: today, weight_kg: 70 })).data!.workout.type, 'אימון פונקציונלי');
+    // omitting the type is always allowed
+    assert.equal((await logToday({ completed: true })).isError, false);
+    // empty coach list = app default
+    await setTypes([]);
+    assert.equal((await logToday({ completed: true, type: 'full body' })).data!.workout.type, 'Full Body');
+    assert.equal((await logToday({ completed: true, type: 'Yoga' })).isError, true);
+  });
 });
 
 describe('revocation and isolation', () => {

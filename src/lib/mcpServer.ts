@@ -503,7 +503,7 @@ function registerDiaryTools(
       'log_metrics',
       {
         title: 'Log weight, sleep or a workout',
-        description: 'Set the weight, sleep hours and/or workout of a day (today or up to 14 days back). Steps cannot be set by agents (device-synced only).',
+        description: 'Set the weight, sleep hours and/or workout of a day (today or up to 14 days back). Steps cannot be set by agents (device-synced only). workout.type must be one of the trainee\'s workout types (get_body_overview.activity_targets.workout_types) or omitted.',
         inputSchema: {
           idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC),
           date: z.string().optional().describe(DATE_DESC),
