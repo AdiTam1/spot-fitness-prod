@@ -41,7 +41,7 @@ steps editing, day type, water goal, saved-preset chats, personal-food image, an
 3. **Images were stored exactly as sent** (up to 3.5 MB each) and later re-read for AI. Fixed: stored as JPEG max 1600 px
    (HEIC without a decoder is kept as is); agents get images at max 1024 px / quality 72.
 4. **No shared budget for image traffic** (only a per-instance in-memory limiter, which does not hold across serverless
-   instances). Fixed: per-trainee budget in the shared DB limiter (uploads 15/hour and 30/day, views 60/hour and 200/day).
+   instances). Fixed: per-trainee budget in the shared DB limiter (uploads 40/hour and 40/day, views 100/hour and 100/day; hour = day on purpose, the daily number is what bounds the transfer).
 5. **`/api/mcp` had no `maxDuration`**, so a Gemini call inside it could hit the platform default and end as an opaque
    timeout. Fixed: `maxDuration = 60`, plus a 52 s internal wait that answers "took too long, try fewer/smaller images".
 6. **No emergency switch for image traffic.** Fixed: `MCP_MEDIA_DISABLED=true` removes the image tools and the large body limit.
@@ -65,9 +65,9 @@ every API route). Calls from a function to Supabase on Hetzner, R2 or Gemini are
 | Item | Measured / bounded size | Notes |
 |---|---|---|
 | Any text tool call (request + response) | 0.3-2.3 KB measured (get_day 1 KB, 14-day summary 2.3 KB, 31-day export 0.5 KB with little data, analysis 1.9 KB) | Same order as the app's own sync calls. No polling, no background traffic was added. |
-| Image upload (request) | up to 4.4 MB per call, limited to 30/day per trainee | Only tokens with `media:write` may send a body above 16 KB. Typical phone photo downscaled by the agent: 0.3-1.5 MB. |
-| Image view (response) | about 60-215 KB (215 KB is the worst case for a noise picture) | 200/day per trainee. |
-| Worst case for ONE abusive trainee | about 175 MB/day, 5 GB/month | Realistic use is far below 1 MB/day. Several abusive trainees would add up, which is why the kill switch exists. |
+| Image upload (request) | up to 4.4 MB per call, limited to 40/day per trainee | Only tokens with `media:write` may send a body above 16 KB. Typical phone photo downscaled by the agent: 0.3-1.5 MB. |
+| Image view (response) | about 60-215 KB (215 KB is the worst case for a noise picture) | 100/day per trainee. |
+| Worst case for ONE abusive trainee | about 200 MB/day, 6 GB/month | Realistic use is far below 1 MB/day. Several abusive trainees would add up, which is why the kill switch exists. |
 | `llms.txt` | static file from the CDN, not a function | Not FOT. |
 
 Other free-plan limits considered:
@@ -75,7 +75,7 @@ Other free-plan limits considered:
 - **Function duration**: `/api/mcp` is now 60 s max; the AI handlers keep their own 300 s but run inside the MCP call, so the MCP wait stops at 52 s.
 - **Active CPU**: image resizing (sharp) is about tens of milliseconds per image; Gemini waits do not use CPU.
 - **Gemini / AI quota**: AI tools draw from the same per-user AI quota as the phone (3/min), so agents cannot add Gemini cost beyond what a user could do in the app.
-- **Storage**: images go to R2/Supabase storage (not Vercel). Unused uploads are not cleaned yet (see open items), at most 30 per trainee per day, each normally under 400 KB.
+- **Storage**: images go to R2/Supabase storage (not Vercel). Unused uploads are not cleaned yet (see open items), at most 40 per trainee per day, each normally under 400 KB.
 - **Supabase (Hetzner)**: reads use `getSingleTraineeFromServer` (no whole-table scans), the iron rules guard test passes. Each tool call reads one trainee row (H22); that is database egress on your server, not Vercel.
 
 What to do if FOT gets tight, in this order: (1) set `MCP_MEDIA_DISABLED=true` (image tools off, text tools keep working);

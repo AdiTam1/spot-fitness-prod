@@ -27,10 +27,12 @@ import { fail, loadForRead, guardFail, type DiaryResult } from '@/lib/mcpDiary';
 export const AGENT_UPLOAD_KIND = 'agent_upload';
 export type UploadPurpose = 'general' | 'chat' | 'meal';
 const KIND_BY_PURPOSE: Record<UploadPurpose, string> = { general: AGENT_UPLOAD_KIND, chat: 'meal_chat', meal: 'meal' };
-const UPLOADS_PER_HOUR = 15;
-const UPLOADS_PER_DAY = 30;
-const VIEWS_PER_HOUR = 60;
-const VIEWS_PER_DAY = 200;
+// Hour = day on purpose: someone reporting a whole day in one evening must not be cut off after 15 photos. The daily
+// number is what bounds the Vercel transfer, so an hourly sub-limit would only slow people down.
+const UPLOADS_PER_HOUR = 40;
+const UPLOADS_PER_DAY = 40;
+const VIEWS_PER_HOUR = 100;
+const VIEWS_PER_DAY = 100;
 
 /** Emergency switch for everything that moves image bytes through /api/mcp (Vercel transfer budget): MCP_MEDIA_DISABLED=true. */
 export function mediaToolsEnabled(): boolean {
