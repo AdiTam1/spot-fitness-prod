@@ -72,8 +72,10 @@ import {
 } from '@/lib/mealSlots';
 import {
   detectTraineeActivityEvents,
-  notifySubscribedCoachesForEvents,
 } from '@/lib/coachAlertEngine';
+import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
+import { DEFAULT_WORKOUT_TYPES, catalogFor, dedupeWorkoutTypes, mergeWorkoutCatalog, stampRenamedWorkoutLogs, stampWorkoutLog } from '@/lib/workoutTypes';
+import { guardMeasurementsHistory, guardWeeklyCheckIns, guardWeightHistory, revertDisallowedTraineeLogChanges, stampWorkoutTypeIds, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
 import {
   buildPlanMealChangeSummary,
   detectCoachChangedLoggedMeals,
@@ -108,8 +110,12 @@ import {
   materializeLegacyPresetChatOnWrite,
 } from '@/lib/mealChat';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
+import { MAX_RECIPE_YIELD_GRAMS } from '@/lib/itemLimits';
+import { sanitizeTraineeOnboarding } from '@/lib/traineeOnboardingSanitize';
+import { MAX_MEALS_PER_DAY, filterTraineePhotoUrls, guardItemCoachMarks, guardMealTime, guardPhotoStore, isAllowedTraineePhotoUrl } from '@/lib/traineeMealGuard';
 import { appendOverrideEvents, reconcileIncomingLogs } from '@/lib/staleLogsGuard';
 import { sortIsoWeighIns } from '@/lib/weightHistory';
+import { sanitizeCustomUnits, sanitizeServingTools } from '@/lib/servingToolsSanitize';
 import { buildServerConflictDetail, toLiteItems, type ConflictServerDetail } from '@/lib/conflictDetail';
 import {
   isStaleAgainstCoachEdit,
@@ -268,6 +274,40 @@ function preserveSavedMealsChat(
   });
 }
 
+const stableJson = (v: unknown): string =>
+  JSON.stringify(v, (_k, val) =>
+    val && typeof val === 'object' && !Array.isArray(val)
+      ? Object.fromEntries(Object.entries(val as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : val
+  );
+
+/**
+ * The full save used to store the trainee's saved meals as sent (only the chat was protected). A preset that differs
+ * from the stored one now goes through the same builder as the dedicated preset actions (title, item bounds, photo
+ * count/size, coach question stays the stored one); an unchanged preset is kept as is, so nothing is re-stamped.
+ */
+function sanitizeIncomingSavedMeals(
+  existingSaved: SavedMealPreset[] | undefined,
+  incomingSaved: SavedMealPreset[] | undefined
+): SavedMealPreset[] | undefined {
+  const withChat = preserveSavedMealsChat(existingSaved, incomingSaved);
+  if (!Array.isArray(withChat) || !Array.isArray(incomingSaved)) return withChat;
+  const prevById = new Map((existingSaved || []).map((m) => [m.id, m]));
+  const out: SavedMealPreset[] = [];
+  for (const preset of withChat) {
+    if (!preset || typeof preset !== 'object' || !preset.id) continue;
+    const prev = prevById.get(preset.id);
+    if (prev && stableJson(preset) === stableJson(prev)) {
+      out.push(prev);
+      continue;
+    }
+    const built = buildSanitizedSavedPreset(preset, prev);
+    if (built) out.push(built);
+    else if (prev) out.push(prev);
+  }
+  return out;
+}
+
 function recordTraineeMealDiffsToHistory(
   existingLogs: Record<string, DailyLog>,
   nextLogs: Record<string, DailyLog>,
@@ -311,8 +351,14 @@ function recordTraineeMealDiffsToHistory(
         cleanClientHist.length > 0 &&
         !prevMeal?.history?.some((p) => p.id === cleanClientHist[0].id);
 
-      const finalNextItems = clampLoggedItems(nextMeal?.items);
-      const nextMealPhotos = resolveMealPhotos(nextMeal);
+      // trainee-only guards (see traineeMealGuard.ts): coach marks on items, photo count/size/scheme
+      // An unchanged meal is stored as it is: the limits must not rewrite (and log a trainee edit on) an old meal nobody
+      // touched that predates them. Only what the client actually changed is clamped.
+      const itemsUnchanged =
+        Array.isArray(nextMeal?.items) && Array.isArray(prevMeal?.items) && (nextMeal!.items === prevMeal!.items || stableJson(nextMeal!.items) === stableJson(prevMeal!.items));
+      const finalNextItems = itemsUnchanged ? nextMeal!.items : guardItemCoachMarks(clampLoggedItems(nextMeal?.items), prevMeal?.items);
+      const storedPhotoUrls = new Set<string>([...resolveMealPhotos(prevMeal), ...Object.values(prevMeal?.photoStore || {})]);
+      const nextMealPhotos = filterTraineePhotoUrls(resolveMealPhotos(nextMeal), storedPhotoUrls);
       const prevMealPhotos = resolveMealPhotos(prevMeal);
       const explicitPhotoArrayProvided = Array.isArray(nextMeal?.photoDataUrls);
       const mergedMealPhotos = explicitPhotoArrayProvided
@@ -322,7 +368,7 @@ function recordTraineeMealDiffsToHistory(
             .slice(0, 16);
       const mergedPrimaryPhoto = explicitPhotoArrayProvided
         ? nextMealPhotos[0]
-        : nextMeal?.photoDataUrl ||
+        : (isAllowedTraineePhotoUrl(nextMeal?.photoDataUrl, storedPhotoUrls) ? nextMeal?.photoDataUrl : undefined) ||
           prevMeal?.photoDataUrl ||
           mergedMealPhotos[0];
 
@@ -332,11 +378,34 @@ function recordTraineeMealDiffsToHistory(
               chat: _dropChat,
               chatReadState: _dropReadState,
               chatSummary: _dropSummary,
+              // coaches are the only authors of feedback; a stored one is carried over below (keepStoredCoachFeedback)
+              coachFeedback: _dropFb,
+              coachFeedbackAuthor: _dropFbAuthor,
+              coachFeedbackAt: _dropFbAt,
               ...rest
             } = nextMeal;
+            void _dropFb;
+            void _dropFbAuthor;
+            void _dropFbAt;
+            if (rest.mealTime !== undefined) {
+              const t = guardMealTime(rest.mealTime, prevMeal?.mealTime);
+              if (t === undefined) delete (rest as { mealTime?: string }).mealTime;
+              else rest.mealTime = t;
+            }
+            if (rest.photoStore) rest.photoStore = guardPhotoStore(rest.photoStore, storedPhotoUrls);
             return rest;
           })()
         : undefined;
+      // Did a trainee guard drop or change something in the photo / time fields? Then the cleaned meal must be stored
+      // even when nothing else changed (otherwise the raw meal, foreign photo included, would be kept as sent).
+      const rawPhotoCount = resolveMealPhotos(nextMeal).length;
+      const photosGuarded =
+        Boolean(nextMeal) &&
+        (rawPhotoCount !== nextMealPhotos.length ||
+          (typeof nextMeal?.photoDataUrl === 'string' && nextMeal.photoDataUrl !== '' && !isAllowedTraineePhotoUrl(nextMeal.photoDataUrl, storedPhotoUrls)));
+      const fieldsGuarded =
+        Boolean(nextMeal && cleanNextMeal) &&
+        (cleanNextMeal!.mealTime !== nextMeal!.mealTime || cleanNextMeal!.photoStore !== nextMeal!.photoStore);
 
       const baseMeal: LoggedMealEntry = cleanNextMeal
         ? {
@@ -444,12 +513,13 @@ function recordTraineeMealDiffsToHistory(
           nextMeal.chat !== prevMeal?.chat ||
           nextMeal.chatReadState !== prevMeal?.chatReadState ||
           nextMeal.chatSummary !== undefined;
-        if (historyChanged || itemsChanged || feedbackChanged || chatTouchedOrMissing) {
+        if (historyChanged || itemsChanged || feedbackChanged || chatTouchedOrMissing || photosGuarded || fieldsGuarded) {
           nextMeals[slotId] = {
             ...cleanNextMeal,
             items: finalNextItems,
             ...keepStoredCoachFeedback(prevMeal),
             ...keepStoredMealChat(prevMeal),
+            ...(photosGuarded ? { photoDataUrl: baseMeal.photoDataUrl, photoDataUrls: baseMeal.photoDataUrls } : {}),
             history: mergedHist,
           };
           dayMutated = true;
@@ -605,94 +675,6 @@ const ALLOWED_CHIP_CATEGORIES = new Set<QuickChipCategory>([
   'source',
   'tool-hint',
 ]);
-
-const ALLOWED_TOOL_KINDS = new Set<ServingToolKind>([
-  'plate',
-  'bowl',
-  'box',
-  'cup',
-  'spoon',
-  'custom',
-]);
-
-const ALLOWED_REF_KINDS = new Set<ReferenceObjectKind>([
-  'credit-card',
-  'coin-10',
-  'coin-5',
-  'cutlery',
-  'none',
-]);
-
-function sanitizeServingTools(raw: unknown): TraineeServingTool[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .slice(0, 50)
-    .map((item) => {
-      const obj = (item || {}) as Partial<TraineeServingTool>;
-      const name = sanitizeText(obj.name, 60);
-      if (!name) return null;
-      const kind = ALLOWED_TOOL_KINDS.has(obj.kind as ServingToolKind)
-        ? (obj.kind as ServingToolKind)
-        : 'plate';
-      const refObj = ALLOWED_REF_KINDS.has(obj.referenceObject as ReferenceObjectKind)
-        ? (obj.referenceObject as ReferenceObjectKind)
-        : undefined;
-      return {
-        id: sanitizeText(obj.id, 60) || generateSecureId('tool'),
-        name,
-        kind,
-        diameterCm:
-          obj.diameterCm !== undefined
-            ? sanitizeNumber(obj.diameterCm, 2, 60, 0) || undefined
-            : undefined,
-        depthCm:
-          obj.depthCm !== undefined
-            ? sanitizeNumber(obj.depthCm, 0.5, 40, 0) || undefined
-            : undefined,
-        volumeMl:
-          obj.volumeMl !== undefined
-            ? sanitizeNumber(obj.volumeMl, 5, 5000, 0) || undefined
-            : undefined,
-        defaultFoodGrams:
-          obj.defaultFoodGrams !== undefined
-            ? sanitizeNumber(obj.defaultFoodGrams, 1, 3000, 0) || undefined
-            : undefined,
-        notes: obj.notes ? sanitizeText(obj.notes, 180) : undefined,
-        measuredByAi: Boolean(obj.measuredByAi),
-        referenceObject: refObj,
-        confidenceNote: obj.confidenceNote
-          ? sanitizeText(obj.confidenceNote, 180)
-          : undefined,
-        updatedAt: new Date().toISOString(),
-      } as TraineeServingTool;
-    })
-    .filter((x): x is TraineeServingTool => Boolean(x));
-}
-
-function sanitizeCustomUnits(raw: unknown): TraineeCustomUnit[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .slice(0, 80)
-    .map((item) => {
-      const obj = (item || {}) as Partial<TraineeCustomUnit>;
-      const unitName = sanitizeText(obj.unitName, 60);
-      if (!unitName) return null;
-      return {
-        id: sanitizeText(obj.id, 60) || generateSecureId('unit'),
-        unitName,
-        foodNameKeyword: obj.foodNameKeyword
-          ? sanitizeText(obj.foodNameKeyword, 60)
-          : undefined,
-        grams: sanitizeNumber(obj.grams, 1, 3000, 100),
-        servingToolId: obj.servingToolId
-          ? sanitizeText(obj.servingToolId, 60)
-          : undefined,
-        notes: obj.notes ? sanitizeText(obj.notes, 140) : undefined,
-        updatedAt: new Date().toISOString(),
-      } as TraineeCustomUnit;
-    })
-    .filter((x): x is TraineeCustomUnit => Boolean(x));
-}
 
 const ALLOWED_MEAL_SHORTCUTS = new Set<MealCardShortcutId>([
   'ai-recommend',
@@ -883,7 +865,7 @@ function sanitizeSingleLoggedItem(
       ? { sourcePresetId: sanitizeText(obj.sourcePresetId, 60) }
       : {}),
     ...(obj.recipeYieldGrams !== undefined && Number(obj.recipeYieldGrams) > 0
-      ? { recipeYieldGrams: sanitizeNumber(obj.recipeYieldGrams, 1, 20000, 0) }
+      ? { recipeYieldGrams: sanitizeNumber(obj.recipeYieldGrams, 1, MAX_RECIPE_YIELD_GRAMS, 0) }
       : {}),
     ...(sanitizedComponents ? { components: sanitizedComponents } : {}),
   };
@@ -942,7 +924,7 @@ function buildSanitizedSavedPreset(
         : existing?.presetKind,
     recipeYieldGrams:
       raw.recipeYieldGrams !== undefined && Number(raw.recipeYieldGrams) > 0
-        ? sanitizeNumber(raw.recipeYieldGrams, 1, 20000, 0)
+        ? sanitizeNumber(raw.recipeYieldGrams, 1, MAX_RECIPE_YIELD_GRAMS, 0)
         : existing?.recipeYieldGrams,
     items,
     totalCalories: Math.round(totals.calories),
@@ -2713,6 +2695,12 @@ async function handleDataPost(
       ) {
         return NextResponse.json({ error: 'אין הרשאה' }, { status: 403 });
       }
+      if (session.role === 'trainee') {
+        const rollbackDenied = traineeDateWriteError(existingCheck, dateKey, getTodayIso());
+        if (rollbackDenied) {
+          return NextResponse.json({ error: rollbackDenied }, { status: 403 });
+        }
+      }
 
       const nowIso = new Date().toISOString();
       const nowTime = new Date().toLocaleTimeString('he-IL', {
@@ -2833,11 +2821,9 @@ async function handleDataPost(
         if (!selfOutcome.trainee || selfOutcome.trainee.status !== 'active') {
           return NextResponse.json({ error: 'חשבון אינו פעיל' }, { status: 403 });
         }
-        if ((selfOutcome.trainee.blockedDates || []).includes(dateKey)) {
-          return NextResponse.json(
-            { error: 'תאריך זה נחסם לעריכה ע"י המאמן' },
-            { status: 403 }
-          );
+        const dateDenied = traineeDateWriteError(selfOutcome.trainee, dateKey, getTodayIso());
+        if (dateDenied) {
+          return NextResponse.json({ error: dateDenied }, { status: 403 });
         }
       } else {
         const access = await requireAccessibleTraineeForCoach(session, targetId);
@@ -2845,20 +2831,27 @@ async function handleDataPost(
       }
 
       let blockedRejected = false;
+      let policyError = '';
+      let weightLocked = false;
       let replayedByDbIdem = false;
 
       const { prev: prevSnap, next: nextSnap } = await updateTraineeAtomic(
         targetId,
         (t) => {
           blockedRejected = false;
+          policyError = '';
+          weightLocked = false;
           replayedByDbIdem = false;
           if (idemScopeKey && hasTraineeDbIdempotencyKey(t, idemScopeKey)) {
             replayedByDbIdem = true;
             return t;
           }
-          if (session.role === 'trainee' && (t.blockedDates || []).includes(dateKey)) {
-            blockedRejected = true;
-            return t;
+          if (session.role === 'trainee') {
+            policyError = traineeDateWriteError(t, dateKey, getTodayIso()) || '';
+            if (policyError) {
+              blockedRejected = true;
+              return t;
+            }
           }
           const curDay: DailyLog = t.logs?.[dateKey] || {
           date: dateKey,
@@ -2870,10 +2863,30 @@ async function handleDataPost(
         };
         const nextDay: DailyLog = { ...curDay };
 
+        if (session.role === 'trainee') {
+          // Coach schedule and workout list: the UI hides what is closed, the server refuses it too.
+          // A closed weigh-in day: the weight field is IGNORED (stored value kept), the rest of the patch still applies.
+          // The client fills weightKg into every new day it creates (from its own, possibly stale or unrounded,
+          // currentWeight), so refusing the whole patch would lose a plain water tap; the UI hides the weight input there.
+          if ('weightKg' in rawPatch && traineeWeightWriteError(t, dateKey)) {
+            weightLocked = true;
+          }
+          const rawWlType = (rawPatch.workoutLog as Record<string, unknown> | null | undefined)?.workoutType;
+          if (!policyError && rawWlType) {
+            policyError = traineeWorkoutTypeError(t, sanitizeText(rawWlType, 60), curDay.workoutLog?.workoutType) || '';
+          }
+          if (policyError) {
+            blockedRejected = true;
+            return t;
+          }
+        }
+
         if (rawPatch.dayType === 'workout' || rawPatch.dayType === 'rest') {
           nextDay.dayType = rawPatch.dayType;
         }
-        if (typeof rawPatch.isObservationDay === 'boolean') {
+        // Observation days belong to the coach (observationDates / coach-manage-observation-days): a trainee setting the
+        // flag on a day would hide it from the stats (or lift the logging lock). No trainee screen sends it.
+        if (typeof rawPatch.isObservationDay === 'boolean' && session.role !== 'trainee') {
           nextDay.isObservationDay = rawPatch.isObservationDay;
         }
         if ('waterCups' in rawPatch && rawPatch.waterCups !== null) {
@@ -2883,12 +2896,13 @@ async function handleDataPost(
               sanitizeNumber(rawPatch.waterCups, 0, 50, curDay.waterCups || 0) * 100
             ) / 100;
         }
-        if ('waterGoal' in rawPatch && rawPatch.waterGoal !== null) {
+        // The daily water goal is not a trainee setting either (no trainee screen edits it).
+        if ('waterGoal' in rawPatch && rawPatch.waterGoal !== null && session.role !== 'trainee') {
           nextDay.waterGoal = Math.round(
             sanitizeNumber(rawPatch.waterGoal, 4, 30, curDay.waterGoal || 12)
           );
         }
-        if ('weightKg' in rawPatch) {
+        if ('weightKg' in rawPatch && !weightLocked) {
           if (rawPatch.weightKg === null || rawPatch.weightKg === undefined) {
             delete nextDay.weightKg;
           } else {
@@ -2946,7 +2960,7 @@ async function handleDataPost(
           if (!rawWl || typeof rawWl !== 'object') {
             delete nextDay.workoutLog;
           } else {
-            nextDay.workoutLog = {
+            nextDay.workoutLog = stampWorkoutLog(t, curDay.workoutLog, {
               completed: Boolean(rawWl.completed),
               ...(rawWl.workoutType
                 ? { workoutType: sanitizeText(rawWl.workoutType, 60) }
@@ -2959,7 +2973,7 @@ async function handleDataPost(
                   }
                 : {}),
               ...(rawWl.note ? { note: sanitizeText(rawWl.note, 240) } : {}),
-            };
+            });
           }
         }
         if ('cardioLog' in rawPatch) {
@@ -3032,7 +3046,7 @@ async function handleDataPost(
 
       if (blockedRejected) {
         return NextResponse.json(
-          { error: 'תאריך זה נחסם לעריכה ע"י המאמן' },
+          { error: policyError || 'תאריך זה נחסם לעריכה ע"י המאמן' },
           { status: 403 }
         );
       }
@@ -3040,7 +3054,8 @@ async function handleDataPost(
       if (session.role === 'trainee' && prevSnap && nextSnap) {
         const events = detectTraineeActivityEvents(prevSnap, nextSnap);
         if (events.length > 0) {
-          const notifyTask = notifySubscribedCoachesForEvents({
+          const notifyTask = enqueueCoachAlerts({
+            source: 'app',
             trainee: nextSnap,
             events,
             origin: request.nextUrl.origin,
@@ -3087,11 +3102,9 @@ async function handleDataPost(
         if (!selfOutcome.trainee || selfOutcome.trainee.status !== 'active') {
           return NextResponse.json({ error: 'חשבון אינו פעיל' }, { status: 403 });
         }
-        if ((selfOutcome.trainee.blockedDates || []).includes(dateKey)) {
-          return NextResponse.json(
-            { error: 'תאריך זה נחסם לעריכה ע"י המאמן' },
-            { status: 403 }
-          );
+        const dateDenied = traineeDateWriteError(selfOutcome.trainee, dateKey, getTodayIso());
+        if (dateDenied) {
+          return NextResponse.json({ error: dateDenied }, { status: 403 });
         }
       } else {
         const access = await requireAccessibleTraineeForCoach(session, targetId);
@@ -3099,6 +3112,7 @@ async function handleDataPost(
       }
 
       let blockedRejected = false;
+      let policyError = '';
       let replayedByDbIdem = false;
       let editConflict: { code: MealConflictCode; eventId: string } | null = null;
       let conflictDetail: ConflictServerDetail | null = null;
@@ -3118,17 +3132,30 @@ async function handleDataPost(
         targetId,
         (t) => {
           blockedRejected = false;
+          policyError = '';
           replayedByDbIdem = false;
           editConflict = null;
           if (idemScopeKey && hasTraineeDbIdempotencyKey(t, idemScopeKey)) {
             replayedByDbIdem = true;
             return t;
           }
-          if (session.role === 'trainee' && (t.blockedDates || []).includes(dateKey)) {
+          if (session.role === 'trainee') {
+            policyError = traineeDateWriteError(t, dateKey, getTodayIso()) || '';
+            if (policyError) {
+              blockedRejected = true;
+              return t;
+            }
+          }
+          const storedMeal = t.logs?.[dateKey]?.meals?.[mealSlotId];
+          if (
+            session.role === 'trainee' &&
+            !storedMeal &&
+            Object.keys(t.logs?.[dateKey]?.meals || {}).length >= MAX_MEALS_PER_DAY
+          ) {
+            policyError = 'יותר מדי ארוחות ביום אחד';
             blockedRejected = true;
             return t;
           }
-          const storedMeal = t.logs?.[dateKey]?.meals?.[mealSlotId];
           const conflictNowIso = new Date().toISOString();
           const conflictActor = {
             id: session.id,
@@ -3357,7 +3384,7 @@ async function handleDataPost(
 
       if (blockedRejected) {
         return NextResponse.json(
-          { error: 'תאריך זה נחסם לעריכה ע"י המאמן' },
+          { error: policyError || 'תאריך זה נחסם לעריכה ע"י המאמן' },
           { status: 403 }
         );
       }
@@ -3395,7 +3422,8 @@ async function handleDataPost(
         if (session.role === 'trainee') {
           const events = detectTraineeActivityEvents(prevSnap, nextSnap);
           if (events.length > 0) {
-            const notifyTask = notifySubscribedCoachesForEvents({
+            const notifyTask = enqueueCoachAlerts({
+            source: 'app',
               trainee: nextSnap,
               events,
               origin: request.nextUrl.origin,
@@ -3489,7 +3517,15 @@ async function handleDataPost(
       await updateTraineeAtomic(session.id, (existing) => {
         prevTraineeSnapshot = existing;
         const todayBlocked = (existing.blockedDates || []).includes(getTodayIso());
-        const mergedLogs = mergeLogsPreservingPendingAi(existing, traineeInput.logs, true);
+        const mergedLogs = stampWorkoutTypeIds(
+          existing,
+          existing.logs,
+          revertDisallowedTraineeLogChanges(
+            existing,
+            mergeLogsPreservingPendingAi(existing, traineeInput.logs, true),
+            getTodayIso()
+          )
+        );
         // meals this client never touched but holds in an older version must not overwrite the other side's edit
         const staleGuard = reconcileIncomingLogs(existing.logs, mergedLogs || {});
         const historyAwareLogs = appendOverrideEvents(
@@ -3516,24 +3552,26 @@ async function handleDataPost(
           ),
           weightHistory:
             !todayBlocked && Array.isArray(traineeInput.weightHistory)
-              ? sortIsoWeighIns(sanitizeWeightHistory(traineeInput.weightHistory.slice(-400))).slice(-60)
+              ? sortIsoWeighIns(
+                  guardWeightHistory(existing, existing.weightHistory, sanitizeWeightHistory(traineeInput.weightHistory.slice(-400)), getTodayIso())
+                ).slice(-60)
               : existing.weightHistory,
           measurementsHistory:
             !todayBlocked && Array.isArray(traineeInput.measurementsHistory)
-              ? sanitizeMeasurementsHistory(traineeInput.measurementsHistory.slice(-60))
+              ? guardMeasurementsHistory(existing, existing.measurementsHistory, sanitizeMeasurementsHistory(traineeInput.measurementsHistory.slice(-60)), getTodayIso())
               : existing.measurementsHistory,
           weeklyCheckIns: Array.isArray(traineeInput.weeklyCheckIns)
-            ? sanitizeWeeklyCheckIns(traineeInput.weeklyCheckIns.slice(-52))
+            ? guardWeeklyCheckIns(existing, existing.weeklyCheckIns, sanitizeWeeklyCheckIns(traineeInput.weeklyCheckIns.slice(-52)), getTodayIso())
             : existing.weeklyCheckIns,
-          onboarding: traineeInput.onboarding || existing.onboarding,
+          onboarding: sanitizeTraineeOnboarding(traineeInput.onboarding, existing.onboarding),
           favoriteFoodIds: Array.isArray(traineeInput.favoriteFoodIds)
-            ? traineeInput.favoriteFoodIds.slice(0, 50)
+            ? Array.from(new Set(traineeInput.favoriteFoodIds.map((x: unknown) => sanitizeText(x, 120)).filter(Boolean))).slice(0, 50)
             : existing.favoriteFoodIds,
           mealCardShortcuts:
             traineeInput.mealCardShortcuts !== undefined
               ? sanitizeMealShortcuts(traineeInput.mealCardShortcuts)
               : existing.mealCardShortcuts,
-          savedMeals: preserveSavedMealsChat(
+          savedMeals: sanitizeIncomingSavedMeals(
             existing.savedMeals,
             traineeInput.savedMeals
           ),
@@ -3568,7 +3606,8 @@ async function handleDataPost(
           nextTraineeSnapshot
         );
         if (events.length > 0) {
-          const notifyTask = notifySubscribedCoachesForEvents({
+          const notifyTask = enqueueCoachAlerts({
+            source: 'app',
             trainee: nextTraineeSnapshot,
             events,
             origin: request.nextUrl.origin,
@@ -3976,12 +4015,8 @@ async function handleDataPost(
           14,
           4
         ),
-        workoutTypes: Array.isArray(incoming.workoutTypes)
-          ? incoming.workoutTypes
-              .map((w: unknown) => sanitizeText(w, 40))
-              .filter(Boolean)
-              .slice(0, 15)
-          : ['אימון כוח A', 'אימון כוח B', 'Full Body'],
+        // Labels (and the catalog derived from them) are filled in inside the atomic updater below.
+        workoutTypes: [] as string[],
         weeklyCardioTarget: sanitizeNumber(
           incoming.weeklyCardioTarget,
           0,
@@ -4020,12 +4055,32 @@ async function handleDataPost(
         ),
       };
 
-      await updateTraineeAtomic(traineeId, (t) => ({
-        ...t,
-        activityTargets: nextTargets,
-      }));
+      // Workout types: the labels the coach sent are the source of truth for WHICH types exist; a catalog from the
+      // client only supplies id hints (rename), and only when it describes exactly the same labels (a stale catalog
+      // next to fresh labels is ignored). Ids are never taken from the client unless they already exist for this trainee.
+      const sentLabels: string[] = Array.isArray(incoming.workoutTypes)
+        ? dedupeWorkoutTypes(incoming.workoutTypes.map((w: unknown) => sanitizeText(w, 40))).slice(0, 15)
+        : [...DEFAULT_WORKOUT_TYPES];
+      const sentCatalog: { id?: unknown; label: string }[] = Array.isArray(incoming.workoutTypeCatalog)
+        ? incoming.workoutTypeCatalog
+            .map((e: { id?: unknown; label?: unknown }) => ({ id: e?.id, label: sanitizeText(e?.label, 40) }))
+            .filter((e: { label: string }) => e.label)
+        : [];
+      const sameLabelSet =
+        sentCatalog.length === sentLabels.length &&
+        sentCatalog.every((e) => sentLabels.some((l) => l.trim().toLowerCase() === e.label.trim().toLowerCase()));
+      const incomingTypes = sameLabelSet ? sentCatalog : sentLabels.map((label) => ({ label }));
 
-      return NextResponse.json({ ok: true, activityTargets: nextTargets });
+      let savedTargets = nextTargets as typeof nextTargets & { workoutTypeCatalog?: { id: string; label: string }[] };
+      await updateTraineeAtomic(traineeId, (t) => {
+        const prevCatalog = catalogFor(t);
+        const catalog = mergeWorkoutCatalog(prevCatalog, incomingTypes);
+        savedTargets = { ...nextTargets, workoutTypes: catalog.map((e) => e.label), workoutTypeCatalog: catalog };
+        // A rename ties the days logged before ids existed (old label, no id) to the type, while the old label is still known.
+        return { ...t, activityTargets: savedTargets, logs: stampRenamedWorkoutLogs(t.logs, prevCatalog, catalog) ?? t.logs };
+      });
+
+      return NextResponse.json({ ok: true, activityTargets: savedTargets });
     }
 
     // ניהול ימי תשקיף (Observation Days) ומתג חישוב ביעדים ע"י המאמן
@@ -4400,7 +4455,7 @@ async function handleDataPost(
 
       await updateTraineeAtomic(traineeInput.id, (t) => {
         prevSnapshot = t;
-        const mergedLogsRaw = mergeLogsPreservingPendingAi(t, traineeInput.logs);
+        const mergedLogsRaw = stampWorkoutTypeIds(t, t.logs, mergeLogsPreservingPendingAi(t, traineeInput.logs));
         const nowIso = new Date().toISOString();
         // meals this coach client never touched but holds in an older version must not overwrite the trainee's edit
         const staleGuard = reconcileIncomingLogs(t.logs, mergedLogsRaw || {});
@@ -4508,7 +4563,7 @@ async function handleDataPost(
           measurementsHistory: Array.isArray(traineeInput.measurementsHistory)
             ? traineeInput.measurementsHistory
             : t.measurementsHistory,
-          onboarding: traineeInput.onboarding || t.onboarding,
+          onboarding: sanitizeTraineeOnboarding(traineeInput.onboarding, t.onboarding),
           favoriteFoodIds: Array.isArray(traineeInput.favoriteFoodIds)
             ? traineeInput.favoriteFoodIds
             : t.favoriteFoodIds,

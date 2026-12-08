@@ -1,5 +1,6 @@
 'use client';
 
+import { matchesByStem } from '@/lib/hebrewMatch';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Collapse, NumberInput, Switch, TextInput, Textarea } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
@@ -308,10 +309,9 @@ export function SavedMealsLibraryTab({
       list = list.filter((m) => (getPresetChatSummary(m)?.count ?? 0) > 0);
     }
     if (q) {
+      // Hebrew stem match: "קציצה" also finds "קציצות ברוטב".
       list = list.filter(
-        (m) =>
-          m.title.toLowerCase().includes(q) ||
-          m.items.some((it) => it.name.toLowerCase().includes(q))
+        (m) => matchesByStem(q, m.title) || m.items.some((it) => matchesByStem(q, it.name))
       );
     }
     return list.sort((a, b) => {

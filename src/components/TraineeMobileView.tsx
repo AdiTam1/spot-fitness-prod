@@ -1,9 +1,12 @@
 'use client';
 
+import { defaultActivityTargets } from '@/lib/activityDefaults';
+import { catalogFor, isWorkoutTypeSelected } from '@/lib/workoutTypes';
 import { ResilientImage } from './ui/ResilientImage';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { readViewState, writeViewState } from '@/lib/viewState';
 import { titleClampStyle } from './ui/titleClamp';
+import { CoachEditedMark } from './ui/CoachEditedMark';
 import { Modal } from '@mantine/core';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -752,6 +755,13 @@ export function TraineeMobileView({
     return () => observer.disconnect();
   }, [mobileSection, selectedDate, journalSubTab]);
 
+  // Every hook must run before the onboarding early return below: a hook that runs only after onboarding is finished
+  // crashed the page ("Rendered more hooks than during the previous render") the moment the wizard was completed.
+  const { items: notificationFeedItems, unreadCount: bellUnreadCount } = useMemo(
+    () => buildTraineeNotificationFeed(trainee, olderUnreadChatAlerts),
+    [trainee, olderUnreadChatAlerts]
+  );
+
   // אם המתאמן מתחבר בפעם הראשונה וטרם השלים Onboarding -> מציג את אשף ה-Onboarding
   if (
     (!trainee.onboarding?.completed && !isCoachPreview) ||
@@ -927,11 +937,6 @@ export function TraineeMobileView({
     }
     return best?.slot || firstUnlogged;
   };
-
-  const { items: notificationFeedItems, unreadCount: bellUnreadCount } = useMemo(
-    () => buildTraineeNotificationFeed(trainee, olderUnreadChatAlerts),
-    [trainee, olderUnreadChatAlerts]
-  );
 
   const openMealDrawer = (
     slot: MealTemplateSlot,
@@ -1922,14 +1927,7 @@ export function TraineeMobileView({
 
             {/* Activity Tab (04): weekly orange rings + unified card + Steps Modal trigger */}
             {journalSubTab === 'activity' && (() => {
-              const actTargets = trainee.activityTargets || {
-                weeklyWorkoutsTarget: 4,
-                workoutTypes: ['אימון כוח A', 'אימון כוח B', 'Full Body'],
-                weeklyCardioTarget: 3,
-                cardioMode: 'both' as const,
-                cardioTargetMinutes: 35,
-                dailySleepTargetHours: 7.5,
-              };
+              const actTargets = trainee.activityTargets || defaultActivityTargets();
               const workoutsThisWeek = weekDays.filter((wd) => trainee.logs[wd.iso]?.workoutLog?.completed).length;
               const cardioWeek = cardioTotalsForLogs(trainee.logs, weekDays.map((wd) => wd.iso));
               const weekCardioTargetMinutes = getWeeklyCardioMinutesTarget(actTargets);
@@ -1953,7 +1951,7 @@ export function TraineeMobileView({
                 { key: 'z', label: 'שינה', value: `${sleepDaysMet}/7`, current: sleepDaysMet, target: 7 },
               ];
 
-              const workoutTypes = actTargets.workoutTypes.length > 0 ? actTargets.workoutTypes : ['אימון כוח A', 'אימון כוח B', 'Full Body'];
+              const workoutTypes = catalogFor({ activityTargets: actTargets });
               const stepSleep = (delta: number) => {
                 if (isBlockedDay) return;
                 const base = todaySleep ?? actTargets.dailySleepTargetHours;
@@ -2026,11 +2024,13 @@ export function TraineeMobileView({
                         </span>
                       </div>
                       <div role="radiogroup" aria-label="סוג אימון" style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                        {workoutTypes.map((wType) => {
-                          const isSelected = Boolean(todayWorkout?.completed && todayWorkout.workoutType === wType);
+                        {workoutTypes.map((wEntry) => {
+                          const wType = wEntry.label;
+                          // by stable id when the log has one (a rename keeps the selection), else by label
+                          const isSelected = Boolean(todayWorkout?.completed && isWorkoutTypeSelected({ activityTargets: actTargets }, todayWorkout, wEntry));
                           return (
                             <button
-                              key={wType}
+                              key={wEntry.id}
                               type="button"
                               role="radio"
                               aria-checked={isSelected}
@@ -2352,25 +2352,17 @@ export function TraineeMobileView({
                                   fontSize: 16,
                                   fontWeight: 700,
                                   ...titleClampStyle(2),
+                                  // overflowWrap:anywhere makes the min-content width one letter; without a floor the
+                                  // badge next to it squeezes the name into a column of letters
+                                  minWidth: '5em',
+                                  // shrinks before anything else but never below 5em; the coach pencil sits right after it
+                                  flex: '0 1 auto',
                                 }}
                               >
                                 {slot.name}
                               </span>
                               {entry?.coachEditState?.unreadBadges && (
-                                <span
-                                  style={{
-                                    fontSize: 11,
-                                    fontWeight: 800,
-                                    padding: '2px 8px',
-                                    borderRadius: 999,
-                                    background: 'var(--sel-bg)',
-                                    color: 'var(--sel-text)',
-                                    border: '1px solid var(--sel-border)',
-                                    flexShrink: 0,
-                                  }}
-                                >
-                                  נערך ע״י {entry.coachEditState.lastCoachName}
-                                </span>
+                                <CoachEditedMark coachName={entry.coachEditState.lastCoachName} />
                               )}
                             </span>
                             <span

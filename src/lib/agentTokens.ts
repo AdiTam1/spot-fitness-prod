@@ -22,6 +22,17 @@ const TOKEN_RE = /^spot_pat_([A-Za-z0-9_-]{1,300})\.([A-Za-z0-9_-]{43})$/;
 
 export const AGENT_PRESETS: Record<AgentPreset, { scopes: AgentScope[] }> = {
   water_only: { scopes: ['water:write'] },
+  // Read-only: own diary + public food catalog. Cannot change anything.
+  diary_read: { scopes: ['diary:read', 'foods:read'] },
+  // Read + write own diary (meals, metrics, workout, water). Explicit list, never a wildcard.
+  food_diary: { scopes: ['water:write', 'diary:read', 'diary:write', 'foods:read'] },
+  // Everything a trainee agent may do (explicit list). Never password/credentials, token management or account deletion.
+  full_access: {
+    scopes: [
+      'water:write', 'diary:read', 'diary:write', 'foods:read', 'prefs:read', 'prefs:write',
+      'ai:use', 'media:read', 'media:write', 'chat:read', 'chat:write',
+    ],
+  },
 };
 
 export function agentTokensEnabled(): boolean {
@@ -131,7 +142,7 @@ export async function createAgentToken(
   now = new Date()
 ): Promise<CreateAgentTokenResult> {
   const name = sanitizeAgentName(input.name);
-  const preset = AGENT_PRESETS[input.preset];
+  const preset = Object.hasOwn(AGENT_PRESETS, input.preset) ? AGENT_PRESETS[input.preset] : undefined;
   if (!name || !preset) return { ok: false, code: 'INVALID_INPUT' };
   const days = input.expiresInDays;
   if (days !== undefined && (!Number.isInteger(days) || days < 1 || days > 365)) {

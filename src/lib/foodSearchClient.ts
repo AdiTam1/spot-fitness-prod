@@ -37,6 +37,8 @@ export interface SearchCachePayload {
   usedSemanticRrf?: boolean;
   semanticSearchEnabled?: boolean;
   barcodeSearch?: BarcodeSearchPayload | null;
+  /** The trainee's saved meals that fit the query by meaning (server-ranked ids). */
+  savedMealIds?: string[];
   storedAt: number;
 }
 

@@ -149,6 +149,9 @@ before(async () => {
   const j = await r.json();
   A.id = j.user.id;
   A.cookie = r.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))!.split(';')[0];
+  // fixed past dates below: widen the coach window (the window rule has its own tests)
+  const storeForWindow = await import('../serverStore');
+  await storeForWindow.updateTraineeAtomic(A.id, (t) => ({ ...t, activeDateRange: { pastDays: 365, futureDays: 365 } }));
   const adm = await sess.POST(mk('/api/auth/session', 'POST', '', { action: 'login', email: 'admin@rb.test', password: 'Admin-Pass-1' }));
   adminCookie = adm.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))!.split(';')[0];
 });

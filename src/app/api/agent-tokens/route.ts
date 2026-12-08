@@ -100,7 +100,7 @@ export const POST = withTelemetryHandler('/api/agent-tokens', async (request: Ne
         return json(400, { error: 'יש לאשר שלא תכתוב את הטוקן בצ׳אט', code: 'ACK_REQUIRED' });
       }
       const preset = String(b.preset || '') as AgentPreset;
-      if (!AGENT_PRESETS[preset]) return json(400, { error: 'סוג הרשאה לא מוכר', code: 'INVALID_INPUT' });
+      if (!Object.hasOwn(AGENT_PRESETS, preset)) return json(400, { error: 'סוג הרשאה לא מוכר', code: 'INVALID_INPUT' });
       const name = sanitizeText(b.name, 40);
       const password = typeof b.password === 'string' ? b.password : '';
       const full = await getSingleTraineeFromServer(who.id);
@@ -124,7 +124,7 @@ export const POST = withTelemetryHandler('/api/agent-tokens', async (request: Ne
       return json(201, {
         token: created.token, // shown once, never stored in clear
         id: created.entry.id,
-        connectionPrompt: buildAgentConnectionPrompt(serverUrl, isAgentPromptLang(b.lang) ? b.lang : 'en'),
+        connectionPrompt: buildAgentConnectionPrompt(serverUrl, isAgentPromptLang(b.lang) ? b.lang : 'en', preset),
         serverUrl,
       });
     }

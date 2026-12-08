@@ -2728,9 +2728,18 @@ export default function HomePage() {
   ): Promise<{ error?: string }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
     const prevTrainees = traineesRef.current;
+    // A catalog that no longer describes the labels (chip toggled, type added) would mislead the rename list: drop it until the server answers.
+    const keys = new Set((activityTargets.workoutTypes || []).map((x) => x.trim().toLowerCase()));
+    const catalogMatches =
+      Array.isArray(activityTargets.workoutTypeCatalog) &&
+      activityTargets.workoutTypeCatalog.length === keys.size &&
+      activityTargets.workoutTypeCatalog.every((e) => keys.has(e.label.trim().toLowerCase()));
+    const optimistic: TraineeActivityTargets = catalogMatches
+      ? activityTargets
+      : { ...activityTargets, workoutTypeCatalog: undefined };
     setTrainees((prev) =>
       prev.map((t) =>
-        t.id === traineeId ? { ...t, activityTargets } : t
+        t.id === traineeId ? { ...t, activityTargets: optimistic } : t
       )
     );
     const res = await postDataAction({
@@ -2743,6 +2752,16 @@ export default function HomePage() {
       setTrainees(prevTrainees);
       void forceRollbackRefresh();
       return { error: await extractApiError(res, 'שגיאה בעדכון יעדי פעילות') };
+    }
+    // The server owns the workout type ids: adopt what it stored.
+    try {
+      const saved = (await res.clone().json()) as { activityTargets?: TraineeActivityTargets };
+      if (saved?.activityTargets) {
+        const serverTargets = saved.activityTargets;
+        setTrainees((prev) => prev.map((t) => (t.id === traineeId ? { ...t, activityTargets: serverTargets } : t)));
+      }
+    } catch {
+      /* the optimistic value stays; the next refresh brings the stored one */
     }
     return {};
   };

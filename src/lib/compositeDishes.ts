@@ -1,4 +1,5 @@
 import { calculateMacrosForGrams, sumMacros } from '../data/israeliFoodCatalog';
+import { MAX_RECIPE_COMPONENT_GRAMS } from './itemLimits';
 import {
   FoodInputConfidence,
   LoggedFoodItem,
@@ -16,7 +17,7 @@ function round2(val: number): number {
 export function clampGrams(val: unknown, fallback = 100): number {
   const num = Number(val);
   if (!Number.isFinite(num) || num <= 0) return fallback;
-  return Math.min(10000, Math.max(0.1, round1(num)));
+  return Math.min(MAX_RECIPE_COMPONENT_GRAMS, Math.max(0.1, round1(num)));
 }
 
 export function hasCompositeComponents(

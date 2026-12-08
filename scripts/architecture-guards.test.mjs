@@ -234,8 +234,9 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
     const storeCode = stripComments(readRepoFile('src/lib/scrapers/scraperStore.ts'));
     assert.equal(/\bMAX_CATALOG_ITEMS\b/.test(storeCode), false);
 
-    const customFoodCode = stripComments(readRepoFile('src/app/api/food/custom/route.ts'));
-    assert.ok(customFoodCode.includes('extractMediaPathFromUrl('));
+    // the item builder (with its image checks) lives in a shared lib so the MCP tools use the same validation
+    const customFoodCode = stripComments(readRepoFile('src/app/api/food/custom/route.ts') + '\n' + readRepoFile('src/lib/customFoodBuild.ts'));
+    assert.ok(customFoodCode.includes('isOwnMediaViewUrl(') && customFoodCode.includes('extractMediaPathFromUrl'));
 
     const sbCode = stripComments(readRepoFile('src/lib/supabase.ts'));
     assert.ok(sbCode.includes("error.code === 'PGRST116'"));
@@ -327,5 +328,40 @@ describe('public agent guide (public/llms.txt) stays safe and truthful', () => {
     assert.ok(guide.includes(`${num('WATER_MIN_ML')} to ${num('WATER_MAX_ML_PER_CALL')} millilitres`));
     assert.ok(guide.includes(`1 cup = ${num('WATER_CUP_ML')} ml`));
     assert.ok(guide.includes(`Maximum ${num('WATER_MAX_CUPS_PER_DAY')} cups`) || guide.includes(`${num('WATER_MAX_CUPS_PER_DAY')} cups`));
+  });
+});
+
+describe('Architecture guards: one definition of the default workout types', () => {
+  it('spells the default list only in src/lib/workoutTypes.ts (UI, server and MCP import it)', () => {
+    const offenders = walkTsFiles('src').filter((f) => f !== 'src/lib/workoutTypes.ts').filter((f) => readRepoFile(f).includes('אימון כוח A'));
+    assert.deepEqual(offenders, [], `Import DEFAULT_WORKOUT_TYPES / allowedWorkoutTypes instead of copying the list: ${offenders.join(', ')}`);
+  });
+  it('creates workout type ids only in src/lib/workoutTypes.ts (the server owns them; nothing else may invent or default them)', () => {
+    const offenders = walkTsFiles('src')
+      .filter((f) => f !== 'src/lib/workoutTypes.ts' && !f.includes('__tests__'))
+      .filter((f) => /['"`]wt_|strength_a|['"`]full_body['"`]/.test(stripComments(readRepoFile(f))));
+    assert.deepEqual(offenders, [], `Use catalogFor / mergeWorkoutCatalog / stampWorkoutLog: ${offenders.join(', ')}`);
+  });
+  it('keeps the item size limits in src/lib/itemLimits.ts only (no 3000 / 5000 / 50000 g literals next to grams or serving units)', () => {
+    const offenders = walkTsFiles('src')
+      .filter((f) => f !== 'src/lib/itemLimits.ts' && !f.includes('__tests__') && !f.includes('/scrapers/'))
+      .filter((f) => /(grams|Grams|GRAMS|gramsNum|UNIT_MAX_G|unitGrams)[^\n;]{0,60}\b(3000|5000|50000|50_000)\b/.test(stripComments(readRepoFile(f))));
+    assert.deepEqual(offenders, [], `Import MAX_ITEM_GRAMS / MAX_UNIT_GRAMS from src/lib/itemLimits.ts: ${offenders.join(', ')}`);
+  });
+  it('keeps the default activity targets in src/lib/activityDefaults.ts only', () => {
+    const offenders = walkTsFiles('src').filter((f) => f !== 'src/lib/activityDefaults.ts').filter((f) => /cardioTargetMinutes:\s*35/.test(stripComments(readRepoFile(f))));
+    assert.deepEqual(offenders, [], `Use defaultActivityTargets(): ${offenders.join(', ')}`);
+  });
+});
+
+describe('Architecture guards: React hook order', () => {
+  it('TraineeMobileView calls no hook after its onboarding early return (that crashed the page when onboarding finished)', () => {
+    const code = stripComments(readRepoFile('src/components/TraineeMobileView.tsx'));
+    const start = code.indexOf('export function TraineeMobileView');
+    const ret = code.indexOf('<TraineeOnboardingWizard', start);
+    assert.ok(start >= 0 && ret > start, 'component or onboarding return not found');
+    // top-level statements of the component body are indented by exactly two spaces
+    const after = code.slice(ret).split('\n').filter((l) => /^ {2}(const|let|var)?[^\n]*\buse[A-Z]\w*\(/.test(l) && !/^ {3}/.test(l));
+    assert.deepEqual(after, [], 'Move these hooks above the onboarding early return');
   });
 });

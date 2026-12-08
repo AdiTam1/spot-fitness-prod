@@ -136,7 +136,9 @@ export function detectTraineeActivityEvents(
     if (
       wNext?.completed &&
       (!wPrev?.completed ||
-        wNext.workoutType !== wPrev.workoutType ||
+        (wNext.workoutTypeId && wPrev.workoutTypeId
+          ? wNext.workoutTypeId !== wPrev.workoutTypeId
+          : (wNext.workoutType || '').trim().toLowerCase() !== (wPrev.workoutType || '').trim().toLowerCase()) ||
         wNext.durationMinutes !== wPrev.durationMinutes)
     ) {
       events.push({

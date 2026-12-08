@@ -92,6 +92,8 @@ describe('agent tokens: creation', () => {
     assert.equal((await noPrompt.json()).code, 'PROMPT_ACK_REQUIRED');
     assert.equal((await create({ promptSentToAgent: undefined })).status, 400, 'a missing declaration is refused too');
     assert.equal((await create({ preset: 'everything' })).status, 400);
+    assert.equal((await create({ preset: 'constructor' })).status, 400, 'prototype keys are not presets');
+    assert.equal((await create({ preset: '__proto__' })).status, 400);
     const wrong = await create({ password: 'wrong-password' });
     assert.equal(wrong.status, 403);
     assert.equal((await wrong.json()).code, 'BAD_PASSWORD');
@@ -278,7 +280,7 @@ describe('agent tokens: revocation when the account credentials change', () => {
 });
 
 describe('agent connection prompt', () => {
-  it('exists in Hebrew and English, never contains a token, and asks for Hebrew replies in both', async () => {
+  it('exists in Hebrew and English, never contains a token, and sets no reply language', async () => {
     const { buildAgentConnectionPrompt, isAgentPromptLang } = await import('../agentPrompt');
     const url = 'https://example.test/api/mcp';
     const he = buildAgentConnectionPrompt(url, 'he');
@@ -290,13 +292,18 @@ describe('agent connection prompt', () => {
       assert.ok(p.includes('idempotency_key'));
     }
     assert.match(he, /אל תבקש ממני להדביק את הטוקן בצ׳אט/);
-    assert.match(he, /דבר איתי תמיד בעברית/);
+    assert.doesNotMatch(he, /דבר איתי תמיד בעברית|בעברית/);
     assert.match(en, /NEVER ask me to paste the token/);
-    assert.match(en, /Always talk to me in Hebrew/);
+    assert.doesNotMatch(en, /in Hebrew|Hebrew \(/);
+    assert.ok(he.includes('https://example.test/llms.txt') && en.includes('https://example.test/llms.txt'), 'links the full guide');
     assert.match(he, /כספת|שדה המיועד לסודות/);
     assert.match(he, /חיבור סוכנים/);
     assert.match(en, /vault \/ secret/);
     assert.match(en, /Never in the conversation/);
+    assert.match(he, /לעולם אל תרשום מים על מספר חשוף/);
+    assert.match(en, /NEVER log water for a bare number/);
+    assert.match(he, /מים בלבד/);
+    assert.match(en, /water ONLY/);
     assert.notEqual(he, en);
     assert.equal(buildAgentConnectionPrompt(url), en, 'English is the default');
     assert.equal(isAgentPromptLang('he') && isAgentPromptLang('en'), true);
@@ -305,9 +312,9 @@ describe('agent connection prompt', () => {
 
   it('the create endpoint returns the prompt in the requested language and falls back to English', async () => {
     const he = await (await create({ name: 'He', lang: 'he' })).json();
-    assert.match(he.connectionPrompt, /דבר איתי תמיד בעברית/);
+    assert.match(he.connectionPrompt, /חיבור סוכנים/);
     const bad = await (await create({ name: 'Bad', lang: 'fr' })).json();
-    assert.match(bad.connectionPrompt, /Always talk to me in Hebrew/);
+    assert.match(bad.connectionPrompt, /NEVER ask me to paste the token/);
     await post({ action: 'revoke-all' });
   });
 });

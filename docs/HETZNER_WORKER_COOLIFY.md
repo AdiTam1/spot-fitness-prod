@@ -109,3 +109,11 @@ docker exec <container> node scripts/catalog-sync-worker.mjs --direct --off-dump
 - OOM: העלה `--max-old-space-size` ל-`384` ב-`Dockerfile.worker` (שורת `ENV NODE_OPTIONS`) ופרוס מחדש.
 - Locked by another worker: Lease של 10 דקות מריצה קודמת, ויפוג מעצמו.
 - הרצה חד-פעמית עם `--force` (עוקף דילוגי 30 יום ו-Cooldown של שופרסל): `node scripts/catalog-sync-worker.mjs --direct --force`.
+
+## התראות מאמן מאוחדות (Coach alert batching)
+התראות על פעילות מתאמן נאספות ונשלחות כהתראה אחת מאוחדת: 3 דקות אחרי הפעולה הראשונה מהאפליקציה, 5 דקות מסוכן AI. אין דגל: זה תמיד פעיל כשיש Supabase. Vercel Hobby מריץ Cron פעם ביום בלבד, לכן צריך משימה שקוראת פעם בדקה:
+1. הרץ את המיגרציה `supabase/migrations/20261209_coach_alert_queue.sql` על ה-DB. כל עוד היא לא רצה, ההתראות נשלחות מיד כמו קודם.
+2. ב-Coolify: Projects → spot-fitness → production → **spot-catalog-worker** → לשונית **Scheduled Tasks** → Add. כל דקה (`* * * * *`), הפקודה (ה-image הוא `node:22-slim` ואין בו `curl`, לכן משתמשים ב-node):
+   `node -e "fetch('https://fitness.spot-base.com/api/cron/coach-alerts',{headers:{authorization:'Bearer '+process.env.CRON_SECRET}}).then(async r=>console.log(r.status,await r.text()))"`
+   המשתנה `CRON_SECRET` חייב להיות מוגדר ב-Environment Variables של spot-catalog-worker (אותו ערך כמו ב-Vercel). **חשוב:** אחרי שהמיגרציה רצה, בלי המשימה הזו ההתראות מתעכבות.
+בדיקה: תשובה `{"ok":true,"claimed":N,"sent":N}`. בלי המשימה ההתראות לא הולכות לאיבוד, אבל מתעכבות: כל פעולה חדשה שמצטרפת לתור מוציאה את מה שכבר הגיע זמנו, וה-Cron היומי של הטלמטריה מנקה את השאר.

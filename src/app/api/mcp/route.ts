@@ -24,13 +24,20 @@ import { checkRateLimit, getClientIp } from '@/lib/serverAuth';
 import { consumePersistentRateLimitsSql } from '@/lib/supabase';
 import { readJsonBounded } from '@/lib/boundedBody';
 import { createMcpServer } from '@/lib/mcpServer';
+import { MAX_AGENT_IMAGE_BYTES, mediaToolsEnabled } from '@/lib/mcpMedia';
 import { agentTokensEnabled, authenticateAgentToken, AGENT_TOKEN_PREFIX, type AgentAuthResult } from '@/lib/agentTokens';
 import { withTelemetryHandler, type ApiTelemetryContext } from '@/lib/telemetry/withApiTelemetry';
 
 export const dynamic = 'force-dynamic';
+// AI tools run the app's own analysis handlers in-process (Gemini calls can take tens of seconds). 60 s is the most a
+// Hobby plan allows without Fluid Compute; the AI tools give up after AI_CALL_TIMEOUT_MS so the agent gets a clear answer.
+export const maxDuration = 60;
 export const fetchCache = 'force-no-store';
 
 const MAX_BODY_BYTES = 16 * 1024;
+// Only tokens that may upload images get a larger body: base64 of MAX_AGENT_IMAGE_BYTES (x4/3) plus the JSON-RPC
+// envelope. Kept close to the image cap: every byte of a request crosses Vercel (Fast Origin Transfer budget).
+const MAX_IMAGE_BODY_BYTES = Math.ceil((MAX_AGENT_IMAGE_BYTES * 4) / 3) + 64 * 1024;
 const MIN_TOKEN_LENGTH = 32;
 const MIN_DISTINCT_CHARS = 10;
 const TOKEN_CHARSET = /^[A-Za-z0-9._~+/=-]+$/;
@@ -178,7 +185,7 @@ async function handlePost(request: NextRequest, ctx: ApiTelemetryContext): Promi
     return json(429, { error: 'Too many requests' }, { 'Retry-After': String(persistent.retryAfterSec || 300) });
   }
 
-  const body = await readJsonBounded(request, MAX_BODY_BYTES);
+  const body = await readJsonBounded(request, agent?.entry.scopes.includes('media:write') && mediaToolsEnabled() ? MAX_IMAGE_BODY_BYTES : MAX_BODY_BYTES);
   if (!body.ok) {
     return body.reason === 'too_large'
       ? rpcError(413, -32600, 'Payload too large')
@@ -190,6 +197,7 @@ async function handlePost(request: NextRequest, ctx: ApiTelemetryContext): Promi
   }
 
   const server = createMcpServer(traineeId, {
+    guideUrl: `${request.nextUrl.origin}/llms.txt`,
     requiredSessionVersion: agent ? undefined : config!.sessionVersion,
     agentToken: agent ? { id: agent.entry.id, hash: agent.entry.hash } : undefined,
     scopes: agent ? agent.entry.scopes : undefined,
@@ -201,9 +209,9 @@ async function handlePost(request: NextRequest, ctx: ApiTelemetryContext): Promi
         targetTraineeId: traineeId,
         metadata: {
           ...(agent ? { agentId: agent.entry.id, agentName: agent.entry.name } : { agent: 'static-token' }),
-          ...(result && result.ok
+          ...(result && 'ok' in result && result.ok
             ? { addedMl: result.addedMl, replayed: result.replayed }
-            : result && !result.ok
+            : result && 'code' in result && result.code
               ? { code: result.code }
               : {}),
         },

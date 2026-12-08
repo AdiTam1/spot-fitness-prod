@@ -771,7 +771,7 @@ export function TraineeOnboardingWizard({
               <TextInput
                 size="xs"
                 placeholder="הערה נוספת (למשל: עומד 4 שעות ביום)..."
-                value={activityLevelNote}
+                value={activityLevelNote} maxLength={300}
                 onChange={(e) => setActivityLevelNote(e.currentTarget.value)}
               />
             </div>
@@ -820,7 +820,7 @@ export function TraineeOnboardingWizard({
               <TextInput
                 size="xs"
                 placeholder="הערה על שעות שינה / משמרות..."
-                value={sleepHoursNote}
+                value={sleepHoursNote} maxLength={300}
                 onChange={(e) => setSleepHoursNote(e.currentTarget.value)}
               />
             </div>
@@ -925,7 +925,7 @@ export function TraineeOnboardingWizard({
               <TextInput
                 size="xs"
                 placeholder="פירוט על האימונים (AB, פילאטיס וכו')..."
-                value={strengthWorkoutsNote}
+                value={strengthWorkoutsNote} maxLength={300}
                 onChange={(e) =>
                   setStrengthWorkoutsNote(e.currentTarget.value)
                 }
@@ -985,7 +985,7 @@ export function TraineeOnboardingWizard({
               <TextInput
                 size="xs"
                 placeholder="פירוט (למשל: 40 דקות בערב, צעדים וכו')..."
-                value={walkingSessionsNote}
+                value={walkingSessionsNote} maxLength={300}
                 onChange={(e) =>
                   setWalkingSessionsNote(e.currentTarget.value)
                 }
@@ -1162,7 +1162,7 @@ export function TraineeOnboardingWizard({
               <TextInput
                 size="xs"
                 placeholder="הערה על סגנון התזונה..."
-                value={dietaryPreferencesNote}
+                value={dietaryPreferencesNote} maxLength={300}
                 onChange={(e) =>
                   setDietaryPreferencesNote(e.currentTarget.value)
                 }
@@ -1219,7 +1219,7 @@ export function TraineeOnboardingWizard({
               <TextInput
                 size="xs"
                 placeholder="מאכל אהוב נוסף שלא רוצה לוותר עליו..."
-                value={favoriteMustHaveFoodsNote}
+                value={favoriteMustHaveFoodsNote} maxLength={300}
                 onChange={(e) =>
                   setFavoriteMustHaveFoodsNote(e.currentTarget.value)
                 }
@@ -1321,7 +1321,7 @@ export function TraineeOnboardingWizard({
               <TextInput
                 size="xs"
                 placeholder="פירוט אלרגיות או מאכלים להוציא מהתפריט..."
-                value={dislikedOrAllergiesNote}
+                value={dislikedOrAllergiesNote} maxLength={300}
                 onChange={(e) =>
                   setDislikedOrAllergiesNote(e.currentTarget.value)
                 }
@@ -1376,7 +1376,7 @@ export function TraineeOnboardingWizard({
                 size="xs"
                 minRows={2}
                 placeholder="שעות ערות/אימונים וכל הערה חשובה..."
-                value={scheduleAndNotes}
+                value={scheduleAndNotes} maxLength={400}
                 onChange={(e) => setScheduleAndNotes(e.currentTarget.value)}
               />
             </div>

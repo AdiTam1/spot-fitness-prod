@@ -2,6 +2,7 @@
 
 import { ResilientImage } from './ui/ResilientImage';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL, MAX_ITEM_MACRO_GRAMS, MAX_ITEM_QUANTITY, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import {
   Drawer,
   Modal,
@@ -101,6 +102,7 @@ import {
   getTodayIso,
   sumMacros,
 } from '@/data/israeliFoodCatalog';
+import { matchesByStem, normalizeMatchText } from '@/lib/hebrewMatch';
 import {
   BarcodeSearchPayload,
   buildSearchCacheKey,
@@ -942,6 +944,8 @@ export function AddMealDrawer({
     setSemanticSearchActive(Boolean(semanticSearchEnabled));
   }, [semanticSearchEnabled]);
   const [usedSemanticRrf, setUsedSemanticRrf] = useState<boolean>(false);
+  // Saved meals the server matched to the current query by meaning, keyed by that query (stale ids never leak to another).
+  const [semanticSavedMeals, setSemanticSavedMeals] = useState<{ q: string; ids: string[] }>({ q: '', ids: [] });
   const [searchQuery, setSearchQuery] = useState('');
   // A barcode typed, pasted or scanned into the search bar is a "barcode query" (6-16 digits).
   const barcodeQueryCode = useMemo(() => normalizeBarcodeInput(searchQuery), [searchQuery]);
@@ -1946,6 +1950,7 @@ export function AddMealDrawer({
         setSemanticSearchActive(cached.semanticSearchEnabled);
       }
       setUsedSemanticRrf(Boolean(cached.usedSemanticRrf));
+      setSemanticSavedMeals({ q: qServer, ids: cached.savedMealIds ?? [] });
       setHasRemoteSynced(true);
       setSearchLoading(false);
       setShowSkeletons(false);
@@ -2069,6 +2074,11 @@ export function AddMealDrawer({
           ? data.semanticSearchEnabled
           : semanticSearchActive;
         const semRrf = Boolean(data.usedSemanticRrf);
+        const savedMealIds = (Array.isArray(data.savedMealMatches) ? data.savedMealMatches : [])
+          .map((m: { id?: unknown }) => (typeof m?.id === 'string' ? m.id : ''))
+          .filter(Boolean)
+          .slice(0, 5) as string[];
+        setSemanticSavedMeals({ q: qServer, ids: savedMealIds });
 
         const dbBarcodeSearch = (data.barcodeSearch ?? null) as BarcodeSearchPayload | null;
         setBarcodeSearch(dbBarcodeSearch);
@@ -2101,6 +2111,7 @@ export function AddMealDrawer({
           semanticSearchEnabled: semOn,
           usedSemanticRrf: semRrf,
           barcodeSearch: dbBarcodeSearch,
+          savedMealIds,
         });
 
         // שלב 2 אוטומטי לא-חוסם: מרחיב ברקע מול מאגרי מוצרים חיים רק כשחסרות תוצאות ב-DB
@@ -2177,6 +2188,7 @@ export function AddMealDrawer({
                 semanticSearchEnabled: semOn,
                 usedSemanticRrf: liveSemRrf,
                 barcodeSearch: liveBarcodeSearch,
+                savedMealIds,
               });
             } else {
               setCanManualExpandLive(true);
@@ -2382,6 +2394,7 @@ export function AddMealDrawer({
           semanticSearchEnabled: semOn,
           usedSemanticRrf: semRrf,
           barcodeSearch: manualBarcodeSearch,
+          savedMealIds: getCachedFoodSearch(cacheKey)?.savedMealIds,
         });
       }
     } catch {
@@ -2568,7 +2581,7 @@ export function AddMealDrawer({
     if (!inlineUnitName.trim() || !onManageToolsAndUnits || !selectedFood) return;
     const parsedUnitGrams = parseOptionalDecimal(inlineUnitGrams);
     if (parsedUnitGrams === undefined || parsedUnitGrams <= 0) return;
-    const gramsNum = Math.max(1, Math.min(3000, Math.round(parsedUnitGrams)));
+    const gramsNum = Math.max(1, Math.min(MAX_UNIT_GRAMS, Math.round(parsedUnitGrams)));
     setSavingInlineUnit(true);
     try {
       const nextUnit: TraineeCustomUnit = {
@@ -2644,8 +2657,19 @@ export function AddMealDrawer({
     if (parsedGrams === undefined || parsedGrams <= 0) {
       return false;
     }
+    // Shown as a notification: the item sheet is open on top of the drawer, so the drawer's own banner is hidden.
+    const limitError = (message: string) => {
+      notifications.show({ title: 'הכמות גדולה מדי', message, color: 'red' });
+      return false;
+    };
+    if (parsedGrams > MAX_ITEM_GRAMS) {
+      return limitError(`המשקל המקסימלי לפריט אחד הוא ${MAX_ITEM_GRAMS} גרם`);
+    }
     const totalGrams = Math.max(0.1, Math.round(parsedGrams * 10) / 10);
     const parsedQuantity = parseOptionalDecimal(quantity);
+    if (parsedQuantity !== undefined && parsedQuantity > MAX_ITEM_QUANTITY) {
+      return limitError(`מספר המנות המקסימלי לפריט אחד הוא ${MAX_ITEM_QUANTITY}`);
+    }
     const safeQuantity =
       selectedUnitLabel === 'custom-grams'
         ? 1
@@ -2656,6 +2680,9 @@ export function AddMealDrawer({
       selectedFood.per100g,
       totalGrams
     );
+    if (calculatedMacros.calories > MAX_ITEM_KCAL) {
+      return limitError(`פריט אחד יכול להכיל עד ${MAX_ITEM_KCAL} קק"ל (כאן ${Math.round(calculatedMacros.calories)}). בדוק את הכמות.`);
+    }
 
     const normalizedItemTime = normalizeHhMmTime(customItemTime);
     const cleanSelectedBrand = getDisplayBrandForFood(selectedFood);
@@ -3869,6 +3896,21 @@ export function AddMealDrawer({
     }
 
     const finalItems = resolveItemsWithDrafts();
+    const oversized = finalItems.find(
+      (it) =>
+        it.grams > MAX_ITEM_GRAMS ||
+        it.macros.calories > MAX_ITEM_KCAL ||
+        it.macros.protein > MAX_ITEM_MACRO_GRAMS ||
+        it.macros.carbs > MAX_ITEM_MACRO_GRAMS ||
+        it.macros.fat > MAX_ITEM_MACRO_GRAMS
+    );
+    if (oversized) {
+      setEditingItemId(oversized.id);
+      const msg = `הערכים של "${oversized.name}" גדולים מדי (מקסימום ${MAX_ITEM_GRAMS} גרם, ${MAX_ITEM_KCAL} קק"ל לפריט). הקטן את הכמות של הפריט הזה.`;
+      setAiSummary({ msg, isError: true });
+      notifications.show({ title: 'לא נשמר', message: msg, color: 'red' });
+      return;
+    }
 
     saveLockRef.current = true;
     setSavingMeal(true);
@@ -4578,17 +4620,21 @@ export function AddMealDrawer({
   };
 
   const trimmedQuery = searchQuery.trim();
-  const matchedSavedPresets = trimmedQuery
-    ? savedMeals
-        .filter((m) => {
-          const ql = trimmedQuery.toLowerCase();
-          return (
-            m.title.toLowerCase().includes(ql) ||
-            m.items.some((it) => it.name.toLowerCase().includes(ql))
-          );
-        })
-        .slice(0, 5)
-    : [];
+  // Name matches by Hebrew stem first ("קציצה" finds "קציצות ברוטב"), then the server's meaning matches for this query.
+  // Plain computation (no hook): this runs after the component's early return.
+  const matchedSavedPresets = ((): SavedMealPreset[] => {
+    if (!trimmedQuery) return [];
+    const byName = savedMeals.filter(
+      (m) => matchesByStem(trimmedQuery, m.title) || m.items.some((it) => matchesByStem(trimmedQuery, it.name))
+    );
+    const semIds =
+      normalizeMatchText(semanticSavedMeals.q) === normalizeMatchText(trimmedQuery) ? semanticSavedMeals.ids : [];
+    const seen = new Set(byName.map((m) => m.id));
+    const bySemantic = semIds
+      .map((id) => savedMeals.find((m) => m.id === id))
+      .filter((m): m is SavedMealPreset => Boolean(m) && !seen.has(m!.id));
+    return [...byName, ...bySemantic].slice(0, 5);
+  })();
 
   const dateInfo = formatDrawerDateLabel(selectedDate);
   const fullScreen = activeTab !== 'hub' && activeTab !== 'catalog';
@@ -8142,7 +8188,7 @@ export function AddMealDrawer({
                           if (Number.isFinite(parsed) && parsed >= 0) {
                             setContextParams({
                               ...contextParams,
-                              netFoodWeightGrams: Math.min(5000, Math.round(parsed)),
+                              netFoodWeightGrams: Math.min(MAX_ITEM_GRAMS, Math.round(parsed)),
                             });
                           }
                         }}
@@ -10050,7 +10096,7 @@ export function AddMealDrawer({
                       label="גרם"
                       placeholder="100"
                       min={1}
-                      max={3000}
+                      max={MAX_UNIT_GRAMS}
                       clampBehavior="none"
                       value={inlineUnitGrams}
                       onChange={setInlineUnitGrams}

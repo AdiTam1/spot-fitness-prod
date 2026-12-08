@@ -54,6 +54,7 @@ export function sanitizeTraineeForClient(
     recentMcpIdempotencyKeys: _ignoredMcpIdem,
     agentTokens: _ignoredAgentTokens,
     agentAccessDisabled: _ignoredAgentAccess,
+    agentUploads: _ignoredAgentUploads,
     ...publicFields
   } = trainee;
   return {

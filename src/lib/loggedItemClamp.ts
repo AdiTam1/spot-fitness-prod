@@ -1,12 +1,15 @@
 import type { LoggedFoodItem } from '@/types/nutrition';
 
-/** Upper bounds that no real logged item reaches; they only stop absurd/garbage client values from being stored. */
+/** Upper bounds (itemLimits.ts) that no real logged item reaches; they only stop absurd/garbage client values from being stored. */
 export const MAX_ITEMS_PER_MEAL = 100;
+import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL, MAX_ITEM_MACRO_GRAMS, MAX_ITEM_NAME_CHARS, MAX_ITEM_QUANTITY } from '@/lib/itemLimits';
+
+export { MAX_ITEM_NAME_CHARS };
 const LIMITS = {
-  grams: 50_000,
-  quantity: 10_000,
-  calories: 100_000,
-  macro: 10_000,
+  grams: MAX_ITEM_GRAMS,
+  quantity: MAX_ITEM_QUANTITY,
+  calories: MAX_ITEM_KCAL,
+  macro: MAX_ITEM_MACRO_GRAMS,
 } as const;
 
 const isItemObject = (v: unknown): v is LoggedFoodItem => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -32,6 +35,11 @@ function clampItem(item: LoggedFoodItem, depth: number): LoggedFoodItem {
       next[key] = r.value;
       changed = true;
     }
+  }
+
+  if (typeof next.name === 'string' && next.name.length > MAX_ITEM_NAME_CHARS) {
+    next.name = next.name.slice(0, MAX_ITEM_NAME_CHARS);
+    changed = true;
   }
 
   const macros = next.macros as Record<string, unknown> | undefined;

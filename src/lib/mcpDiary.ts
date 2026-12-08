@@ -1,0 +1,877 @@
+/**
+ * MCP stage 2 (trainee only): read and write the trainee's OWN diary.
+ *
+ * Rules (see docs/MCP_STAGE2_DESIGN.md):
+ * - Every call re-checks the live trainee (status, sessionVersion pin, token not revoked/expired, scope) with
+ *   checkAgentCall: reads right after loading the trainee, writes INSIDE the CAS updater.
+ * - Reads return a numeric/textual projection only: never photos, chat, coach feedback, history, tokens, contact data.
+ * - Writes are append/remove-style, idempotent (key + fingerprint), bounded, never touch locked dates, and leave a
+ *   meal history event so the app's existing "restore" keeps working. Free text from agents is sanitised and capped.
+ * - Macros of a food item are computed HERE from per-100g values (catalog value when a catalog id is given), not
+ *   trusted from the agent.
+ */
+import { describeIssues, hasImpossibleValues, plausibilityWarning } from '@/lib/nutritionPlausibility';
+import crypto from 'node:crypto';
+import { getSemanticSearchEnabledFast, getSingleTraineeFromServer, getSingleTraineeWindowFromServer, updateTraineeAtomic } from '@/lib/serverStore';
+import { checkAgentCall, type AgentCallContext, type GuardFailure } from '@/lib/mcpGuard';
+import { israelDateKey, MCP_IDEMPOTENCY_KEY_RE } from '@/lib/mcpWater';
+import { notifyCoachesOfAgentWrite } from '@/lib/mcpCoachNotify';
+import { acknowledgeCoachEdits, coachEditGate } from '@/lib/mcpCoachEdits';
+import { allowedWorkoutTypes, displayWorkoutLabel, matchWorkoutType, stampWorkoutLog } from '@/lib/workoutTypes';
+import { isMetricScheduledForDate, getResolvedTraineeDateRange, isDateActiveForTrainee, isTodayObservationRestricted } from '@/lib/dateUtils';
+import { getActiveTraineeTemplate, resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
+import { appendMealHistoryEntry } from '@/lib/mealHistory';
+import { getCardioSessions } from '@/lib/cardio';
+import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
+import { cloneFoodItemWithFreshIds, groupItemsAsCompositeDish, scaleCompositeDishByFactor } from '@/lib/compositeDishes';
+import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL } from '@/lib/itemLimits';
+import { fetchFoodCatalogItemByIdSql } from '@/lib/supabase';
+import { searchSqlAndCachedCatalog } from '@/lib/scrapers/scraperStore';
+import { shouldEscalateToSemanticSearch } from '@/lib/foodSynonyms';
+import { nameMatches, queryVectorLiteral, rankPersonal, semanticSession } from '@/lib/personalSemantic';
+import { barcodesEqual, normalizeBarcodeInput } from '@/lib/barcode';
+import { findExactBarcodeMatchesDb } from '@/lib/barcodeSearchServer';
+import { lookupLiveBarcodeMatches } from '@/lib/barcodeLookup';
+import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
+import type {
+  AgentScope,
+  DailyLog,
+  DayType,
+  FoodCatalogItem,
+  LoggedFoodItem,
+  LoggedMealEntry,
+  MacroTargets,
+  SavedMealPreset,
+  TraineeProfile,
+} from '@/types/nutrition';
+
+export const MAX_RANGE_DAYS = 14;
+export const MAX_GRAMS_PER_ITEM = MAX_ITEM_GRAMS;
+export const MAX_KCAL_PER_ITEM = MAX_ITEM_KCAL;
+export const MAX_SEARCH_RESULTS = 25;
+const MCP_IDEMPOTENCY_WINDOW = 50;
+const WATER_CUP_ML = 250;
+
+export type DiaryErrorCode =
+  | 'INVALID_INPUT'
+  | 'NOT_FOUND'
+  | 'INACTIVE'
+  | 'REVOKED'
+  | 'DATE_BLOCKED'
+  | 'DATE_NOT_ACTIVE'
+  | 'COACH_EDIT_UNSEEN'
+  | 'UNKNOWN_SLOT'
+  | 'NOT_OPEN'
+  | 'NOT_ENABLED_ON_DEVICE'
+  | 'MEAL_FULL'
+  | 'IDEMPOTENCY_CONFLICT'
+  | 'UNAVAILABLE';
+export type DiaryFail = { ok: false; code: DiaryErrorCode; message: string; details?: Record<string, unknown> };
+export type DiaryResult<T> = ({ ok: true } & T) | DiaryFail;
+
+export const fail = (code: DiaryErrorCode, message: string, details?: Record<string, unknown>): DiaryFail => ({ ok: false, code, message, ...(details ? { details } : {}) });
+export const guardFail = (g: GuardFailure): DiaryFail => fail(g.code, g.message);
+
+/** Text from users/AI that is shown to an agent: control/bidi stripped, whitespace collapsed, capped. It is DATA, never instructions. */
+export function safeText(raw: unknown, max = 80): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\u0000-\u001f\u007f‎‏‪-‮⁦-⁩<>]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+
+export function isValidDateKey(s: unknown): s is string {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(`${s}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+
+export function addDays(dateKey: string, n: number): string {
+  const d = new Date(`${dateKey}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+export const r1 = (n: number) => Math.round(n * 10) / 10;
+
+export function totalsOf(items: LoggedFoodItem[]): MacroTargets {
+  let calories = 0;
+  let protein = 0;
+  let carbs = 0;
+  let fat = 0;
+  for (const it of items) {
+    calories += Number(it?.macros?.calories) || 0;
+    protein += Number(it?.macros?.protein) || 0;
+    carbs += Number(it?.macros?.carbs) || 0;
+    fat += Number(it?.macros?.fat) || 0;
+  }
+  return { calories: Math.round(calories), protein: r1(protein), carbs: r1(carbs), fat: r1(fat) };
+}
+
+export function projectItem(it: LoggedFoodItem) {
+  return {
+    id: String(it.id || ''),
+    name: safeText(it.name, 80),
+    grams: Math.round((Number(it.grams) || 0) * 10) / 10,
+    calories: Math.round(Number(it.macros?.calories) || 0),
+    protein: r1(Number(it.macros?.protein) || 0),
+    carbs: r1(Number(it.macros?.carbs) || 0),
+    fat: r1(Number(it.macros?.fat) || 0),
+    ...(it.itemTime ? { time: safeText(it.itemTime, 5) } : {}),
+  };
+}
+
+export function dayTotalsAll(day: DailyLog | undefined): MacroTargets {
+  const items: LoggedFoodItem[] = [];
+  for (const m of Object.values(day?.meals || {})) if (Array.isArray(m?.items)) items.push(...m.items);
+  return totalsOf(items);
+}
+
+// ───────────────────────────── reads ─────────────────────────────
+
+/** A window that matches no real diary day: profile + meta only (guard-only loads). */
+export const NO_DAYS: ReadWindow = { from: '9999-12-31', to: '9999-12-31' };
+export type ReadWindow = { from: string; to: string };
+
+/** Window for a single day; an invalid date yields NO_DAYS (the caller's own validation reports it). */
+export function dayWindow(date: string | undefined, now: Date): ReadWindow {
+  const d = date ?? israelDateKey(now);
+  return isValidDateKey(d) ? { from: d, to: d } : NO_DAYS;
+}
+
+/** Window for an inclusive range; invalid or reversed input yields NO_DAYS. */
+export function rangeWindow(from: string | undefined, to: string | undefined): ReadWindow {
+  return from && to && isValidDateKey(from) && isValidDateKey(to) && from <= to ? { from, to } : NO_DAYS;
+}
+
+/**
+ * Read-only load of the trainee. With `window`, only logs for days in [from, to] are fetched
+ * (profile + `__profile_meta` always intact, so guard checks are unaffected).
+ * The returned row must NEVER be written back; writes go through agentWrite (full row, CAS).
+ */
+export async function loadForRead(
+  traineeId: string,
+  ctx: AgentCallContext,
+  now: Date,
+  scope: AgentScope = 'diary:read',
+  window?: ReadWindow
+): Promise<{ ok: true; t: TraineeProfile } | DiaryFail> {
+  let t: TraineeProfile | null | undefined;
+  try {
+    t = window
+      ? await getSingleTraineeWindowFromServer(traineeId, window.from, window.to)
+      : await getSingleTraineeFromServer(traineeId);
+  } catch {
+    return fail('UNAVAILABLE', 'Temporarily unavailable');
+  }
+  if (!t) return fail('NOT_FOUND', 'Trainee not found');
+  const denied = checkAgentCall(t, ctx, scope, now.getTime());
+  if (denied) return guardFail(denied);
+  return { ok: true, t };
+}
+
+export async function getDayForAgent(
+  traineeId: string,
+  input: { date?: string },
+  ctx: AgentCallContext,
+  now: Date = new Date()
+) {
+  const date = input.date ?? israelDateKey(now);
+  if (!isValidDateKey(date)) return fail('INVALID_INPUT', 'date must be YYYY-MM-DD');
+  const loaded = await loadForRead(traineeId, ctx, now, 'diary:read', dayWindow(date, now));
+  if (!loaded.ok) return loaded;
+  const t = loaded.t;
+  const day = t.logs?.[date];
+  const dayType: DayType = day?.dayType ?? 'workout';
+  const tpl = getActiveTraineeTemplate(t, dayType);
+  const slotIds = new Set<string>();
+  const slots = [] as Array<Record<string, unknown>>;
+  const pushSlot = (id: string, name: string, targets?: MacroTargets, timeHint?: string) => {
+    slotIds.add(id);
+    const entry: LoggedMealEntry | undefined = day?.meals?.[id];
+    const items = Array.isArray(entry?.items) ? entry!.items : [];
+    slots.push({
+      slot_id: id,
+      slot_name: safeText(name, 40),
+      ...(timeHint ? { time_hint: safeText(timeHint, 5) } : {}),
+      ...(entry?.mealTime ? { meal_time: safeText(entry.mealTime, 5) } : {}),
+      ...(targets ? { targets: { calories: targets.calories, protein: targets.protein, carbs: targets.carbs, fat: targets.fat } } : {}),
+      items: items.map(projectItem),
+      totals: totalsOf(items),
+    });
+  };
+  for (const s of tpl.meals) pushSlot(s.id, s.name, s.targets, s.timeHint);
+  for (const [id, entry] of Object.entries(day?.meals || {})) {
+    if (!slotIds.has(id) && Array.isArray(entry?.items) && entry.items.length > 0) pushSlot(id, 'ארוחה מתפריט קודם');
+  }
+  const dayTargets = tpl.meals.reduce(
+    (a, s) => ({
+      calories: a.calories + (Number(s.targets?.calories) || 0),
+      protein: a.protein + (Number(s.targets?.protein) || 0),
+      carbs: a.carbs + (Number(s.targets?.carbs) || 0),
+      fat: a.fat + (Number(s.targets?.fat) || 0),
+    }),
+    { calories: 0, protein: 0, carbs: 0, fat: 0 }
+  );
+  return {
+    ok: true as const,
+    date,
+    locked: (t.blockedDates || []).includes(date),
+    day_type: dayType,
+    water_ml: Math.round((day?.waterCups || 0) * WATER_CUP_ML),
+    water_goal_cups: day?.waterGoal || 12,
+    weight_kg: day?.weightKg ?? null,
+    sleep_hours: day?.sleepHours ?? null,
+    steps: day?.steps ?? null,
+    workout: day?.workoutLog
+      ? {
+          completed: Boolean(day.workoutLog.completed),
+          type: safeText(displayWorkoutLabel(t, day.workoutLog), 60) || null,
+          duration_minutes: day.workoutLog.durationMinutes ?? null,
+        }
+      : null,
+    cardio_minutes: day?.cardioLog?.durationMinutes ?? null,
+    cardio: {
+      sessions: getCardioSessions(day?.cardioLog).map((x) => ({ id: x.id, intensity: x.intensity, duration_minutes: x.durationMinutes, ...(x.distanceKm ? { distance_km: x.distanceKm } : {}) })),
+    },
+    steps_synced_at: day?.stepsSyncedAt ?? null,
+    steps_note: 'Steps are copied from the device (phone or watch) only when the user opens the SPOT app; they can be missing or outdated. Agents cannot set them.',
+    consumed: dayTotalsAll(day),
+    daily_targets: { calories: Math.round(dayTargets.calories), protein: r1(dayTargets.protein), carbs: r1(dayTargets.carbs), fat: r1(dayTargets.fat) },
+    slots,
+  };
+}
+
+export async function getRangeSummaryForAgent(
+  traineeId: string,
+  input: { from: string; to: string },
+  ctx: AgentCallContext,
+  now: Date = new Date()
+) {
+  if (!isValidDateKey(input.from) || !isValidDateKey(input.to)) return fail('INVALID_INPUT', 'from and to must be YYYY-MM-DD');
+  if (input.from > input.to) return fail('INVALID_INPUT', 'from must not be after to');
+  const span = Math.round((Date.parse(`${input.to}T00:00:00Z`) - Date.parse(`${input.from}T00:00:00Z`)) / 86400000) + 1;
+  if (span > MAX_RANGE_DAYS) return fail('INVALID_INPUT', `The range is limited to ${MAX_RANGE_DAYS} days`);
+  const loaded = await loadForRead(traineeId, ctx, now, 'diary:read', rangeWindow(input.from, input.to));
+  if (!loaded.ok) return loaded;
+  const t = loaded.t;
+  const days = [] as Array<Record<string, unknown>>;
+  let logged = 0;
+  const sum = { calories: 0, protein: 0, carbs: 0, fat: 0 };
+  for (let i = 0; i < span; i++) {
+    const date = addDays(input.from, i);
+    const day = t.logs?.[date];
+    const consumed = dayTotalsAll(day);
+    const hasFood = consumed.calories > 0;
+    if (hasFood) {
+      logged++;
+      sum.calories += consumed.calories;
+      sum.protein += consumed.protein;
+      sum.carbs += consumed.carbs;
+      sum.fat += consumed.fat;
+    }
+    days.push({
+      date,
+      consumed,
+      water_ml: Math.round((day?.waterCups || 0) * WATER_CUP_ML),
+      weight_kg: day?.weightKg ?? null,
+      steps: day?.steps ?? null,
+      workout_done: Boolean(day?.workoutLog?.completed),
+    });
+  }
+  return {
+    ok: true as const,
+    from: input.from,
+    to: input.to,
+    days,
+    days_with_food: logged,
+    average_per_logged_day: logged
+      ? { calories: Math.round(sum.calories / logged), protein: r1(sum.protein / logged), carbs: r1(sum.carbs / logged), fat: r1(sum.fat / logged) }
+      : null,
+  };
+}
+
+/** A saved meal (the trainee's own preset) as search_food returns it; log it with log_saved_meal. */
+function projectSavedMeal(p: SavedMealPreset, score: number, match: string) {
+  return {
+    saved_meal_id: p.id,
+    title: safeText(p.title, 90),
+    kind: p.presetKind === 'dish' ? 'dish' : 'meal',
+    items: p.items.slice(0, 12).map((i) => ({ name: safeText(i.name, 60), grams: Math.round(Number(i.grams) || 0) })),
+    items_count: p.items.length,
+    totals: totalsOf(p.items),
+    score: Math.round(score * 100) / 100,
+    match,
+  };
+}
+
+function withValueWarning(p: FoodCatalogItem['per100g'] | undefined): { value_warning?: string } {
+  const w = p ? plausibilityWarning(p) : undefined;
+  return w ? { value_warning: w } : {};
+}
+
+function projectCatalogItem(it: FoodCatalogItem) {
+  return {
+    catalog_id: String(it.id),
+    name: safeText(it.name, 80),
+    ...(it.brand ? { brand: safeText(it.brand, 40) } : {}),
+    per_100g: { calories: it.per100g.calories, protein: it.per100g.protein, carbs: it.per100g.carbs, fat: it.per100g.fat },
+    ...withValueWarning(it.per100g),
+    units: (it.units || []).slice(0, 5).map((u) => ({ label: safeText(u.label, 30), grams: u.grams })),
+  };
+}
+
+export async function searchFoodForAgent(
+  traineeId: string,
+  input: { query?: string; barcode?: string; limit?: number },
+  ctx: AgentCallContext,
+  now: Date = new Date()
+) {
+  const rawBarcode = input.barcode ? normalizeBarcodeInput(input.barcode) : null;
+  if (input.barcode && !rawBarcode) return fail('INVALID_INPUT', 'barcode must be 6-14 digits (read the digits from the picture yourself; the server does not decode images)');
+  const query = safeText(input.query, 80);
+  if (!rawBarcode && query.length < 2) return fail('INVALID_INPUT', 'Give query (2+ characters) or barcode');
+  const limit = Math.min(MAX_SEARCH_RESULTS, Math.max(1, Math.floor(Number(input.limit) || 5)));
+  // Scope check needs the live trainee; the public catalog holds no personal data, custom foods are the trainee's own.
+  let t: TraineeProfile | null | undefined;
+  try {
+    // No days needed (custom foods live outside the logs): skip loading the whole diary.
+    t = await getSingleTraineeWindowFromServer(traineeId, NO_DAYS.from, NO_DAYS.to);
+  } catch {
+    return fail('UNAVAILABLE', 'Temporarily unavailable');
+  }
+  if (!t) return fail('NOT_FOUND', 'Trainee not found');
+  const denied = checkAgentCall(t, ctx, 'foods:read', now.getTime());
+  if (denied) return guardFail(denied);
+  try {
+    if (rawBarcode) {
+      const customOut = (t.customFoods || [])
+        .filter((c) => barcodesEqual(c.barcode, rawBarcode))
+        .slice(0, limit)
+        .map((c) => ({ ...projectCatalogItem(c as unknown as FoodCatalogItem), custom: true }));
+      const session = { id: t.id, email: t.email, name: t.name, role: 'trainee' as const, status: t.status };
+      let found = await findExactBarcodeMatchesDb(session, rawBarcode);
+      let source = 'database';
+      if (found.length === 0) {
+        const live = await lookupLiveBarcodeMatches(rawBarcode);
+        found = live.items || [];
+        source = found.length ? 'live lookup' : 'none';
+      }
+      return {
+        ok: true as const,
+        barcode: rawBarcode,
+        source,
+        results: [...customOut, ...found.filter((i) => i?.per100g).slice(0, limit).map(projectCatalogItem)].slice(0, limit),
+        note: found.length === 0 && customOut.length === 0 ? 'No product with this barcode. Ask the user for the product name or per-100g values from the label.' : undefined,
+      };
+    }
+    // Same approach as the app's search: lexical first, then the semantic (vector) hybrid when the lexical answer is weak
+    // or the query is descriptive. The trainee's own saved meals and personal foods are ranked by name AND meaning.
+    const sem = semanticSession(traineeId, query);
+    const presets = (t.savedMeals || []).filter((p) => p && Array.isArray(p.items) && p.items.length > 0);
+    const customs = t.customFoods || [];
+    const lexical = await searchSqlAndCachedCatalog({ query, limit: Math.max(8, limit) });
+    const lexItems = lexical.items.filter((i) => i?.per100g);
+    const escalate = shouldEscalateToSemanticSearch({
+      query,
+      lexicalStrongHits: lexItems.filter((i) => nameMatches(query, i.name || '')).length,
+      lexicalTotalHits: lexItems.length,
+      isBarcode: false,
+    });
+    // The admin switch for semantic search (Gemini embedding cost) applies to agents as well: off = name/stem match only.
+    const semanticOn = await getSemanticSearchEnabledFast().catch(() => false);
+    const qv = semanticOn && (escalate || presets.length > 0 || customs.length > 0) ? await queryVectorLiteral(sem) : null;
+    let catalogItems = lexItems;
+    let semantic = false;
+    if (qv && escalate) {
+      const hybrid = await searchSqlAndCachedCatalog({ query, limit: Math.max(8, limit), queryEmbeddingText: qv.literal, semanticWeight: 1.0 }).catch(() => null);
+      if (hybrid?.usedSemanticRrf && hybrid.items.length > 0) {
+        semantic = true;
+        const seen = new Set<string>();
+        catalogItems = [...hybrid.items, ...lexItems].filter((i) => i?.per100g && !seen.has(i.id) && Boolean(seen.add(i.id)));
+      }
+    }
+    const [rankedCustoms, rankedPresets] = await Promise.all([
+      rankPersonal(sem, qv?.vec ?? null, customs, (c) => safeText(c.name, 140), limit),
+      rankPersonal(sem, qv?.vec ?? null, presets, (p) => `${safeText(p.title, 90)} | ${p.items.slice(0, 12).map((i) => safeText(i.name, 60)).join(', ')}`, Math.min(limit, 10)),
+    ]);
+    const customOut = rankedCustoms.map((r) => ({ ...projectCatalogItem(r.entry as unknown as FoodCatalogItem), custom: true, match: r.match }));
+    return {
+      ok: true as const,
+      results: [...customOut, ...catalogItems.map(projectCatalogItem)].slice(0, limit),
+      saved_meals: rankedPresets.map((r) => projectSavedMeal(r.entry, r.score, r.match)),
+      semantic,
+    };
+  } catch {
+    return fail('UNAVAILABLE', 'Food search is temporarily unavailable');
+  }
+}
+
+// ───────────────────────────── writes ─────────────────────────────
+
+export function fingerprint(parts: unknown): string {
+  return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16);
+}
+
+export type TxOutcome<T> = DiaryResult<T> | null;
+
+/** Common write frame: validation of the key, CAS, guard, locked date, idempotency, lastUsedAt, key bookkeeping. */
+export async function agentWrite<T extends object>(
+  traineeId: string,
+  ctx: AgentCallContext,
+  now: Date,
+  p: {
+    key: string;
+    action: string;
+    scope?: AgentScope;
+    /** Further scopes the token must hold too (e.g. photo tools change the diary, so they need diary:write as well). */
+    alsoScopes?: AgentScope[];
+    /** Omit for writes that are not tied to a day (preferences, custom foods...). */
+    date?: string;
+    apply: (t: TraineeProfile) => { next: TraineeProfile; result: DiaryResult<T> } | DiaryFail;
+    replay: (t: TraineeProfile) => DiaryResult<T>;
+  }
+): Promise<DiaryResult<T>> {
+  if (typeof p.key !== 'string' || !MCP_IDEMPOTENCY_KEY_RE.test(p.key)) {
+    return fail('INVALID_INPUT', 'idempotency_key is required: 8-64 chars of A-Z a-z 0-9 _ -');
+  }
+  if (p.date !== undefined) {
+    if (!isValidDateKey(p.date)) return fail('INVALID_INPUT', 'date must be YYYY-MM-DD');
+    if (p.date > israelDateKey(now)) return fail('INVALID_INPUT', 'Future dates cannot be logged');
+    if (p.date < addDays(israelDateKey(now), -MAX_RANGE_DAYS)) {
+      return fail('INVALID_INPUT', `Only the last ${MAX_RANGE_DAYS} days can be changed`);
+    }
+  }
+  let outcome: TxOutcome<T> = null;
+  const { prev, next: writtenNext } = await updateTraineeAtomic(traineeId, (t: TraineeProfile) => {
+    outcome = null; // the updater can re-run after a CAS conflict
+    const denied =
+      checkAgentCall(t, ctx, p.scope ?? 'diary:write', now.getTime()) ??
+      (p.alsoScopes || []).map((s) => checkAgentCall(t, ctx, s, now.getTime())).find(Boolean) ??
+      null;
+    if (denied) {
+      outcome = guardFail(denied);
+      return t;
+    }
+    if (p.date !== undefined && (t.blockedDates || []).includes(p.date)) {
+      outcome = fail('DATE_BLOCKED', 'This date is locked for editing by the coach');
+      return t;
+    }
+    if (p.date !== undefined) {
+      // The coach decides which days the trainee may open (past/future window, observation-day lock): same rule as the app's day picker.
+      const today = israelDateKey(now);
+      if (!isDateActiveForTrainee(p.date, t, today)) {
+        const r = getResolvedTraineeDateRange(t, today);
+        outcome = fail(
+          'DATE_NOT_ACTIVE',
+          isTodayObservationRestricted(t, today)
+            ? 'Today is an observation day and the coach limits this trainee to observation days; this date cannot be changed'
+            : `The coach lets this trainee change only ${r.minIso} to ${r.maxIso} (plus days that already have meals); this date cannot be changed`
+        );
+        return t;
+      }
+    }
+    const seen = (t.recentMcpIdempotencyKeys || []).find((e) => e && e.key === p.key);
+    if (seen) {
+      outcome = seen.action !== p.action
+        ? fail('IDEMPOTENCY_CONFLICT', 'This idempotency_key was already used for a different request')
+        : p.replay(t);
+      return t;
+    }
+    const applied = p.apply(t);
+    if ('ok' in applied) {
+      outcome = applied; // DiaryFail
+      return t;
+    }
+    outcome = applied.result;
+    const keys = [...(t.recentMcpIdempotencyKeys || []), { key: p.key, action: p.action, at: now.toISOString() }].slice(-MCP_IDEMPOTENCY_WINDOW);
+    const agentTokens =
+      ctx.agentToken && t.agentTokens
+        ? t.agentTokens.map((e) =>
+            e.id === ctx.agentToken!.id && (!e.lastUsedAt || now.getTime() - Date.parse(e.lastUsedAt) > 10 * 60 * 1000)
+              ? { ...e, lastUsedAt: now.toISOString() }
+              : e
+          )
+        : t.agentTokens;
+    return { ...applied.next, recentMcpIdempotencyKeys: keys, ...(agentTokens ? { agentTokens } : {}) };
+  });
+  if (!prev) return fail('NOT_FOUND', 'Trainee not found');
+  const done = outcome as DiaryResult<T> | null;
+  if (done && done.ok) notifyCoachesOfAgentWrite(prev, writtenNext);
+  return done ?? fail('NOT_FOUND', 'Trainee not found');
+}
+
+export function emptyDay(t: TraineeProfile, date: string): DailyLog {
+  return { date, dayType: 'workout', waterCups: 0, waterGoal: 12, weightKg: t.currentWeight, meals: {} };
+}
+
+export async function resolveCatalog(id: string, traineeId?: string): Promise<FoodCatalogItem | null> {
+  const clean = String(id || '').trim().slice(0, 120);
+  if (!clean) return null;
+  if (traineeId && clean.startsWith('cfood')) {
+    const t = await getSingleTraineeWindowFromServer(traineeId, NO_DAYS.from, NO_DAYS.to);
+    const mine = t?.customFoods?.find((c) => c.id === clean);
+    if (mine) return mine as unknown as FoodCatalogItem;
+  }
+  const local = ISRAELI_FOOD_CATALOG.find((x) => x.id === clean);
+  if (local) return local;
+  try {
+    return await fetchFoodCatalogItemByIdSql(clean);
+  } catch {
+    return null;
+  }
+}
+
+export interface AddFoodInput {
+  date?: string;
+  meal_slot_id: string;
+  grams: number;
+  idempotency_key: string;
+  /** Preferred: the server takes per-100g values from the catalog. */
+  catalog_id?: string;
+  /** Free item (no catalog match): name and per-100g values are required and plausibility-checked. */
+  name?: string;
+  per_100g?: { calories: number; protein: number; carbs: number; fat: number };
+  meal_time?: string;
+}
+
+export async function addFoodItemForAgent(
+  traineeId: string,
+  input: AddFoodInput,
+  ctx: AgentCallContext,
+  now: Date = new Date()
+) {
+  const date = input.date ?? israelDateKey(now);
+  const slotId = safeText(input.meal_slot_id, 60);
+  const grams = Number(input.grams);
+  if (!slotId) return fail('INVALID_INPUT', 'meal_slot_id is required (see get_day.slots)');
+  if (!Number.isFinite(grams) || grams < 1 || grams > MAX_GRAMS_PER_ITEM) {
+    return fail('INVALID_INPUT', `grams must be between 1 and ${MAX_GRAMS_PER_ITEM}`);
+  }
+  if (input.meal_time !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(input.meal_time)) {
+    return fail('INVALID_INPUT', 'meal_time must be HH:MM');
+  }
+  let name: string;
+  let per100: MacroTargets;
+  let catalogId: string | undefined;
+  if (input.catalog_id) {
+    const cat = await resolveCatalog(input.catalog_id, traineeId);
+    if (!cat || !cat.per100g) return fail('INVALID_INPUT', 'catalog_id was not found (use search_food)');
+    name = safeText(cat.name, 80);
+    per100 = { calories: cat.per100g.calories, protein: cat.per100g.protein, carbs: cat.per100g.carbs, fat: cat.per100g.fat };
+    catalogId = cat.id;
+  } else {
+    name = safeText(input.name, 80);
+    const p = input.per_100g;
+    if (!name || !p) return fail('INVALID_INPUT', 'Give catalog_id, or name together with per_100g');
+    per100 = { calories: Number(p.calories), protein: Number(p.protein), carbs: Number(p.carbs), fat: Number(p.fat) };
+  }
+  if (hasImpossibleValues(per100)) {
+    return fail(
+      'INVALID_INPUT',
+      `per-100g values are impossible (${describeIssues(per100)}). Ask the user to check the nutrition label, or use catalog_id from search_food.`
+    );
+  }
+  const valueWarning = plausibilityWarning(per100);
+  const factor = grams / 100;
+  const macros: MacroTargets = {
+    calories: Math.round(per100.calories * factor),
+    protein: r1(per100.protein * factor),
+    carbs: r1(per100.carbs * factor),
+    fat: r1(per100.fat * factor),
+  };
+  if (macros.calories > MAX_KCAL_PER_ITEM) return fail('INVALID_INPUT', `One item cannot exceed ${MAX_KCAL_PER_ITEM} kcal`);
+
+  const action = `mcp.add_food_item:${fingerprint([date, slotId, grams, catalogId ?? name, per100, input.meal_time ?? ''])}`;
+  const itemId = `mcp-${crypto.randomBytes(6).toString('hex')}`;
+  const item: LoggedFoodItem = {
+    id: itemId,
+    name,
+    unitLabel: 'גרם',
+    quantity: grams,
+    grams,
+    macros,
+    per100g: per100,
+    source: catalogId ? 'catalog' : 'manual',
+    ...(catalogId ? { matchedCatalogId: catalogId } : {}),
+    inputConfidence: catalogId ? 'catalog' : 'reported',
+    fromUserText: true,
+  };
+
+  return agentWrite<{ date: string; meal_slot_id: string; item_id: string; added: ReturnType<typeof projectItem>; slot_totals: MacroTargets; day_consumed: MacroTargets; replayed: boolean }>(
+    traineeId,
+    ctx,
+    now,
+    {
+      key: input.idempotency_key,
+      action,
+      date,
+      replay: (t) => ({
+        ok: true,
+        date,
+        meal_slot_id: slotId,
+        item_id: '',
+        added: projectItem({ ...item, id: '' }),
+        slot_totals: totalsOf(t.logs?.[date]?.meals?.[slotId]?.items || []),
+        day_consumed: dayTotalsAll(t.logs?.[date]),
+        replayed: true,
+      }),
+      apply: (t) => {
+        const day = t.logs?.[date] ?? emptyDay(t, date);
+        const existing = day.meals?.[slotId];
+        const { isOrphan } = resolveTraineeMealSlotForEditing(t, slotId, { date, dayType: day.dayType });
+        if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee today (see get_day.slots)');
+        const prevItems = existing?.items || [];
+        if (prevItems.length >= MAX_ITEMS_PER_MEAL) return fail('MEAL_FULL', 'This meal already has the maximum number of items');
+        const stamped: LoggedFoodItem = { ...item, ...(input.meal_time ? { itemTime: input.meal_time } : {}) };
+        const nextItems = clampLoggedItems([...prevItems, stamped]);
+        const { history } = appendMealHistoryEntry(existing, nextItems, {
+          kind: 'manual_add',
+          actorId: t.id,
+          actorName: t.name,
+          actorRole: 'trainee',
+          summary: `נוסף דרך סוכן AI: ${name} ${grams} גרם`,
+        });
+        const meal: LoggedMealEntry = { ...(existing ?? { mealSlotId: slotId, items: [], updatedAt: '' }), mealSlotId: slotId, items: nextItems, history, updatedAt: now.toISOString() };
+        const nextDay: DailyLog = { ...day, meals: { ...(day.meals || {}), [slotId]: meal } };
+        return {
+          next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } },
+          result: {
+            ok: true,
+            date,
+            meal_slot_id: slotId,
+            item_id: itemId,
+            added: projectItem(stamped),
+            slot_totals: totalsOf(nextItems),
+            day_consumed: dayTotalsAll(nextDay),
+            replayed: false,
+            ...(valueWarning ? { value_warning: valueWarning } : {}),
+          },
+        };
+      },
+    }
+  );
+}
+
+/**
+ * Logs one of the trainee's saved meals (presets) into a meal, the way the app's "add saved meal" button does: a dish
+ * preset with several items becomes one composite dish, a meal preset adds its items; every item gets fresh ids and keeps
+ * `sourcePresetId`. `servings` scales the whole preset (0.25-5).
+ */
+export async function logSavedMealForAgent(
+  traineeId: string,
+  input: { saved_meal_id: string; date?: string; meal_slot_id: string; servings?: number; meal_time?: string; idempotency_key: string },
+  ctx: AgentCallContext,
+  now: Date = new Date()
+) {
+  const date = input.date ?? israelDateKey(now);
+  const slotId = safeText(input.meal_slot_id, 60);
+  const presetId = safeText(input.saved_meal_id, 60);
+  if (!slotId || !presetId) return fail('INVALID_INPUT', 'saved_meal_id (from search_food.saved_meals) and meal_slot_id (from get_day.slots) are required');
+  const servings = input.servings === undefined ? 1 : Number(input.servings);
+  if (!Number.isFinite(servings) || servings < 0.25 || servings > 5) return fail('INVALID_INPUT', 'servings must be between 0.25 and 5');
+  if (input.meal_time !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(input.meal_time)) return fail('INVALID_INPUT', 'meal_time must be HH:MM');
+  const action = `mcp.log_saved_meal:${fingerprint([date, slotId, presetId, servings, input.meal_time ?? ''])}`;
+  return agentWrite<{ date: string; meal_slot_id: string; saved_meal_id: string; added: ReturnType<typeof projectItem>[]; slot_totals: MacroTargets; day_consumed: MacroTargets; replayed: boolean }>(
+    traineeId,
+    ctx,
+    now,
+    {
+      key: input.idempotency_key,
+      action,
+      date,
+      replay: (t) => ({
+        ok: true,
+        date,
+        meal_slot_id: slotId,
+        saved_meal_id: presetId,
+        added: [],
+        slot_totals: totalsOf(t.logs?.[date]?.meals?.[slotId]?.items || []),
+        day_consumed: dayTotalsAll(t.logs?.[date]),
+        replayed: true,
+      }),
+      apply: (t) => {
+        const preset = (t.savedMeals || []).find((p) => p && p.id === presetId);
+        if (!preset || !Array.isArray(preset.items) || preset.items.length === 0) return fail('NOT_FOUND', 'No such saved meal (use search_food and its saved_meals)');
+        const day = t.logs?.[date] ?? emptyDay(t, date);
+        const existing = day.meals?.[slotId];
+        const { isOrphan } = resolveTraineeMealSlotForEditing(t, slotId, { date, dayType: day.dayType });
+        if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee today (see get_day.slots)');
+        const source =
+          preset.presetKind === 'dish' && preset.items.length > 1
+            ? [groupItemsAsCompositeDish(preset.items, preset.title, { sourcePresetId: preset.id })]
+            : preset.items;
+        const added = source.map((it) => {
+          const cloned = cloneFoodItemWithFreshIds(it, 'mcp-pre', { sourcePresetId: preset.id });
+          const scaled = servings === 1 ? cloned : scaleCompositeDishByFactor(cloned, servings);
+          return { ...scaled, ...(input.meal_time ? { itemTime: input.meal_time } : {}) } as LoggedFoodItem;
+        });
+        const prevItems = existing?.items || [];
+        if (prevItems.length + added.length > MAX_ITEMS_PER_MEAL) return fail('MEAL_FULL', 'This meal would exceed the maximum number of items');
+        const nextItems = clampLoggedItems([...prevItems, ...added]);
+        const { history } = appendMealHistoryEntry(existing, nextItems, {
+          kind: 'manual_add',
+          actorId: t.id,
+          actorName: t.name,
+          actorRole: 'trainee',
+          summary: `נוספה ארוחה שמורה דרך סוכן AI: ${safeText(preset.title, 60)}${servings !== 1 ? ` x${servings}` : ''}`,
+        });
+        const meal: LoggedMealEntry = { ...(existing ?? { mealSlotId: slotId, items: [], updatedAt: '' }), mealSlotId: slotId, items: nextItems, history, updatedAt: now.toISOString() };
+        const nextDay: DailyLog = { ...day, meals: { ...(day.meals || {}), [slotId]: meal } };
+        const savedMeals = (t.savedMeals || []).map((p) => (p.id === preset.id ? { ...p, lastUsedAt: now.toISOString() } : p));
+        return {
+          next: { ...t, savedMeals, logs: { ...(t.logs || {}), [date]: nextDay } },
+          result: {
+            ok: true,
+            date,
+            meal_slot_id: slotId,
+            saved_meal_id: preset.id,
+            added: nextItems.slice(prevItems.length).map(projectItem),
+            slot_totals: totalsOf(nextItems),
+            day_consumed: dayTotalsAll(nextDay),
+            replayed: false,
+          },
+        };
+      },
+    }
+  );
+}
+
+export async function removeFoodItemForAgent(
+  traineeId: string,
+  input: { date?: string; meal_slot_id: string; item_id: string; idempotency_key: string; coach_edit_decision_token?: string },
+  ctx: AgentCallContext,
+  now: Date = new Date()
+) {
+  const date = input.date ?? israelDateKey(now);
+  const slotId = safeText(input.meal_slot_id, 60);
+  const itemId = safeText(input.item_id, 80);
+  if (!slotId || !itemId) return fail('INVALID_INPUT', 'meal_slot_id and item_id are required (see get_day)');
+  const action = `mcp.remove_food_item:${fingerprint([date, slotId, itemId])}`;
+  return agentWrite<{ date: string; meal_slot_id: string; removed_item_id: string; slot_totals: MacroTargets; day_consumed: MacroTargets; replayed: boolean }>(
+    traineeId,
+    ctx,
+    now,
+    {
+      key: input.idempotency_key,
+      action,
+      date,
+      replay: (t) => ({
+        ok: true,
+        date,
+        meal_slot_id: slotId,
+        removed_item_id: itemId,
+        slot_totals: totalsOf(t.logs?.[date]?.meals?.[slotId]?.items || []),
+        day_consumed: dayTotalsAll(t.logs?.[date]),
+        replayed: true,
+      }),
+      apply: (t) => {
+        const day = t.logs?.[date];
+        const meal = day?.meals?.[slotId];
+        const target = meal?.items?.find((i) => i.id === itemId);
+        if (!day || !meal || !target) return fail('NOT_FOUND', 'No such item in that meal (see get_day)');
+        const gate = coachEditGate({ traineeId, date, slotId, meal, itemId, token: input.coach_edit_decision_token, tool: 'remove_food_item', requestSummary: `remove "${safeText(target.name, 60)}" (${Math.round(Number(target.grams) || 0)} g)` });
+        if ('block' in gate) return gate.block;
+        const nextItems = meal.items.filter((i) => i.id !== itemId);
+        const { history } = appendMealHistoryEntry(meal, nextItems, {
+          kind: 'manual_remove',
+          actorId: t.id,
+          actorName: t.name,
+          actorRole: 'trainee',
+          summary: `הוסר דרך סוכן AI: ${safeText(target.name, 60)}`,
+        });
+        const changedMeal: LoggedMealEntry = { ...meal, items: nextItems, history, updatedAt: now.toISOString() };
+        const nextMeal = gate.cleared ? acknowledgeCoachEdits(changedMeal) : changedMeal;
+        const nextDay: DailyLog = { ...day, meals: { ...day.meals, [slotId]: nextMeal } };
+        return {
+          next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } },
+          result: {
+            ok: true,
+            date,
+            meal_slot_id: slotId,
+            removed_item_id: itemId,
+            slot_totals: totalsOf(nextItems),
+            day_consumed: dayTotalsAll(nextDay),
+            replayed: false,
+          },
+        };
+      },
+    }
+  );
+}
+
+export interface LogMetricsInput {
+  date?: string;
+  idempotency_key: string;
+  weight_kg?: number;
+  sleep_hours?: number;
+  workout?: { completed: boolean; type?: string; duration_minutes?: number };
+}
+
+export async function logMetricsForAgent(
+  traineeId: string,
+  input: LogMetricsInput,
+  ctx: AgentCallContext,
+  now: Date = new Date()
+) {
+  const date = input.date ?? israelDateKey(now);
+  const { weight_kg: w, sleep_hours: sl, workout } = input;
+  if (w === undefined && sl === undefined && workout === undefined) {
+    return fail('INVALID_INPUT', 'Give at least one of weight_kg, sleep_hours, workout');
+  }
+  if (w !== undefined && !(Number.isFinite(w) && w >= 25 && w <= 300)) return fail('INVALID_INPUT', 'weight_kg must be between 25 and 300');
+  if (sl !== undefined && !(Number.isFinite(sl) && sl >= 0 && sl <= 24)) return fail('INVALID_INPUT', 'sleep_hours must be between 0 and 24');
+  if (workout !== undefined) {
+    if (typeof workout.completed !== 'boolean') return fail('INVALID_INPUT', 'workout.completed must be true or false');
+    if (workout.duration_minutes !== undefined && !(Number.isFinite(workout.duration_minutes) && workout.duration_minutes >= 1 && workout.duration_minutes <= 600)) {
+      return fail('INVALID_INPUT', 'workout.duration_minutes must be between 1 and 600');
+    }
+  }
+  const action = `mcp.log_metrics:${fingerprint([date, w ?? null, sl ?? null, workout ?? null])}`;
+  type R = { date: string; weight_kg: number | null; sleep_hours: number | null; workout: { completed: boolean; type: string | null; duration_minutes: number | null } | null; replayed: boolean };
+  const view = (d: DailyLog | undefined, replayed: boolean): R => ({
+    date,
+    weight_kg: d?.weightKg ?? null,
+    sleep_hours: d?.sleepHours ?? null,
+    workout: d?.workoutLog
+      ? { completed: Boolean(d.workoutLog.completed), type: safeText(d.workoutLog.workoutType, 60) || null, duration_minutes: d.workoutLog.durationMinutes ?? null }
+      : null,
+    replayed,
+  });
+  return agentWrite<R>(traineeId, ctx, now, {
+    key: input.idempotency_key,
+    action,
+    date,
+    replay: (t) => ({ ok: true, ...view(t.logs?.[date], true) }),
+    apply: (t) => {
+      if (w !== undefined && !isMetricScheduledForDate(t, 'weight', date)) {
+        // The coach schedules weigh-ins; the app hides the weight field on other days.
+        return fail('NOT_OPEN', `Weight is not open for this trainee on ${date} (see get_body_overview.open_for_date)`);
+      }
+      const day = t.logs?.[date] ?? emptyDay(t, date);
+      const nextDay: DailyLog = { ...day };
+      if (w !== undefined) nextDay.weightKg = Math.round(w * 10) / 10;
+      if (sl !== undefined) nextDay.sleepHours = Math.round(sl * 10) / 10;
+      if (workout !== undefined) {
+        let type = safeText(workout.type, 60);
+        if (type) {
+          // Same list the trainee's UI offers (coach's workoutTypes, or the app default when empty).
+          const canonical = matchWorkoutType(t, type);
+          if (!canonical) {
+            const list = allowedWorkoutTypes(t);
+            return fail('INVALID_INPUT', `workout.type "${type}" is not one of this trainee's workout types: ${list.map((x) => safeText(x, 40)).join(', ')}. Use one of them, or omit type.`);
+          }
+          type = safeText(canonical, 60);
+        }
+        nextDay.workoutLog = stampWorkoutLog(t, day.workoutLog, {
+          completed: workout.completed,
+          ...(type ? { workoutType: type } : {}),
+          ...(workout.duration_minutes ? { durationMinutes: Math.round(workout.duration_minutes) } : {}),
+        });
+      }
+      return { next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } }, result: { ok: true, ...view(nextDay, false) } };
+    },
+  });
+}

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { readJsonBounded } from '@/lib/boundedBody';
+import { MAX_ITEM_GRAMS, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import { createChargedCaller } from '@/lib/chargedCall';
 import { parsePrepFields } from '@/lib/prepState';
 import { waitUntil } from '@vercel/functions';
@@ -104,9 +105,9 @@ import {
 } from '@/lib/pushDispatcher';
 import {
   buildMealAlertEvent,
-  notifySubscribedCoachesForEvents,
 } from '@/lib/coachAlertEngine';
 import { formatMealSlotNameForCoachAlert } from '@/lib/coachAlertDetector';
+import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
 import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 import { finalizeAiRouteResponse } from '@/lib/telemetry/aiTelemetry';
 import { resolveVisibleCustomCatalogForActor } from '@/lib/customFoodsServer';
@@ -542,7 +543,7 @@ function adjustMealFallback(
 
   const gramsOverride = cleanPrompt.match(/(\d+)\s*(?:גרם|ג'|ג׳|gr|g)/i);
   if (gramsOverride && next.length > 0 && removeMatches.length === 0 && replaceFromMatches.length === 0) {
-    const newGrams = sanitizeNumber(gramsOverride[1], 1, 5000, next[0].grams);
+    const newGrams = sanitizeNumber(gramsOverride[1], 1, MAX_ITEM_GRAMS, next[0].grams);
     let targetIdx = next.findIndex((it) =>
       cleanLower.includes(it.name.toLowerCase().split(' ')[0])
     );
@@ -1687,7 +1688,8 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
             date: finishedJob.date,
           });
           tasks.push(
-            notifySubscribedCoachesForEvents({
+            enqueueCoachAlerts({
+            source: 'app',
               trainee: latestTrainee,
               events: [mealEvent],
               origin: request.nextUrl.origin,
@@ -1864,7 +1866,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
           depthCm: sanitizeNumber(res.parsed.depthCm, 0.5, 35, 3),
           volumeMl: Math.round(sanitizeNumber(res.parsed.volumeMl, 10, 5000, 600)),
           defaultFoodGrams: Math.round(
-            sanitizeNumber(res.parsed.defaultFoodGrams, 10, 3000, 200)
+            sanitizeNumber(res.parsed.defaultFoodGrams, 10, MAX_UNIT_GRAMS, 200)
           ),
           referenceDetected: Boolean(res.parsed.referenceDetected ?? true),
           confidence: String(res.parsed.confidence || 'medium'),

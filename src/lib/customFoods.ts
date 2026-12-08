@@ -7,6 +7,7 @@ import {
   TraineeProfile,
   UserRole,
 } from '@/types/nutrition';
+import { MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 
 function roundCal(n: number): number {
   return Math.max(0, Math.min(950, Math.round(Number(n) || 0)));
@@ -23,7 +24,7 @@ export function computePer100gFromServing(
   servingMacros: MacroTargets,
   servingGrams: number
 ): MacroTargets {
-  const safeGrams = Math.max(1, Math.min(5000, Number(servingGrams) || 100));
+  const safeGrams = Math.max(1, Math.min(MAX_UNIT_GRAMS, Number(servingGrams) || 100));
   const factor = 100 / safeGrams;
   return {
     calories: roundCal((Number(servingMacros.calories) || 0) * factor),

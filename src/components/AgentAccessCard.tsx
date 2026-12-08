@@ -10,7 +10,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Bot, Check, Copy, Loader2, Plug, ShieldAlert, Trash2 } from 'lucide-react';
 import { Switch } from '@mantine/core';
 import { Sheet } from './ui/Sheet';
-import { buildAgentConnectionPrompt, type AgentPromptLang } from '@/lib/agentPrompt';
+import { broadestAgentPreset, buildAgentConnectionPrompt, type AgentPromptLang } from '@/lib/agentPrompt';
 
 interface AgentTokenView {
   id: string;
@@ -30,7 +30,14 @@ interface ListResponse {
   serverUrl: string;
 }
 
-const PRESET_LABELS: Record<string, string> = { water_only: 'מים בלבד' };
+const PRESET_LABELS: Record<string, string> = { water_only: 'מים בלבד', diary_read: 'קריאת יומן', food_diary: 'יומן מלא (קריאה וכתיבה)', full_access: 'גישה מלאה' };
+type PresetId = 'water_only' | 'diary_read' | 'food_diary' | 'full_access';
+const PRESET_OPTIONS: { id: PresetId; title: string; desc: string }[] = [
+  { id: 'water_only', title: 'מים בלבד', desc: 'הסוכן יוכל רק להוסיף מים ליומן של היום. הוא לא יראה את הנתונים שלך.' },
+  { id: 'diary_read', title: 'קריאת יומן', desc: 'הסוכן יראה את היומן שלך (ארוחות, מים, משקל, יעדים) ויחפש במאגר המזון, אבל לא ישנה שום דבר.' },
+  { id: 'food_diary', title: 'יומן מלא (קריאה וכתיבה)', desc: 'קריאה, וגם הוספה והסרה של אוכל, מים, משקל, שינה ואימון, להיום ועד 14 ימים אחורה. לא משנה סיסמה, תוכנית או הגדרות, ולא מוחק חשבון. כל שינוי באוכל נשמר בהיסטוריית הארוחה וניתן לבטל אותו.' },
+  { id: 'full_access', title: 'גישה מלאה', desc: 'כל מה שביומן המלא, ובנוסף מועדפים, כלי הגשה ויחידות מידה, מוצרים אישיים והגדרות התראות (הפעלת התראות רק אם אישרת אותן במכשיר), ניתוח ארוחות והמלצות עם AI (מנצל את מכסת ה-AI שלך), העלאת תמונות, תמונות ארוחה, וצ׳אט עם המאמן (כולל שליחת הודעות בשמך ועריכות מאמן). עדיין בלי שינוי סיסמה, ניהול סוכנים או מחיקת חשבון.' },
+];
 const EXPIRY_OPTIONS = [
   { value: '', label: 'ללא תפוגה' },
   { value: '30', label: '30 יום' },
@@ -140,6 +147,7 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
   const [expiry, setExpiry] = useState('');
   const [password, setPassword] = useState('');
   const [ack, setAck] = useState(false);
+  const [preset, setPreset] = useState<PresetId>('water_only');
   const [promptCopied, setPromptCopied] = useState(false);
   const [promptSent, setPromptSent] = useState(false);
   const [formError, setFormError] = useState('');
@@ -170,6 +178,7 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
 
   const shown = data.tokens.filter((t) => !t.revokedAt);
   const activeCount = shown.filter((t) => t.active).length;
+  const cardPreset = broadestAgentPreset(shown.filter((t) => t.active).map((t) => t.preset));
 
   const act = async (body: Record<string, unknown>, confirmText?: string) => {
     if (confirmText && !window.confirm(confirmText)) return;
@@ -193,6 +202,7 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
     setAck(false);
     setPromptCopied(false);
     setPromptSent(false);
+    setPreset('water_only');
     setName('');
     setExpiry('');
     setFormError('');
@@ -212,7 +222,7 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
       const r = await api('POST', {
         action: 'create',
         name: name.trim(),
-        preset: 'water_only',
+        preset,
         password,
         acknowledgedNoPaste: ack,
         promptSentToAgent: promptSent,
@@ -301,7 +311,9 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
         <div style={{ fontSize: 12, color: 'var(--text-2)', lineHeight: 1.5 }}>
           אפשר להעתיק בכל זמן ולשלוח לסוכן. ההוראות לא כוללות טוקן. את הטוקן עצמו אי אפשר להעתיק אחרי יצירתו (הוא נשמר רק כהצפנה חד-כיוונית); אם אבד, נתק את הסוכן וצור טוקן חדש.
         </div>
-        <div><CopyButton text={buildAgentConnectionPrompt(data.serverUrl, lang)} label="העתק הוראות לסוכן" /></div>
+        {/* The prompt must describe what the connected agents can really do (it used to always say "water only"). */}
+        <div style={{ fontSize: 12, color: 'var(--text-2)' }}>ההוראות מתאימות להרשאה: {PRESET_LABELS[cardPreset]}</div>
+        <div><CopyButton text={buildAgentConnectionPrompt(data.serverUrl, lang, cardPreset)} label="העתק הוראות לסוכן" /></div>
       </div>
 
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -330,16 +342,42 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
       <Sheet opened={sheetOpen} onClose={requestClose} title={result ? 'הסוכן מוכן לחיבור' : 'חיבור סוכן חדש'} subtitle={result ? 'הטוקן מוצג פעם אחת בלבד' : 'הסוכן יקבל טוקן אישי עם הרשאות מוגבלות'} size="auto">
         {!result ? (
           <>
+            <div role="radiogroup" aria-label="הרשאות הסוכן" style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 13 }}>
+              <b>הרשאות הסוכן</b>
+              {PRESET_OPTIONS.map((o) => (
+                <label key={o.id} style={{ display: 'flex', alignItems: 'flex-start', gap: 8, lineHeight: 1.5, background: 'var(--bg-surface-2)', borderRadius: 16, padding: '10px 12px', border: preset === o.id ? '2px solid var(--accent, #7c5cff)' : '1px solid var(--border-subtle)', cursor: 'pointer' }}>
+                  <input
+                    type="radio"
+                    name="agent-preset"
+                    checked={preset === o.id}
+                    onChange={() => {
+                      setPreset(o.id);
+                      // the prompt text depends on the permissions: it must be copied and sent again
+                      setPromptCopied(false);
+                      setPromptSent(false);
+                    }}
+                    style={{ marginTop: 4 }}
+                  />
+                  <span><b>{o.title}</b><br /><span style={{ fontSize: 12, color: 'var(--text-2)' }}>{o.desc}</span></span>
+                </label>
+              ))}
+              {preset !== 'water_only' && (
+                <div style={{ fontSize: 12, color: 'var(--text-2)', lineHeight: 1.5 }}>
+                  שים לב: הסוכן יקרא נתונים אישיים שלך (תזונה, משקל, שינה) ויעביר אותם לספק ה-AI שלו, לפי תנאי השימוש של אותו סוכן.
+                </div>
+              )}
+            </div>
+
             <div style={{ fontSize: 13, background: 'var(--bg-surface-2)', padding: '10px 12px', borderRadius: 16, display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                 <b>שלב 1: העתק את ההוראות ושלח אותן לסוכן</b>
                 <LangToggle lang={lang} onChange={setLang} />
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-2)', lineHeight: 1.5 }}>
-                הסוכן ידריך אותך איך ליצור את הטוקן כאן ואיפה להדביק אותו אצלו (בכספת או בשדה הסודות של החיבור, לא בצ׳אט). בשתי השפות הוא יתבקש לדבר איתך בעברית. ההוראות לא כוללות טוקן.
+                הסוכן ידריך אותך איך ליצור את הטוקן כאן ואיפה להדביק אותו אצלו (בכספת או בשדה הסודות של החיבור, לא בצ׳אט). ההוראות לא כוללות טוקן.
               </div>
-              <textarea readOnly value={buildAgentConnectionPrompt(data.serverUrl, lang)} rows={6} style={{ ...inputStyle, height: 'auto', padding: 12, direction: lang === 'he' ? 'rtl' : 'ltr', textAlign: lang === 'he' ? 'right' : 'left', resize: 'none' }} onFocus={(e) => e.currentTarget.select()} />
-              <div><CopyButton text={buildAgentConnectionPrompt(data.serverUrl, lang)} label="העתק הוראות לסוכן" onPressed={() => setPromptCopied(true)} /></div>
+              <textarea readOnly value={buildAgentConnectionPrompt(data.serverUrl, lang, preset)} rows={6} style={{ ...inputStyle, height: 'auto', padding: 12, direction: lang === 'he' ? 'rtl' : 'ltr', textAlign: lang === 'he' ? 'right' : 'left', resize: 'none' }} onFocus={(e) => e.currentTarget.select()} />
+              <div><CopyButton text={buildAgentConnectionPrompt(data.serverUrl, lang, preset)} label="העתק הוראות לסוכן" onPressed={() => setPromptCopied(true)} /></div>
               {promptCopied && (
                 <div style={{ fontSize: 12, color: 'var(--text-2)' }}>אם ההעתקה לא עבדה בדפדפן, סמן את הטקסט למעלה והעתק ידנית.</div>
               )}
@@ -355,14 +393,6 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
               שם הסוכן
               <input style={inputStyle} value={name} maxLength={40} onChange={(e) => setName(e.target.value)} placeholder="למשל: Claude" autoComplete="off" />
             </label>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }}>
-              הרשאות
-              <div style={{ background: 'var(--bg-surface-2)', borderRadius: 16, padding: '10px 12px', border: '1px solid var(--border-subtle)' }}>
-                <div style={{ fontWeight: 700 }}>מים בלבד</div>
-                <div style={{ fontSize: 12, color: 'var(--text-2)' }}>הסוכן יוכל רק להוסיף מים ליומן של היום. הוא לא יראה את הנתונים שלך.</div>
-              </div>
-            </div>
 
             <label style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }}>
               תוקף

@@ -71,6 +71,7 @@ import {
   loadSingleCoachFromSupabase,
   loadSingleTraineeFromSupabase,
   loadSingleTraineeOutcomeFromSupabase,
+  loadSingleTraineeWindowOutcomeFromSupabase,
   loadSingleTraineeWithVersionFromSupabase,
   loadStateFromSupabase,
   loadTraineeAccessStateFromSupabase,
@@ -101,6 +102,8 @@ import {
   recordUserClientVersionInSupabase,
   appendAppUpdatePushHistoryInSupabase,
   replacePasswordHashInSupabase,
+  loadTraineeSavedMealTextsFromSupabase,
+  type SavedMealText,
 } from '@/lib/supabase';
 export { parseRosterSyncVersion };
 export type { RosterSyncStampParts, RosterSyncViewer };
@@ -696,6 +699,51 @@ export async function getSingleTraineeOutcomeFromServer(
       ? stripLegacySeededRecommendedOptionsFromTrainee(found).trainee
       : null,
   };
+}
+
+const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Pure: keep non-date keys (meta) and date keys within [from, to]. */
+export function filterLogsToRange(
+  logs: TraineeProfile['logs'],
+  from: string,
+  to: string
+): TraineeProfile['logs'] {
+  const out: TraineeProfile['logs'] = {};
+  for (const [k, v] of Object.entries(logs || {})) {
+    if (!DATE_KEY_RE.test(k) || (k >= from && k <= to)) out[k] = v;
+  }
+  return out;
+}
+
+/**
+ * READ-ONLY windowed trainee load (logs limited to [from, to] inclusive; profile and meta intact).
+ * Never pass the result to an updater / save path.
+ */
+export async function getSingleTraineeWindowFromServer(
+  traineeId: string,
+  from: string,
+  to: string
+): Promise<TraineeProfile | null> {
+  if (isSupabaseConfigured) {
+    const res = await loadSingleTraineeWindowOutcomeFromSupabase(traineeId, from, to);
+    if (res.dbUnavailable) throw new Error(res.dbError || 'DB unavailable');
+    return res.trainee
+      ? stripLegacySeededRecommendedOptionsFromTrainee(res.trainee).trainee
+      : null;
+  }
+  const full = await getSingleTraineeFromServer(traineeId);
+  return full ? { ...full, logs: filterLogsToRange(full.logs, from, to) } : null;
+}
+
+/** Texts of a trainee's saved meals for the semantic saved-meal search (see loadTraineeSavedMealTextsFromSupabase). */
+export async function getTraineeSavedMealTexts(traineeId: string): Promise<SavedMealText[] | null> {
+  if (isSupabaseConfigured) return loadTraineeSavedMealTextsFromSupabase(traineeId);
+  const t = await getSingleTraineeFromServer(traineeId);
+  if (!t) return null;
+  return (t.savedMeals || [])
+    .filter((p) => p && p.id)
+    .map((p) => ({ id: p.id, title: String(p.title || ''), itemNames: (p.items || []).slice(0, 12).map((i) => String(i.name || '')).join(', ') }));
 }
 
 export async function getSingleTraineeFromServer(

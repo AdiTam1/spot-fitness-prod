@@ -1,3 +1,4 @@
+import { defaultActivityTargets } from '@/lib/activityDefaults';
 import { runInBackground } from './backgroundWork';
 import crypto from 'crypto';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
@@ -247,6 +248,7 @@ interface EmbeddedTraineeMeta {
   recentMcpIdempotencyKeys?: TraineeProfile['recentMcpIdempotencyKeys'];
   agentTokens?: TraineeProfile['agentTokens'];
   agentAccessDisabled?: boolean;
+  agentUploads?: TraineeProfile['agentUploads'];
 }
 
 export function mapRowToTrainee(row: Record<string, unknown>): TraineeProfile {
@@ -301,18 +303,10 @@ export function mapRowToTrainee(row: Record<string, unknown>): TraineeProfile {
       ? (row.activity_targets as TraineeActivityTargets)
       : undefined;
 
-  const defaultActivityTargets: TraineeActivityTargets = {
-    weeklyWorkoutsTarget: 4,
-    workoutTypes: ['אימון כוח A', 'אימון כוח B', 'Full Body'],
-    weeklyCardioTarget: 3,
-    cardioMode: 'both',
-    cardioTargetMinutes: 35,
-    dailySleepTargetHours: 7.5,
-    dailyStepsTarget: 8000,
-  };
+  const defaultTargets: TraineeActivityTargets = defaultActivityTargets();
 
   const activityTargets: TraineeActivityTargets = {
-    ...defaultActivityTargets,
+    ...defaultTargets,
     ...(embeddedMeta.activityTargets || rowActivityTargets || {}),
     dailyStepsTarget:
       embeddedMeta.activityTargets?.dailyStepsTarget ??
@@ -453,6 +447,7 @@ export function mapRowToTrainee(row: Record<string, unknown>): TraineeProfile {
       : [],
     agentTokens: Array.isArray(embeddedMeta.agentTokens) ? embeddedMeta.agentTokens : [],
     agentAccessDisabled: embeddedMeta.agentAccessDisabled === true,
+    agentUploads: Array.isArray(embeddedMeta.agentUploads) ? embeddedMeta.agentUploads : [],
     sessionVersion: Math.max(
       1,
       Number(row.session_version) || 1,
@@ -1386,6 +1381,73 @@ export async function loadSingleTraineeOutcomeFromSupabase(
       dbUnavailable: true,
       dbError: diag,
     };
+  }
+}
+
+/**
+ * Windowed single-trainee read: the DB (RPC `get_trainee_logs_window`) returns the full row
+ * with `logs` reduced to non-date keys (`__profile_meta`, ...) plus date keys in [from, to].
+ * READ-ONLY: the result must never be written back (older days are missing).
+ * Falls back to the full-row read if the RPC is missing or fails.
+ */
+export async function loadSingleTraineeWindowOutcomeFromSupabase(
+  traineeId: string,
+  fromDate: string,
+  toDate: string
+): Promise<{
+  trainee: TraineeProfile | null;
+  dbUnavailable?: boolean;
+  dbError?: string;
+}> {
+  if (!supabase) return { trainee: null };
+  try {
+    const { data, error } = await supabase.rpc('get_trainee_logs_window', {
+      p_id: traineeId,
+      p_from: fromDate,
+      p_to: toDate,
+    });
+    if (error) {
+      console.warn(
+        `[loadSingleTraineeWindow] RPC failed for ${traineeId}, falling back to full read: ${error.message || error.code}`
+      );
+      return loadSingleTraineeOutcomeFromSupabase(traineeId);
+    }
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row) return { trainee: null };
+    return { trainee: mapRowToTrainee(row) };
+  } catch (err) {
+    console.warn(
+      `[loadSingleTraineeWindow] exception for ${traineeId}, falling back: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return loadSingleTraineeOutcomeFromSupabase(traineeId);
+  }
+}
+
+export type SavedMealText = { id: string; title: string; itemNames: string };
+let savedMealTextsRpcMissingUntil = 0;
+/**
+ * id + title + item names of one trainee's saved meals (RPC `get_trainee_saved_meal_texts`): what the semantic saved-meal
+ * search needs and nothing else (no photos, no diary). null = unavailable (RPC missing or failed): the caller then skips
+ * the semantic part. Deliberately NO fallback to the full row: this runs on search keystrokes.
+ */
+export async function loadTraineeSavedMealTextsFromSupabase(traineeId: string): Promise<SavedMealText[] | null> {
+  if (!supabase || Date.now() < savedMealTextsRpcMissingUntil) return null;
+  try {
+    const { data, error } = await supabase.rpc('get_trainee_saved_meal_texts', { p_id: traineeId });
+    if (error) {
+      // missing function (migration not run yet): do not retry on every keystroke
+      if (error.code === 'PGRST202' || error.code === '42883') savedMealTextsRpcMissingUntil = Date.now() + 10 * 60 * 1000;
+      return null;
+    }
+    return (Array.isArray(data) ? data : [])
+      .map((r: { id?: unknown; title?: unknown; item_names?: unknown }) => ({
+        id: String(r.id ?? ''),
+        title: String(r.title ?? ''),
+        itemNames: String(r.item_names ?? ''),
+      }))
+      .filter((r) => r.id);
+  } catch {
+    return null;
   }
 }
 
@@ -2731,6 +2793,7 @@ export function packTraineeLogsWithMeta(t: TraineeProfile) {
       recentMcpIdempotencyKeys: t.recentMcpIdempotencyKeys || [],
       agentTokens: t.agentTokens || [],
       agentAccessDisabled: t.agentAccessDisabled === true,
+      agentUploads: t.agentUploads || [],
     },
   };
 }

@@ -362,3 +362,16 @@ describe('unified meal chat export', () => {
   });
 });
 
+
+describe('export shows the current name of a renamed workout type', () => {
+  it('uses the catalog label for logs with an id and the stored label otherwise', () => {
+    const t = trainee() as any;
+    t.activityTargets = { workoutTypes: ['Hot Yoga'], workoutTypeCatalog: [{ id: 'wt_aaaaaaaa', label: 'Hot Yoga' }] };
+    t.logs['2026-11-02'].workoutLog = { completed: true, workoutType: 'Yoga', workoutTypeId: 'wt_aaaaaaaa', durationMinutes: 40 };
+    t.logs['2026-11-10'].workoutLog = { completed: true, workoutType: 'Old free text', durationMinutes: 30 };
+    const c = buildMealExportChunk(t, '2026-11-01', '2026-11-30', { mode: 'coach', anonymize: false, includeAi: false }) as any;
+    const byDate = Object.fromEntries(c.days.map((d: any) => [d.date, d.workout?.type]));
+    assert.equal(byDate['2026-11-02'], 'Hot Yoga');
+    assert.equal(byDate['2026-11-10'], 'Old free text');
+  });
+});
