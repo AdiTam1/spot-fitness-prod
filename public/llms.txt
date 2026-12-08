@@ -118,7 +118,7 @@ Pitfalls:
 | Sleep | "פעילות" | "פחות שעות שינה", "יותר שעות שינה" | Hours, in steps of 0.5, from 0 to 14. |
 | Walk or run | "פעילות" | "הוסף הליכה / ריצה" | Adds a walk or run entry for the selected day. |
 | Steps | "פעילות" | "מד צעדים" | Shown from the phone's step counter (the card says "מד צעדים" and offers to connect one). No manual steps field was found; do not try to type steps. |
-| Workout | "פעילות" | workout type buttons; the set is chosen by the trainee's coach (read it with `get_body_overview`, `activity_targets.workout_types`) | Logs the chosen workout type for the selected day. |
+| Workout | "פעילות" | workout type buttons; the set is chosen by the trainee's coach (read it with `get_body_overview`, `activity_targets.workout_types`; `workout_type_ids` lists the same types with stable ids, but always send the LABEL as `workout.type`; a type the coach renamed keeps its history) | Logs the chosen workout type for the selected day. |
 
 Each of these is saved through the app's edit queue, so `#agent-status` shows "saving" then "saved".
 Water, food items, weight, sleep and workout can also be done through the MCP endpoint when the token allows it;

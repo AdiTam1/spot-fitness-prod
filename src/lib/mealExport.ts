@@ -23,6 +23,7 @@ import type {
 } from '@/types/nutrition';
 import { cardioTotalsForLogs, formatCardioSummary, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
 import { getEffectiveMealChat } from '@/lib/mealChat';
+import { displayWorkoutLabel } from '@/lib/workoutTypes';
 
 // ---------------------------------------------------------------- limits
 /** Max days a single request may cover (trainee-days per response). */
@@ -517,7 +518,7 @@ export function buildMealExportChunk(
     if (log.workoutLog) {
       day.workout = {
         completed: Boolean(log.workoutLog.completed),
-        type: log.workoutLog.workoutType,
+        type: displayWorkoutLabel(trainee, log.workoutLog),
         minutes: log.workoutLog.durationMinutes,
       };
     }

@@ -258,6 +258,11 @@ describe('writes', () => {
     await setTypes([]);
     assert.equal((await logToday({ completed: true, type: 'full body' })).data!.workout.type, 'Full Body');
     assert.equal((await logToday({ completed: true, type: 'Yoga' })).isError, true);
+    const overview = await call(f.token, 'get_body_overview', {});
+    assert.equal(overview.isError, false, overview.raw);
+    const ids = overview.data!.activity_targets.workout_type_ids as { id: string; label: string }[];
+    assert.deepEqual(ids.map((e) => e.label), overview.data!.activity_targets.workout_types, 'ids are listed in the same order as the labels');
+    assert.deepEqual(ids.map((e) => e.id), ['strength_a', 'strength_b', 'full_body']);
     // the server stamps the stable id next to the label (default type -> fixed id)
     assert.equal((await store.getSingleTraineeFromServer(traineeId))!.logs[today].workoutLog!.workoutTypeId, 'full_body');
   });

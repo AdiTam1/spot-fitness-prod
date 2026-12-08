@@ -1,7 +1,7 @@
 'use client';
 
 import { defaultActivityTargets } from '@/lib/activityDefaults';
-import { allowedWorkoutTypes } from '@/lib/workoutTypes';
+import { catalogFor, isWorkoutTypeSelected } from '@/lib/workoutTypes';
 import { ResilientImage } from './ui/ResilientImage';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { readViewState, writeViewState } from '@/lib/viewState';
@@ -1931,7 +1931,7 @@ export function TraineeMobileView({
                 { key: 'z', label: 'שינה', value: `${sleepDaysMet}/7`, current: sleepDaysMet, target: 7 },
               ];
 
-              const workoutTypes = allowedWorkoutTypes({ activityTargets: actTargets });
+              const workoutTypes = catalogFor({ activityTargets: actTargets });
               const stepSleep = (delta: number) => {
                 if (isBlockedDay) return;
                 const base = todaySleep ?? actTargets.dailySleepTargetHours;
@@ -2004,11 +2004,13 @@ export function TraineeMobileView({
                         </span>
                       </div>
                       <div role="radiogroup" aria-label="סוג אימון" style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                        {workoutTypes.map((wType) => {
-                          const isSelected = Boolean(todayWorkout?.completed && todayWorkout.workoutType === wType);
+                        {workoutTypes.map((wEntry) => {
+                          const wType = wEntry.label;
+                          // by stable id when the log has one (a rename keeps the selection), else by label
+                          const isSelected = Boolean(todayWorkout?.completed && isWorkoutTypeSelected({ activityTargets: actTargets }, todayWorkout, wEntry));
                           return (
                             <button
-                              key={wType}
+                              key={wEntry.id}
                               type="button"
                               role="radio"
                               aria-checked={isSelected}

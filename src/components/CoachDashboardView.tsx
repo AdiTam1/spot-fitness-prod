@@ -1,7 +1,7 @@
 'use client';
 
 import { defaultActivityTargets } from '@/lib/activityDefaults';
-import { WORKOUT_TYPE_SUGGESTIONS, dedupeWorkoutTypes } from '@/lib/workoutTypes';
+import { WORKOUT_TYPE_SUGGESTIONS, catalogFor, dedupeWorkoutTypes } from '@/lib/workoutTypes';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { GlassDock } from './ui/GlassDock';
 import { SegmentedPill } from './ui/SegmentedPill';
@@ -1305,6 +1305,8 @@ export function CoachDashboardView({
 
   const [inviteCodeDraft, setInviteCodeDraft] = useState(coachInviteCode);
   const [customWorkoutTypeInput, setCustomWorkoutTypeInput] = useState('');
+  const [renameWorkoutTypeId, setRenameWorkoutTypeId] = useState('');
+  const [renameWorkoutTypeInput, setRenameWorkoutTypeInput] = useState('');
 
   // סנכרון אוטומטי אם נתוני השרת (קוד הזמנה, טמפלייטים, מתאמנים) משתנים או נמחקים
   useEffect(() => {
@@ -4665,6 +4667,72 @@ export function CoachDashboardView({
                         {isBusy('add-wtype') ? 'מוסיף...' : '+ הוסף סוג אימון'}
                       </button>
                     </form>
+
+                    {(() => {
+                      // Rename keeps the type's stable id, so days already logged under it follow the new name.
+                      const entries = catalogFor(selectedTrainee);
+                      const picked = entries.find((e) => e.id === renameWorkoutTypeId);
+                      const newLabel = renameWorkoutTypeInput.trim();
+                      const clash = Boolean(
+                        picked &&
+                          newLabel &&
+                          entries.some((e) => e.id !== picked.id && e.label.trim().toLowerCase() === newLabel.toLowerCase())
+                      );
+                      return (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (!picked || !newLabel || clash || newLabel === picked.label) return;
+                            const nextCatalog = entries.map((x) => (x.id === picked.id ? { id: x.id, label: newLabel } : x));
+                            runBusy(
+                              'rename-wtype',
+                              () =>
+                                onUpdateActivityTargets(selectedTrainee.id, {
+                                  ...act,
+                                  workoutTypes: nextCatalog.map((x) => x.label),
+                                  workoutTypeCatalog: nextCatalog,
+                                }),
+                              `"${picked.label}" שונה ל-"${newLabel}" (אימונים שכבר דווחו יציגו את השם החדש)`
+                            );
+                            setRenameWorkoutTypeInput('');
+                            setRenameWorkoutTypeId('');
+                          }}
+                          style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}
+                        >
+                          <select
+                            aria-label="סוג אימון לשינוי שם"
+                            value={renameWorkoutTypeId}
+                            onChange={(e) => setRenameWorkoutTypeId(e.target.value)}
+                            disabled={isBusy('rename-wtype')}
+                            style={{ padding: '4px 8px', fontSize: 13, borderRadius: 8 }}
+                          >
+                            <option value="">שנה שם של סוג אימון...</option>
+                            {entries.map((e) => (
+                              <option key={e.id} value={e.id}>
+                                {e.label}
+                              </option>
+                            ))}
+                          </select>
+                          <TextInput
+                            size="xs"
+                            style={{ flex: 1, minWidth: 140 }}
+                            placeholder="השם החדש"
+                            value={renameWorkoutTypeInput}
+                            disabled={!picked || isBusy('rename-wtype')}
+                            error={clash ? 'כבר קיים סוג אימון בשם הזה' : undefined}
+                            onChange={(e) => setRenameWorkoutTypeInput(e.currentTarget.value)}
+                          />
+                          <button
+                            type="submit"
+                            disabled={!picked || !newLabel || clash || newLabel === picked?.label || isBusy('rename-wtype')}
+                            className="btn-surface"
+                            style={{ padding: '6px 12px', fontSize: 13, cursor: 'pointer' }}
+                          >
+                            {isBusy('rename-wtype') ? 'משנה...' : 'שנה שם'}
+                          </button>
+                        </form>
+                      );
+                    })()}
                   </div>
                 </div>
               );

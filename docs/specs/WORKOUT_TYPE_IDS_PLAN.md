@@ -1,6 +1,6 @@
 # Plan: stable ids for workout types (NOT executed)
 
-Status: owner approved implementation. Phase 1 DONE (types + pure helpers). Phase 2 DONE (server owns `workoutTypeId`: coach save merges a catalog, `patch-day-metrics`, both full-save paths and MCP `log_metrics` stamp ids, alert detector compares ids; tests in `workoutTypeIds.test.ts`). Phase 3 (readers/UI: selected chip by id, coach rename UI, export, MCP `workout_type_ids`) not started; until then renames are only possible through the API. Written against the code at commit `f0d1566`.
+Status: implemented. Phases 1-3 DONE (helpers; server stamping + coach catalog merge; readers: trainee chip by id, coach rename control, export, MCP `workout_type_ids` and day views, alert detector, architecture guard). Phase 4 (lazy backfill) deliberately NOT done: decide only after weeks of production data.
 
 ## 1. Verdict first
 

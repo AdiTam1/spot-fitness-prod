@@ -336,6 +336,12 @@ describe('Architecture guards: one definition of the default workout types', () 
     const offenders = walkTsFiles('src').filter((f) => f !== 'src/lib/workoutTypes.ts').filter((f) => readRepoFile(f).includes('אימון כוח A'));
     assert.deepEqual(offenders, [], `Import DEFAULT_WORKOUT_TYPES / allowedWorkoutTypes instead of copying the list: ${offenders.join(', ')}`);
   });
+  it('creates workout type ids only in src/lib/workoutTypes.ts (the server owns them; nothing else may invent or default them)', () => {
+    const offenders = walkTsFiles('src')
+      .filter((f) => f !== 'src/lib/workoutTypes.ts' && !f.includes('__tests__'))
+      .filter((f) => /['"`]wt_|strength_a|['"`]full_body['"`]/.test(stripComments(readRepoFile(f))));
+    assert.deepEqual(offenders, [], `Use catalogFor / mergeWorkoutCatalog / stampWorkoutLog: ${offenders.join(', ')}`);
+  });
   it('keeps the default activity targets in src/lib/activityDefaults.ts only', () => {
     const offenders = walkTsFiles('src').filter((f) => f !== 'src/lib/activityDefaults.ts').filter((f) => /cardioTargetMinutes:\s*35/.test(stripComments(readRepoFile(f))));
     assert.deepEqual(offenders, [], `Use defaultActivityTargets(): ${offenders.join(', ')}`);

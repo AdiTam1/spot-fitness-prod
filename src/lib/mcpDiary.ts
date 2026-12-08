@@ -16,7 +16,7 @@ import { checkAgentCall, type AgentCallContext, type GuardFailure } from '@/lib/
 import { israelDateKey, MCP_IDEMPOTENCY_KEY_RE } from '@/lib/mcpWater';
 import { notifyCoachesOfAgentWrite } from '@/lib/mcpCoachNotify';
 import { acknowledgeCoachEdits, coachEditGate } from '@/lib/mcpCoachEdits';
-import { allowedWorkoutTypes, matchWorkoutType, stampWorkoutLog } from '@/lib/workoutTypes';
+import { allowedWorkoutTypes, displayWorkoutLabel, matchWorkoutType, stampWorkoutLog } from '@/lib/workoutTypes';
 import { isMetricScheduledForDate, getResolvedTraineeDateRange, isDateActiveForTrainee, isTodayObservationRestricted } from '@/lib/dateUtils';
 import { getActiveTraineeTemplate, resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import { appendMealHistoryEntry } from '@/lib/mealHistory';
@@ -222,7 +222,7 @@ export async function getDayForAgent(
     workout: day?.workoutLog
       ? {
           completed: Boolean(day.workoutLog.completed),
-          type: safeText(day.workoutLog.workoutType, 60) || null,
+          type: safeText(displayWorkoutLabel(t, day.workoutLog), 60) || null,
           duration_minutes: day.workoutLog.durationMinutes ?? null,
         }
       : null,
