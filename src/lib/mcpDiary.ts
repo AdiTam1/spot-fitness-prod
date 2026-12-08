@@ -16,6 +16,7 @@ import { checkAgentCall, type AgentCallContext, type GuardFailure } from '@/lib/
 import { israelDateKey, MCP_IDEMPOTENCY_KEY_RE } from '@/lib/mcpWater';
 import { getActiveTraineeTemplate, resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import { appendMealHistoryEntry } from '@/lib/mealHistory';
+import { getCardioSessions } from '@/lib/cardio';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
 import { fetchFoodCatalogItemByIdSql } from '@/lib/supabase';
 import { searchSqlAndCachedCatalog } from '@/lib/scrapers/scraperStore';
@@ -44,14 +45,15 @@ export type DiaryErrorCode =
   | 'REVOKED'
   | 'DATE_BLOCKED'
   | 'UNKNOWN_SLOT'
+  | 'NOT_OPEN'
   | 'MEAL_FULL'
   | 'IDEMPOTENCY_CONFLICT'
   | 'UNAVAILABLE';
 export type DiaryFail = { ok: false; code: DiaryErrorCode; message: string };
 export type DiaryResult<T> = ({ ok: true } & T) | DiaryFail;
 
-const fail = (code: DiaryErrorCode, message: string): DiaryFail => ({ ok: false, code, message });
-const guardFail = (g: GuardFailure): DiaryFail => fail(g.code, g.message);
+export const fail = (code: DiaryErrorCode, message: string): DiaryFail => ({ ok: false, code, message });
+export const guardFail = (g: GuardFailure): DiaryFail => fail(g.code, g.message);
 
 /** Text from users/AI that is shown to an agent: control/bidi stripped, whitespace collapsed, capped. It is DATA, never instructions. */
 export function safeText(raw: unknown, max = 80): string {
@@ -69,15 +71,15 @@ export function isValidDateKey(s: unknown): s is string {
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
 }
 
-function addDays(dateKey: string, n: number): string {
+export function addDays(dateKey: string, n: number): string {
   const d = new Date(`${dateKey}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + n);
   return d.toISOString().slice(0, 10);
 }
 
-const r1 = (n: number) => Math.round(n * 10) / 10;
+export const r1 = (n: number) => Math.round(n * 10) / 10;
 
-function totalsOf(items: LoggedFoodItem[]): MacroTargets {
+export function totalsOf(items: LoggedFoodItem[]): MacroTargets {
   let calories = 0;
   let protein = 0;
   let carbs = 0;
@@ -91,7 +93,7 @@ function totalsOf(items: LoggedFoodItem[]): MacroTargets {
   return { calories: Math.round(calories), protein: r1(protein), carbs: r1(carbs), fat: r1(fat) };
 }
 
-function projectItem(it: LoggedFoodItem) {
+export function projectItem(it: LoggedFoodItem) {
   return {
     id: String(it.id || ''),
     name: safeText(it.name, 80),
@@ -104,7 +106,7 @@ function projectItem(it: LoggedFoodItem) {
   };
 }
 
-function dayTotalsAll(day: DailyLog | undefined): MacroTargets {
+export function dayTotalsAll(day: DailyLog | undefined): MacroTargets {
   const items: LoggedFoodItem[] = [];
   for (const m of Object.values(day?.meals || {})) if (Array.isArray(m?.items)) items.push(...m.items);
   return totalsOf(items);
@@ -112,7 +114,7 @@ function dayTotalsAll(day: DailyLog | undefined): MacroTargets {
 
 // ───────────────────────────── reads ─────────────────────────────
 
-async function loadForRead(
+export async function loadForRead(
   traineeId: string,
   ctx: AgentCallContext,
   now: Date
@@ -190,6 +192,11 @@ export async function getDayForAgent(
         }
       : null,
     cardio_minutes: day?.cardioLog?.durationMinutes ?? null,
+    cardio: {
+      sessions: getCardioSessions(day?.cardioLog).map((x) => ({ id: x.id, intensity: x.intensity, duration_minutes: x.durationMinutes, ...(x.distanceKm ? { distance_km: x.distanceKm } : {}) })),
+    },
+    steps_synced_at: day?.stepsSyncedAt ?? null,
+    steps_note: 'Steps are copied from the device (phone or watch) only when the user opens the SPOT app; they can be missing or outdated. Agents cannot set them.',
     consumed: dayTotalsAll(day),
     daily_targets: { calories: Math.round(dayTargets.calories), protein: r1(dayTargets.protein), carbs: r1(dayTargets.carbs), fat: r1(dayTargets.fat) },
     slots,
@@ -284,14 +291,14 @@ export async function searchFoodForAgent(
 
 // ───────────────────────────── writes ─────────────────────────────
 
-function fingerprint(parts: unknown): string {
+export function fingerprint(parts: unknown): string {
   return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16);
 }
 
-type TxOutcome<T> = DiaryResult<T> | null;
+export type TxOutcome<T> = DiaryResult<T> | null;
 
 /** Common write frame: validation of the key, CAS, guard, locked date, idempotency, lastUsedAt, key bookkeeping. */
-async function agentWrite<T extends object>(
+export async function agentWrite<T extends object>(
   traineeId: string,
   ctx: AgentCallContext,
   now: Date,
@@ -351,7 +358,7 @@ async function agentWrite<T extends object>(
   return outcome ?? fail('NOT_FOUND', 'Trainee not found');
 }
 
-function emptyDay(t: TraineeProfile, date: string): DailyLog {
+export function emptyDay(t: TraineeProfile, date: string): DailyLog {
   return { date, dayType: 'workout', waterCups: 0, waterGoal: 12, weightKg: t.currentWeight, meals: {} };
 }
 

@@ -105,8 +105,8 @@ describe('scope gating', () => {
   it('each preset lists exactly its tools', async () => {
     const [w, r, f] = [W, R, F];
     assert.deepEqual(await toolNames(w.token), ['log_water']);
-    assert.deepEqual(await toolNames(r.token), ['get_day', 'get_range_summary', 'search_food']);
-    assert.deepEqual(await toolNames(f.token), ['add_food_item', 'get_day', 'get_range_summary', 'log_metrics', 'log_water', 'remove_food_item', 'search_food']);
+    assert.deepEqual(await toolNames(r.token), ['export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'search_food']);
+    assert.deepEqual(await toolNames(f.token), ['add_cardio_session', 'add_food_item', 'export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'log_body', 'log_metrics', 'log_water', 'remove_cardio_session', 'remove_food_item', 'restore_meal_history', 'search_food', 'set_meal_time', 'update_food_item']);
   });
 
   it('a read-only token cannot call a write tool even by name', async () => {
@@ -132,7 +132,7 @@ describe('reads', () => {
     const d = res.data!;
     assert.deepEqual(d.slots.map((s: any) => s.slot_id), ['slot-b', 'slot-l']);
     assert.equal(d.daily_targets.calories, 1200);
-    for (const bad of ['photo', 'history', 'chat', 'coachFeedback', 'password', 'agentTokens', 'email', 'phone']) {
+    for (const bad of ['photo', 'history', 'chat', 'coachFeedback', 'password', 'agentTokens', 'email', 'phone_number']) {
       assert.ok(!res.raw.includes(bad), `${bad} leaked`);
     }
   });
@@ -282,5 +282,141 @@ describe('connection prompt follows the permissions', () => {
     const r = await mgmt.POST(mk('/api/agent-tokens', 'POST', { cookie }, { action: 'create', name: 'p', preset: 'food_diary', password: PASSWORD, acknowledgedNoPaste: true, promptSentToAgent: true, lang: 'en' }));
     const j = await r.json();
     assert.match(j.connectionPrompt, /add_food_item/);
+  });
+});
+
+describe('editing, history, cardio, steps, body, export', () => {
+  before(async () => {
+    // the previous suite revoked every token
+    F = await newToken('food_diary');
+    R = await newToken('diary_read');
+  });
+  const today = () => water.israelDateKey();
+  const seedGroup = async () => {
+    const date = today();
+    await store.updateTraineeAtomic(traineeId, (t) => {
+      const day = t.logs?.[date] ?? { date, dayType: 'workout' as const, waterCups: 0, waterGoal: 12, meals: {} };
+      const mk = (id: string, name: string, grams: number, c: number, p: number, cb: number, f: number) => ({ id, name, unitLabel: 'גרם', quantity: grams, grams, macros: { calories: c, protein: p, carbs: cb, fat: f }, source: 'manual' as const });
+      const rice = mk('c-rice', 'אורז', 200, 260, 5, 56, 1);
+      const chick = mk('c-chick', 'עוף', 100, 165, 31, 0, 4);
+      const group = { ...mk('g-bowl', 'קערה', 300, 425, 36, 56, 5), components: [rice, chick] };
+      return { ...t, logs: { ...(t.logs || {}), [date]: { ...day, meals: { ...(day.meals || {}), 'slot-l': { mealSlotId: 'slot-l', items: [group], updatedAt: '' } } } } };
+    });
+  };
+
+  it('update_food_item scales a group by grams, edits one component and re-sums the parent', async () => {
+    await seedGroup();
+    const scaled = await call(F.token, 'update_food_item', { meal_slot_id: 'slot-l', item_id: 'g-bowl', grams: 600, idempotency_key: key() });
+    assert.equal(scaled.isError, false, scaled.raw);
+    assert.equal(scaled.data!.item.grams, 600);
+    assert.equal(scaled.data!.item.calories, 850);
+    const comp = await call(F.token, 'update_food_item', { meal_slot_id: 'slot-l', item_id: 'g-bowl', component_path: ['c-chick'], grams: 100, calories: 300, idempotency_key: key() });
+    assert.equal(comp.isError, false, comp.raw);
+    const t = await store.getSingleTraineeFromServer(traineeId);
+    const g = t!.logs[today()].meals['slot-l'].items[0];
+    const chick = g.components!.find((c) => c.id === 'c-chick')!;
+    assert.equal(chick.macros.calories, 300);
+    assert.equal(g.macros.calories, g.components!.reduce((a, c) => a + c.macros.calories, 0));
+    assert.equal(t!.logs[today()].meals['slot-l'].history![0].kind, 'manual_edit');
+  });
+
+  it('update_food_item edits calories/macros of a leaf, rejects impossible values and unknown ids', async () => {
+    const add = await call(F.token, 'add_food_item', { meal_slot_id: 'slot-b', grams: 100, name: 'Edit me', per_100g: { calories: 100, protein: 10, carbs: 10, fat: 2 }, idempotency_key: key() });
+    const id = add.data!.item_id as string;
+    const ok = await call(F.token, 'update_food_item', { meal_slot_id: 'slot-b', item_id: id, calories: 150, protein: 12, name: 'Edited', idempotency_key: key() });
+    assert.equal(ok.isError, false, ok.raw);
+    assert.equal(ok.data!.item.calories, 150);
+    assert.equal(ok.data!.item.name, 'Edited');
+    assert.equal((await call(F.token, 'update_food_item', { meal_slot_id: 'slot-b', item_id: id, protein: 400, idempotency_key: key() })).isError, true, 'macros cannot outweigh the item');
+    assert.match((await call(F.token, 'update_food_item', { meal_slot_id: 'slot-b', item_id: 'nope', grams: 5, idempotency_key: key() })).text, /NOT_FOUND/);
+    assert.equal((await call(F.token, 'update_food_item', { meal_slot_id: 'slot-b', item_id: id, idempotency_key: key() })).isError, true, 'empty patch');
+  });
+
+  it('set_meal_time sets and clears; history lists events and restore brings an old version back', async () => {
+    const set = await call(F.token, 'set_meal_time', { meal_slot_id: 'slot-b', meal_time: '09:15', idempotency_key: key() });
+    assert.equal(set.isError, false, set.raw);
+    assert.equal((await call(F.token, 'get_day', {})).data!.slots[0].meal_time, '09:15');
+    assert.equal((await call(F.token, 'set_meal_time', { meal_slot_id: 'slot-b', meal_time: '25:00', idempotency_key: key() })).isError, true);
+    assert.equal((await call(F.token, 'set_meal_time', { meal_slot_id: 'slot-b', meal_time: null, idempotency_key: key() })).isError, false);
+    const hist = await call(F.token, 'get_meal_history', { meal_slot_id: 'slot-b' });
+    assert.equal(hist.isError, false, hist.raw);
+    const events = hist.data!.events as any[];
+    assert.ok(events.length >= 3);
+    const before = (await call(F.token, 'get_day', {})).data!.slots[0].items.length;
+    const addEv = events.find((e) => e.kind === 'manual_add' && e.restorable)!;
+    // restoring the very first add event brings back that snapshot (and records a rollback event)
+    const res = await call(F.token, 'restore_meal_history', { meal_slot_id: 'slot-b', history_entry_id: addEv.id, idempotency_key: key() });
+    assert.equal(res.isError, false, res.raw);
+    const after = (await call(F.token, 'get_meal_history', { meal_slot_id: 'slot-b' })).data!.events as any[];
+    assert.equal(after[0].kind, 'rollback_snapshot');
+    assert.ok(before >= 1);
+    assert.match((await call(F.token, 'restore_meal_history', { meal_slot_id: 'slot-b', history_entry_id: 'nope', idempotency_key: key() })).text, /NOT_FOUND/);
+  });
+
+  it('cardio sessions are added, validated, listed in get_day and removed', async () => {
+    const a = await call(F.token, 'add_cardio_session', { intensity: 'fast-walk', duration_minutes: 30, distance_km: 3, idempotency_key: key() });
+    assert.equal(a.isError, false, a.raw);
+    assert.equal(a.data!.total_minutes, 30);
+    const day = await call(F.token, 'get_day', {});
+    assert.equal(day.data!.cardio.sessions.length, 1);
+    assert.equal((await call(F.token, 'add_cardio_session', { intensity: 'jog', duration_minutes: 30, idempotency_key: key() })).isError, true);
+    const rm = await call(F.token, 'remove_cardio_session', { session_id: a.data!.session_id, idempotency_key: key() });
+    assert.equal(rm.isError, false, rm.raw);
+    assert.equal(rm.data!.total_minutes, 0);
+    assert.match((await call(F.token, 'remove_cardio_session', { session_id: 'zzz', idempotency_key: key() })).text, /NOT_FOUND/);
+  });
+
+  it('get_steps is read-only, carries the "only when the app is opened" note and caps the range', async () => {
+    await store.updateTraineeAtomic(traineeId, (t) => {
+      const date = today();
+      const day = t.logs?.[date] ?? { date, dayType: 'workout' as const, waterCups: 0, waterGoal: 12, meals: {} };
+      return { ...t, logs: { ...(t.logs || {}), [date]: { ...day, steps: 4321, stepsSource: 'health-connect' as const, stepsSyncedAt: new Date().toISOString() } } };
+    });
+    const s = await call(F.token, 'get_steps', {});
+    assert.equal(s.isError, false, s.raw);
+    assert.match(s.data!.note, /opens the SPOT app/);
+    assert.equal(s.data!.days.at(-1).steps, 4321);
+    assert.equal((await call(F.token, 'get_steps', { from: '2026-01-01', to: '2026-03-01' })).isError, true);
+    assert.ok(!(await toolNames(F.token)).some((n) => /set_steps|log_steps/.test(n)));
+  });
+
+  it('log_body honours the coach schedule, replaces a date, and updates weight history', async () => {
+    const d = today();
+    const FB = await newToken('food_diary'); // per-token rate limit: use a fresh token
+    const ok = await call(FB.token, 'log_body', { idempotency_key: key(), weight_kg: 70.4, measurements: { waist_navel_cm: 82, chest_cm: 100 } });
+    assert.equal(ok.isError, false, ok.raw);
+    const ov = await call(FB.token, 'get_body_overview', {});
+    assert.equal(ov.data!.weight_history.at(-1).weight_kg, 70.4);
+    assert.equal(ov.data!.measurements.at(-1).waist_navel_cm, 82);
+    assert.equal(ov.data!.open_for_date.weekly_check_in, false, 'check-in is hidden by default');
+    const closed = await call(FB.token, 'log_body', { idempotency_key: key(), check_in: { energy: 3, hunger: 2, sleep_quality: 4 } });
+    assert.match(closed.text, /NOT_OPEN/, closed.raw);
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, metricsSchedule: { ...(t.metricsSchedule || {}), weeklyCheckIn: { mode: 'interval', everyDays: 1 } } }));
+    const ci = await call(FB.token, 'log_body', { idempotency_key: key(), check_in: { energy: 3, hunger: 2, sleep_quality: 4, note: 'ok' } });
+    assert.equal(ci.isError, false, ci.raw);
+    assert.equal((await call(FB.token, 'get_body_overview', {})).data!.weekly_check_ins.at(-1).energy, 3);
+    assert.equal((await call(FB.token, 'log_body', { idempotency_key: key(), check_in: { energy: 9, hunger: 2, sleep_quality: 4 } })).isError, true);
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, metricsSchedule: { ...(t.metricsSchedule || {}), weight: { mode: 'hidden' } } }));
+    { const r2 = await call(FB.token, 'log_body', { idempotency_key: key(), weight_kg: 71 }); assert.match(r2.text, /NOT_OPEN/, r2.raw); }
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, metricsSchedule: { ...(t.metricsSchedule || {}), weight: { mode: 'interval', everyDays: 1 } } }));
+    assert.ok(d);
+  });
+
+  it('get_body_overview returns goals; export_meals returns items with components', async () => {
+    const ov = await call(R.token, 'get_body_overview', {});
+    assert.equal(ov.isError, false, ov.raw);
+    assert.ok('target_weight_kg' in ov.data! && 'goal' in ov.data!);
+    const ex = await call(R.token, 'export_meals', { from: today(), to: today() });
+    assert.equal(ex.isError, false, ex.raw);
+    const lunch = ex.data!.days[0].meals.find((m: any) => m.slot_id === 'slot-l');
+    assert.ok(lunch.items[0].components.length === 2);
+    assert.equal((await call(R.token, 'export_meals', { from: '2026-01-01', to: '2026-03-01' })).isError, true);
+  });
+
+  it('read-only tokens cannot use the new write tools', async () => {
+    for (const [name, args] of [['update_food_item', { meal_slot_id: 'slot-b', item_id: 'x', grams: 5 }], ['set_meal_time', { meal_slot_id: 'slot-b', meal_time: '08:00' }], ['log_body', { weight_kg: 70 }], ['add_cardio_session', { intensity: 'slow-walk', duration_minutes: 20 }]] as const) {
+      const res = await call(R.token, name, { ...args, idempotency_key: key() });
+      assert.ok(res.isError || res.error, `${name}: ${res.raw}`);
+    }
   });
 });

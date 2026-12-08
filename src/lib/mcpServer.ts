@@ -6,6 +6,18 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
+  addCardioSessionForAgent,
+  exportMealsForAgent,
+  getBodyOverviewForAgent,
+  getMealHistoryForAgent,
+  getStepsForAgent,
+  logBodyForAgent,
+  removeCardioSessionForAgent,
+  restoreMealHistoryForAgent,
+  setMealTimeForAgent,
+  updateFoodItemForAgent,
+} from '@/lib/mcpDiary2';
+import {
   addFoodItemForAgent,
   getDayForAgent,
   getRangeSummaryForAgent,
@@ -29,7 +41,17 @@ export type McpToolName =
   | 'search_food'
   | 'add_food_item'
   | 'remove_food_item'
-  | 'log_metrics';
+  | 'log_metrics'
+  | 'get_meal_history'
+  | 'get_steps'
+  | 'get_body_overview'
+  | 'export_meals'
+  | 'update_food_item'
+  | 'set_meal_time'
+  | 'restore_meal_history'
+  | 'add_cardio_session'
+  | 'remove_cardio_session'
+  | 'log_body';
 
 export interface McpServerDeps {
   /** Revocation pin, see logWaterForTrainee. */
@@ -189,6 +211,49 @@ function registerDiaryTools(
         )
     );
   }
+  if (scopes.includes('diary:read')) {
+    server.registerTool(
+      'get_meal_history',
+      {
+        title: 'Get the edit history of a meal',
+        description: `History events of one meal (who changed what, when) with ids you can pass to restore_meal_history. ${DATA_NOTE}`,
+        inputSchema: { meal_slot_id: z.string().min(1).max(60), date: z.string().optional().describe(DATE_DESC) },
+        annotations: readOnly,
+      },
+      async (a) => guarded('get_meal_history', deps, async () => asToolResult('get_meal_history', await getMealHistoryForAgent(traineeId, a, ctx), deps, (r) => `${(r.events as unknown[]).length} history events.`))
+    );
+    server.registerTool(
+      'get_steps',
+      {
+        title: 'Get daily steps',
+        description:
+          'Daily steps for up to 31 days (default: last 7). IMPORTANT: steps reach the account only when the user opens the SPOT app on their device, so recent days (especially today) may be missing or outdated. Say so to the user instead of treating a missing value as zero. Agents cannot set steps.',
+        inputSchema: { from: z.string().optional(), to: z.string().optional() },
+        annotations: readOnly,
+      },
+      async (a) => guarded('get_steps', deps, async () => asToolResult('get_steps', await getStepsForAgent(traineeId, a, ctx), deps, (r) => `Steps for ${(r.days as unknown[]).length} days. ${r.note}`))
+    );
+    server.registerTool(
+      'get_body_overview',
+      {
+        title: 'Goals, weight history, measurements and check-ins',
+        description: `The user's goal, current and target weight, activity targets, weight history, body measurements, weekly check-ins, and which of weight / measurements / check-in are open for entry on a date (the coach schedules them). ${DATA_NOTE}`,
+        inputSchema: { date: z.string().optional().describe(DATE_DESC) },
+        annotations: readOnly,
+      },
+      async (a) => guarded('get_body_overview', deps, async () => asToolResult('get_body_overview', await getBodyOverviewForAgent(traineeId, a, ctx), deps, () => 'Body overview.'))
+    );
+    server.registerTool(
+      'export_meals',
+      {
+        title: 'Export meals with item detail',
+        description: `All meals (every item with grams and macros, including components of groups) for up to 31 days. ${DATA_NOTE}`,
+        inputSchema: { from: z.string(), to: z.string() },
+        annotations: readOnly,
+      },
+      async (a) => guarded('export_meals', deps, async () => asToolResult('export_meals', await exportMealsForAgent(traineeId, a, ctx), deps, (r) => `${(r.days as unknown[]).length} days with meals.`))
+    );
+  }
   if (scopes.includes('foods:read')) {
     server.registerTool(
       'search_food',
@@ -276,6 +341,89 @@ function registerDiaryTools(
         guarded('log_metrics', deps, async () =>
           asToolResult('log_metrics', await logMetricsForAgent(traineeId, args, ctx), deps, (r) => (r.replayed ? 'Already recorded.' : `Saved metrics for ${r.date}.`))
         )
+    );
+    const wAnn = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+    const IDEM = z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC);
+    server.registerTool(
+      'update_food_item',
+      {
+        title: 'Edit an existing food item (or a component inside a group)',
+        description:
+          'Change an item of a meal: name, grams, calories, protein, carbs, fat, item_time. Changing grams alone scales the macros proportionally (and every component of a group). Explicit calories/protein/carbs/fat override. To edit a part of a group give component_path (component ids from the top-level item down; ids are in get_day items/components). Editing a component re-sums its parent group. Confirm the change with the user first. Every edit is in the meal history and can be restored.',
+        inputSchema: {
+          meal_slot_id: z.string().min(1).max(60),
+          item_id: z.string().min(1).max(80),
+          component_path: z.array(z.string().max(80)).max(4).optional().describe('Component ids below item_id, outermost first'),
+          idempotency_key: IDEM,
+          date: z.string().optional().describe(DATE_DESC),
+          name: z.string().max(80).optional(),
+          grams: z.number().min(1).max(20000).optional(),
+          calories: z.number().min(0).max(15000).optional(),
+          protein: z.number().min(0).max(2000).optional(),
+          carbs: z.number().min(0).max(2000).optional(),
+          fat: z.number().min(0).max(2000).optional(),
+          item_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable().optional().describe('HH:MM, or null to clear'),
+        },
+        annotations: wAnn,
+      },
+      async (a) => guarded('update_food_item', deps, async () => asToolResult('update_food_item', await updateFoodItemForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already recorded.' : `Updated. Meal total: ${(r.slot_totals as { calories: number }).calories} kcal.`)))
+    );
+    server.registerTool(
+      'set_meal_time',
+      {
+        title: 'Set or clear the time of a meal',
+        description: 'Set the time (HH:MM) of a whole meal, or null to clear it.',
+        inputSchema: { meal_slot_id: z.string().min(1).max(60), meal_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable(), idempotency_key: IDEM, date: z.string().optional().describe(DATE_DESC) },
+        annotations: wAnn,
+      },
+      async (a) => guarded('set_meal_time', deps, async () => asToolResult('set_meal_time', await setMealTimeForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already recorded.' : 'Meal time saved.')))
+    );
+    server.registerTool(
+      'restore_meal_history',
+      {
+        title: 'Restore a meal to an earlier version',
+        description: 'Bring a meal back to a snapshot from get_meal_history (items and meal time). The current version stays in the history. Confirm with the user first.',
+        inputSchema: { meal_slot_id: z.string().min(1).max(60), history_entry_id: z.string().min(1).max(80), idempotency_key: IDEM, date: z.string().optional().describe(DATE_DESC) },
+        annotations: { ...wAnn, destructiveHint: true },
+      },
+      async (a) => guarded('restore_meal_history', deps, async () => asToolResult('restore_meal_history', await restoreMealHistoryForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already restored.' : 'Restored.')))
+    );
+    server.registerTool(
+      'add_cardio_session',
+      {
+        title: 'Log a walk or run',
+        description: 'Add one cardio session to a day: intensity slow-walk | fast-walk | slow-run | fast-run, duration in whole minutes, optional distance in km (dropped if the speed is impossible).',
+        inputSchema: { intensity: z.enum(['slow-walk', 'fast-walk', 'slow-run', 'fast-run']), duration_minutes: z.number().int().min(1).max(600), distance_km: z.number().min(0.1).max(200).optional(), idempotency_key: IDEM, date: z.string().optional().describe(DATE_DESC) },
+        annotations: wAnn,
+      },
+      async (a) => guarded('add_cardio_session', deps, async () => asToolResult('add_cardio_session', await addCardioSessionForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already recorded.' : `Added. Cardio today: ${r.total_minutes} min.`)))
+    );
+    server.registerTool(
+      'remove_cardio_session',
+      {
+        title: 'Remove a cardio session',
+        description: 'Remove one cardio session by id (from get_day.cardio.sessions). Confirm with the user first.',
+        inputSchema: { session_id: z.string().min(1).max(40), idempotency_key: IDEM, date: z.string().optional().describe(DATE_DESC) },
+        annotations: { ...wAnn, destructiveHint: true },
+      },
+      async (a) => guarded('remove_cardio_session', deps, async () => asToolResult('remove_cardio_session', await removeCardioSessionForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already removed.' : 'Removed.')))
+    );
+    server.registerTool(
+      'log_body',
+      {
+        title: 'Log weigh-in, body measurements or a weekly check-in',
+        description:
+          'Save a weigh-in (added to the weight history), body measurements (cm) and/or a weekly check-in (energy, hunger, sleep quality 1-5, optional note) for today or up to 14 days back. Each is allowed only if the coach has opened it for that date (see get_body_overview.open_for_date), otherwise NOT_OPEN. Saving again for the same date replaces that date.',
+        inputSchema: {
+          idempotency_key: IDEM,
+          date: z.string().optional().describe(DATE_DESC),
+          weight_kg: z.number().min(25).max(300).optional(),
+          measurements: z.object({ chest_cm: z.number().min(1).max(300).optional(), waist_navel_cm: z.number().min(1).max(300).optional(), arm_cm: z.number().min(1).max(300).optional(), thigh_cm: z.number().min(1).max(300).optional() }).optional(),
+          check_in: z.object({ energy: z.number().int().min(1).max(5), hunger: z.number().int().min(1).max(5), sleep_quality: z.number().int().min(1).max(5), note: z.string().max(600).optional(), weight_kg: z.number().min(25).max(300).optional() }).optional(),
+        },
+        annotations: wAnn,
+      },
+      async (a) => guarded('log_body', deps, async () => asToolResult('log_body', await logBodyForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already recorded.' : `Saved for ${r.date}.`)))
     );
   }
 }
