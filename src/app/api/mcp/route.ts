@@ -24,7 +24,7 @@ import { checkRateLimit, getClientIp } from '@/lib/serverAuth';
 import { consumePersistentRateLimitsSql } from '@/lib/supabase';
 import { readJsonBounded } from '@/lib/boundedBody';
 import { createMcpServer } from '@/lib/mcpServer';
-import { mediaToolsEnabled } from '@/lib/mcpMedia';
+import { MAX_AGENT_IMAGE_BYTES, mediaToolsEnabled } from '@/lib/mcpMedia';
 import { agentTokensEnabled, authenticateAgentToken, AGENT_TOKEN_PREFIX, type AgentAuthResult } from '@/lib/agentTokens';
 import { withTelemetryHandler, type ApiTelemetryContext } from '@/lib/telemetry/withApiTelemetry';
 
@@ -35,8 +35,9 @@ export const maxDuration = 60;
 export const fetchCache = 'force-no-store';
 
 const MAX_BODY_BYTES = 16 * 1024;
-// Only tokens that may upload images get a larger body (Vercel's own request limit is 4.5 MB).
-const MAX_IMAGE_BODY_BYTES = 4_400_000;
+// Only tokens that may upload images get a larger body: base64 of MAX_AGENT_IMAGE_BYTES (x4/3) plus the JSON-RPC
+// envelope. Kept close to the image cap: every byte of a request crosses Vercel (Fast Origin Transfer budget).
+const MAX_IMAGE_BODY_BYTES = Math.ceil((MAX_AGENT_IMAGE_BYTES * 4) / 3) + 64 * 1024;
 const MIN_TOKEN_LENGTH = 32;
 const MIN_DISTINCT_CHARS = 10;
 const TOKEN_CHARSET = /^[A-Za-z0-9._~+/=-]+$/;

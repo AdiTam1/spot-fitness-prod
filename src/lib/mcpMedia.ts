@@ -33,8 +33,14 @@ const KIND_BY_PURPOSE: Record<UploadPurpose, string> = { general: AGENT_UPLOAD_K
 // number is what bounds the Vercel transfer, so an hourly sub-limit would only slow people down.
 const UPLOADS_PER_HOUR = 40;
 const UPLOADS_PER_DAY = 40;
-const VIEWS_PER_HOUR = 100;
-const VIEWS_PER_DAY = 100;
+const VIEWS_PER_HOUR = 30;
+const VIEWS_PER_DAY = 30;
+/**
+ * Largest image an agent may upload. Every byte of it passes through Vercel (Fast Origin Transfer, ~10 GB/month for the
+ * whole app), so it is much smaller than the app's own 3.5 MB: a phone photo resized to 1280-1600 px JPEG is 0.2-0.6 MB.
+ * Worst case per trainee: 40 uploads x ~2 MB of base64 = ~80 MB/day; typical use is a few MB.
+ */
+export const MAX_AGENT_IMAGE_BYTES = 1_500_000;
 
 /** Emergency switch for everything that moves image bytes through /api/mcp (Vercel transfer budget): MCP_MEDIA_DISABLED=true. */
 export function mediaToolsEnabled(): boolean {
@@ -42,7 +48,7 @@ export function mediaToolsEnabled(): boolean {
 }
 /** Stored images are normalised to this size: keeps storage, AI payloads and the bytes that travel back to agents small. */
 const STORE_MAX_SIDE = 1600;
-const VIEW_MAX_SIDE = 1024;
+const VIEW_MAX_SIDE = 768;
 
 /**
  * Shared (database-backed) per-trainee budget for image traffic, on top of the in-memory per-instance limiter and the
@@ -106,12 +112,12 @@ export function ownImagePath(traineeId: string, imageId: unknown): string | null
   return p;
 }
 
-export function decodeBase64Image(raw: string): { buffer: Buffer; mime: string } | null {
+export function decodeBase64Image(raw: string, maxBytes: number = MAX_MEAL_MEDIA_BYTES): { buffer: Buffer; mime: string } | null {
   const m = /^data:[^;,]+(?:;[^,;]+)*;base64,/i.exec(raw);
   const b64 = (m ? raw.slice(m[0].length) : raw).replace(/\s+/g, '');
-  if (!b64 || b64.length > Math.ceil((MAX_MEAL_MEDIA_BYTES * 4) / 3) + 8 || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(b64)) return null;
+  if (!b64 || b64.length > Math.ceil((maxBytes * 4) / 3) + 8 || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(b64)) return null;
   const buffer = Buffer.from(b64, b64.includes('-') || b64.includes('_') ? 'base64url' : 'base64');
-  if (buffer.length < 12 || buffer.length > MAX_MEAL_MEDIA_BYTES) return null;
+  if (buffer.length < 12 || buffer.length > maxBytes) return null;
   const mime = detectSafeImageMimeFromBuffer(buffer);
   return mime ? { buffer, mime } : null;
 }
@@ -124,11 +130,13 @@ export async function uploadImageForAgent(
 ): Promise<DiaryResult<{ image_id: string; bytes: number; mime_type: string }>> {
   const loaded = await loadForRead(traineeId, ctx, now, 'media:write' as AgentScope, NO_DAYS);
   if (!loaded.ok) return loaded;
-  const img = decodeBase64Image(String(input.data_base64 ?? ''));
-  if (!img) return fail('INVALID_INPUT', `data_base64 must be a JPEG/PNG/WebP/HEIC image up to ${Math.round(MAX_MEAL_MEDIA_BYTES / 1e5) / 10} MB (raw base64 or a data: URL)`);
+  // Charged BEFORE decoding: the bytes already crossed Vercel, so a failed attempt costs as much as a good one, and an
+  // agent retrying a broken file must run out of attempts instead of resending megabytes forever.
   if (!(await imageBudgetOk(traineeId, 'up'))) {
-    return fail('UNAVAILABLE', `Image upload limit reached (${UPLOADS_PER_HOUR} per hour, ${UPLOADS_PER_DAY} per day). Try again later.`);
+    return fail('UNAVAILABLE', `Image upload limit reached (${UPLOADS_PER_HOUR} per hour, ${UPLOADS_PER_DAY} per day, failed attempts included). Do not retry today.`);
   }
+  const img = decodeBase64Image(String(input.data_base64 ?? ''), MAX_AGENT_IMAGE_BYTES);
+  if (!img) return fail('INVALID_INPUT', `data_base64 must be a JPEG/PNG/WebP/HEIC image up to ${MAX_AGENT_IMAGE_BYTES / 1e6} MB (raw base64 or a data: URL). Resize to 1280 px on the long side and re-encode as JPEG before retrying; do not resend the same file.`)
   const normalised = await normaliseForStorage(img);
   const date = getTodayIso().replace(/[^0-9-]/g, '') || 'misc';
   const kind = KIND_BY_PURPOSE[input.purpose && Object.hasOwn(KIND_BY_PURPOSE, input.purpose) ? input.purpose : 'general'];
@@ -150,13 +158,13 @@ async function normaliseForStorage(img: { buffer: Buffer; mime: string }): Promi
 
 export async function downscaleForAgent(stored: { buffer: Buffer; mime: string }): Promise<{ buffer: Buffer; mime: string }> {
   try {
-    return { buffer: await sharp(stored.buffer).rotate().resize({ width: VIEW_MAX_SIDE, height: VIEW_MAX_SIDE, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 72 }).toBuffer(), mime: 'image/jpeg' };
+    return { buffer: await sharp(stored.buffer).rotate().resize({ width: VIEW_MAX_SIDE, height: VIEW_MAX_SIDE, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 65 }).toBuffer(), mime: 'image/jpeg' };
   } catch {
     return stored; // keep the original bytes if the decoder cannot handle the format (e.g. HEIC without libheif)
   }
 }
 
-/** Image for the agent to look at: downscaled JPEG (long side <= 1280) so it costs few tokens. */
+/** Image for the agent to look at: downscaled JPEG (long side <= 768, ~50-80 KB) so it costs few tokens and little transfer. */
 export async function getImageForAgent(
   traineeId: string,
   input: { image_id: string },
@@ -165,9 +173,9 @@ export async function getImageForAgent(
 ): Promise<DiaryResult<{ image_id: string; mime_type: string; data_base64: string }>> {
   const loaded = await loadForRead(traineeId, ctx, now, 'media:read' as AgentScope, NO_DAYS);
   if (!loaded.ok) return loaded;
-  if (!(await imageBudgetOk(traineeId, 'view'))) return fail('UNAVAILABLE', 'Image viewing limit reached for now. Try again later.');
   const path = ownImagePath(traineeId, input.image_id);
   if (!path) return fail('INVALID_INPUT', 'image_id is not valid');
+  if (!(await imageBudgetOk(traineeId, 'view'))) return fail('UNAVAILABLE', 'Image viewing limit reached for now. Try again later.');
   const stored = await loadStoredImage(path);
   if (!stored) return fail('NOT_FOUND', 'Image not found');
   const { buffer: out, mime } = await downscaleForAgent(stored);

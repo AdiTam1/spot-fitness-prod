@@ -286,8 +286,19 @@ describe('payload sizes (Vercel Fast Origin Transfer)', () => {
     const x = await makeUser();
     await addFood(x);
     const sharp = (await import('sharp')).default;
-    const big = (await sharp({ create: { width: 2400, height: 1800, channels: 3, background: '#888', noise: { type: 'gaussian', mean: 128, sigma: 50 } } }).jpeg({ quality: 85 }).toBuffer());
-    assert.ok(big.length > 1_000_000 && big.length < 3_400_000, `test image ${big.length}`);
+    const noisy = (w: number, h: number, q: number) => sharp({ create: { width: w, height: h, channels: 3, background: '#888', noise: { type: 'gaussian', mean: 128, sigma: 50 } } }).jpeg({ quality: q }).toBuffer();
+    // An agent image above the agent cap (1.5 MB) is refused: every byte of it crosses Vercel.
+    const tooBig = await noisy(2400, 1800, 85);
+    assert.ok(tooBig.length > 1_500_000, `test image ${tooBig.length}`);
+    const refusedRes = await rpc('tools/call', { name: 'upload_image', arguments: { data_base64: tooBig.toString('base64'), purpose: 'meal' } }, x.token);
+    assert.equal(refusedRes.status, 413, 'the route refuses the body before any work');
+    // Just under the body limit but over the image cap: the tool refuses it and tells the agent what to do.
+    const overCap = Buffer.concat([await noisy(1600, 1200, 80), Buffer.alloc(1_000_000, 1)]).subarray(0, 1_510_000);
+    const refused = await call(x.token, 'upload_image', { data_base64: overCap.toString('base64'), purpose: 'meal' });
+    assert.equal(refused.isError, true);
+    assert.match(refused.raw, /1\.5 MB/);
+    const big = await noisy(1600, 1200, 80);
+    assert.ok(big.length > 500_000 && big.length < 1_500_000, `test image ${big.length}`);
     const up = await call(x.token, 'upload_image', { data_base64: big.toString('base64'), purpose: 'meal' });
     assert.equal(up.isError, false, up.raw.slice(0, 200));
     // pure noise is the worst case for JPEG; real photos come out at roughly 150-400 KB
@@ -309,7 +320,7 @@ describe('payload sizes (Vercel Fast Origin Transfer)', () => {
     await measure('get_preferences', 'get_preferences', {});
     console.log('PAYLOAD_BYTES', JSON.stringify(sizes));
     for (const [k2, v] of Object.entries(sizes)) {
-      const cap = k2.startsWith('get_image') || k2.startsWith('get_meal_photo') ? 250_000 : 60_000;
+      const cap = k2.startsWith('get_image') || k2.startsWith('get_meal_photo') ? 150_000 : 60_000;
       assert.ok(v < cap, `${k2} answered ${v} bytes (cap ${cap})`);
     }
   });

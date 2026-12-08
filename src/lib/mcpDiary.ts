@@ -312,7 +312,8 @@ export async function searchFoodForAgent(
   // Scope check needs the live trainee; the public catalog holds no personal data, custom foods are the trainee's own.
   let t: TraineeProfile | null | undefined;
   try {
-    t = await getSingleTraineeFromServer(traineeId);
+    // No days needed (custom foods live outside the logs): skip loading the whole diary.
+    t = await getSingleTraineeWindowFromServer(traineeId, NO_DAYS.from, NO_DAYS.to);
   } catch {
     return fail('UNAVAILABLE', 'Temporarily unavailable');
   }
@@ -453,7 +454,7 @@ export async function resolveCatalog(id: string, traineeId?: string): Promise<Fo
   const clean = String(id || '').trim().slice(0, 120);
   if (!clean) return null;
   if (traineeId && clean.startsWith('cfood')) {
-    const t = await getSingleTraineeFromServer(traineeId);
+    const t = await getSingleTraineeWindowFromServer(traineeId, NO_DAYS.from, NO_DAYS.to);
     const mine = t?.customFoods?.find((c) => c.id === clean);
     if (mine) return mine as unknown as FoodCatalogItem;
   }

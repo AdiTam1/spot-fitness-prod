@@ -629,7 +629,7 @@ function registerAiMediaTools(
       {
         title: 'Upload an image',
         description:
-          'Hand over one image of the user (a meal photo, a nutrition label, a barcode) as base64 and get back an image_id for analyze_meal and other tools. Send the image once, not again for every call. JPEG, PNG, WebP or HEIC, up to about 3 MB (downscale first, 1280 px on the long side is plenty). Up to 30 uploads per hour. The server checks the real file type; the declared type is ignored.',
+          'Hand over one image of the user (a meal photo, a nutrition label, a barcode) as base64 and get back an image_id for analyze_meal and other tools. Send the image once, not again for every call. JPEG, PNG, WebP or HEIC, up to 1.5 MB: always resize to 1280 px on the long side and JPEG first (a phone photo is then about 0.3 MB). Up to 40 uploads a day, failed attempts included; never resend a file that was refused. The server checks the real file type; the declared type is ignored.',
         inputSchema: {
           data_base64: z.string().min(100).describe('Base64 of the image bytes (a data: URL is also accepted)'),
           purpose: z.enum(['general', 'chat', 'meal']).optional().describe('general (default): for analysis and barcode reading, deleted after a day. chat: an image you will attach to a message to the coach. meal: a photo to attach to a logged meal. The purpose cannot be changed later; upload again for another use.'),
