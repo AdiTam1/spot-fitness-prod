@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { coachAlertBatchingEnabled, flushDueCoachAlerts } from '@/lib/coachAlertQueue';
+import { flushDueCoachAlerts } from '@/lib/coachAlertQueue';
 import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 
 export const runtime = 'nodejs';
@@ -12,7 +12,7 @@ export const maxDuration = 60;
  * GET /api/cron/coach-alerts
  * Sends the coach alerts whose wait (3 min app / 5 min agent) is over, one merged push per trainee.
  * Vercel Hobby cron is daily only, so call this about once a minute from a Coolify scheduled task
- * (docs/HETZNER_WORKER_COOLIFY.md) with `Authorization: Bearer $CRON_SECRET`. Does nothing unless COACH_ALERT_BATCHING=true.
+ * (docs/HETZNER_WORKER_COOLIFY.md) with `Authorization: Bearer $CRON_SECRET`.
  */
 export const GET = withTelemetryHandler(
   '/api/cron/coach-alerts',
@@ -37,7 +37,6 @@ export const GET = withTelemetryHandler(
       ctx.setErrorCode('UNAUTHORIZED', 'Unauthorized');
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
-    if (!coachAlertBatchingEnabled()) return NextResponse.json({ ok: true, skipped: true, reason: 'COACH_ALERT_BATCHING is not enabled' });
     try {
       const res = await flushDueCoachAlerts({ limit: 100 });
       return NextResponse.json({ ok: true, ...res });

@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
-import { coachAlertBatchingEnabled, flushDueCoachAlerts } from '@/lib/coachAlertQueue';
+import { flushDueCoachAlerts } from '@/lib/coachAlertQueue';
 import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 
 export const runtime = 'nodejs';
@@ -57,7 +57,7 @@ export const GET = withTelemetryHandler(
     }
 
     // Backstop for the coach alert queue (the minute-by-minute caller is a Coolify task): never leave alerts waiting a day.
-    if (coachAlertBatchingEnabled()) await flushDueCoachAlerts({ limit: 100 }).catch(() => undefined);
+    await flushDueCoachAlerts({ limit: 100 }).catch(() => undefined);
 
     const { data, error } = await supabase.rpc('rollup_and_prune_telemetry');
     if (error) {

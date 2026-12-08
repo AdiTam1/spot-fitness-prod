@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import type { TraineeProfile } from '@/types/nutrition';
 import type { DetectedCoachAlertEvent } from '../coachAlertDetector';
 
-const env = process.env as Record<string, string | undefined>;
 const T = { id: 'tr1', name: 'Dana' } as unknown as TraineeProfile;
 const ev = (text: string, type: DetectedCoachAlertEvent['type'] = 'meals', date = '2026-12-08'): DetectedCoachAlertEvent => ({ type, emoji: 'x', text, date });
 const MIN = 60_000;
@@ -19,17 +18,15 @@ describe('coach alert batching', () => {
     q.setCoachAlertBackendForTests(mem);
     q.setCoachNotifierForTests(async ({ trainee, events }) => { sent.push({ traineeId: trainee.id, events }); });
     q.setCoachTraineeLoaderForTests(async (id) => ({ id, name: 'Dana' } as unknown as TraineeProfile));
-    env.COACH_ALERT_BATCHING = 'true';
   });
   afterEach(() => {
-    delete env.COACH_ALERT_BATCHING;
     q.setCoachAlertBackendForTests(null);
     q.setCoachNotifierForTests(null);
     q.setCoachTraineeLoaderForTests(null);
   });
 
-  it('is off by default: alerts go out immediately, nothing is queued', async () => {
-    delete env.COACH_ALERT_BATCHING;
+  it('without a database (local-file dev mode) alerts go out immediately, nothing is queued', async () => {
+    q.setCoachAlertBackendForTests(null);
     await q.enqueueCoachAlerts({ trainee: T, events: [ev('a')], source: 'app' });
     assert.equal(sent.length, 1);
     assert.equal(mem.size(), 0);

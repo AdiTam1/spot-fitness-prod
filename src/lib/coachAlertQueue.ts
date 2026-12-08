@@ -1,13 +1,13 @@
 /**
  * Coach alert batching. Trainee activity alerts (meal, weight, workout, cardio, water) used to go out one push per save.
- * With COACH_ALERT_BATCHING=true they wait in a queue and go out as ONE merged push per trainee:
+ * They wait in a queue and go out as ONE merged push per trainee:
  *   - after 3 minutes when the activity came from the app UI,
  *   - after 5 minutes when it came from an AI agent (MCP), which saves one item per call and often reports a whole day.
  * The window is fixed from the first pending event (the earliest due time wins), so constant activity cannot postpone it.
  *
  * Delivery needs something that calls `GET /api/cron/coach-alerts` about once a minute (Coolify scheduled task; Vercel Hobby
  * cron is daily only). Backstops: every enqueue also flushes whatever is already due, and the daily telemetry cron flushes.
- * Without the flag nothing changes: alerts are sent immediately, as before.
+ * If the queue is unavailable (e.g. migration 20261209 not applied yet) alerts are sent immediately, as before; local-file dev mode (no DB) also sends immediately.
  * Delivery is at-most-once: rows are claimed (deleted) before sending, so a crash mid-send drops that alert instead of repeating it.
  */
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
@@ -19,8 +19,9 @@ export type CoachAlertSource = 'app' | 'mcp';
 export const COACH_ALERT_DELAY_MS: Record<CoachAlertSource, number> = { app: 3 * 60_000, mcp: 5 * 60_000 };
 const MAX_PER_TYPE = 2;
 
+/** Batching needs a durable queue: always on with Supabase; local-file dev mode (no DB) sends immediately. */
 export function coachAlertBatchingEnabled(): boolean {
-  return process.env.COACH_ALERT_BATCHING === 'true';
+  return Boolean(backendOverride) || Boolean(isSupabaseConfigured && supabase);
 }
 
 type Notifier = (params: { trainee: TraineeProfile; events: DetectedCoachAlertEvent[]; origin?: string }) => Promise<void>;

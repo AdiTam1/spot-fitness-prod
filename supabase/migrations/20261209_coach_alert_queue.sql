@@ -1,5 +1,5 @@
 -- Coach alert batching: trainee activity alerts wait here (3 min for the app, 5 min for AI agents) and go out merged.
--- Only used when COACH_ALERT_BATCHING=true; without this migration the app keeps sending alerts immediately.
+-- Without this migration the app keeps sending alerts immediately.
 create table if not exists public.coach_alert_queue (
   trainee_id text primary key,
   due_at timestamptz not null,
