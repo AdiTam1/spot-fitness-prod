@@ -71,8 +71,8 @@ import {
   detectTraineeActivityEvents,
 } from '@/lib/coachAlertEngine';
 import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
-import { DEFAULT_WORKOUT_TYPES, dedupeWorkoutTypes } from '@/lib/workoutTypes';
-import { revertDisallowedTraineeLogChanges, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
+import { DEFAULT_WORKOUT_TYPES, catalogFor, dedupeWorkoutTypes, mergeWorkoutCatalog, stampWorkoutLog } from '@/lib/workoutTypes';
+import { revertDisallowedTraineeLogChanges, stampWorkoutTypeIds, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
 import {
   buildPlanMealChangeSummary,
   detectCoachChangedLoggedMeals,
@@ -2883,7 +2883,7 @@ async function handleDataPost(
           if (!rawWl || typeof rawWl !== 'object') {
             delete nextDay.workoutLog;
           } else {
-            nextDay.workoutLog = {
+            nextDay.workoutLog = stampWorkoutLog(t, curDay.workoutLog, {
               completed: Boolean(rawWl.completed),
               ...(rawWl.workoutType
                 ? { workoutType: sanitizeText(rawWl.workoutType, 60) }
@@ -2896,7 +2896,7 @@ async function handleDataPost(
                   }
                 : {}),
               ...(rawWl.note ? { note: sanitizeText(rawWl.note, 240) } : {}),
-            };
+            });
           }
         }
         if ('cardioLog' in rawPatch) {
@@ -3431,10 +3431,14 @@ async function handleDataPost(
       await updateTraineeAtomic(session.id, (existing) => {
         prevTraineeSnapshot = existing;
         const todayBlocked = (existing.blockedDates || []).includes(getTodayIso());
-        const mergedLogs = revertDisallowedTraineeLogChanges(
+        const mergedLogs = stampWorkoutTypeIds(
           existing,
-          mergeLogsPreservingPendingAi(existing, traineeInput.logs, true),
-          getTodayIso()
+          existing.logs,
+          revertDisallowedTraineeLogChanges(
+            existing,
+            mergeLogsPreservingPendingAi(existing, traineeInput.logs, true),
+            getTodayIso()
+          )
         );
         // meals this client never touched but holds in an older version must not overwrite the other side's edit
         const staleGuard = reconcileIncomingLogs(existing.logs, mergedLogs || {});
@@ -3890,11 +3894,8 @@ async function handleDataPost(
           14,
           4
         ),
-        workoutTypes: Array.isArray(incoming.workoutTypes)
-          ? dedupeWorkoutTypes(
-              incoming.workoutTypes.map((w: unknown) => sanitizeText(w, 40))
-            ).slice(0, 15)
-          : [...DEFAULT_WORKOUT_TYPES],
+        // Labels (and the catalog derived from them) are filled in inside the atomic updater below.
+        workoutTypes: [] as string[],
         weeklyCardioTarget: sanitizeNumber(
           incoming.weeklyCardioTarget,
           0,
@@ -3933,12 +3934,30 @@ async function handleDataPost(
         ),
       };
 
-      await updateTraineeAtomic(traineeId, (t) => ({
-        ...t,
-        activityTargets: nextTargets,
-      }));
+      // Workout types: the labels the coach sent are the source of truth for WHICH types exist; a catalog from the
+      // client only supplies id hints (rename), and only when it describes exactly the same labels (a stale catalog
+      // next to fresh labels is ignored). Ids are never taken from the client unless they already exist for this trainee.
+      const sentLabels: string[] = Array.isArray(incoming.workoutTypes)
+        ? dedupeWorkoutTypes(incoming.workoutTypes.map((w: unknown) => sanitizeText(w, 40))).slice(0, 15)
+        : [...DEFAULT_WORKOUT_TYPES];
+      const sentCatalog: { id?: unknown; label: string }[] = Array.isArray(incoming.workoutTypeCatalog)
+        ? incoming.workoutTypeCatalog
+            .map((e: { id?: unknown; label?: unknown }) => ({ id: e?.id, label: sanitizeText(e?.label, 40) }))
+            .filter((e: { label: string }) => e.label)
+        : [];
+      const sameLabelSet =
+        sentCatalog.length === sentLabels.length &&
+        sentCatalog.every((e) => sentLabels.some((l) => l.trim().toLowerCase() === e.label.trim().toLowerCase()));
+      const incomingTypes = sameLabelSet ? sentCatalog : sentLabels.map((label) => ({ label }));
 
-      return NextResponse.json({ ok: true, activityTargets: nextTargets });
+      let savedTargets = nextTargets as typeof nextTargets & { workoutTypeCatalog?: { id: string; label: string }[] };
+      await updateTraineeAtomic(traineeId, (t) => {
+        const catalog = mergeWorkoutCatalog(catalogFor(t), incomingTypes);
+        savedTargets = { ...nextTargets, workoutTypes: catalog.map((e) => e.label), workoutTypeCatalog: catalog };
+        return { ...t, activityTargets: savedTargets };
+      });
+
+      return NextResponse.json({ ok: true, activityTargets: savedTargets });
     }
 
     // ניהול ימי תשקיף (Observation Days) ומתג חישוב ביעדים ע"י המאמן
@@ -4265,7 +4284,7 @@ async function handleDataPost(
 
       await updateTraineeAtomic(traineeInput.id, (t) => {
         prevSnapshot = t;
-        const mergedLogsRaw = mergeLogsPreservingPendingAi(t, traineeInput.logs);
+        const mergedLogsRaw = stampWorkoutTypeIds(t, t.logs, mergeLogsPreservingPendingAi(t, traineeInput.logs));
         const nowIso = new Date().toISOString();
         // meals this coach client never touched but holds in an older version must not overwrite the trainee's edit
         const staleGuard = reconcileIncomingLogs(t.logs, mergedLogsRaw || {});

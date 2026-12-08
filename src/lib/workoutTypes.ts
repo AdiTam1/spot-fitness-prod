@@ -198,3 +198,22 @@ export function isWorkoutTypeSelected(
   if (log.workoutTypeId) return log.workoutTypeId === entry.id;
   return Boolean(log.workoutType) && normalizeWorkoutLabel(log.workoutType!) === normalizeWorkoutLabel(entry.label);
 }
+
+/**
+ * Server-owned `workoutTypeId`: whatever the client sent is dropped and recomputed.
+ *  - the day already stored the same label with an id -> keep that id (history stays attached even if the coach later removes the type)
+ *  - otherwise the id of the matching catalog entry
+ *  - no match (legacy / removed / free text kept as "current") -> no id; readers fall back to the label
+ */
+export function stampWorkoutLog(t: CatalogHolder, stored: DailyWorkoutLog | undefined, next: DailyWorkoutLog | undefined): DailyWorkoutLog | undefined {
+  if (!next || typeof next !== 'object') return next;
+  const { workoutTypeId: _clientId, ...rest } = next;
+  void _clientId;
+  const label = typeof rest.workoutType === 'string' ? rest.workoutType.trim() : '';
+  if (!label) return rest;
+  if (stored?.workoutTypeId && stored.workoutType && normalizeWorkoutLabel(stored.workoutType) === normalizeWorkoutLabel(label)) {
+    return { ...rest, workoutTypeId: stored.workoutTypeId };
+  }
+  const hit = resolveWorkoutType(t, { label });
+  return hit ? { ...rest, workoutTypeId: hit.id } : rest;
+}

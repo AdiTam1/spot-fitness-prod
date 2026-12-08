@@ -258,6 +258,8 @@ describe('writes', () => {
     await setTypes([]);
     assert.equal((await logToday({ completed: true, type: 'full body' })).data!.workout.type, 'Full Body');
     assert.equal((await logToday({ completed: true, type: 'Yoga' })).isError, true);
+    // the server stamps the stable id next to the label (default type -> fixed id)
+    assert.equal((await store.getSingleTraineeFromServer(traineeId))!.logs[today].workoutLog!.workoutTypeId, 'full_body');
   });
 
   it('writes follow the coach window (activeDateRange, observation lock) and the weigh-in schedule', async () => {

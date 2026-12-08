@@ -3,8 +3,10 @@
  * Pure functions: each returns a Hebrew error message (the app's UI language) or null when the write is allowed.
  */
 import { addDaysIso, getResolvedTraineeDateRange, isDateActiveForTrainee, isMetricScheduledForDate, isTodayObservationRestricted } from '@/lib/dateUtils';
-import { matchWorkoutType } from '@/lib/workoutTypes';
+import { matchWorkoutType, stampWorkoutLog } from '@/lib/workoutTypes';
 import type { TraineeProfile } from '@/types/nutrition';
+
+type DailyLog = TraineeProfile['logs'][string];
 
 /**
  * Extra days before the coach's window that are still accepted. The offline outbox replays a save later, possibly after
@@ -37,6 +39,36 @@ export function traineeWorkoutTypeError(t: Pick<TraineeProfile, 'activityTargets
   return matchWorkoutType(t, clean) ? null : 'סוג האימון הזה אינו ברשימה שהמאמן הגדיר';
 }
 
+/** `workoutTypeId` is server-owned: a client that does not know it must not make an unchanged day look edited. */
+function sameIgnoringServerFields(a: DailyLog, b: DailyLog): boolean {
+  const strip = (d: DailyLog) => {
+    if (!d.workoutLog || d.workoutLog.workoutTypeId === undefined) return d;
+    const { workoutTypeId: _id, ...wl } = d.workoutLog;
+    void _id;
+    return { ...d, workoutLog: wl };
+  };
+  return JSON.stringify(strip(a)) === JSON.stringify(strip(b));
+}
+
+/** Re-derives `workoutTypeId` for every day whose workout log changed or lacks one (full-save paths). Never touches other fields. */
+export function stampWorkoutTypeIds(
+  t: Pick<TraineeProfile, 'activityTargets'>,
+  stored: TraineeProfile['logs'] | undefined,
+  next: TraineeProfile['logs']
+): TraineeProfile['logs'] {
+  if (!next) return next;
+  let out: TraineeProfile['logs'] | null = null;
+  for (const [dateKey, day] of Object.entries(next)) {
+    if (!day?.workoutLog || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) continue;
+    const stamped = stampWorkoutLog(t, stored?.[dateKey]?.workoutLog, day.workoutLog);
+    if (JSON.stringify(stamped) !== JSON.stringify(day.workoutLog)) {
+      out = out || { ...next };
+      out[dateKey] = { ...day, workoutLog: stamped };
+    }
+  }
+  return out || next;
+}
+
 /**
  * Full-save path (`trainee-self-update`): the client sends every day, so a day that differs from the stored one is a change.
  * Changes to days the trainee may not edit, and workout types / weights the coach closed, are undone; everything else passes.
@@ -50,7 +82,7 @@ export function revertDisallowedTraineeLogChanges(
   for (const [dateKey, day] of Object.entries(incoming || {})) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || !day) continue;
     const stored = existing.logs?.[dateKey];
-    if (stored && JSON.stringify(stored) === JSON.stringify(day)) continue;
+    if (stored && sameIgnoringServerFields(stored, day)) continue;
     if (traineeDateWriteError(existing, dateKey, todayIso)) {
       if (stored) out[dateKey] = stored;
       else delete out[dateKey];

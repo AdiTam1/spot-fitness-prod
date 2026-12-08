@@ -16,7 +16,7 @@ import { checkAgentCall, type AgentCallContext, type GuardFailure } from '@/lib/
 import { israelDateKey, MCP_IDEMPOTENCY_KEY_RE } from '@/lib/mcpWater';
 import { notifyCoachesOfAgentWrite } from '@/lib/mcpCoachNotify';
 import { acknowledgeCoachEdits, coachEditGate } from '@/lib/mcpCoachEdits';
-import { allowedWorkoutTypes, matchWorkoutType } from '@/lib/workoutTypes';
+import { allowedWorkoutTypes, matchWorkoutType, stampWorkoutLog } from '@/lib/workoutTypes';
 import { isMetricScheduledForDate, getResolvedTraineeDateRange, isDateActiveForTrainee, isTodayObservationRestricted } from '@/lib/dateUtils';
 import { getActiveTraineeTemplate, resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import { appendMealHistoryEntry } from '@/lib/mealHistory';
@@ -723,11 +723,11 @@ export async function logMetricsForAgent(
           }
           type = safeText(canonical, 60);
         }
-        nextDay.workoutLog = {
+        nextDay.workoutLog = stampWorkoutLog(t, day.workoutLog, {
           completed: workout.completed,
           ...(type ? { workoutType: type } : {}),
           ...(workout.duration_minutes ? { durationMinutes: Math.round(workout.duration_minutes) } : {}),
-        };
+        });
       }
       return { next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } }, result: { ok: true, ...view(nextDay, false) } };
     },
