@@ -197,6 +197,7 @@ async function handlePost(request: NextRequest, ctx: ApiTelemetryContext): Promi
   }
 
   const server = createMcpServer(traineeId, {
+    guideUrl: `${request.nextUrl.origin}/llms.txt`,
     requiredSessionVersion: agent ? undefined : config!.sessionVersion,
     agentToken: agent ? { id: agent.entry.id, hash: agent.entry.hash } : undefined,
     scopes: agent ? agent.entry.scopes : undefined,

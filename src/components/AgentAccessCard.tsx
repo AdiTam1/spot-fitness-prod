@@ -10,7 +10,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Bot, Check, Copy, Loader2, Plug, ShieldAlert, Trash2 } from 'lucide-react';
 import { Switch } from '@mantine/core';
 import { Sheet } from './ui/Sheet';
-import { buildAgentConnectionPrompt, type AgentPromptLang } from '@/lib/agentPrompt';
+import { broadestAgentPreset, buildAgentConnectionPrompt, type AgentPromptLang } from '@/lib/agentPrompt';
 
 interface AgentTokenView {
   id: string;
@@ -178,6 +178,7 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
 
   const shown = data.tokens.filter((t) => !t.revokedAt);
   const activeCount = shown.filter((t) => t.active).length;
+  const cardPreset = broadestAgentPreset(shown.filter((t) => t.active).map((t) => t.preset));
 
   const act = async (body: Record<string, unknown>, confirmText?: string) => {
     if (confirmText && !window.confirm(confirmText)) return;
@@ -310,7 +311,9 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
         <div style={{ fontSize: 12, color: 'var(--text-2)', lineHeight: 1.5 }}>
           אפשר להעתיק בכל זמן ולשלוח לסוכן. ההוראות לא כוללות טוקן. את הטוקן עצמו אי אפשר להעתיק אחרי יצירתו (הוא נשמר רק כהצפנה חד-כיוונית); אם אבד, נתק את הסוכן וצור טוקן חדש.
         </div>
-        <div><CopyButton text={buildAgentConnectionPrompt(data.serverUrl, lang)} label="העתק הוראות לסוכן" /></div>
+        {/* The prompt must describe what the connected agents can really do (it used to always say "water only"). */}
+        <div style={{ fontSize: 12, color: 'var(--text-2)' }}>ההוראות מתאימות להרשאה: {PRESET_LABELS[cardPreset]}</div>
+        <div><CopyButton text={buildAgentConnectionPrompt(data.serverUrl, lang, cardPreset)} label="העתק הוראות לסוכן" /></div>
       </div>
 
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -371,7 +374,7 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
                 <LangToggle lang={lang} onChange={setLang} />
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-2)', lineHeight: 1.5 }}>
-                הסוכן ידריך אותך איך ליצור את הטוקן כאן ואיפה להדביק אותו אצלו (בכספת או בשדה הסודות של החיבור, לא בצ׳אט). בשתי השפות הוא יתבקש לדבר איתך בעברית. ההוראות לא כוללות טוקן.
+                הסוכן ידריך אותך איך ליצור את הטוקן כאן ואיפה להדביק אותו אצלו (בכספת או בשדה הסודות של החיבור, לא בצ׳אט). ההוראות לא כוללות טוקן.
               </div>
               <textarea readOnly value={buildAgentConnectionPrompt(data.serverUrl, lang, preset)} rows={6} style={{ ...inputStyle, height: 'auto', padding: 12, direction: lang === 'he' ? 'rtl' : 'ltr', textAlign: lang === 'he' ? 'right' : 'left', resize: 'none' }} onFocus={(e) => e.currentTarget.select()} />
               <div><CopyButton text={buildAgentConnectionPrompt(data.serverUrl, lang, preset)} label="העתק הוראות לסוכן" onPressed={() => setPromptCopied(true)} /></div>

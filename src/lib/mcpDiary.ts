@@ -10,6 +10,7 @@
  * - Macros of a food item are computed HERE from per-100g values (catalog value when a catalog id is given), not
  *   trusted from the agent.
  */
+import { describeIssues, hasImpossibleValues, plausibilityWarning } from '@/lib/nutritionPlausibility';
 import crypto from 'node:crypto';
 import { getSemanticSearchEnabledFast, getSingleTraineeFromServer, getSingleTraineeWindowFromServer, updateTraineeAtomic } from '@/lib/serverStore';
 import { checkAgentCall, type AgentCallContext, type GuardFailure } from '@/lib/mcpGuard';
@@ -306,12 +307,18 @@ function projectSavedMeal(p: SavedMealPreset, score: number, match: string) {
   };
 }
 
+function withValueWarning(p: FoodCatalogItem['per100g'] | undefined): { value_warning?: string } {
+  const w = p ? plausibilityWarning(p) : undefined;
+  return w ? { value_warning: w } : {};
+}
+
 function projectCatalogItem(it: FoodCatalogItem) {
   return {
     catalog_id: String(it.id),
     name: safeText(it.name, 80),
     ...(it.brand ? { brand: safeText(it.brand, 40) } : {}),
     per_100g: { calories: it.per100g.calories, protein: it.per100g.protein, carbs: it.per100g.carbs, fat: it.per100g.fat },
+    ...withValueWarning(it.per100g),
     units: (it.units || []).slice(0, 5).map((u) => ({ label: safeText(u.label, 30), grams: u.grams })),
   };
 }
@@ -517,14 +524,6 @@ export async function resolveCatalog(id: string, traineeId?: string): Promise<Fo
   }
 }
 
-function plausiblePer100(m: MacroTargets): boolean {
-  const vals = [m.calories, m.protein, m.carbs, m.fat];
-  if (!vals.every((v) => Number.isFinite(v) && v >= 0)) return false;
-  if (m.calories > 900) return false; // pure fat is ~900 kcal/100 g
-  if (m.protein + m.carbs + m.fat > 105) return false; // cannot exceed 100 g per 100 g
-  return true;
-}
-
 export interface AddFoodInput {
   date?: string;
   meal_slot_id: string;
@@ -569,7 +568,13 @@ export async function addFoodItemForAgent(
     if (!name || !p) return fail('INVALID_INPUT', 'Give catalog_id, or name together with per_100g');
     per100 = { calories: Number(p.calories), protein: Number(p.protein), carbs: Number(p.carbs), fat: Number(p.fat) };
   }
-  if (!plausiblePer100(per100)) return fail('INVALID_INPUT', 'per-100g values are not plausible');
+  if (hasImpossibleValues(per100)) {
+    return fail(
+      'INVALID_INPUT',
+      `per-100g values are impossible (${describeIssues(per100)}). Ask the user to check the nutrition label, or use catalog_id from search_food.`
+    );
+  }
+  const valueWarning = plausibilityWarning(per100);
   const factor = grams / 100;
   const macros: MacroTargets = {
     calories: Math.round(per100.calories * factor),
@@ -642,6 +647,7 @@ export async function addFoodItemForAgent(
             slot_totals: totalsOf(nextItems),
             day_consumed: dayTotalsAll(nextDay),
             replayed: false,
+            ...(valueWarning ? { value_warning: valueWarning } : {}),
           },
         };
       },

@@ -3,6 +3,7 @@
  * without HTTP). The one tool is write-only and returns only fixed text + numbers it
  * computed itself: no user-controlled strings reach the agent (no prompt-injection channel).
  */
+import { buildMcpServerInstructions } from '@/lib/agentPrompt';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { MAX_ITEM_GRAMS, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
@@ -104,6 +105,8 @@ export type McpToolName =
   | 'learn_food_preference';
 
 export interface McpServerDeps {
+  /** Public agent guide (llms.txt) linked from the server instructions. */
+  guideUrl?: string;
   /** Revocation pin, see logWaterForTrainee. */
   requiredSessionVersion?: number;
   /** Personal agent token behind this server instance (absent for the stage 0 static token). */
@@ -119,12 +122,15 @@ export interface McpServerDeps {
 
 export function createMcpServer(traineeId: string, deps: McpServerDeps = {}): McpServer {
   const logWater = deps.logWater ?? logWaterForTrainee;
-  const server = new McpServer({ name: 'spot-fitness', version: '0.1.0' });
-
   // Scope gate: a tool the token may not use is not listed at all (and cannot be called).
   // No scopes given = the stage 0 static token, which stays water-only (the diary tools are never exposed to it).
   const rawScopes = deps.scopes ?? ['water:write'];
   const scopes = mediaToolsEnabled() ? rawScopes : rawScopes.filter((s) => s !== 'media:read' && s !== 'media:write');
+  // `instructions` reach agents that never got the user's connection prompt (MCP initialize result).
+  const server = new McpServer(
+    { name: 'spot-fitness', version: '0.1.0' },
+    { instructions: buildMcpServerInstructions(scopes, deps.guideUrl) }
+  );
   const ctx = { requiredSessionVersion: deps.requiredSessionVersion, agentToken: deps.agentToken };
   registerDiaryTools(server, traineeId, scopes, ctx, deps);
   registerAiMediaTools(server, traineeId, scopes, ctx, deps);

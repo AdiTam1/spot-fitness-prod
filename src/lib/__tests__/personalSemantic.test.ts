@@ -247,6 +247,37 @@ describe('app search box (/api/food/search) returns saved meals by meaning', () 
   });
 });
 
+describe('agent guidance from the server', () => {
+  it('initialize carries instructions that follow the token scopes and link the guide', async () => {
+    const init = async (tok: string) =>
+      (await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } }, tok)).json();
+    const f = await init(F.token);
+    assert.match(f.result.instructions, /idempotency_key/);
+    assert.match(f.result.instructions, /value_warning/);
+    assert.match(f.result.instructions, /http:\/\/localhost\/llms\.txt/);
+    const rd = await init(RD.token);
+    assert.doesNotMatch(rd.result.instructions, /idempotency_key|log_water/);
+  });
+
+  it('search_food flags implausible values; add_food_item refuses impossible ones and warns on a mismatch', async () => {
+    await store.updateTraineeAtomic(traineeId, (t) => ({
+      ...t,
+      customFoods: [{ id: 'cf-bad', name: 'מלפפון חשוד', per100g: { calories: 300, protein: 0.7, carbs: 3.6, fat: 0.1 } }] as never,
+    }));
+    const r = await call(F.token, 'search_food', { query: 'מלפפון חשוד' });
+    const bad = (r.data!.results as { catalog_id: string; value_warning?: string }[]).find((x) => x.catalog_id === 'cf-bad');
+    assert.ok(bad, r.raw.slice(0, 300));
+    assert.match(bad!.value_warning!, /nutrition label/);
+    const imp = await call(F.token, 'add_food_item', { meal_slot_id: 'slot-b', grams: 100, name: 'x', per_100g: { calories: 500, protein: 60, carbs: 40, fat: 10 }, idempotency_key: key() });
+    assert.ok(imp.isError && /impossible/.test(imp.text), imp.raw.slice(0, 200));
+    const warn = await call(F.token, 'add_food_item', { meal_slot_id: 'slot-b', grams: 100, name: 'מלפפון', per_100g: { calories: 300, protein: 0.7, carbs: 3.6, fat: 0.1 }, idempotency_key: key() });
+    assert.equal(warn.isError, false, warn.raw.slice(0, 200));
+    assert.match(String(warn.data!.value_warning), /nutrition label/);
+    const rm = await call(F.token, 'remove_food_item', { meal_slot_id: 'slot-b', item_id: warn.data!.item_id, idempotency_key: key() });
+    assert.equal(rm.isError, false, rm.raw.slice(0, 200));
+  });
+});
+
 describe('log_saved_meal', () => {
   it('a meal preset adds its items with fresh ids and the preset id; replay adds nothing', async () => {
     const k1 = key();

@@ -8,6 +8,7 @@
  * `analysis_id` (stateless, tamper-proof, bound to the trainee) that `commit_ai_analysis` turns into diary items, so
  * the agent can show the user the result first and cannot invent macro values on the way.
  */
+import { plausibilityWarning } from '@/lib/nutritionPlausibility';
 import crypto from 'node:crypto';
 import type { LoggedFoodItem, MacroTargets, LoggedMealEntry, DailyLog, TraineeProfile } from '@/types/nutrition';
 import { signScopedBlob, verifyScopedBlob } from '@/lib/serverAuth';
@@ -86,7 +87,19 @@ function view(c: CompactItem, i: number) {
     carbs: c.m.carbs,
     fat: c.m.fat,
     ...(c.k?.length ? { components: c.k.map((x) => ({ name: x.n, grams: x.g, calories: x.m.calories })) } : {}),
+    ...itemValueWarning(c),
   };
+}
+
+/** AI estimates can still be off: flag an item whose per-100 g values are implausible so the agent warns the user. */
+function itemValueWarning(c: CompactItem): { value_warning?: string } {
+  const per100 =
+    c.p ??
+    (c.g >= 5
+      ? { calories: (c.m.calories * 100) / c.g, protein: (c.m.protein * 100) / c.g, carbs: (c.m.carbs * 100) / c.g, fat: (c.m.fat * 100) / c.g }
+      : null);
+  const w = per100 ? plausibilityWarning(per100) : undefined;
+  return w ? { value_warning: w } : {};
 }
 
 
