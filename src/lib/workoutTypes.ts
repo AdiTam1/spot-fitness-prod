@@ -30,3 +30,18 @@ export function matchWorkoutType(t: Pick<TraineeProfile, 'activityTargets'>, raw
   const want = raw.trim().toLowerCase();
   return allowedWorkoutTypes(t).find((x) => x.trim().toLowerCase() === want) ?? null;
 }
+
+/** Trimmed list without duplicates (ignoring spaces and letter case); the first spelling wins. */
+export function dedupeWorkoutTypes(list: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of list) {
+    if (typeof raw !== 'string') continue;
+    const clean = raw.trim();
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}

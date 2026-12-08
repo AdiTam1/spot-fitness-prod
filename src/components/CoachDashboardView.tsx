@@ -1,7 +1,7 @@
 'use client';
 
 import { defaultActivityTargets } from '@/lib/activityDefaults';
-import { WORKOUT_TYPE_SUGGESTIONS } from '@/lib/workoutTypes';
+import { WORKOUT_TYPE_SUGGESTIONS, dedupeWorkoutTypes } from '@/lib/workoutTypes';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { GlassDock } from './ui/GlassDock';
 import { SegmentedPill } from './ui/SegmentedPill';
@@ -4578,20 +4578,21 @@ export function CoachDashboardView({
                         marginBottom: 8,
                       }}
                     >
-                      {Array.from(
-                        new Set([
-                          ...WORKOUT_TYPE_PRESETS,
-                          ...(act.workoutTypes || []),
-                        ])
-                      ).map((wType) => {
-                        const active = (act.workoutTypes || []).includes(wType);
+                      {dedupeWorkoutTypes([
+                        ...WORKOUT_TYPE_PRESETS,
+                        ...(act.workoutTypes || []),
+                      ]).map((wType) => {
+                        const key = wType.toLowerCase();
+                        const active = (act.workoutTypes || []).some(
+                          (x) => x.trim().toLowerCase() === key
+                        );
                         return (
                           <button
                             key={wType}
                             type="button"
                             onClick={() => {
                               const nextTypes = active
-                                ? act.workoutTypes.filter((x) => x !== wType)
+                                ? act.workoutTypes.filter((x) => x.trim().toLowerCase() !== key)
                                 : [...act.workoutTypes, wType];
                               if (nextTypes.length === 0) return;
                               onUpdateActivityTargets(selectedTrainee.id, {
@@ -4624,9 +4625,10 @@ export function CoachDashboardView({
                         e.preventDefault();
                         const clean = customWorkoutTypeInput.trim();
                         if (!clean) return;
-                        const nextTypes = Array.from(
-                          new Set([...(act.workoutTypes || []), clean])
-                        );
+                        const nextTypes = dedupeWorkoutTypes([
+                          ...(act.workoutTypes || []),
+                          clean,
+                        ]);
                         runBusy(
                           'add-wtype',
                           () =>

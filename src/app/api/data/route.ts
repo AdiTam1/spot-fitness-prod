@@ -71,7 +71,7 @@ import {
   detectTraineeActivityEvents,
 } from '@/lib/coachAlertEngine';
 import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
-import { DEFAULT_WORKOUT_TYPES } from '@/lib/workoutTypes';
+import { DEFAULT_WORKOUT_TYPES, dedupeWorkoutTypes } from '@/lib/workoutTypes';
 import { revertDisallowedTraineeLogChanges, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
 import {
   buildPlanMealChangeSummary,
@@ -3891,10 +3891,9 @@ async function handleDataPost(
           4
         ),
         workoutTypes: Array.isArray(incoming.workoutTypes)
-          ? incoming.workoutTypes
-              .map((w: unknown) => sanitizeText(w, 40))
-              .filter(Boolean)
-              .slice(0, 15)
+          ? dedupeWorkoutTypes(
+              incoming.workoutTypes.map((w: unknown) => sanitizeText(w, 40))
+            ).slice(0, 15)
           : [...DEFAULT_WORKOUT_TYPES],
         weeklyCardioTarget: sanitizeNumber(
           incoming.weeklyCardioTarget,
