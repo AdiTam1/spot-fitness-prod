@@ -115,6 +115,10 @@ export async function sendMealChatMessageForAgent(
   const th = checkThread(input, now);
   if ('ok' in th) return th;
   const text = safeText(input.text, MAX_CHAT_MESSAGE_LENGTH);
+  const mealCheck = await loadForRead(traineeId, ctx, now, 'chat:write');
+  if (!mealCheck.ok) return mealCheck;
+  const target = mealCheck.t.logs?.[th.date]?.meals?.[th.slotId];
+  if (!target || (!(target.items || []).length && !(target.chat || []).length)) return fail('NOT_FOUND', 'The chat belongs to a logged meal: that meal has no items on this date (see get_day)');
   const urls = photoUrlsFor(traineeId, input.image_ids);
   if (!urls) return fail('INVALID_INPUT', 'image_ids must come from upload_image with purpose "chat" (max 4)');
   if (!text && urls.length === 0) return fail('INVALID_INPUT', 'Give text, image_ids, or both');

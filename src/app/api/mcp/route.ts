@@ -24,10 +24,14 @@ import { checkRateLimit, getClientIp } from '@/lib/serverAuth';
 import { consumePersistentRateLimitsSql } from '@/lib/supabase';
 import { readJsonBounded } from '@/lib/boundedBody';
 import { createMcpServer } from '@/lib/mcpServer';
+import { mediaToolsEnabled } from '@/lib/mcpMedia';
 import { agentTokensEnabled, authenticateAgentToken, AGENT_TOKEN_PREFIX, type AgentAuthResult } from '@/lib/agentTokens';
 import { withTelemetryHandler, type ApiTelemetryContext } from '@/lib/telemetry/withApiTelemetry';
 
 export const dynamic = 'force-dynamic';
+// AI tools run the app's own analysis handlers in-process (Gemini calls can take tens of seconds). 60 s is the most a
+// Hobby plan allows without Fluid Compute; the AI tools give up after AI_CALL_TIMEOUT_MS so the agent gets a clear answer.
+export const maxDuration = 60;
 export const fetchCache = 'force-no-store';
 
 const MAX_BODY_BYTES = 16 * 1024;
@@ -180,7 +184,7 @@ async function handlePost(request: NextRequest, ctx: ApiTelemetryContext): Promi
     return json(429, { error: 'Too many requests' }, { 'Retry-After': String(persistent.retryAfterSec || 300) });
   }
 
-  const body = await readJsonBounded(request, agent?.entry.scopes.includes('media:write') ? MAX_IMAGE_BODY_BYTES : MAX_BODY_BYTES);
+  const body = await readJsonBounded(request, agent?.entry.scopes.includes('media:write') && mediaToolsEnabled() ? MAX_IMAGE_BODY_BYTES : MAX_BODY_BYTES);
   if (!body.ok) {
     return body.reason === 'too_large'
       ? rpcError(413, -32600, 'Payload too large')

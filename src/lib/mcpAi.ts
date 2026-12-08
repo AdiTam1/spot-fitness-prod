@@ -58,8 +58,8 @@ function compact(it: LoggedFoodItem, depth = 0): CompactItem {
   };
 }
 
-function expand(c: CompactItem, photo: boolean, depth = 0): LoggedFoodItem {
-  const id = `mcp-${crypto.randomBytes(6).toString('hex')}`;
+function expand(c: CompactItem, photo: boolean, seed: string, depth = 0): LoggedFoodItem {
+  const id = `mcp-${crypto.createHash('sha256').update(`${seed}|${depth}|${c.n}|${c.g}|${c.m.calories}`).digest('hex').slice(0, 12)}`;
   return {
     id,
     name: c.n,
@@ -71,7 +71,7 @@ function expand(c: CompactItem, photo: boolean, depth = 0): LoggedFoodItem {
     source: photo ? 'ai-photo' : 'ai-text',
     ...(c.c ? { matchedCatalogId: c.c } : {}),
     inputConfidence: photo ? 'visual-estimate' : 'reported',
-    ...(depth < 2 && c.k?.length ? { components: c.k.map((x) => expand(x, photo, depth + 1)) } : {}),
+    ...(depth < 2 && c.k?.length ? { components: c.k.map((x) => expand(x, photo, `${seed}|${id}`, depth + 1)) } : {}),
   };
 }
 
@@ -189,7 +189,9 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
         if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee today (see get_day.slots)');
         const prev = existing?.items || [];
         if (prev.length + chosen.length > MAX_ITEMS_PER_MEAL) return fail('MEAL_FULL', 'This meal does not have room for these items');
-        const fresh = chosen.map((c) => ({ ...expand(c, proposal.photo), ...(input.meal_time ? { itemTime: input.meal_time } : {}) }));
+        const seed = `${proposal.at}|${t.id}`;
+        if (chosen.some((c) => prev.some((p) => p.id === expand(c, proposal.photo, seed).id))) return fail('IDEMPOTENCY_CONFLICT', 'This analysis was already saved to this meal. Run analyze_meal again if you want to add it again.');
+        const fresh = chosen.map((c) => ({ ...expand(c, proposal.photo, seed), ...(input.meal_time ? { itemTime: input.meal_time } : {}) }));
         const nextItems = clampLoggedItems([...prev, ...fresh]);
         const { history } = appendMealHistoryEntry(existing, nextItems, {
           kind: 'manual_add', actorId: t.id, actorName: t.name, actorRole: 'trainee',
@@ -273,7 +275,7 @@ export async function learnFoodPreferenceForAgent(traineeId: string, input: { te
     action: 'learn-preference', traineeId, userFeedbackText: text,
   });
   if (res.status === 429) return fail('UNAVAILABLE', 'Quota reached for now.');
-  if (res.status >= 400) return fail('INVALID_INPUT', safeText(res.json.error, 200) || 'Could not save the preference');
+  if (res.status >= 400) return fail(res.status < 500 ? 'INVALID_INPUT' : 'UNAVAILABLE', safeText(res.json.error, 200) || 'Could not save the preference');
   return { ok: true as const, learned_rule: safeText(res.json.learnedRule, 200), rules_count: Array.isArray(res.json.aiLearnedPreferences) ? (res.json.aiLearnedPreferences as unknown[]).length : undefined };
 }
 

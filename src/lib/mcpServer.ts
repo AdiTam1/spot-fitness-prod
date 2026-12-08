@@ -44,7 +44,7 @@ import {
   WATER_MIN_ML,
   type LogWaterResult,
 } from '@/lib/mcpWater';
-import { getImageForAgent, uploadImageForAgent } from '@/lib/mcpMedia';
+import { getImageForAgent, mediaToolsEnabled, uploadImageForAgent } from '@/lib/mcpMedia';
 import {
   deleteMealChatMessageForAgent, editMealChatMessageForAgent, getCoachEditsForAgent, getMealChatForAgent,
   markCoachEditsSeenForAgent, markMealChatReadForAgent, sendMealChatMessageForAgent,
@@ -119,7 +119,8 @@ export function createMcpServer(traineeId: string, deps: McpServerDeps = {}): Mc
 
   // Scope gate: a tool the token may not use is not listed at all (and cannot be called).
   // No scopes given = the stage 0 static token, which stays water-only (the diary tools are never exposed to it).
-  const scopes = deps.scopes ?? ['water:write'];
+  const rawScopes = deps.scopes ?? ['water:write'];
+  const scopes = mediaToolsEnabled() ? rawScopes : rawScopes.filter((s) => s !== 'media:read' && s !== 'media:write');
   const ctx = { requiredSessionVersion: deps.requiredSessionVersion, agentToken: deps.agentToken };
   registerDiaryTools(server, traineeId, scopes, ctx, deps);
   registerAiMediaTools(server, traineeId, scopes, ctx, deps);

@@ -6,7 +6,7 @@ import type { LoggedMealEntry } from '@/types/nutrition';
 import { israelDateKey } from '@/lib/mcpWater';
 import type { AgentCallContext } from '@/lib/mcpGuard';
 import { agentWrite, fail, fingerprint, isValidDateKey, loadForRead, safeText, type DiaryResult } from '@/lib/mcpDiary';
-import { decodeBase64Image, downscaleForAgent, imageViewUrl, loadStoredImage, ownImagePath } from '@/lib/mcpMedia';
+import { decodeBase64Image, downscaleForAgent, imageBudgetOk, imageViewUrl, loadStoredImage, ownImagePath } from '@/lib/mcpMedia';
 import { extractMediaPathFromUrl } from '@/lib/mediaServer';
 import { resolveMealPhotos } from '@/lib/mealHistory';
 
@@ -44,6 +44,7 @@ export async function getMealPhotoForAgent(traineeId: string, input: { date?: st
   const th = thread(input, now);
   if ('ok' in th) return th;
   const urls = resolveMealPhotos(loaded.t.logs?.[th.date]?.meals?.[th.slotId]);
+  if (!(await imageBudgetOk(traineeId, 'view'))) return fail('UNAVAILABLE', 'Image viewing limit reached for now. Try again later.');
   const index = Math.floor(Number(input.index ?? 0));
   if (!Number.isInteger(index) || index < 0 || index >= urls.length) return fail('NOT_FOUND', urls.length ? `index must be 0-${urls.length - 1}` : 'This meal has no photos');
   const url = urls[index];

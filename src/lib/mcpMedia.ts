@@ -9,7 +9,7 @@ import sharp from 'sharp';
 import type { AgentScope } from '@/types/nutrition';
 import { checkRateLimit, generateSecureId } from '@/lib/serverAuth';
 import { getTodayIso } from '@/data/israeliFoodCatalog';
-import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import { consumePersistentRateLimitsSql, isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { getR2Config, uploadR2Object } from '@/lib/r2Storage';
 import {
   MAX_MEAL_MEDIA_BYTES,
@@ -27,7 +27,31 @@ import { fail, loadForRead, guardFail, type DiaryResult } from '@/lib/mcpDiary';
 export const AGENT_UPLOAD_KIND = 'agent_upload';
 export type UploadPurpose = 'general' | 'chat' | 'meal';
 const KIND_BY_PURPOSE: Record<UploadPurpose, string> = { general: AGENT_UPLOAD_KIND, chat: 'meal_chat', meal: 'meal' };
-const UPLOADS_PER_HOUR = 30;
+const UPLOADS_PER_HOUR = 15;
+const UPLOADS_PER_DAY = 30;
+const VIEWS_PER_HOUR = 60;
+const VIEWS_PER_DAY = 200;
+
+/** Emergency switch for everything that moves image bytes through /api/mcp (Vercel transfer budget): MCP_MEDIA_DISABLED=true. */
+export function mediaToolsEnabled(): boolean {
+  return process.env.MCP_MEDIA_DISABLED !== 'true';
+}
+/** Stored images are normalised to this size: keeps storage, AI payloads and the bytes that travel back to agents small. */
+const STORE_MAX_SIDE = 1600;
+const VIEW_MAX_SIDE = 1024;
+
+/**
+ * Shared (database-backed) per-trainee budget for image traffic, on top of the in-memory per-instance limiter and the
+ * per-token limits of the MCP route: several tokens of one trainee, and several serverless instances, share it.
+ * Fails open when the shared limiter is unavailable (same as login), the in-memory limit still applies.
+ */
+export async function imageBudgetOk(traineeId: string, kind: 'up' | 'view'): Promise<boolean> {
+  const hour = kind === 'up' ? UPLOADS_PER_HOUR : VIEWS_PER_HOUR;
+  const day = kind === 'up' ? UPLOADS_PER_DAY : VIEWS_PER_DAY;
+  if (!checkRateLimit(`mcp-img-${kind}:${traineeId}`, hour, 3600).allowed) return false;
+  const shared = await consumePersistentRateLimitsSql({ actorKey: `mcp:img:${kind}:${traineeId}`, hourLimit: hour, dayLimit: day });
+  return !(shared.available && !shared.allowed);
+}
 
 /** Storage seam: production uses R2 / Supabase Storage; tests inject an in-memory backend. */
 export interface AgentMediaBackend {
@@ -85,22 +109,32 @@ export async function uploadImageForAgent(
 ): Promise<DiaryResult<{ image_id: string; bytes: number; mime_type: string }>> {
   const loaded = await loadForRead(traineeId, ctx, now, 'media:write' as AgentScope);
   if (!loaded.ok) return loaded;
-  if (!checkRateLimit(`mcp-img-up:${traineeId}`, UPLOADS_PER_HOUR, 3600).allowed) {
-    return fail('UNAVAILABLE', `Image upload limit reached (${UPLOADS_PER_HOUR} per hour). Try again later.`);
-  }
   const img = decodeBase64Image(String(input.data_base64 ?? ''));
   if (!img) return fail('INVALID_INPUT', `data_base64 must be a JPEG/PNG/WebP/HEIC image up to ${Math.round(MAX_MEAL_MEDIA_BYTES / 1e5) / 10} MB (raw base64 or a data: URL)`);
+  if (!(await imageBudgetOk(traineeId, 'up'))) {
+    return fail('UNAVAILABLE', `Image upload limit reached (${UPLOADS_PER_HOUR} per hour, ${UPLOADS_PER_DAY} per day). Try again later.`);
+  }
+  const normalised = await normaliseForStorage(img);
   const date = getTodayIso().replace(/[^0-9-]/g, '') || 'misc';
   const kind = KIND_BY_PURPOSE[input.purpose && Object.hasOwn(KIND_BY_PURPOSE, input.purpose) ? input.purpose : 'general'];
-  const path = `trainees/${traineeId}/${kind}/${date}/${generateSecureId('img')}.${extFromMediaMimeType(img.mime)}`;
+  const path = `trainees/${traineeId}/${kind}/${date}/${generateSecureId('img')}.${extFromMediaMimeType(normalised.mime)}`;
   if (!isValidMediaObjectPath(path)) return fail('UNAVAILABLE', 'Could not allocate an image id');
-  if (!(await putToStorage(path, img.buffer, img.mime))) return fail('UNAVAILABLE', 'Image storage is unavailable right now');
-  return { ok: true, image_id: path, bytes: img.buffer.length, mime_type: img.mime };
+  if (!(await putToStorage(path, normalised.buffer, normalised.mime))) return fail('UNAVAILABLE', 'Image storage is unavailable right now');
+  return { ok: true, image_id: path, bytes: normalised.buffer.length, mime_type: normalised.mime };
+}
+
+async function normaliseForStorage(img: { buffer: Buffer; mime: string }): Promise<{ buffer: Buffer; mime: string }> {
+  try {
+    const out = await sharp(img.buffer).rotate().resize({ width: STORE_MAX_SIDE, height: STORE_MAX_SIDE, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 82 }).toBuffer();
+    return out.length < img.buffer.length || img.mime !== 'image/jpeg' ? { buffer: out, mime: 'image/jpeg' } : img;
+  } catch {
+    return img; // e.g. HEIC without a decoder: keep the validated original
+  }
 }
 
 export async function downscaleForAgent(stored: { buffer: Buffer; mime: string }): Promise<{ buffer: Buffer; mime: string }> {
   try {
-    return { buffer: await sharp(stored.buffer).rotate().resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 80 }).toBuffer(), mime: 'image/jpeg' };
+    return { buffer: await sharp(stored.buffer).rotate().resize({ width: VIEW_MAX_SIDE, height: VIEW_MAX_SIDE, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 72 }).toBuffer(), mime: 'image/jpeg' };
   } catch {
     return stored; // keep the original bytes if the decoder cannot handle the format (e.g. HEIC without libheif)
   }
@@ -115,6 +149,7 @@ export async function getImageForAgent(
 ): Promise<DiaryResult<{ image_id: string; mime_type: string; data_base64: string }>> {
   const loaded = await loadForRead(traineeId, ctx, now, 'media:read' as AgentScope);
   if (!loaded.ok) return loaded;
+  if (!(await imageBudgetOk(traineeId, 'view'))) return fail('UNAVAILABLE', 'Image viewing limit reached for now. Try again later.');
   const path = ownImagePath(traineeId, input.image_id);
   if (!path) return fail('INVALID_INPUT', 'image_id is not valid');
   const stored = await loadStoredImage(path);

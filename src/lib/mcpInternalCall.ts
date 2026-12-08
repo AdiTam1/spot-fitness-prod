@@ -9,6 +9,9 @@ import { SESSION_COOKIE_NAME, signSessionToken } from '@/lib/serverAuth';
 
 type Handler = (req: NextRequest) => Promise<Response> | Response;
 
+/** The MCP function may run 60 s at most: stop waiting a little earlier so the agent gets a clear answer instead of a platform timeout. */
+export const AI_CALL_TIMEOUT_MS = 52_000;
+
 export async function callAppRoute(
   t: TraineeProfile,
   path: string,
@@ -23,7 +26,13 @@ export async function callAppRoute(
   const mod = await load();
   const handler = method === 'GET' ? mod.GET : mod.POST;
   if (!handler) return { status: 500, json: {} };
-  const res = await handler(req);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), AI_CALL_TIMEOUT_MS);
+  });
+  const res = await Promise.race([Promise.resolve(handler(req)), timedOut]);
+  clearTimeout(timer);
+  if (!res) return { status: 504, json: { error: 'The request took too long. Try again, with fewer or smaller images or a shorter text.' } };
   let json: Record<string, unknown> = {};
   try {
     json = (await res.json()) as Record<string, unknown>;
