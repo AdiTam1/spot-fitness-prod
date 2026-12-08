@@ -1,6 +1,6 @@
 # Plan: stable ids for workout types (NOT executed)
 
-Status: plan only. Nothing in this document has been implemented or run. Written against the code at commit `f0d1566`.
+Status: owner approved implementation. Phase 1 DONE (types + pure helpers in `workoutTypes.ts`, no behaviour change). Phases 2-3 not started. Written against the code at commit `f0d1566`.
 
 ## 1. Verdict first
 

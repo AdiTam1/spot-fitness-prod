@@ -561,9 +561,16 @@ export interface LoggedMealEntry {
   updatedAt: string;
 }
 
+export interface WorkoutTypeCatalogEntry {
+  id: string;
+  label: string;
+}
+
 export interface DailyWorkoutLog {
   completed: boolean;
-  workoutType?: string;
+  workoutType?: string; // label snapshot at write time (always kept, old readers use it)
+  /** Stable id of the type in the trainee's workoutTypeCatalog; set by the server only (see docs/specs/WORKOUT_TYPE_IDS_PLAN.md). */
+  workoutTypeId?: string;
   durationMinutes?: number;
   note?: string;
 }
@@ -598,7 +605,9 @@ export type StepsSyncSource =
 
 export interface TraineeActivityTargets {
   weeklyWorkoutsTarget: number; // מינימום אימונים בשבוע
-  workoutTypes: string[]; // סוגי אימונים שהמאמן הגדיר למתאמן
+  workoutTypes: string[]; // סוגי אימונים שהמאמן הגדיר למתאמן (תוויות; תמיד נגזר מהקטלוג כשיש קטלוג)
+  /** Labels with stable ids, owned by the server. Optional: absent for all legacy trainees. */
+  workoutTypeCatalog?: WorkoutTypeCatalogEntry[];
   weeklyCardioTarget: number; // מינימום הליכות / ריצות בשבוע
   cardioMode: 'walk' | 'run' | 'both';
   cardioTargetMinutes: number; // ברירת מחדל למשך פעילות אחת (דקות) בטופס ההזנה
