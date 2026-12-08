@@ -44,6 +44,8 @@ import {
   WATER_MIN_ML,
   type LogWaterResult,
 } from '@/lib/mcpWater';
+import { getImageForAgent, uploadImageForAgent } from '@/lib/mcpMedia';
+import { analyzeMealForAgent, commitAiAnalysisForAgent } from '@/lib/mcpAi';
 
 export type McpToolName =
   | 'log_water'
@@ -71,7 +73,11 @@ export type McpToolName =
   | 'delete_custom_unit'
   | 'upsert_custom_food'
   | 'delete_custom_food'
-  | 'set_push_prefs';
+  | 'set_push_prefs'
+  | 'upload_image'
+  | 'get_image'
+  | 'analyze_meal'
+  | 'commit_ai_analysis';
 
 export interface McpServerDeps {
   /** Revocation pin, see logWaterForTrainee. */
@@ -96,6 +102,7 @@ export function createMcpServer(traineeId: string, deps: McpServerDeps = {}): Mc
   const scopes = deps.scopes ?? ['water:write'];
   const ctx = { requiredSessionVersion: deps.requiredSessionVersion, agentToken: deps.agentToken };
   registerDiaryTools(server, traineeId, scopes, ctx, deps);
+  registerAiMediaTools(server, traineeId, scopes, ctx, deps);
   if (!scopes.includes('water:write')) return server;
 
   server.registerTool(
@@ -574,5 +581,86 @@ function registerDiaryTools(
       },
       async (a) => guarded('log_body', deps, async () => asToolResult('log_body', await logBodyForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already recorded.' : `Saved for ${r.date}.`)))
     );
+  }
+}
+
+
+function registerAiMediaTools(
+  server: McpServer,
+  traineeId: string,
+  scopes: readonly string[],
+  ctx: { requiredSessionVersion?: number; agentToken?: { id: string; hash: string } },
+  deps: McpServerDeps
+) {
+  const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+  if (scopes.includes('media:write')) {
+    server.registerTool(
+      'upload_image',
+      {
+        title: 'Upload an image',
+        description:
+          'Hand over one image of the user (a meal photo, a nutrition label, a barcode) as base64 and get back an image_id for analyze_meal and other tools. Send the image once, not again for every call. JPEG, PNG, WebP or HEIC, up to about 3 MB (downscale first, 1280 px on the long side is plenty). Up to 30 uploads per hour. The server checks the real file type; the declared type is ignored.',
+        inputSchema: { data_base64: z.string().min(100).describe('Base64 of the image bytes (a data: URL is also accepted)') },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      },
+      async (a) => guarded('upload_image', deps, async () => asToolResult('upload_image', await uploadImageForAgent(traineeId, a, ctx), deps, (r) => `Stored image ${r.image_id} (${r.bytes} bytes).`))
+    );
+  }
+  if (scopes.includes('media:read')) {
+    server.registerTool(
+      'get_image',
+      {
+        title: 'View one of the user\'s images',
+        description: 'Returns an image the user (or this agent) stored, by image_id, downscaled so it is cheap to look at. Only the user\'s own images.',
+        inputSchema: { image_id: z.string().min(10).max(200) },
+        annotations: readOnly,
+      },
+      async (a) =>
+        guarded('get_image', deps, async () => {
+          const r = await getImageForAgent(traineeId, a, ctx);
+          if (!r.ok) {
+            deps.onToolResult?.({ tool: 'get_image', status: 'denied', result: { code: r.code } });
+            return { isError: true, content: [{ type: 'text' as const, text: `${r.code}: ${r.message}` }] };
+          }
+          deps.onToolResult?.({ tool: 'get_image', status: 'success' });
+          return { content: [{ type: 'image' as const, data: r.data_base64, mimeType: r.mime_type }, { type: 'text' as const, text: `Image ${r.image_id}` }] };
+        })
+    );
+  }
+  if (scopes.includes('ai:use')) {
+    server.registerTool(
+      'analyze_meal',
+      {
+        title: 'Analyze a meal with the SPOT AI',
+        description:
+          'Runs the app\'s own meal analysis (same AI, catalog grounding and daily quota as the user\'s phone) on a text description and/or up to 4 images (image_id from upload_image) and RETURNS a proposal; nothing is saved. Show the items and totals to the user, then call commit_ai_analysis with the analysis_id (pass it back unchanged). If clarification_questions come back, ask the user and call this tool again with the answers added to the text. AI results are estimates: say so. Text up to 600 chars.',
+        inputSchema: {
+          text: z.string().max(600).optional().describe('What the user ate, in the user\'s words (Hebrew is best)'),
+          image_ids: z.array(z.string().min(10).max(200)).max(4).optional(),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      async (a) => guarded('analyze_meal', deps, async () => asToolResult('analyze_meal', await analyzeMealForAgent(traineeId, a, ctx), deps, (r) => `${(r.items as unknown[]).length} items proposed. ${r.note}`))
+    );
+    if (scopes.includes('diary:write')) {
+      server.registerTool(
+        'commit_ai_analysis',
+        {
+          title: 'Save an analysed meal to the diary',
+          description:
+            'Adds the items of an analyze_meal proposal to a meal slot (slot_id from get_day). Pass analysis_id unchanged; optionally item_indexes to save only some items. Use a NEW unique idempotency_key per save. The change stays in the meal history, so the user can restore it in the app. Only after the user agreed.',
+          inputSchema: {
+            analysis_id: z.string().min(20).max(60000),
+            meal_slot_id: z.string().min(1).max(60),
+            idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE),
+            date: z.string().optional().describe(DATE_DESC),
+            item_indexes: z.array(z.number().int().min(0).max(40)).max(40).optional(),
+            meal_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+          },
+          annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        },
+        async (a) => guarded('commit_ai_analysis', deps, async () => asToolResult('commit_ai_analysis', await commitAiAnalysisForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already saved.' : `Saved ${(r.added as unknown[]).length} items.`)))
+      );
+    }
   }
 }

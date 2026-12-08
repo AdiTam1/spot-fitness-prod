@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { AuthSessionUser } from '@/types/nutrition';
 
-const SESSION_COOKIE_NAME = 'spot_session_token';
+export const SESSION_COOKIE_NAME = 'spot_session_token';
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 ימים למאמנים ומנהלים
 const TRAINEE_SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 ימים למתאמנים (רציפות בחיבור PWA באייפון ובאפליקציה)
 
@@ -489,3 +489,29 @@ export function generateSecureId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID()}`;
 }
 
+
+/** Short-lived signed blob for a named purpose (e.g. an AI analysis proposal). Stateless: nothing is stored server-side. */
+export function signScopedBlob(scope: string, data: unknown, ttlSeconds: number): string {
+  const payloadBase64 = Buffer.from(
+    JSON.stringify({ s: scope, d: data, exp: Math.floor(Date.now() / 1000) + ttlSeconds })
+  ).toString('base64url');
+  const signature = crypto.createHmac('sha256', getServerSecret()).update(payloadBase64).digest('base64url');
+  return `${payloadBase64}.${signature}`;
+}
+
+export function verifyScopedBlob<T>(scope: string, token: unknown): T | null {
+  if (typeof token !== 'string' || token.length > 60_000 || !token.includes('.')) return null;
+  try {
+    const [payloadBase64, providedSig] = token.split('.');
+    if (!payloadBase64 || !providedSig) return null;
+    const expected = crypto.createHmac('sha256', getServerSecret()).update(payloadBase64).digest('base64url');
+    const a = Buffer.from(providedSig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const decoded = JSON.parse(Buffer.from(payloadBase64, 'base64url').toString('utf-8')) as { s?: string; d?: T; exp?: number };
+    if (decoded.s !== scope || !decoded.exp || decoded.exp < Math.floor(Date.now() / 1000)) return null;
+    return (decoded.d ?? null) as T | null;
+  } catch {
+    return null;
+  }
+}

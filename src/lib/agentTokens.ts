@@ -27,7 +27,12 @@ export const AGENT_PRESETS: Record<AgentPreset, { scopes: AgentScope[] }> = {
   // Read + write own diary (meals, metrics, workout, water). Explicit list, never a wildcard.
   food_diary: { scopes: ['water:write', 'diary:read', 'diary:write', 'foods:read'] },
   // Everything a trainee agent may do (explicit list). Never password/credentials, token management or account deletion.
-  full_access: { scopes: ['water:write', 'diary:read', 'diary:write', 'foods:read', 'prefs:read', 'prefs:write'] },
+  full_access: {
+    scopes: [
+      'water:write', 'diary:read', 'diary:write', 'foods:read', 'prefs:read', 'prefs:write',
+      'ai:use', 'media:read', 'media:write', 'chat:read', 'chat:write',
+    ],
+  },
 };
 
 export function agentTokensEnabled(): boolean {

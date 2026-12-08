@@ -1,0 +1,127 @@
+/**
+ * Image handling for agents (MCP). An agent hands over an image once (base64 in a tool call) and gets back an opaque
+ * `image_id`; every other tool (AI analysis, chat, meal photos) refers to the image by that id, so the bytes never
+ * have to travel through the model again. Images live in the same private storage as the app's own photos
+ * (`trainees/<id>/agent_upload/...`), are validated by magic bytes (never by the declared type), size-capped, and an id
+ * only works for the trainee that owns it.
+ */
+import sharp from 'sharp';
+import type { AgentScope } from '@/types/nutrition';
+import { checkRateLimit, generateSecureId } from '@/lib/serverAuth';
+import { getTodayIso } from '@/data/israeliFoodCatalog';
+import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import { getR2Config, uploadR2Object } from '@/lib/r2Storage';
+import {
+  MAX_MEAL_MEDIA_BYTES,
+  MEAL_MEDIA_BUCKET,
+  buildMediaViewUrl,
+  detectSafeImageMimeFromBuffer,
+  downloadMealMediaFromStorage,
+  ensurePrivateMealMediaBucketIfPossible,
+  extFromMediaMimeType,
+  isValidMediaObjectPath,
+} from '@/lib/mediaServer';
+import type { AgentCallContext } from '@/lib/mcpGuard';
+import { fail, loadForRead, guardFail, type DiaryResult } from '@/lib/mcpDiary';
+
+export const AGENT_UPLOAD_KIND = 'agent_upload';
+const UPLOADS_PER_HOUR = 30;
+
+/** Storage seam: production uses R2 / Supabase Storage; tests inject an in-memory backend. */
+export interface AgentMediaBackend {
+  put(path: string, buf: Buffer, mime: string): Promise<boolean>;
+  get(path: string): Promise<{ buffer: Buffer; mime: string } | null>;
+}
+let backendOverride: AgentMediaBackend | null = null;
+export function setAgentMediaBackendForTests(b: AgentMediaBackend | null) {
+  backendOverride = b;
+}
+
+async function putToStorage(path: string, buf: Buffer, mime: string): Promise<boolean> {
+  if (backendOverride) return backendOverride.put(path, buf, mime);
+  const cfg = getR2Config();
+  if ((cfg.privateDriver === 'r2' || cfg.privateDriver === 'dual') && cfg.privateConfigured) {
+    const r = await uploadR2Object({ bucket: cfg.privateBucket, key: path, body: buf, contentType: mime, cacheControl: 'private, max-age=31536000, immutable' });
+    if (r.ok) return true;
+    if (cfg.privateDriver === 'r2') return false;
+  }
+  const bucket = await ensurePrivateMealMediaBucketIfPossible();
+  if (!bucket.ok || !isSupabaseConfigured || !supabase) return false;
+  const { error } = await supabase.storage.from(MEAL_MEDIA_BUCKET).upload(path, buf, { contentType: mime, upsert: false });
+  return !error;
+}
+
+export async function loadStoredImage(path: string): Promise<{ buffer: Buffer; mime: string } | null> {
+  if (backendOverride) return backendOverride.get(path);
+  const dl = await downloadMealMediaFromStorage(path);
+  return dl.ok && dl.buffer ? { buffer: dl.buffer, mime: dl.mimeType || 'image/jpeg' } : null;
+}
+
+/** An image id is the storage path; it must be a valid media path inside THIS trainee's own folder. */
+export function ownImagePath(traineeId: string, imageId: unknown): string | null {
+  if (typeof imageId !== 'string') return null;
+  const p = imageId.trim();
+  if (!isValidMediaObjectPath(p) || !p.startsWith(`trainees/${traineeId}/`)) return null;
+  return p;
+}
+
+export function decodeBase64Image(raw: string): { buffer: Buffer; mime: string } | null {
+  const m = /^data:[^;,]+(?:;[^,;]+)*;base64,/i.exec(raw);
+  const b64 = (m ? raw.slice(m[0].length) : raw).replace(/\s+/g, '');
+  if (!b64 || b64.length > Math.ceil((MAX_MEAL_MEDIA_BYTES * 4) / 3) + 8 || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(b64)) return null;
+  const buffer = Buffer.from(b64, b64.includes('-') || b64.includes('_') ? 'base64url' : 'base64');
+  if (buffer.length < 12 || buffer.length > MAX_MEAL_MEDIA_BYTES) return null;
+  const mime = detectSafeImageMimeFromBuffer(buffer);
+  return mime ? { buffer, mime } : null;
+}
+
+export async function uploadImageForAgent(
+  traineeId: string,
+  input: { data_base64: string },
+  ctx: AgentCallContext,
+  now: Date = new Date()
+): Promise<DiaryResult<{ image_id: string; bytes: number; mime_type: string }>> {
+  const loaded = await loadForRead(traineeId, ctx, now, 'media:write' as AgentScope);
+  if (!loaded.ok) return loaded;
+  if (!checkRateLimit(`mcp-img-up:${traineeId}`, UPLOADS_PER_HOUR, 3600).allowed) {
+    return fail('UNAVAILABLE', `Image upload limit reached (${UPLOADS_PER_HOUR} per hour). Try again later.`);
+  }
+  const img = decodeBase64Image(String(input.data_base64 ?? ''));
+  if (!img) return fail('INVALID_INPUT', `data_base64 must be a JPEG/PNG/WebP/HEIC image up to ${Math.round(MAX_MEAL_MEDIA_BYTES / 1e5) / 10} MB (raw base64 or a data: URL)`);
+  const date = getTodayIso().replace(/[^0-9-]/g, '') || 'misc';
+  const path = `trainees/${traineeId}/${AGENT_UPLOAD_KIND}/${date}/${generateSecureId('img')}.${extFromMediaMimeType(img.mime)}`;
+  if (!isValidMediaObjectPath(path)) return fail('UNAVAILABLE', 'Could not allocate an image id');
+  if (!(await putToStorage(path, img.buffer, img.mime))) return fail('UNAVAILABLE', 'Image storage is unavailable right now');
+  return { ok: true, image_id: path, bytes: img.buffer.length, mime_type: img.mime };
+}
+
+/** Image for the agent to look at: downscaled JPEG (long side <= 1280) so it costs few tokens. */
+export async function getImageForAgent(
+  traineeId: string,
+  input: { image_id: string },
+  ctx: AgentCallContext,
+  now: Date = new Date()
+): Promise<DiaryResult<{ image_id: string; mime_type: string; data_base64: string }>> {
+  const loaded = await loadForRead(traineeId, ctx, now, 'media:read' as AgentScope);
+  if (!loaded.ok) return loaded;
+  const path = ownImagePath(traineeId, input.image_id);
+  if (!path) return fail('INVALID_INPUT', 'image_id is not valid');
+  const stored = await loadStoredImage(path);
+  if (!stored) return fail('NOT_FOUND', 'Image not found');
+  let out = stored.buffer;
+  let mime = stored.mime;
+  try {
+    out = await sharp(stored.buffer).rotate().resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 80 }).toBuffer();
+    mime = 'image/jpeg';
+  } catch {
+    // keep the original bytes if the decoder cannot handle the format (e.g. HEIC without libheif)
+  }
+  return { ok: true, image_id: path, mime_type: mime, data_base64: out.toString('base64') };
+}
+
+/** Server-side URL the app's own routes understand (used when handing an image to in-process routes). */
+export function imageViewUrl(path: string): string {
+  return buildMediaViewUrl(path);
+}
+
+

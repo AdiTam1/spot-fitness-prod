@@ -31,6 +31,8 @@ export const dynamic = 'force-dynamic';
 export const fetchCache = 'force-no-store';
 
 const MAX_BODY_BYTES = 16 * 1024;
+// Only tokens that may upload images get a larger body (Vercel's own request limit is 4.5 MB).
+const MAX_IMAGE_BODY_BYTES = 4_400_000;
 const MIN_TOKEN_LENGTH = 32;
 const MIN_DISTINCT_CHARS = 10;
 const TOKEN_CHARSET = /^[A-Za-z0-9._~+/=-]+$/;
@@ -178,7 +180,7 @@ async function handlePost(request: NextRequest, ctx: ApiTelemetryContext): Promi
     return json(429, { error: 'Too many requests' }, { 'Retry-After': String(persistent.retryAfterSec || 300) });
   }
 
-  const body = await readJsonBounded(request, MAX_BODY_BYTES);
+  const body = await readJsonBounded(request, agent?.entry.scopes.includes('media:write') ? MAX_IMAGE_BODY_BYTES : MAX_BODY_BYTES);
   if (!body.ok) {
     return body.reason === 'too_large'
       ? rpcError(413, -32600, 'Payload too large')
