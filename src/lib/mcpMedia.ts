@@ -25,6 +25,8 @@ import type { AgentCallContext } from '@/lib/mcpGuard';
 import { fail, loadForRead, guardFail, type DiaryResult } from '@/lib/mcpDiary';
 
 export const AGENT_UPLOAD_KIND = 'agent_upload';
+export type UploadPurpose = 'general' | 'chat' | 'meal';
+const KIND_BY_PURPOSE: Record<UploadPurpose, string> = { general: AGENT_UPLOAD_KIND, chat: 'meal_chat', meal: 'meal' };
 const UPLOADS_PER_HOUR = 30;
 
 /** Storage seam: production uses R2 / Supabase Storage; tests inject an in-memory backend. */
@@ -77,7 +79,7 @@ export function decodeBase64Image(raw: string): { buffer: Buffer; mime: string }
 
 export async function uploadImageForAgent(
   traineeId: string,
-  input: { data_base64: string },
+  input: { data_base64: string; purpose?: UploadPurpose },
   ctx: AgentCallContext,
   now: Date = new Date()
 ): Promise<DiaryResult<{ image_id: string; bytes: number; mime_type: string }>> {
@@ -89,10 +91,19 @@ export async function uploadImageForAgent(
   const img = decodeBase64Image(String(input.data_base64 ?? ''));
   if (!img) return fail('INVALID_INPUT', `data_base64 must be a JPEG/PNG/WebP/HEIC image up to ${Math.round(MAX_MEAL_MEDIA_BYTES / 1e5) / 10} MB (raw base64 or a data: URL)`);
   const date = getTodayIso().replace(/[^0-9-]/g, '') || 'misc';
-  const path = `trainees/${traineeId}/${AGENT_UPLOAD_KIND}/${date}/${generateSecureId('img')}.${extFromMediaMimeType(img.mime)}`;
+  const kind = KIND_BY_PURPOSE[input.purpose && Object.hasOwn(KIND_BY_PURPOSE, input.purpose) ? input.purpose : 'general'];
+  const path = `trainees/${traineeId}/${kind}/${date}/${generateSecureId('img')}.${extFromMediaMimeType(img.mime)}`;
   if (!isValidMediaObjectPath(path)) return fail('UNAVAILABLE', 'Could not allocate an image id');
   if (!(await putToStorage(path, img.buffer, img.mime))) return fail('UNAVAILABLE', 'Image storage is unavailable right now');
   return { ok: true, image_id: path, bytes: img.buffer.length, mime_type: img.mime };
+}
+
+export async function downscaleForAgent(stored: { buffer: Buffer; mime: string }): Promise<{ buffer: Buffer; mime: string }> {
+  try {
+    return { buffer: await sharp(stored.buffer).rotate().resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 80 }).toBuffer(), mime: 'image/jpeg' };
+  } catch {
+    return stored; // keep the original bytes if the decoder cannot handle the format (e.g. HEIC without libheif)
+  }
 }
 
 /** Image for the agent to look at: downscaled JPEG (long side <= 1280) so it costs few tokens. */
@@ -108,14 +119,7 @@ export async function getImageForAgent(
   if (!path) return fail('INVALID_INPUT', 'image_id is not valid');
   const stored = await loadStoredImage(path);
   if (!stored) return fail('NOT_FOUND', 'Image not found');
-  let out = stored.buffer;
-  let mime = stored.mime;
-  try {
-    out = await sharp(stored.buffer).rotate().resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 80 }).toBuffer();
-    mime = 'image/jpeg';
-  } catch {
-    // keep the original bytes if the decoder cannot handle the format (e.g. HEIC without libheif)
-  }
+  const { buffer: out, mime } = await downscaleForAgent(stored);
   return { ok: true, image_id: path, mime_type: mime, data_base64: out.toString('base64') };
 }
 

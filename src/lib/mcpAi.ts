@@ -9,9 +9,9 @@
  * the agent can show the user the result first and cannot invent macro values on the way.
  */
 import crypto from 'node:crypto';
-import { NextRequest } from 'next/server';
 import type { LoggedFoodItem, MacroTargets, LoggedMealEntry, DailyLog, TraineeProfile } from '@/types/nutrition';
-import { SESSION_COOKIE_NAME, signScopedBlob, signSessionToken, verifyScopedBlob } from '@/lib/serverAuth';
+import { signScopedBlob, verifyScopedBlob } from '@/lib/serverAuth';
+import { callAppRoute } from '@/lib/mcpInternalCall';
 import { israelDateKey } from '@/lib/mcpWater';
 import type { AgentCallContext } from '@/lib/mcpGuard';
 import { appendMealHistoryEntry } from '@/lib/mealHistory';
@@ -88,30 +88,6 @@ function view(c: CompactItem, i: number) {
   };
 }
 
-
-/** Calls one of the app's own route handlers in-process with a short-lived session minted for this trainee. */
-async function callAppRoute(
-  t: TraineeProfile,
-  path: string,
-  load: () => Promise<{ POST: (req: NextRequest) => Promise<Response> | Response }>,
-  payload: unknown
-): Promise<{ status: number; json: Record<string, unknown> }> {
-  const session = signSessionToken({ id: t.id, email: t.email, name: t.name, role: 'trainee', status: 'active', sv: Math.max(1, Number(t.sessionVersion) || 1) });
-  const req = new NextRequest(`http://internal.invalid${path}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', cookie: `${SESSION_COOKIE_NAME}=${session}`, 'x-forwarded-for': '127.0.0.1' },
-    body: JSON.stringify(payload),
-  });
-  const { POST } = await load();
-  const res = await POST(req);
-  let json: Record<string, unknown> = {};
-  try {
-    json = (await res.json()) as Record<string, unknown>;
-  } catch {
-    // non-JSON answer
-  }
-  return { status: res.status, json };
-}
 
 export interface AnalyzeInput { text?: string; image_ids?: string[] }
 
