@@ -264,7 +264,7 @@ export function CoachSavedMealsPanel({
   }, [activeExpandedPreset, trainee.id, onSyncActiveChatThread]);
 
   const combinedSlots = useMemo(
-    () => getCombinedTraineeMealSlots(trainee),
+    () => getCombinedTraineeMealSlots(trainee, { includeBoth: true }),
     [trainee]
   );
 

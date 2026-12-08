@@ -25,6 +25,7 @@ export interface NutritionTemplate {
   ownerCoachId?: string;
   sourceTemplateId?: string;
   customizedAfterAssign?: boolean;
+  updatedAt?: string;
 }
 
 export interface FoodUnit {

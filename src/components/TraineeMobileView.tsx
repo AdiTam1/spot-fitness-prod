@@ -623,8 +623,24 @@ export function TraineeMobileView({
     if (Number.isFinite(cy) && Number.isFinite(cm)) {
       setCalendarCursor({ year: cy, month: cm - 1 });
     }
+    const latestT = latestTraineeRef.current;
+    const existingLog = latestT.logs?.[externalOpenMealRequest.date];
+    if (
+      latestT.enableWorkoutRestSplit &&
+      externalOpenMealRequest.dayType &&
+      existingLog &&
+      countLoggedMealsInDay(existingLog) === 0 &&
+      (existingLog.dayType === 'rest' ? 'rest' : 'workout') !==
+        externalOpenMealRequest.dayType
+    ) {
+      onUpdateDayType(
+        latestT.id,
+        externalOpenMealRequest.date,
+        externalOpenMealRequest.dayType
+      );
+    }
     const { slot: targetSlot } = resolveTraineeMealSlotForEditing(
-      latestTraineeRef.current,
+      latestT,
       externalOpenMealRequest.mealSlotId,
       {
         date: externalOpenMealRequest.date,
@@ -652,6 +668,7 @@ export function TraineeMobileView({
       setExternalClarifyJobId(undefined);
     }
     onConsumeExternalOpenMealRequest?.(externalOpenMealRequest.nonce);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalOpenMealRequest, trainee.id, onConsumeExternalOpenMealRequest]);
 
   useEffect(() => {
@@ -3785,6 +3802,7 @@ export function TraineeMobileView({
           setDrawerReturnTarget(null);
           setMobileSection('journal');
           setJournalSubTab('meals');
+          const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : selectedDate;
           if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
             setSelectedDate(date);
             const [cy, cm] = date.split('-').map(Number);
@@ -3792,10 +3810,21 @@ export function TraineeMobileView({
               setCalendarCursor({ year: cy, month: cm - 1 });
             }
           }
+          const latestT = latestTraineeRef.current;
+          const existingLog = latestT.logs?.[targetDate];
+          if (
+            latestT.enableWorkoutRestSplit &&
+            dayType &&
+            existingLog &&
+            countLoggedMealsInDay(existingLog) === 0 &&
+            (existingLog.dayType === 'rest' ? 'rest' : 'workout') !== dayType
+          ) {
+            onUpdateDayType(latestT.id, targetDate, dayType);
+          }
           const { slot: targetSlot } = resolveTraineeMealSlotForEditing(
-            latestTraineeRef.current,
+            latestT,
             mealSlotId,
-            { date, dayType }
+            { date: targetDate, dayType }
           );
           setDrawerTargetDayType(dayType || null);
           setExternalSavedPresetId(null);
@@ -3912,11 +3941,16 @@ export function TraineeMobileView({
         }}
         mealSlot={activeMealSlot}
         {...(() => {
+          const hasLoggedMealsInDay = countLoggedMealsInDay(dailyLog) > 0;
+          const currentLogDayType: DayType =
+            dailyLog.dayType === 'rest' ? 'rest' : 'workout';
           const effectiveDrawerDayType: DayType =
             trainee.enableWorkoutRestSplit &&
-            (dailyLog.dayType === 'rest' ||
-              (!trainee.logs[selectedDate] && drawerTargetDayType === 'rest'))
-              ? 'rest'
+            !hasLoggedMealsInDay &&
+            drawerTargetDayType
+              ? drawerTargetDayType
+              : trainee.enableWorkoutRestSplit
+              ? currentLogDayType
               : 'workout';
           const effectiveDrawerTpl = getActiveTraineeTemplate(
             trainee,
@@ -3938,6 +3972,27 @@ export function TraineeMobileView({
           if (activeMealSlot && !seen.has(activeMealSlot.id)) {
             base.push(activeMealSlot);
           }
+          const dayTypeConflictPrompt =
+            trainee.enableWorkoutRestSplit &&
+            drawerTargetDayType &&
+            hasLoggedMealsInDay &&
+            currentLogDayType !== drawerTargetDayType
+              ? {
+                  currentDayType: currentLogDayType,
+                  targetDayType: drawerTargetDayType,
+                  onSwitchDayType: () => {
+                    onUpdateDayType(trainee.id, selectedDate, drawerTargetDayType);
+                    if (activeMealSlot) {
+                      const { slot } = resolveTraineeMealSlotForEditing(
+                        latestTraineeRef.current,
+                        activeMealSlot.id,
+                        { date: selectedDate, dayType: drawerTargetDayType }
+                      );
+                      setActiveMealSlot(slot);
+                    }
+                  },
+                }
+              : undefined;
           return {
             mealSlotOptions: base,
             isActiveSlotOrphan: Boolean(
@@ -3945,6 +4000,7 @@ export function TraineeMobileView({
                 !effectiveDrawerTpl.meals.some((m) => m.id === activeMealSlot.id)
             ),
             dayType: effectiveDrawerDayType,
+            dayTypeConflictPrompt,
           };
         })()}
         onChangeMealSlot={(slot) => setActiveMealSlot(slot)}

@@ -2750,6 +2750,7 @@ export default function HomePage() {
     traineeId: string,
     payload: {
       enableWorkoutRestSplit?: boolean;
+      initializeRestFromWorkout?: boolean;
       coachAiNotes?: string;
       aiLearnedPreferences?: string[];
       showLearnedPreferencesInRecommendations?: boolean;
@@ -2788,10 +2789,34 @@ export default function HomePage() {
                 ...(payload.onboardingOverrides || {}),
               }
             : t.onboarding;
+        let nextRestTemplate = t.restTemplate;
+        if (
+          payload.enableWorkoutRestSplit === true &&
+          payload.initializeRestFromWorkout
+        ) {
+          const cloned = JSON.parse(
+            JSON.stringify(t.workoutTemplate)
+          ) as NutritionTemplate;
+          const { sourceTemplateId: _dropSource, ...body } = cloned;
+          nextRestTemplate = {
+            ...body,
+            id: t.restTemplate?.id || `${t.workoutTemplate?.id || 'plan'}-rest`,
+            name:
+              t.workoutTemplate?.name &&
+              !t.workoutTemplate.name.includes('מנוחה')
+                ? `${t.workoutTemplate.name} (מנוחה)`.slice(0, 80)
+                : t.workoutTemplate?.name || 'תפריט מנוחה',
+            dayType: 'rest',
+            customizedAfterAssign: true,
+          };
+        }
         return {
           ...t,
           ...(payload.enableWorkoutRestSplit !== undefined
             ? { enableWorkoutRestSplit: payload.enableWorkoutRestSplit }
+            : {}),
+          ...(nextRestTemplate !== t.restTemplate
+            ? { restTemplate: nextRestTemplate }
             : {}),
           ...(payload.coachAiNotes !== undefined
             ? { coachAiNotes: payload.coachAiNotes }
@@ -2828,6 +2853,10 @@ export default function HomePage() {
           t.id === traineeId
             ? {
                 ...t,
+                ...(typeof json.enableWorkoutRestSplit === 'boolean'
+                  ? { enableWorkoutRestSplit: json.enableWorkoutRestSplit }
+                  : {}),
+                ...(json.restTemplate ? { restTemplate: json.restTemplate } : {}),
                 ...(json.goal !== undefined ? { goal: json.goal } : {}),
                 ...(json.onboarding !== undefined ? { onboarding: json.onboarding } : {}),
                 ...(json.coachAiNotes !== undefined ? { coachAiNotes: json.coachAiNotes } : {}),
@@ -3170,7 +3199,54 @@ export default function HomePage() {
     if (!res || !res.ok) {
       return { error: await extractApiError(res, 'שגיאה בשליחת תשובה למתאמן') };
     }
-    await fetchAuthorizedData();
+    const data = await res.json().catch(() => null);
+    setTrainees((prev) =>
+      prev.map((t) => {
+        if (t.id !== traineeId) return t;
+        const replyAt =
+          typeof data?.repliedAt === 'string' ? data.repliedAt : new Date().toISOString();
+        const replyBy =
+          typeof data?.repliedBy === 'string'
+            ? data.repliedBy
+            : currentUser?.name || 'מאמן';
+        const nextSaved = (t.savedMeals || []).map((m) => {
+          if (m.id !== payload.presetId) return m;
+          if (data?.preset && typeof data.preset === 'object') {
+            return {
+              ...m,
+              ...(data.preset as SavedMealPreset),
+              photoDataUrl: m.photoDataUrl,
+              photoDataUrls: m.photoDataUrls,
+            };
+          }
+          return {
+            ...m,
+            updatedAt: replyAt,
+            coachQuestion: m.coachQuestion
+              ? {
+                  ...m.coachQuestion,
+                  reply: payload.reply,
+                  repliedAt: replyAt,
+                  repliedBy: replyBy,
+                  status: 'answered' as const,
+                  recommendedPromoted:
+                    Boolean(payload.promoteToSlotId) || m.coachQuestion.recommendedPromoted,
+                }
+              : undefined,
+          };
+        });
+        return {
+          ...t,
+          savedMeals: nextSaved,
+          ...(data?.workoutTemplate
+            ? { workoutTemplate: data.workoutTemplate as NutritionTemplate }
+            : {}),
+          ...(data?.restTemplate
+            ? { restTemplate: data.restTemplate as NutritionTemplate }
+            : {}),
+        };
+      })
+    );
     return {};
   };
 
@@ -4917,14 +4993,56 @@ export default function HomePage() {
   };
 
   const handleSaveTemplate = async (
-    updatedTemplate: NutritionTemplate
-  ): Promise<{ error?: string; template?: NutritionTemplate }> => {
+    updatedTemplate: NutritionTemplate,
+    opts?: {
+      expectedUpdatedAt?: string;
+      expectedBaseHash?: string;
+      forceOverwrite?: boolean;
+      syncLinkedTrainees?: boolean;
+    }
+  ): Promise<{
+    error?: string;
+    template?: NutritionTemplate;
+    syncedCount?: number;
+    conflict?: boolean;
+    conflictCode?: string;
+    latestTemplate?: NutritionTemplate;
+  }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
     const res = await postDataAction({
       action: 'save-template',
       template: updatedTemplate,
+      ...(opts?.expectedUpdatedAt ? { expectedUpdatedAt: opts.expectedUpdatedAt } : {}),
+      ...(opts?.expectedBaseHash ? { expectedBaseHash: opts.expectedBaseHash } : {}),
+      ...(opts?.forceOverwrite ? { forceOverwrite: true } : {}),
+      ...(opts?.syncLinkedTrainees ? { syncLinkedTrainees: true } : {}),
     });
     if (!res || !res.ok) {
+      if (res && res.status === 409) {
+        const errJson = await res.clone().json().catch(() => null);
+        const latestTemplate = errJson?.latestTemplate as
+          | NutritionTemplate
+          | undefined;
+        if (latestTemplate) {
+          setTemplates((prev) =>
+            prev.some((t) => t.id === latestTemplate.id)
+              ? prev.map((t) => (t.id === latestTemplate.id ? latestTemplate : t))
+              : [...prev, latestTemplate]
+          );
+        }
+        if (errJson?.conflict) {
+          return {
+            error:
+              typeof errJson.error === 'string' && errJson.error
+                ? errJson.error
+                : 'הטמפלייט עודכן על ידי משתמש אחר',
+            conflict: true,
+            conflictCode:
+              typeof errJson.code === 'string' ? errJson.code : undefined,
+            latestTemplate,
+          };
+        }
+      }
       return { error: await extractApiError(res, 'שגיאה בשמירת הטמפלייט') };
     }
     const data = await res.json().catch(() => ({}));
@@ -4935,7 +5053,31 @@ export default function HomePage() {
         ? prev.map((t) => (t.id === saved.id ? saved : t))
         : [...prev, saved];
     });
-    return { template: saved };
+    const syncedPlansDelta = Array.isArray(data?.syncedPlansDelta)
+      ? (data.syncedPlansDelta as Array<{
+          traineeId: string;
+          workoutTemplate?: NutritionTemplate;
+          restTemplate?: NutritionTemplate;
+        }>)
+      : [];
+    if (syncedPlansDelta.length > 0) {
+      const deltaMap = new Map(syncedPlansDelta.map((d) => [d.traineeId, d]));
+      setTrainees((prev) =>
+        prev.map((t) => {
+          const delta = deltaMap.get(t.id);
+          if (!delta) return t;
+          return {
+            ...t,
+            ...(delta.workoutTemplate ? { workoutTemplate: delta.workoutTemplate } : {}),
+            ...(delta.restTemplate ? { restTemplate: delta.restTemplate } : {}),
+          };
+        })
+      );
+    }
+    const syncedCount = Array.isArray(data?.syncedTraineeIds)
+      ? data.syncedTraineeIds.length
+      : syncedPlansDelta.length;
+    return { template: saved, syncedCount };
   };
 
   const handleDeleteTemplate = async (
@@ -4950,6 +5092,22 @@ export default function HomePage() {
       return { error: await extractApiError(res, 'שגיאה במחיקת הטמפלייט') };
     }
     setTemplates((prev) => prev.filter((t) => t.id !== templateId));
+    setTrainees((prev) =>
+      prev.map((t) => {
+        const wLinked = t.workoutTemplate?.sourceTemplateId === templateId;
+        const rLinked = t.restTemplate?.sourceTemplateId === templateId;
+        if (!wLinked && !rLinked) return t;
+        const unlink = (tpl: NutritionTemplate): NutritionTemplate => {
+          const { sourceTemplateId: _drop, ...rest } = tpl;
+          return { ...rest, customizedAfterAssign: tpl.customizedAfterAssign ?? true };
+        };
+        return {
+          ...t,
+          ...(wLinked ? { workoutTemplate: unlink(t.workoutTemplate) } : {}),
+          ...(rLinked ? { restTemplate: unlink(t.restTemplate) } : {}),
+        };
+      })
+    );
     return {};
   };
 
@@ -4960,16 +5118,25 @@ export default function HomePage() {
     opts?: {
       applyTemplateTolerance?: boolean;
       enableSplitIfRest?: boolean;
+      markAsLibraryAssign?: boolean;
     }
   ): Promise<{ error?: string }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
     const target = trainees.find((t) => t.id === traineeId);
     if (!target) return { error: 'מתאמן לא נמצא' };
-    const cloned: NutritionTemplate = {
-      ...(JSON.parse(JSON.stringify(template)) as NutritionTemplate),
-      sourceTemplateId: template.id,
-      customizedAfterAssign: false,
-    };
+    const asLibraryLink = opts?.markAsLibraryAssign !== false;
+    const rawCloned = JSON.parse(JSON.stringify(template)) as NutritionTemplate;
+    const { sourceTemplateId: _dropSource, ...clonedWithoutSource } = rawCloned;
+    const cloned: NutritionTemplate = asLibraryLink
+      ? {
+          ...rawCloned,
+          sourceTemplateId: template.id,
+          customizedAfterAssign: false,
+        }
+      : {
+          ...clonedWithoutSource,
+          customizedAfterAssign: true,
+        };
     const nextTolerance = opts?.applyTemplateTolerance
       ? Math.min(30, Math.max(1, Math.round(Number(template.tolerancePercent) || 10)))
       : target.tolerancePercent;
@@ -4985,8 +5152,9 @@ export default function HomePage() {
       {
         enableWorkoutRestSplit,
         syncUnifiedRest,
-        markAsLibraryAssign: true,
-        sourceTemplateId: template.id,
+        markAsLibraryAssign: asLibraryLink,
+        clearSourceTemplateId: !asLibraryLink,
+        ...(asLibraryLink ? { sourceTemplateId: template.id } : {}),
       }
     );
   };
@@ -5000,20 +5168,37 @@ export default function HomePage() {
       enableWorkoutRestSplit?: boolean;
       syncUnifiedRest?: boolean;
       markAsLibraryAssign?: boolean;
+      clearSourceTemplateId?: boolean;
       sourceTemplateId?: string;
+      expectedBaseHash?: string;
+      forceOverwrite?: boolean;
     }
-  ): Promise<{ error?: string; template?: NutritionTemplate; tolerancePercent?: number }> => {
+  ): Promise<{
+    error?: string;
+    template?: NutritionTemplate;
+    tolerancePercent?: number;
+    conflict?: boolean;
+    latestPlan?: {
+      template: NutritionTemplate;
+      tolerancePercent: number;
+      enableWorkoutRestSplit: boolean;
+    };
+  }> => {
     if (!currentUser || currentUser.role === 'trainee') return {};
     const prevTrainees = traineesRef.current;
     const enableWorkoutRestSplitOpt = opts?.enableWorkoutRestSplit;
     const syncUnifiedRest = Boolean(opts?.syncUnifiedRest);
     const isLibraryAssign = Boolean(opts?.markAsLibraryAssign);
-    const resolvedSourceId =
-      opts?.sourceTemplateId ||
-      updatedTemplate.sourceTemplateId ||
-      (isLibraryAssign ? updatedTemplate.id : undefined);
+    const clearSourceTemplateId = Boolean(opts?.clearSourceTemplateId);
+    const resolvedSourceId = clearSourceTemplateId
+      ? undefined
+      : opts?.sourceTemplateId ||
+        updatedTemplate.sourceTemplateId ||
+        (isLibraryAssign ? updatedTemplate.id : undefined);
+    const { sourceTemplateId: _dropOptSource, ...updatedTplWithoutSource } =
+      updatedTemplate;
     const optimisticTemplate: NutritionTemplate = {
-      ...updatedTemplate,
+      ...updatedTplWithoutSource,
       ...(resolvedSourceId ? { sourceTemplateId: resolvedSourceId } : {}),
       customizedAfterAssign: !isLibraryAssign,
     };
@@ -5067,9 +5252,37 @@ export default function HomePage() {
         : {}),
       ...(syncUnifiedRest ? { syncUnifiedRest: true } : {}),
       ...(isLibraryAssign ? { markAsLibraryAssign: true } : {}),
+      ...(clearSourceTemplateId ? { clearSourceTemplateId: true } : {}),
       ...(resolvedSourceId ? { sourceTemplateId: resolvedSourceId } : {}),
+      ...(opts?.expectedBaseHash ? { expectedBaseHash: opts.expectedBaseHash } : {}),
+      ...(opts?.forceOverwrite ? { forceOverwrite: true } : {}),
     });
     if (!res || !res.ok) {
+      if (res && res.status === 409) {
+        const errJson = await res.clone().json().catch(() => null);
+        const latestPlan = errJson?.latestPlan as
+          | {
+              template: NutritionTemplate;
+              tolerancePercent: number;
+              enableWorkoutRestSplit: boolean;
+            }
+          | undefined;
+        if (errJson?.conflict && latestPlan?.template) {
+          applyLocalPlanState(
+            latestPlan.template,
+            latestPlan.tolerancePercent,
+            latestPlan.enableWorkoutRestSplit
+          );
+          return {
+            error:
+              typeof errJson.error === 'string' && errJson.error
+                ? errJson.error
+                : 'תוכנית המתאמן עודכנה על ידי מאמן אחר',
+            conflict: true,
+            latestPlan,
+          };
+        }
+      }
       traineesRef.current = prevTrainees;
       setTrainees(prevTrainees);
       if (!res || res.status === 409 || res.status >= 500) {
@@ -6443,6 +6656,7 @@ export default function HomePage() {
             onBulkGroupAssignTemplate={handleBulkGroupAssignTemplate}
             onBulkGroupShareCoach={handleBulkGroupShareCoach}
             onManageObservationDays={handleManageObservationDays}
+            onUpdateDayType={handleUpdateDayType}
             onUpdateActivityTargets={handleUpdateActivityTargets}
             onUpdateAiNotesAndSplit={handleUpdateAiNotesAndSplit}
             onOpenCoachOnboarding={() => setEditingCoachOnboarding(true)}

@@ -272,5 +272,93 @@ describe('unified meal chat export', () => {
     assert.ok(!json.includes('הודעה פרטית'));
     assert.ok(!json.includes('דנה'));
   });
+
+  it('Round 3 Gap 7: omits dormant restTemplate metadata and dormant rest slot names when enableWorkoutRestSplit is false', () => {
+    const base = trainee();
+    const withDormantRest: TraineeProfile = {
+      ...base,
+      enableWorkoutRestSplit: false,
+      workoutTemplate: {
+        id: 'w-active',
+        name: 'Active Workout',
+        description: '',
+        dayType: 'workout',
+        tolerancePercent: 10,
+        meals: [
+          {
+            id: 'lunch',
+            name: 'צהריים אחיד',
+            targets: { calories: 700, protein: 40, carbs: 80, fat: 20 },
+          },
+        ],
+      },
+      restTemplate: {
+        id: 'r-dormant',
+        name: 'Secret Dormant Rest',
+        description: '',
+        dayType: 'rest',
+        tolerancePercent: 10,
+        meals: [
+          {
+            id: 'lunch',
+            name: 'צהריים סודי למנוחה',
+            targets: { calories: 400, protein: 30, carbs: 35, fat: 12 },
+          },
+          {
+            id: 'rest-only',
+            name: 'ארוחת לילה מנוחה סודית',
+            targets: { calories: 250, protein: 20, carbs: 10, fat: 8 },
+          },
+        ],
+      },
+      logs: {
+        '2026-11-02': {
+          date: '2026-11-02',
+          dayType: 'rest',
+          waterCups: 3,
+          waterGoal: 8,
+          meals: {
+            lunch: {
+              mealSlotId: 'lunch',
+              mealTime: '13:00',
+              updatedAt: '2026-11-02T13:00:00Z',
+              items: [item()],
+            },
+            'rest-only': {
+              mealSlotId: 'rest-only',
+              mealTime: '21:00',
+              updatedAt: '2026-11-02T21:00:00Z',
+              items: [item({ id: 'i-night', name: 'קוטג׳', grams: 100 })],
+            },
+          },
+        },
+      },
+    };
+
+    const chunkNoSplit = buildMealExportChunk(withDormantRest, '2026-11-01', '2026-11-30', {
+      mode: 'coach',
+      anonymize: false,
+      includeAi: false,
+    });
+    assert.equal(chunkNoSplit.trainee?.templates?.rest, undefined);
+    const serializedNoSplit = JSON.stringify(chunkNoSplit);
+    assert.ok(!serializedNoSplit.includes('Secret Dormant Rest'));
+    assert.ok(!serializedNoSplit.includes('צהריים סודי למנוחה'));
+    assert.ok(!serializedNoSplit.includes('ארוחת לילה מנוחה סודית'));
+    const noSplitLunch = chunkNoSplit.days[0].meals.find((m) => m.slotId === 'lunch');
+    assert.equal(noSplitLunch?.slotName, 'צהריים אחיד');
+
+    const chunkWithSplit = buildMealExportChunk(
+      { ...withDormantRest, enableWorkoutRestSplit: true },
+      '2026-11-01',
+      '2026-11-30',
+      { mode: 'coach', anonymize: false, includeAi: false }
+    );
+    assert.ok(chunkWithSplit.trainee?.templates?.rest);
+    const splitLunch = chunkWithSplit.days[0].meals.find((m) => m.slotId === 'lunch');
+    const splitRestOnly = chunkWithSplit.days[0].meals.find((m) => m.slotId === 'rest-only');
+    assert.equal(splitLunch?.slotName, 'צהריים סודי למנוחה');
+    assert.equal(splitRestOnly?.slotName, 'ארוחת לילה מנוחה סודית');
+  });
 });
 

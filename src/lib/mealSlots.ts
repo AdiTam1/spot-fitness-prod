@@ -74,6 +74,9 @@ export function normalizeTemplateFallback(
     ...(typeof obj.customizedAfterAssign === 'boolean'
       ? { customizedAfterAssign: obj.customizedAfterAssign }
       : {}),
+    ...(typeof obj.updatedAt === 'string' && obj.updatedAt.trim()
+      ? { updatedAt: obj.updatedAt.trim() }
+      : {}),
     meals: safeMeals,
   };
 }
@@ -270,15 +273,51 @@ export function applyPromotedOptionToTraineeTemplates(
 }
 
 export function getCombinedTraineeMealSlots(
-  trainee: Pick<TraineeProfile, 'enableWorkoutRestSplit' | 'workoutTemplate' | 'restTemplate'> | undefined
-): Array<MealTemplateSlot & { dayTypeTag: DayType; optionKey: string; optionLabel: string }> {
+  trainee: Pick<TraineeProfile, 'enableWorkoutRestSplit' | 'workoutTemplate' | 'restTemplate'> | undefined,
+  opts?: { includeBoth?: boolean }
+): Array<
+  MealTemplateSlot & {
+    dayTypeTag: DayType;
+    optionKey: string;
+    optionLabel: string;
+    isBoth?: boolean;
+  }
+> {
   if (!trainee) return [];
   const hasSplit = Boolean(trainee.enableWorkoutRestSplit);
   const seenWorkout = new Set<string>();
   const seenRest = new Set<string>();
   const out: Array<
-    MealTemplateSlot & { dayTypeTag: DayType; optionKey: string; optionLabel: string }
+    MealTemplateSlot & {
+      dayTypeTag: DayType;
+      optionKey: string;
+      optionLabel: string;
+      isBoth?: boolean;
+    }
   > = [];
+  if (hasSplit && opts?.includeBoth) {
+    const restById = new Map<string, MealTemplateSlot>();
+    for (const rSlot of trainee.restTemplate?.meals || []) {
+      if (rSlot?.id && !restById.has(rSlot.id)) restById.set(rSlot.id, rSlot);
+    }
+    const seenBoth = new Set<string>();
+    for (const wSlot of trainee.workoutTemplate?.meals || []) {
+      if (!wSlot?.id || seenBoth.has(wSlot.id)) continue;
+      const rSlot = restById.get(wSlot.id);
+      if (!rSlot) continue;
+      seenBoth.add(wSlot.id);
+      out.push({
+        ...wSlot,
+        dayTypeTag: 'workout',
+        optionKey: encodeCombinedSlotKey('both', wSlot.id),
+        optionLabel:
+          wSlot.name === rSlot.name
+            ? `${wSlot.name} (שני הימים: אימון + מנוחה)`
+            : `${wSlot.name} / ${rSlot.name} (שני הימים)`,
+        isBoth: true,
+      });
+    }
+  }
   for (const slot of trainee.workoutTemplate?.meals || []) {
     if (!slot?.id || seenWorkout.has(slot.id)) continue;
     seenWorkout.add(slot.id);
@@ -431,7 +470,7 @@ export function getMacroCalorieDeviation(targets: MacroTargets | undefined): {
   return { expectedCalories, diffCalories, isMismatch };
 }
 
-function normalizedTemplateBodySignature(tpl: NutritionTemplate): string {
+export function normalizedTemplateBodySignature(tpl: NutritionTemplate): string {
   const mealsSig = (tpl.meals || []).map((m) => ({
     id: m.id,
     name: (m.name || '').trim(),
@@ -491,4 +530,68 @@ export function parseRecommendedOptionsText(raw: string): string[] {
 
 export function formatRecommendedOptionsText(opts?: string[]): string {
   return Array.isArray(opts) ? opts.join(' | ') : '';
+}
+
+function stableFnvHexDigest(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + ((i & 0xff) << 1);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export function canonicalizeNutritionTemplateForHash(
+  tpl: NutritionTemplate | undefined
+): string {
+  if (!tpl || typeof tpl !== 'object') return 'null';
+  const tolRaw = Number(tpl.tolerancePercent ?? 10);
+  const tolerancePercent = Number.isFinite(tolRaw)
+    ? Math.min(30, Math.max(1, Math.round(tolRaw)))
+    : 10;
+  const meals = (Array.isArray(tpl.meals) ? tpl.meals : []).map((m) => ({
+    id: String(m?.id || '').trim(),
+    name: String(m?.name || '').trim(),
+    timeHint: String(m?.timeHint || '').trim(),
+    calories: Math.round(Number(m?.targets?.calories) || 0),
+    protein: Math.round((Number(m?.targets?.protein) || 0) * 10) / 10,
+    carbs: Math.round((Number(m?.targets?.carbs) || 0) * 10) / 10,
+    fat: Math.round((Number(m?.targets?.fat) || 0) * 10) / 10,
+    recommendedOptions: Array.isArray(m?.recommendedOptions)
+      ? m.recommendedOptions.map((s) => String(s || '').trim()).filter(Boolean)
+      : [],
+  }));
+  return JSON.stringify({
+    name: String(tpl.name || '').trim(),
+    description: String(tpl.description || '').trim(),
+    dayType: tpl.dayType === 'rest' ? 'rest' : 'workout',
+    tolerancePercent,
+    meals,
+  });
+}
+
+export function computeNutritionTemplateConflictHash(
+  tpl: NutritionTemplate | undefined
+): string {
+  return stableFnvHexDigest(canonicalizeNutritionTemplateForHash(tpl));
+}
+
+export function computeTraineePlanConflictHash(
+  tpl: NutritionTemplate | undefined,
+  tolerancePercent: number | undefined,
+  enableWorkoutRestSplit: boolean | undefined
+): string {
+  const tolRaw = Number(tolerancePercent ?? tpl?.tolerancePercent ?? 10);
+  const tol = Number.isFinite(tolRaw)
+    ? Math.min(30, Math.max(1, Math.round(tolRaw)))
+    : 10;
+  return stableFnvHexDigest(
+    `${canonicalizeNutritionTemplateForHash(tpl)}|tol:${tol}|split:${Boolean(
+      enableWorkoutRestSplit
+    )}`
+  );
 }

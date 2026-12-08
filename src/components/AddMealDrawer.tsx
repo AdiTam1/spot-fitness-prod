@@ -85,6 +85,12 @@ import {
 } from '@/lib/customFoods';
 import { formatMealSlotShortLabel } from '@/lib/mealSlots';
 import {
+  buildCoachOptionCacheKey,
+  cloneCachedItemsWithFreshIds,
+  getCachedCoachOptionAnalysis,
+  saveCachedCoachOptionAnalysis,
+} from '@/lib/coachOptionCache';
+import {
   CustomFoodModal,
   type CustomFoodsMutationResult,
 } from './CustomFoodModal';
@@ -432,6 +438,11 @@ interface AddMealDrawerProps {
   selectedDate?: string;
   dayType?: DayType;
   isActiveSlotOrphan?: boolean;
+  dayTypeConflictPrompt?: {
+    currentDayType: DayType;
+    targetDayType: DayType;
+    onSwitchDayType: () => void;
+  };
   backgroundAiJobs?: PendingAiMealJob[];
   onStartBackgroundAiAnalysis?: (payload: {
     traineeId: string;
@@ -548,6 +559,7 @@ export function AddMealDrawer({
   selectedDate,
   dayType,
   isActiveSlotOrphan = false,
+  dayTypeConflictPrompt,
   backgroundAiJobs = [],
   onStartBackgroundAiAnalysis,
   onAcknowledgeAiJob,
@@ -1031,6 +1043,7 @@ export function AddMealDrawer({
   const [barcodeModalOpen, setBarcodeModalOpen] = useState(false);
   const [savingMeal, setSavingMeal] = useState(false);
   const [addingOptionIdx, setAddingOptionIdx] = useState<number | null>(null);
+  const [coachOptionCacheTick, setCoachOptionCacheTick] = useState(0);
 
   const voiceControllerRef = useRef<VoiceCaptureController | null>(null);
   const voiceBaseTextRef = useRef<string>('');
@@ -2997,6 +3010,45 @@ export function AddMealDrawer({
     }
   };
 
+  const handlePickCoachRecommendedOption = (
+    optText: string,
+    idx: number,
+    bypassCache = false
+  ) => {
+    if (!bypassCache) {
+      const cacheKey = buildCoachOptionCacheKey(
+        traineeId,
+        optText,
+        contextParams.activeChipLabels,
+        {
+          mealSlotId: mealSlot?.id,
+          dayType,
+          targetCalories: mealSlot?.targets?.calories,
+        }
+      );
+      const cached = getCachedCoachOptionAnalysis(cacheKey);
+      if (cached && cached.items.length > 0) {
+        const clonedItems = cloneCachedItemsWithFreshIds(cached.items);
+        appendItemsSmart(clonedItems);
+        if (Array.isArray(cached.suggestedExtras) && cached.suggestedExtras.length > 0) {
+          setSuggestedExtras((prev) =>
+            filterUnacceptedSuggestedExtras(
+              [...prev, ...cached.suggestedExtras!],
+              [...itemsRef.current, ...clonedItems],
+              dismissedExtrasKeysRef.current
+            )
+          );
+        }
+        setAiSummary({
+          msg: `נוספו ${clonedItems.length} מרכיבים מניתוח שמור (ניתן ללחוץ ↻ לניתוח AI חדש)`,
+          engine: cached.engine,
+        });
+        return;
+      }
+    }
+    void runAiAnalysis('text', optText, idx);
+  };
+
   const runAiAnalysis = async (
     mode: 'photo' | 'text',
     customTextOverride?: string,
@@ -3109,6 +3161,19 @@ export function AddMealDrawer({
     fgAiAbortRef.current?.abort();
     const fgCtrl = new AbortController();
     fgAiAbortRef.current = fgCtrl;
+    const requestCacheKey =
+      optionIndex !== undefined
+        ? buildCoachOptionCacheKey(
+            traineeId,
+            promptToUse,
+            fullContextParams.activeChipLabels,
+            {
+              mealSlotId: mealSlot?.id,
+              dayType,
+              targetCalories: mealSlot?.targets?.calories,
+            }
+          )
+        : '';
     try {
       const res = await fetch('/api/ai/analyze-meal', {
         method: 'POST',
@@ -3144,6 +3209,17 @@ export function AddMealDrawer({
         void clearFailedAiDraft(traineeId, selectedDate, mealSlot.id, mode);
       }
       if (Array.isArray(data.items) && data.items.length > 0) {
+        const isFallback = Boolean(data.isAiFallback || data.isFallback);
+        if (requestCacheKey && !isFallback) {
+          saveCachedCoachOptionAnalysis(requestCacheKey, {
+            items: data.items,
+            suggestedExtras: Array.isArray(data.suggestedExtras)
+              ? data.suggestedExtras
+              : undefined,
+            engine: typeof data.engine === 'string' ? data.engine : undefined,
+          });
+          setCoachOptionCacheTick((n) => n + 1);
+        }
         appendItemsSmart(data.items);
         if (Array.isArray(data.suggestedExtras) && data.suggestedExtras.length > 0) {
           setSuggestedExtras((prev) =>
@@ -3154,7 +3230,6 @@ export function AddMealDrawer({
             )
           );
         }
-        const isFallback = Boolean(data.isAiFallback || data.isFallback);
         const detail =
           isFallback && data.summary
             ? `${data.summary} (ניתן לערוך כמויות וערכים למטה)`
@@ -5440,6 +5515,57 @@ export function AddMealDrawer({
           )}
 
           {renderInlineAiBanner(heroScreen)}
+          {opened && dayTypeConflictPrompt && (
+            <div
+              style={{
+                flexShrink: 0,
+                margin: heroScreen ? '4px 16px 0' : '8px 16px 0',
+                padding: '10px 12px',
+                borderRadius: 16,
+                background: 'rgba(245, 158, 11, 0.12)',
+                border: '1px solid rgba(245, 158, 11, 0.35)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+                fontSize: 12.5,
+              }}
+            >
+              <div style={{ lineHeight: 1.4, color: 'var(--text)', flex: '1 1 200px' }}>
+                <strong style={{ color: '#f59e0b' }}>
+                  התראה זו מיועדת ל
+                  {dayTypeConflictPrompt.targetDayType === 'rest'
+                    ? 'יום מנוחה'
+                    : 'יום אימון'}
+                  .
+                </strong>{' '}
+                ביום זה כבר תועדו ארוחות תחת{' '}
+                {dayTypeConflictPrompt.currentDayType === 'rest'
+                  ? 'יום מנוחה'
+                  : 'יום אימון'}
+                .
+              </div>
+              <button
+                type="button"
+                onClick={dayTypeConflictPrompt.onSwitchDayType}
+                className="btn-volt"
+                style={{
+                  height: 32,
+                  padding: '0 12px',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  flexShrink: 0,
+                }}
+              >
+                עבור ל
+                {dayTypeConflictPrompt.targetDayType === 'rest'
+                  ? 'יום מנוחה'
+                  : 'יום אימון'}
+              </button>
+            </div>
+          )}
 
           {/* גוף הבוטום-שיט המרכזי: גלילה יחידה נקייה ללא גלילה מקוננת */}
           <div
@@ -6033,13 +6159,27 @@ export function AddMealDrawer({
                 {mealSlot.recommendedOptions && mealSlot.recommendedOptions.length > 0 && (
                   <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                     <span style={{ fontSize: 13, color: 'var(--text-2)' }}>אופציות של המאמן לארוחה זו</span>
-                    {mealSlot.recommendedOptions.map((optText, idx) => (
+                    {mealSlot.recommendedOptions.map((optText, idx) => {
+                      const optCacheKey = buildCoachOptionCacheKey(
+                        traineeId,
+                        optText,
+                        contextParams.activeChipLabels,
+                        {
+                          mealSlotId: mealSlot?.id,
+                          dayType,
+                          targetCalories: mealSlot?.targets?.calories,
+                        }
+                      );
+                      const hasCachedAnalysis =
+                        coachOptionCacheTick >= 0 &&
+                        Boolean(getCachedCoachOptionAnalysis(optCacheKey));
+                      return (
                       <article
                         key={idx}
                         style={{
                           display: 'flex',
                           alignItems: 'center',
-                          gap: 12,
+                          gap: 10,
                           padding: '14px 16px',
                           borderRadius: 22,
                           background: 'var(--card)',
@@ -6048,10 +6188,33 @@ export function AddMealDrawer({
                         }}
                       >
                         <span style={{ flex: 1, minWidth: 0, fontSize: 15, fontWeight: 600, lineHeight: 1.35 }}>{optText}</span>
+                        {hasCachedAnalysis && (
+                          <button
+                            type="button"
+                            disabled={aiLoading}
+                            title="נתח מחדש בעזרת AI"
+                            aria-label={`נתח מחדש ${optText}`}
+                            onClick={() => handlePickCoachRecommendedOption(optText, idx, true)}
+                            className="btn-surface"
+                            style={{
+                              width: 40,
+                              height: 44,
+                              padding: 0,
+                              borderRadius: 999,
+                              cursor: 'pointer',
+                              flex: 'none',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }}
+                          >
+                            <RefreshCw size={15} />
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={aiLoading}
-                          onClick={() => runAiAnalysis('text', optText, idx)}
+                          onClick={() => handlePickCoachRecommendedOption(optText, idx, false)}
                           className="btn-surface"
                           style={{
                             height: 44,
@@ -6069,10 +6232,15 @@ export function AddMealDrawer({
                           }}
                         >
                           {addingOptionIdx === idx && <Loader2 size={14} className="spot-spinner" />}
-                          {addingOptionIdx === idx ? 'מנתח…' : 'בחר והוסף'}
+                          {addingOptionIdx === idx
+                            ? 'מנתח…'
+                            : hasCachedAnalysis
+                            ? 'הוסף (מהיר)'
+                            : 'בחר והוסף'}
                         </button>
                       </article>
-                    ))}
+                      );
+                    })}
                   </section>
                 )}
 

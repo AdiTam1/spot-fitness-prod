@@ -4,12 +4,32 @@ import {
   TraineeProfile,
 } from '@/types/nutrition';
 import { formatCardioSession, getCardioSessions } from '@/lib/cardio';
+import { resolveTraineeMealSlotLabel } from '@/lib/mealSlots';
 
 export interface DetectedCoachAlertEvent {
   type: CoachAlertEventKey;
   emoji: string;
   text: string;
   date: string;
+}
+
+export function formatMealSlotNameForCoachAlert(
+  trainee: TraineeProfile,
+  slotId: string,
+  dateKey: string,
+  fallbackName?: string
+): string {
+  const dayType = trainee.logs?.[dateKey]?.dayType;
+  const resolved = resolveTraineeMealSlotLabel(trainee, slotId, {
+    date: dateKey,
+    dayType,
+    fallbackName,
+  });
+  if (!trainee.enableWorkoutRestSplit) {
+    return resolved;
+  }
+  const dayLabel = dayType === 'rest' ? 'יום מנוחה' : 'יום אימון';
+  return `${resolved} (${dayLabel})`;
 }
 
 function buildMealItemsSignature(items?: LoggedFoodItem[]): string {
@@ -55,14 +75,6 @@ export function detectTraineeActivityEvents(
 ): DetectedCoachAlertEvent[] {
   const events: DetectedCoachAlertEvent[] = [];
 
-  const slotNames = new Map<string, string>();
-  for (const s of nextTrainee.workoutTemplate?.meals || []) {
-    slotNames.set(s.id, s.name);
-  }
-  for (const s of nextTrainee.restTemplate?.meals || []) {
-    if (!slotNames.has(s.id)) slotNames.set(s.id, s.name);
-  }
-
   const nextLogs = nextTrainee.logs || {};
   const prevLogs = prevTrainee.logs || {};
 
@@ -103,7 +115,11 @@ export function detectTraineeActivityEvents(
           );
         });
         if (changedOrAdded.length === 0) continue;
-        const slotName = slotNames.get(slotId) || slotId;
+        const slotName = formatMealSlotNameForCoachAlert(
+          nextTrainee,
+          slotId,
+          dateKey
+        );
         events.push(
           buildMealAlertEvent({
             slotName,

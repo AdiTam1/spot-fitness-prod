@@ -106,6 +106,7 @@ import {
   buildMealAlertEvent,
   notifySubscribedCoachesForEvents,
 } from '@/lib/coachAlertEngine';
+import { formatMealSlotNameForCoachAlert } from '@/lib/coachAlertDetector';
 import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 import { finalizeAiRouteResponse } from '@/lib/telemetry/aiTelemetry';
 import { resolveVisibleCustomCatalogForActor } from '@/lib/customFoodsServer';
@@ -1645,7 +1646,12 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
 
         if (succeeded && hasItems && sessionUser.role === 'trainee') {
           const mealEvent = buildMealAlertEvent({
-            slotName: finishedJob.mealSlotName || finishedJob.mealSlotId,
+            slotName: formatMealSlotNameForCoachAlert(
+              latestTrainee,
+              finishedJob.mealSlotId,
+              finishedJob.date,
+              finishedJob.mealSlotName
+            ),
             items: params.items!,
             date: finishedJob.date,
           });

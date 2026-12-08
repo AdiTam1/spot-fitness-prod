@@ -38,6 +38,7 @@ import {
   deleteTraineeOnServer,
   getRosterSyncStampOnServer,
   getRosterSyncStampPartsOnServer,
+  getServerCoachRosterState,
   getServerDbState,
   getServerMetaAndCoachesState,
   getSingleCoachFromServer,
@@ -62,6 +63,8 @@ import {
 } from '@/lib/serverStore';
 import {
   applyPromotedOptionToTraineeTemplates,
+  computeNutritionTemplateConflictHash,
+  computeTraineePlanConflictHash,
   decodeCombinedSlotKey,
   isMealSlotVisibleContent,
   isTraineePlanLikelyCustomized,
@@ -1337,7 +1340,9 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
     checkedRosterStamp !== undefined
       ? Promise.resolve(checkedRosterStamp)
       : getRosterSyncStampOnServer(previewTraineeId, rosterViewer),
-    getServerDbState(),
+    session.role === 'coach'
+      ? getServerCoachRosterState(session.id)
+      : getServerDbState(),
   ]);
   const loadMs = Date.now() - loadStartMs;
 
@@ -3794,12 +3799,15 @@ async function handleDataPost(
         body.onboardingOverrides && typeof body.onboardingOverrides === 'object'
           ? (body.onboardingOverrides as Record<string, unknown>)
           : null;
+      const initializeRestFromWorkout = Boolean(body.initializeRestFromWorkout);
+      let restInitialized = false;
       const sanitizeArrayField = (val: unknown, fallback: string[]) =>
         Array.isArray(val)
           ? val.map((x) => sanitizeText(x, 80)).filter(Boolean).slice(0, 20)
           : fallback;
 
       const { next: updated } = await updateTraineeAtomic(traineeId, (target) => {
+        restInitialized = false;
         const enableWorkoutRestSplit =
           typeof body.enableWorkoutRestSplit === 'boolean'
             ? body.enableWorkoutRestSplit
@@ -3896,9 +3904,38 @@ async function handleDataPost(
           }
         }
 
+        let nextRestTemplate = target.restTemplate;
+        if (enableWorkoutRestSplit === true && initializeRestFromWorkout) {
+          const clonedWorkout = JSON.parse(
+            JSON.stringify(target.workoutTemplate)
+          ) as NutritionTemplate;
+          const { sourceTemplateId: _dropSource, ...workoutBody } = clonedWorkout;
+          const baseName = sanitizeText(target.workoutTemplate?.name, 80);
+          const nextRestName = !baseName
+            ? 'תפריט מנוחה'
+            : baseName.includes('יום אימון')
+            ? baseName.replace(/יום אימון/g, 'יום מנוחה').slice(0, 80)
+            : !baseName.includes('מנוחה')
+            ? `${baseName} (מנוחה)`.slice(0, 80)
+            : baseName;
+          nextRestTemplate = {
+            ...workoutBody,
+            id:
+              target.restTemplate?.id ||
+              `${target.workoutTemplate?.id || 'plan'}-rest`,
+            name: nextRestName,
+            dayType: 'rest',
+            customizedAfterAssign: true,
+          };
+          restInitialized = true;
+        }
+
         return {
           ...target,
           ...(nextLogs !== target.logs ? { logs: nextLogs } : {}),
+          ...(nextRestTemplate !== target.restTemplate
+            ? { restTemplate: nextRestTemplate }
+            : {}),
           enableWorkoutRestSplit,
           coachAiNotes,
           aiLearnedPreferences,
@@ -3919,6 +3956,7 @@ async function handleDataPost(
         ),
         goal: out.goal,
         onboarding: out.onboarding,
+        ...(restInitialized ? { restTemplate: out.restTemplate } : {}),
       });
     }
 
@@ -4178,6 +4216,11 @@ async function handleDataPost(
           ? body.enableWorkoutRestSplit
           : undefined;
       const syncUnifiedRest = Boolean(body.syncUnifiedRest);
+      const expectedBaseHash =
+        typeof body.expectedBaseHash === 'string' && body.expectedBaseHash.trim()
+          ? body.expectedBaseHash.trim()
+          : undefined;
+      const forceOverwrite = Boolean(body.forceOverwrite);
 
       const access = await requireAccessibleTraineeForCoach(session, traineeId, {
         forbiddenMessage: 'אין הרשאה לערוך מתאמן זה',
@@ -4216,29 +4259,56 @@ async function handleDataPost(
         return NextResponse.json({ error: sanitized.error }, { status: 400 });
       }
       const isLibraryAssign = Boolean(body.markAsLibraryAssign);
+      const clearSourceTemplateId = Boolean(body.clearSourceTemplateId);
       const explicitSourceTplId =
         typeof body.sourceTemplateId === 'string' && isValidTemplateId(body.sourceTemplateId)
           ? body.sourceTemplateId.trim()
           : undefined;
-      const resolvedSourceId =
-        explicitSourceTplId ||
-        sanitized.template.sourceTemplateId ||
-        fallbackTpl?.sourceTemplateId ||
-        (isLibraryAssign ? sanitized.template.id : undefined);
+      const resolvedSourceId = clearSourceTemplateId
+        ? undefined
+        : explicitSourceTplId ||
+          sanitized.template.sourceTemplateId ||
+          fallbackTpl?.sourceTemplateId ||
+          (isLibraryAssign ? sanitized.template.id : undefined);
+      const { sourceTemplateId: _ignoredSanitizedSource, ...sanitizedWithoutSource } =
+        sanitized.template;
       const cleanTemplate: NutritionTemplate = {
-        ...sanitized.template,
+        ...sanitizedWithoutSource,
         ...(resolvedSourceId ? { sourceTemplateId: resolvedSourceId } : {}),
         customizedAfterAssign: !isLibraryAssign,
       };
 
       let changedPlanSlots: string[] = [];
       let updatedTraineeSnapshot: TraineeProfile | null = null;
+      let planConflicted = false;
+      let conflictLatestPlan: {
+        template: NutritionTemplate;
+        tolerancePercent: number;
+        enableWorkoutRestSplit: boolean;
+      } | null = null;
 
       const { next } = await updateTraineeAtomic(traineeId, (t) => {
         const nextSplit =
           requestedSplit !== undefined ? requestedSplit : t.enableWorkoutRestSplit;
         const prevTemplate =
           dayType === 'workout' ? t.workoutTemplate : t.restTemplate;
+        if (
+          !forceOverwrite &&
+          expectedBaseHash &&
+          computeTraineePlanConflictHash(
+            prevTemplate,
+            t.tolerancePercent,
+            t.enableWorkoutRestSplit
+          ) !== expectedBaseHash
+        ) {
+          planConflicted = true;
+          conflictLatestPlan = {
+            template: prevTemplate,
+            tolerancePercent: t.tolerancePercent,
+            enableWorkoutRestSplit: Boolean(t.enableWorkoutRestSplit),
+          };
+          return t;
+        }
         changedPlanSlots = detectCoachChangedPlanMeals(
           prevTemplate,
           cleanTemplate
@@ -4262,6 +4332,18 @@ async function handleDataPost(
             : { restTemplate: cleanTemplate }),
         };
       });
+      if (planConflicted && conflictLatestPlan) {
+        return NextResponse.json(
+          {
+            error:
+              'תוכנית המתאמן עודכנה על ידי מאמן אחר בזמן שערכת אותה. ניתן לטעון את הגרסה החדשה או לבחור בדריסה.',
+            conflict: true,
+            code: 'PLAN_CONFLICT',
+            latestPlan: conflictLatestPlan,
+          },
+          { status: 409 }
+        );
+      }
       updatedTraineeSnapshot = next;
 
       if (changedPlanSlots.length > 0 && updatedTraineeSnapshot) {
@@ -4281,12 +4363,16 @@ async function handleDataPost(
           // ignore outside Vercel lifecycle
         }
       }
+      const savedSplit = Boolean(updatedTraineeSnapshot?.enableWorkoutRestSplit);
       return NextResponse.json({
         ok: true,
         template: cleanTemplate,
         tolerancePercent,
-        enableWorkoutRestSplit: Boolean(
-          updatedTraineeSnapshot?.enableWorkoutRestSplit
+        enableWorkoutRestSplit: savedSplit,
+        baseHash: computeTraineePlanConflictHash(
+          cleanTemplate,
+          tolerancePercent,
+          savedSplit
         ),
       });
     }
@@ -4517,14 +4603,26 @@ async function handleDataPost(
       const nowIso = new Date().toISOString();
       let promotedText = '';
       let presetFound = false;
+      let deltaPreset: SavedMealPreset | undefined;
+      let promotedTemplates:
+        | {
+            workoutTemplate: NutritionTemplate;
+            restTemplate: NutritionTemplate;
+            promotedDayType?: DayType | 'both';
+          }
+        | undefined;
 
       await updateTraineeAtomic(traineeId, (t) => {
         const currentSaved = t.savedMeals || [];
         if (!currentSaved.some((m) => m.id === presetId)) {
           presetFound = false;
+          deltaPreset = undefined;
+          promotedTemplates = undefined;
+          promotedText = '';
           return t;
         }
         presetFound = true;
+        let nextUpdatedPreset: SavedMealPreset | undefined;
         const nextSaved = currentSaved.map((m) => {
           if (m.id !== presetId) return m;
           if (promoteToSlotId) {
@@ -4542,7 +4640,7 @@ async function handleDataPost(
             createdAt: nowIso,
             ...(promotedText ? { promotedOptionText: promotedText } : {}),
           };
-          return {
+          const updatedEntry: SavedMealPreset = {
             ...m,
             updatedAt: nowIso,
             chat: [...mat.chat, replyMsg].slice(-200),
@@ -4573,12 +4671,34 @@ async function handleDataPost(
                   recommendedPromoted: Boolean(promoteToSlotId),
                 },
           };
+          nextUpdatedPreset = updatedEntry;
+          return updatedEntry;
         });
 
         const promotedRes =
           promoteToSlotId && promotedText
             ? applyPromotedOptionToTraineeTemplates(t, promoteToSlotId, promotedText)
             : null;
+
+        if (nextUpdatedPreset) {
+          const {
+            photoDataUrl: _dropPhoto,
+            photoDataUrls: _dropPhotos,
+            ...slimRest
+          } = nextUpdatedPreset;
+          const summary = getPresetChatSummary(nextUpdatedPreset, t);
+          deltaPreset = {
+            ...slimRest,
+            ...(summary ? { chatSummary: summary } : {}),
+          };
+        }
+        promotedTemplates = promotedRes
+          ? {
+              workoutTemplate: promotedRes.workoutTemplate,
+              restTemplate: promotedRes.restTemplate,
+              promotedDayType: promotedRes.targetDayType,
+            }
+          : undefined;
 
         return {
           ...t,
@@ -4604,6 +4724,14 @@ async function handleDataPost(
         repliedBy: session.name,
         repliedAt: nowIso,
         promotedText: promotedText || undefined,
+        ...(deltaPreset ? { preset: deltaPreset } : {}),
+        ...(promotedTemplates
+          ? {
+              workoutTemplate: promotedTemplates.workoutTemplate,
+              restTemplate: promotedTemplates.restTemplate,
+              promotedDayType: promotedTemplates.promotedDayType,
+            }
+          : {}),
       });
     }
 
@@ -5413,6 +5541,16 @@ async function handleDataPost(
           { status: 400 }
         );
       }
+      const expectedUpdatedAt =
+        typeof body.expectedUpdatedAt === 'string' && body.expectedUpdatedAt.trim()
+          ? body.expectedUpdatedAt.trim()
+          : undefined;
+      const expectedBaseHash =
+        typeof body.expectedBaseHash === 'string' && body.expectedBaseHash.trim()
+          ? body.expectedBaseHash.trim()
+          : undefined;
+      const forceOverwrite = Boolean(body.forceOverwrite);
+      const syncLinkedTrainees = Boolean(body.syncLinkedTrainees);
 
       const existing = state.templates.find((t) => t.id === incomingTpl.id);
       if (existing && !canCoachEditTemplate(session, existing)) {
@@ -5436,6 +5574,9 @@ async function handleDataPost(
         return NextResponse.json({ error: sanitized.error }, { status: 400 });
       }
       let stampedTemplate = sanitized.template;
+      let conflictLatestTemplate: NutritionTemplate | undefined;
+      let duplicateConflictTemplate: NutritionTemplate | undefined;
+      let previousLiveExisting: NutritionTemplate | undefined;
 
       try {
         await updateServerMetaState((prev) => {
@@ -5445,11 +5586,56 @@ async function handleDataPost(
           if (liveExisting && !canCoachEditTemplate(session, liveExisting)) {
             throw new Error('TEMPLATE_FORBIDDEN');
           }
+          if (!forceOverwrite && liveExisting) {
+            const liveHash = computeNutritionTemplateConflictHash(liveExisting);
+            const tsMismatch = Boolean(
+              expectedUpdatedAt &&
+                liveExisting.updatedAt &&
+                liveExisting.updatedAt !== expectedUpdatedAt
+            );
+            const hashMismatch = Boolean(
+              expectedBaseHash && liveHash !== expectedBaseHash
+            );
+            if (tsMismatch || hashMismatch) {
+              conflictLatestTemplate = liveExisting;
+              throw new Error('TEMPLATE_CONFLICT');
+            }
+          }
+          if (
+            !forceOverwrite &&
+            !liveExisting &&
+            (expectedUpdatedAt || expectedBaseHash)
+          ) {
+            throw new Error('TEMPLATE_DELETED_CONFLICT');
+          }
+          const targetOwnerId = liveExisting
+            ? liveExisting.ownerCoachId || 'coach-admin'
+            : session.id;
+          const normalizeTplName = (s: string) =>
+            s.trim().replace(/\s+/g, ' ').toLowerCase();
+          const normalizedNewName = normalizeTplName(stampedTemplate.name);
+          const duplicateByName = prev.templates.find(
+            (t) =>
+              t.id !== stampedTemplate.id &&
+              !isReservedSystemTemplateId(t.id) &&
+              (t.ownerCoachId || 'coach-admin') === targetOwnerId &&
+              normalizeTplName(t.name) === normalizedNewName
+          );
+          if (duplicateByName) {
+            duplicateConflictTemplate = duplicateByName;
+            throw new Error('TEMPLATE_DUPLICATE_NAME');
+          }
+          previousLiveExisting = liveExisting;
+          const prevTs = liveExisting?.updatedAt
+            ? Date.parse(liveExisting.updatedAt)
+            : 0;
+          const nextMs = Number.isFinite(prevTs)
+            ? Math.max(Date.now(), prevTs + 1)
+            : Date.now();
           stampedTemplate = {
             ...stampedTemplate,
-            ownerCoachId: liveExisting
-              ? liveExisting.ownerCoachId || 'coach-admin'
-              : session.id,
+            ownerCoachId: targetOwnerId,
+            updatedAt: new Date(nextMs).toISOString(),
           };
           return {
             ...prev,
@@ -5467,10 +5653,179 @@ async function handleDataPost(
             { status: 403 }
           );
         }
+        if (err instanceof Error && err.message === 'TEMPLATE_CONFLICT') {
+          return NextResponse.json(
+            {
+              error:
+                'הטמפלייט עודכן על ידי משתמש אחר בזמן שערכת אותו. טען את הגרסה החדשה או בחר לדרוס.',
+              conflict: true,
+              code: 'TEMPLATE_CONFLICT',
+              latestTemplate: conflictLatestTemplate,
+            },
+            { status: 409 }
+          );
+        }
+        if (err instanceof Error && err.message === 'TEMPLATE_DELETED_CONFLICT') {
+          return NextResponse.json(
+            {
+              error:
+                'הטמפלייט נמחק בשרת בזמן שערכת אותו. שמור אותו כטמפלייט חדש או חזור לספרייה.',
+              conflict: true,
+              code: 'TEMPLATE_DELETED_CONFLICT',
+            },
+            { status: 409 }
+          );
+        }
+        if (err instanceof Error && err.message === 'TEMPLATE_DUPLICATE_NAME') {
+          return NextResponse.json(
+            {
+              error: `כבר קיים טמפלייט בשם "${
+                duplicateConflictTemplate?.name || stampedTemplate.name
+              }" בספרייה שלך. בחר שם אחר או עדכן את הטמפלייט הקיים.`,
+              code: 'TEMPLATE_DUPLICATE_NAME',
+              duplicateTemplateId: duplicateConflictTemplate?.id,
+            },
+            { status: 409 }
+          );
+        }
         throw err;
       }
 
-      return NextResponse.json({ ok: true, template: stampedTemplate });
+      const syncedTraineeIds: string[] = [];
+      const syncedPlansDelta: Array<{
+        traineeId: string;
+        workoutTemplate?: NutritionTemplate;
+        restTemplate?: NutritionTemplate;
+      }> = [];
+      if (syncLinkedTrainees && previousLiveExisting) {
+        const baseRefList = [previousLiveExisting];
+        const candidateIds = await getTraineeIdsForCoachOnServer(
+          session.id,
+          isSuperAdmin(session)
+        );
+        const syncPushItems: CoachMealPushDispatchItem[] = [];
+
+        await runBatched(candidateIds, 6, async (tid) => {
+          let syncedDeltaEntry:
+            | {
+                traineeId: string;
+                workoutTemplate?: NutritionTemplate;
+                restTemplate?: NutritionTemplate;
+              }
+            | null = null;
+          const pendingPushes: CoachMealPushDispatchItem[] = [];
+
+          const { next } = await updateTraineeAtomic(tid, (t) => {
+            syncedDeltaEntry = null;
+            pendingPushes.length = 0;
+            if (!canCoachAccessTrainee(session, t)) {
+              return t;
+            }
+            const workoutLinked =
+              t.workoutTemplate?.sourceTemplateId === stampedTemplate.id &&
+              !isTraineePlanLikelyCustomized(t.workoutTemplate, baseRefList);
+            const restLinked =
+              Boolean(t.enableWorkoutRestSplit) &&
+              t.restTemplate?.sourceTemplateId === stampedTemplate.id &&
+              !isTraineePlanLikelyCustomized(t.restTemplate, baseRefList);
+
+            if (!workoutLinked && !restLinked) {
+              return t;
+            }
+
+            const makePlanClone = (
+              targetDay: DayType,
+              prevPlan: NutritionTemplate | undefined
+            ): NutritionTemplate => ({
+              ...(JSON.parse(JSON.stringify(stampedTemplate)) as NutritionTemplate),
+              dayType: targetDay,
+              tolerancePercent:
+                prevPlan?.tolerancePercent ?? t.tolerancePercent ?? 10,
+              sourceTemplateId: stampedTemplate.id,
+              customizedAfterAssign: false,
+            });
+
+            const nextWorkout = workoutLinked
+              ? makePlanClone('workout', t.workoutTemplate)
+              : undefined;
+            const nextRest = restLinked
+              ? makePlanClone('rest', t.restTemplate)
+              : !t.enableWorkoutRestSplit && nextWorkout
+              ? makePlanClone('rest', t.restTemplate)
+              : undefined;
+
+            if (nextWorkout) {
+              const changed = detectCoachChangedPlanMeals(
+                t.workoutTemplate,
+                nextWorkout
+              );
+              if (changed.length > 0) {
+                pendingPushes.push({
+                  trainee: t,
+                  coachName: session.name,
+                  title: `המאמן ${session.name} עדכן את התפריט שלך ✨`,
+                  body: buildPlanMealChangeSummary(changed, 'workout'),
+                  screen: 'journal',
+                  origin: request.nextUrl.origin,
+                });
+              }
+            }
+            if (restLinked && nextRest) {
+              const changed = detectCoachChangedPlanMeals(
+                t.restTemplate,
+                nextRest
+              );
+              if (changed.length > 0) {
+                pendingPushes.push({
+                  trainee: t,
+                  coachName: session.name,
+                  title: `המאמן ${session.name} עדכן את התפריט שלך ✨`,
+                  body: buildPlanMealChangeSummary(changed, 'rest'),
+                  screen: 'journal',
+                  origin: request.nextUrl.origin,
+                });
+              }
+            }
+
+            syncedDeltaEntry = {
+              traineeId: t.id,
+              ...(nextWorkout ? { workoutTemplate: nextWorkout } : {}),
+              ...(nextRest ? { restTemplate: nextRest } : {}),
+            };
+
+            return {
+              ...t,
+              ...(nextWorkout ? { workoutTemplate: nextWorkout } : {}),
+              ...(nextRest ? { restTemplate: nextRest } : {}),
+            };
+          });
+
+          if (syncedDeltaEntry && next) {
+            syncedTraineeIds.push(tid);
+            syncedPlansDelta.push(syncedDeltaEntry);
+            for (const p of pendingPushes) {
+              syncPushItems.push({ ...p, trainee: next });
+            }
+          }
+        });
+
+        if (syncPushItems.length > 0) {
+          const pushTask = dispatchCoachMealChangePushes(syncPushItems);
+          try {
+            waitUntil(pushTask);
+          } catch {
+            // ignore outside Vercel lifecycle
+          }
+        }
+      }
+
+      return NextResponse.json({
+        ok: true,
+        template: stampedTemplate,
+        baseHash: computeNutritionTemplateConflictHash(stampedTemplate),
+        syncedTraineeIds,
+        ...(syncedPlansDelta.length > 0 ? { syncedPlansDelta } : {}),
+      });
     }
 
     // טו. מחיקת טמפלייט אישי
@@ -5523,7 +5878,40 @@ async function handleDataPost(
         }
         throw err;
       }
-      return NextResponse.json({ ok: true });
+
+      const candidateIds = await getTraineeIdsForCoachOnServer(
+        session.id,
+        isSuperAdmin(session)
+      );
+      const unlinkedTraineeIds: string[] = [];
+      await runBatched(candidateIds, 6, async (tid) => {
+        let didUnlink = false;
+        await updateTraineeAtomic(tid, (t) => {
+          didUnlink = false;
+          if (!canCoachAccessTrainee(session, t)) return t;
+          const wLinked = t.workoutTemplate?.sourceTemplateId === templateId;
+          const rLinked = t.restTemplate?.sourceTemplateId === templateId;
+          if (!wLinked && !rLinked) return t;
+          didUnlink = true;
+          const unlinkPlan = (tpl: NutritionTemplate): NutritionTemplate => {
+            const { sourceTemplateId: _drop, ...rest } = tpl;
+            return {
+              ...rest,
+              customizedAfterAssign: tpl.customizedAfterAssign ?? true,
+            };
+          };
+          return {
+            ...t,
+            ...(wLinked ? { workoutTemplate: unlinkPlan(t.workoutTemplate) } : {}),
+            ...(rLinked ? { restTemplate: unlinkPlan(t.restTemplate) } : {}),
+          };
+        });
+        if (didUnlink) {
+          unlinkedTraineeIds.push(tid);
+        }
+      });
+
+      return NextResponse.json({ ok: true, unlinkedTraineeIds });
     }
 
     // =========================================================================

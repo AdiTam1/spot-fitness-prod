@@ -203,6 +203,9 @@ function mapRowToNutritionTemplate(
     tolerancePercent: row.tolerance_percent,
     ownerCoachId,
     meals: Array.isArray(row.meals) ? row.meals : [],
+    ...(typeof row.updated_at === 'string' && row.updated_at.trim()
+      ? { updatedAt: row.updated_at.trim() }
+      : {}),
   });
 }
 
@@ -525,25 +528,14 @@ interface TraineeBatchErrorLike {
 }
 
 /**
- * טוען את כל שורות המתאמנים באצוות קטנות לפי מפתחות כדי למנוע [57014] statement timeout
+ * טוען שורות מתאמנים לפי מזהים באצוות קטנות כדי למנוע [57014] statement timeout
  * בטבלת trainees עם עמודות logs/TOAST כבדות.
  */
-async function loadAllTraineesRowsBatchedFromSupabase(): Promise<{
+async function loadTraineesByIdsBatchedFromSupabase(ids: string[]): Promise<{
   data: Record<string, unknown>[];
   error: TraineeBatchErrorLike | null;
 }> {
-  if (!supabase) return { data: [], error: null };
-
-  const idRes = await supabase.from('trainees').select('id');
-  if (idRes.error) {
-    return { data: [], error: idRes.error };
-  }
-
-  const ids = (Array.isArray(idRes.data) ? idRes.data : [])
-    .map((r) => String((r as { id?: unknown }).id || '').trim())
-    .filter(Boolean);
-
-  if (ids.length === 0) {
+  if (!supabase || ids.length === 0) {
     return { data: [], error: null };
   }
 
@@ -602,6 +594,58 @@ async function loadAllTraineesRowsBatchedFromSupabase(): Promise<{
   }
 
   return { data: rows, error: firstError };
+}
+
+async function loadAllTraineesRowsBatchedFromSupabase(): Promise<{
+  data: Record<string, unknown>[];
+  error: TraineeBatchErrorLike | null;
+}> {
+  if (!supabase) return { data: [], error: null };
+
+  const idRes = await supabase.from('trainees').select('id');
+  if (idRes.error) {
+    return { data: [], error: idRes.error };
+  }
+
+  const ids = (Array.isArray(idRes.data) ? idRes.data : [])
+    .map((r) => String((r as { id?: unknown }).id || '').trim())
+    .filter(Boolean);
+
+  return loadTraineesByIdsBatchedFromSupabase(ids);
+}
+
+async function loadCoachTraineesRowsBatchedFromSupabase(
+  coachId: string
+): Promise<{
+  data: Record<string, unknown>[];
+  error: TraineeBatchErrorLike | null;
+}> {
+  if (!supabase || !coachId) return { data: [], error: null };
+
+  const { data, error } = await supabase
+    .from('trainees')
+    .select('id, primary_coach_id, shared_coach_ids');
+
+  if (error) {
+    if (isMissingColumnOrSchemaError(error)) {
+      return loadAllTraineesRowsBatchedFromSupabase();
+    }
+    return { data: [], error };
+  }
+
+  const ids = (Array.isArray(data) ? data : [])
+    .filter((r) => {
+      const primary = String(
+        (r as { primary_coach_id?: unknown }).primary_coach_id || 'coach-admin'
+      );
+      const rawShared = (r as { shared_coach_ids?: unknown }).shared_coach_ids;
+      const shared = Array.isArray(rawShared) ? rawShared : [];
+      return primary === coachId || shared.includes(coachId);
+    })
+    .map((r) => String((r as { id?: unknown }).id || '').trim())
+    .filter(Boolean);
+
+  return loadTraineesByIdsBatchedFromSupabase(ids);
 }
 
 export interface TraineeLoginCandidate {
@@ -778,12 +822,19 @@ export async function loadMetaCoachesGroupsTemplatesFromSupabase(): Promise<Supa
   return loadSupabaseStateInternal(false);
 }
 
+export async function loadCoachScopedStateFromSupabase(
+  coachId: string
+): Promise<SupabaseLoadedState> {
+  return loadSupabaseStateInternal(true, coachId);
+}
+
 export async function loadStateFromSupabase(): Promise<SupabaseLoadedState> {
   return loadSupabaseStateInternal(true);
 }
 
 async function loadSupabaseStateInternal(
-  includeTrainees: boolean
+  includeTrainees: boolean,
+  traineeScopeCoachId?: string
 ): Promise<SupabaseLoadedState> {
   if (!supabase) {
     return {
@@ -812,7 +863,9 @@ async function loadSupabaseStateInternal(
       .select('*')
       .not('id', 'like', '__spot_system_food_%'),
     includeTrainees
-      ? loadAllTraineesRowsBatchedFromSupabase()
+      ? traineeScopeCoachId
+        ? loadCoachTraineesRowsBatchedFromSupabase(traineeScopeCoachId)
+        : loadAllTraineesRowsBatchedFromSupabase()
       : Promise.resolve({
           data: [] as Record<string, unknown>[],
           error: null as TraineeBatchErrorLike | null,
@@ -1675,11 +1728,68 @@ export async function getRosterSyncStampPartsFromSupabase(
 ): Promise<RosterSyncStampParts | null> {
   if (!supabase) return null;
   try {
+    const coachIdScope =
+      viewer?.role === 'coach' ? (viewer.coachId || '').trim() : '';
+    const isCoachScoped = Boolean(coachIdScope);
     let hasOwnerCol = true;
-    const [trRes, coachRes, grpRes, firstTplRes] = await Promise.all([
-      supabase.from('trainees').select('id, updated_at'),
-      supabase.from('coaches').select('id, updated_at'),
-      supabase.from('trainee_groups').select('id, updated_at'),
+    const [trMetaRes, coachMetaRes, grpMetaRes, firstTplRes] = await Promise.all([
+      (async () => {
+        if (!isCoachScoped) {
+          const res = await supabase!.from('trainees').select('id, updated_at');
+          return { rows: res.data, error: res.error, hasOwnershipCols: false };
+        }
+        const first = await supabase!
+          .from('trainees')
+          .select('id, updated_at, primary_coach_id, shared_coach_ids');
+        if (!first.error) {
+          return { rows: first.data, error: null, hasOwnershipCols: true };
+        }
+        if (isMissingColumnOrSchemaError(first.error)) {
+          const retry = await supabase!
+            .from('trainees')
+            .select('id, updated_at');
+          return { rows: retry.data, error: retry.error, hasOwnershipCols: false };
+        }
+        return { rows: null, error: first.error, hasOwnershipCols: false };
+      })(),
+      (async () => {
+        if (!isCoachScoped) {
+          const res = await supabase!.from('coaches').select('id, updated_at');
+          return { rows: res.data, error: res.error, hasDirCols: false };
+        }
+        const first = await supabase!
+          .from('coaches')
+          .select('id, updated_at, name, status');
+        if (!first.error) {
+          return { rows: first.data, error: null, hasDirCols: true };
+        }
+        if (isMissingColumnOrSchemaError(first.error)) {
+          const retry = await supabase!.from('coaches').select('id, updated_at');
+          return { rows: retry.data, error: retry.error, hasDirCols: false };
+        }
+        return { rows: null, error: first.error, hasDirCols: false };
+      })(),
+      (async () => {
+        if (!isCoachScoped) {
+          const res = await supabase!
+            .from('trainee_groups')
+            .select('id, updated_at');
+          return { rows: res.data, error: res.error, hasOwnerCol: false };
+        }
+        const first = await supabase!
+          .from('trainee_groups')
+          .select('id, updated_at, owner_coach_id');
+        if (!first.error) {
+          return { rows: first.data, error: null, hasOwnerCol: true };
+        }
+        if (isMissingColumnOrSchemaError(first.error)) {
+          const retry = await supabase!
+            .from('trainee_groups')
+            .select('id, updated_at');
+          return { rows: retry.data, error: retry.error, hasOwnerCol: false };
+        }
+        return { rows: null, error: first.error, hasOwnerCol: false };
+      })(),
       supabase
         .from('nutrition_templates')
         .select('id, updated_at, owner_coach_id')
@@ -1701,13 +1811,64 @@ export async function getRosterSyncStampPartsFromSupabase(
       tplError = retry.error;
     }
 
-    if (trRes.error || coachRes.error || grpRes.error || tplError) {
+    if (trMetaRes.error || coachMetaRes.error || grpMetaRes.error || tplError) {
       return null;
     }
 
-    const trSig = serializeSyncTimestampRows(trRes.data);
-    const coachSig = serializeSyncTimestampRows(coachRes.data);
-    const grpSig = serializeSyncTimestampRows(grpRes.data);
+    const visibleTrRows =
+      isCoachScoped &&
+      trMetaRes.hasOwnershipCols &&
+      Array.isArray(trMetaRes.rows)
+        ? trMetaRes.rows.filter((r) => {
+            const rec = r as {
+              primary_coach_id?: unknown;
+              shared_coach_ids?: unknown;
+            };
+            const primary = String(rec.primary_coach_id || 'coach-admin');
+            const shared = Array.isArray(rec.shared_coach_ids)
+              ? rec.shared_coach_ids
+              : [];
+            return primary === coachIdScope || shared.includes(coachIdScope);
+          })
+        : trMetaRes.rows;
+
+    const visibleCoachRows =
+      isCoachScoped &&
+      coachMetaRes.hasDirCols &&
+      Array.isArray(coachMetaRes.rows)
+        ? coachMetaRes.rows.map((r) => {
+            const rec = r as {
+              id?: unknown;
+              updated_at?: unknown;
+              name?: unknown;
+              status?: unknown;
+            };
+            const id = String(rec.id || '').trim();
+            if (id === coachIdScope) return rec;
+            return {
+              id,
+              updated_at: `${String(rec.status || 'active')}|${String(
+                rec.name || ''
+              )}`,
+            };
+          })
+        : coachMetaRes.rows;
+
+    const visibleGrpRows =
+      isCoachScoped && grpMetaRes.hasOwnerCol && Array.isArray(grpMetaRes.rows)
+        ? grpMetaRes.rows.filter((r) => {
+            const rec = r as { owner_coach_id?: unknown };
+            const owner =
+              typeof rec.owner_coach_id === 'string' && rec.owner_coach_id.trim()
+                ? rec.owner_coach_id.trim()
+                : 'coach-admin';
+            return owner === 'coach-admin' || owner === coachIdScope;
+          })
+        : grpMetaRes.rows;
+
+    const trSig = serializeSyncTimestampRows(visibleTrRows);
+    const coachSig = serializeSyncTimestampRows(visibleCoachRows);
+    const grpSig = serializeSyncTimestampRows(visibleGrpRows);
 
     const allTplRows = Array.isArray(tplData) ? tplData : [];
     const systemRows = allTplRows.filter((r) =>
@@ -1717,13 +1878,13 @@ export async function getRosterSyncStampPartsFromSupabase(
       (r) => !String(r?.id || '').trim().toLowerCase().startsWith('__spot_system_')
     );
     const visibleUserTplRows =
-      viewer?.role === 'coach' && viewer.coachId && hasOwnerCol
+      isCoachScoped && hasOwnerCol
         ? rawUserTplRows.filter((r) => {
             const owner =
               typeof r?.owner_coach_id === 'string' && r.owner_coach_id.trim()
                 ? r.owner_coach_id.trim()
                 : 'coach-admin';
-            return owner === 'coach-admin' || owner === viewer.coachId;
+            return owner === 'coach-admin' || owner === coachIdScope;
           })
         : rawUserTplRows;
 
@@ -2444,7 +2605,10 @@ export async function saveTemplatesToSupabase(templates: NutritionTemplate[]) {
     tolerance_percent: t.tolerancePercent,
     owner_coach_id: t.ownerCoachId || 'coach-admin',
     meals: t.meals,
-    updated_at: new Date().toISOString(),
+    updated_at:
+      typeof t.updatedAt === 'string' && t.updatedAt.trim()
+        ? t.updatedAt.trim()
+        : new Date().toISOString(),
   }));
   const { error } = await supabase
     .from('nutrition_templates')
