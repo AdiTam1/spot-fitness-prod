@@ -38,7 +38,8 @@ export function dedupeWorkoutTypes(list: readonly string[]): string[] {
   for (const raw of list) {
     if (typeof raw !== 'string') continue;
     const clean = raw.trim();
-    const key = clean.toLowerCase();
+    // inner runs of spaces count as one ("Full  Body" = "Full Body"); the first spelling is the one kept
+    const key = clean.toLowerCase().replace(/\s+/g, ' ');
     if (!clean || seen.has(key)) continue;
     seen.add(key);
     out.push(clean);

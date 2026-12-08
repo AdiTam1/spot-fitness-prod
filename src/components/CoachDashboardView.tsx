@@ -1,12 +1,13 @@
 'use client';
 
 import { defaultActivityTargets } from '@/lib/activityDefaults';
-import { WORKOUT_TYPE_SUGGESTIONS, catalogFor, dedupeWorkoutTypes } from '@/lib/workoutTypes';
+import { DEFAULT_WORKOUT_TYPES, DEFAULT_WORKOUT_TYPE_IDS, WORKOUT_TYPE_SUGGESTIONS, catalogFor, dedupeWorkoutTypes } from '@/lib/workoutTypes';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { GlassDock } from './ui/GlassDock';
 import { SegmentedPill } from './ui/SegmentedPill';
 import {
   Modal,
+  NativeSelect,
   TextInput,
   Textarea,
   NumberInput,
@@ -4581,8 +4582,15 @@ export function CoachDashboardView({
                       }}
                     >
                       {dedupeWorkoutTypes([
-                        ...WORKOUT_TYPE_PRESETS,
+                        // the coach's own types first (a renamed type keeps its place), then suggestions; a default
+                        // suggestion the coach renamed is not offered again under its old name
                         ...(act.workoutTypes || []),
+                        ...WORKOUT_TYPE_PRESETS.filter((s) => {
+                          const idx = DEFAULT_WORKOUT_TYPES.findIndex((d) => d.toLowerCase() === s.toLowerCase());
+                          if (idx < 0) return true;
+                          const owned = catalogFor(selectedTrainee).find((e) => e.id === DEFAULT_WORKOUT_TYPE_IDS[idx]);
+                          return !owned || owned.label.trim().toLowerCase() === s.toLowerCase();
+                        }),
                       ]).map((wType) => {
                         const key = wType.toLowerCase();
                         const active = (act.workoutTypes || []).some(
@@ -4625,8 +4633,16 @@ export function CoachDashboardView({
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
-                        const clean = customWorkoutTypeInput.trim();
+                        const clean = customWorkoutTypeInput.trim().replace(/\s+/g, ' ');
                         if (!clean) return;
+                        const sameKey = (x: string) => x.trim().toLowerCase().replace(/\s+/g, ' ') === clean.toLowerCase();
+                        const existing = (act.workoutTypes || []).find(sameKey);
+                        if (existing) {
+                          // nothing to add: say so instead of a success message
+                          showToast(`סוג האימון "${existing}" כבר מוגדר למתאמן`, true);
+                          setCustomWorkoutTypeInput('');
+                          return;
+                        }
                         const nextTypes = dedupeWorkoutTypes([
                           ...(act.workoutTypes || []),
                           clean,
@@ -4647,7 +4663,7 @@ export function CoachDashboardView({
                       <TextInput
                         size="xs"
                         style={{ flex: 1 }}
-                        placeholder="הוסף סוג אימון מותאם אישית (למשל: אימון רגליים וישבן, קרוספיט, שחייה)..."
+                        placeholder="סוג אימון חדש (למשל: רגליים וישבן, שחייה)"
                         value={customWorkoutTypeInput}
                         disabled={isBusy('add-wtype')}
                         onChange={(e) =>
@@ -4672,11 +4688,11 @@ export function CoachDashboardView({
                       // Rename keeps the type's stable id, so days already logged under it follow the new name.
                       const entries = catalogFor(selectedTrainee);
                       const picked = entries.find((e) => e.id === renameWorkoutTypeId);
-                      const newLabel = renameWorkoutTypeInput.trim();
+                      const newLabel = renameWorkoutTypeInput.trim().replace(/\s+/g, ' ');
                       const clash = Boolean(
                         picked &&
                           newLabel &&
-                          entries.some((e) => e.id !== picked.id && e.label.trim().toLowerCase() === newLabel.toLowerCase())
+                          entries.some((e) => e.id !== picked.id && e.label.trim().toLowerCase().replace(/\s+/g, ' ') === newLabel.toLowerCase())
                       );
                       return (
                         <form
@@ -4697,25 +4713,20 @@ export function CoachDashboardView({
                             setRenameWorkoutTypeInput('');
                             setRenameWorkoutTypeId('');
                           }}
-                          style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}
+                          style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap', alignItems: 'flex-start' }}
                         >
-                          <select
+                          <NativeSelect
+                            size="xs"
                             aria-label="סוג אימון לשינוי שם"
                             value={renameWorkoutTypeId}
-                            onChange={(e) => setRenameWorkoutTypeId(e.target.value)}
+                            onChange={(e) => setRenameWorkoutTypeId(e.currentTarget.value)}
                             disabled={isBusy('rename-wtype')}
-                            style={{ padding: '4px 8px', fontSize: 13, borderRadius: 8 }}
-                          >
-                            <option value="">שנה שם של סוג אימון...</option>
-                            {entries.map((e) => (
-                              <option key={e.id} value={e.id}>
-                                {e.label}
-                              </option>
-                            ))}
-                          </select>
+                            style={{ minWidth: 170, flex: '1 1 170px' }}
+                            data={[{ value: '', label: 'שנה שם של סוג אימון...' }, ...entries.map((e) => ({ value: e.id, label: e.label }))]}
+                          />
                           <TextInput
                             size="xs"
-                            style={{ flex: 1, minWidth: 140 }}
+                            style={{ flex: '2 1 160px', minWidth: 140 }}
                             placeholder="השם החדש"
                             value={renameWorkoutTypeInput}
                             disabled={!picked || isBusy('rename-wtype')}
@@ -4726,7 +4737,7 @@ export function CoachDashboardView({
                             type="submit"
                             disabled={!picked || !newLabel || clash || newLabel === picked?.label || isBusy('rename-wtype')}
                             className="btn-surface"
-                            style={{ padding: '6px 12px', fontSize: 13, cursor: 'pointer' }}
+                            style={{ padding: '6px 12px', fontSize: 13, cursor: 'pointer', alignSelf: 'flex-start', whiteSpace: 'nowrap' }}
                           >
                             {isBusy('rename-wtype') ? 'משנה...' : 'שנה שם'}
                           </button>

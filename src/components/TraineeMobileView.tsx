@@ -2322,7 +2322,8 @@ export function TraineeMobileView({
                             </span>
                           )}
                           <span style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
-                            <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            {/* wraps: a long coach badge goes to its own line instead of squeezing the meal name letter by letter */}
+                            <span style={{ display: 'flex', alignItems: 'center', gap: '4px 8px', flexWrap: 'wrap' }}>
                               <span className="num-mono" style={{ fontSize: 12, color: 'var(--text-3)' }}>
                                 {String(idx + 1).padStart(2, '0')}
                               </span>
@@ -2332,6 +2333,9 @@ export function TraineeMobileView({
                                   fontSize: 16,
                                   fontWeight: 700,
                                   ...titleClampStyle(2),
+                                  // overflowWrap:anywhere makes the min-content width one letter; without a floor the
+                                  // badge next to it squeezes the name into a column of letters
+                                  minWidth: '5em',
                                 }}
                               >
                                 {slot.name}
@@ -2346,7 +2350,10 @@ export function TraineeMobileView({
                                     background: 'var(--sel-bg)',
                                     color: 'var(--sel-text)',
                                     border: '1px solid var(--sel-border)',
-                                    flexShrink: 0,
+                                    maxWidth: '100%',
+                                    whiteSpace: 'nowrap',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
                                   }}
                                 >
                                   נערך ע״י {entry.coachEditState.lastCoachName}

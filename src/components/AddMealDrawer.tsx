@@ -2632,15 +2632,18 @@ export function AddMealDrawer({
     if (parsedGrams === undefined || parsedGrams <= 0) {
       return false;
     }
-    if (parsedGrams > MAX_ITEM_GRAMS) {
-      setAiSummary({ msg: `המשקל המקסימלי לפריט אחד הוא ${MAX_ITEM_GRAMS} גרם`, isError: true });
+    // Shown as a notification: the item sheet is open on top of the drawer, so the drawer's own banner is hidden.
+    const limitError = (message: string) => {
+      notifications.show({ title: 'הכמות גדולה מדי', message, color: 'red' });
       return false;
+    };
+    if (parsedGrams > MAX_ITEM_GRAMS) {
+      return limitError(`המשקל המקסימלי לפריט אחד הוא ${MAX_ITEM_GRAMS} גרם`);
     }
     const totalGrams = Math.max(0.1, Math.round(parsedGrams * 10) / 10);
     const parsedQuantity = parseOptionalDecimal(quantity);
     if (parsedQuantity !== undefined && parsedQuantity > MAX_ITEM_QUANTITY) {
-      setAiSummary({ msg: `מספר המנות המקסימלי לפריט אחד הוא ${MAX_ITEM_QUANTITY}`, isError: true });
-      return false;
+      return limitError(`מספר המנות המקסימלי לפריט אחד הוא ${MAX_ITEM_QUANTITY}`);
     }
     const safeQuantity =
       selectedUnitLabel === 'custom-grams'
@@ -2652,6 +2655,9 @@ export function AddMealDrawer({
       selectedFood.per100g,
       totalGrams
     );
+    if (calculatedMacros.calories > MAX_ITEM_KCAL) {
+      return limitError(`פריט אחד יכול להכיל עד ${MAX_ITEM_KCAL} קק"ל (כאן ${Math.round(calculatedMacros.calories)}). בדוק את הכמות.`);
+    }
 
     const normalizedItemTime = normalizeHhMmTime(customItemTime);
     const cleanSelectedBrand = getDisplayBrandForFood(selectedFood);
@@ -3813,10 +3819,9 @@ export function AddMealDrawer({
     );
     if (oversized) {
       setEditingItemId(oversized.id);
-      setAiSummary({
-        msg: `הערכים של "${oversized.name}" גדולים מדי (מקסימום ${MAX_ITEM_GRAMS} גרם, ${MAX_ITEM_KCAL} קק"ל לפריט)`,
-        isError: true,
-      });
+      const msg = `הערכים של "${oversized.name}" גדולים מדי (מקסימום ${MAX_ITEM_GRAMS} גרם, ${MAX_ITEM_KCAL} קק"ל לפריט). הקטן את הכמות של הפריט הזה.`;
+      setAiSummary({ msg, isError: true });
+      notifications.show({ title: 'לא נשמר', message: msg, color: 'red' });
       return;
     }
 

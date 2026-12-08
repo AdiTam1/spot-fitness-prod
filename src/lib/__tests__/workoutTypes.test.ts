@@ -33,6 +33,7 @@ import assert2 from 'node:assert/strict';
 
 test2('dedupeWorkoutTypes ignores case and spaces, keeps first spelling', () => {
   assert2.deepEqual(dedupeWorkoutTypes(['Full Body', ' full body ', 'Push', '', 'push', 'אימון כוח A']), ['Full Body', 'Push', 'אימון כוח A']);
+  assert2.deepEqual(dedupeWorkoutTypes(['Full Body', 'full  body', 'Full\tBody']), ['Full Body'], 'inner runs of spaces count as one');
 });
 
 import {
