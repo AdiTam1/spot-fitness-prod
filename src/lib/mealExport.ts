@@ -431,8 +431,14 @@ export function buildMealExportChunk(
   const slotNameFallback = (slotId: string, dayType: string): string => {
     const useRestPrimary = splitEnabled && dayType === 'rest';
     const primary = useRestPrimary ? trainee.restTemplate : trainee.workoutTemplate;
-    const other = useRestPrimary ? trainee.workoutTemplate : trainee.restTemplate;
-    return slotNameOf(primary, slotId) ?? slotNameOf(other, slotId) ?? slotId;
+    const inPrimary = slotNameOf(primary, slotId);
+    if (inPrimary) return inPrimary;
+    if (splitEnabled) {
+      const other = useRestPrimary ? trainee.workoutTemplate : trainee.restTemplate;
+      const inOther = slotNameOf(other, slotId);
+      if (inOther) return inOther;
+    }
+    return slotId;
   };
 
   const days: ExportDay[] = [];
@@ -580,7 +586,9 @@ export function buildMealExportChunk(
           })),
         }
       : undefined;
-  info.templates = { workout: tpl(trainee.workoutTemplate), rest: tpl(trainee.restTemplate) };
+  info.templates = splitEnabled
+    ? { workout: tpl(trainee.workoutTemplate), rest: tpl(trainee.restTemplate) }
+    : { workout: tpl(trainee.workoutTemplate) };
 
   const chunk: MealExportChunk = {
     schema: 'spot-meal-export/1',

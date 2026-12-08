@@ -63,6 +63,7 @@ import {
   LiveAuthRecord,
   loadAppReleasePolicyFromSupabase,
   loadCoachLiveAuthState,
+  loadCoachScopedStateFromSupabase,
   loadCustomFoodsContextFromSupabase,
   loadMetaCoachesGroupsTemplatesFromSupabase,
   loadQuickChipsContextForTraineeFromSupabase,
@@ -322,7 +323,8 @@ function saveLocalServerFile(state: ServerDatabaseState) {
 }
 
 async function loadServerStateInternal(
-  includeTrainees: boolean
+  includeTrainees: boolean,
+  traineeScopeCoachId?: string
 ): Promise<ServerDatabaseState> {
   const bootstrap = getBootstrapCoachConfig();
   const coachEmail = bootstrap.email;
@@ -330,9 +332,11 @@ async function loadServerStateInternal(
   const coachInviteCode = bootstrap.inviteCode;
 
   if (isSupabaseConfigured) {
-    const remote = includeTrainees
-      ? await loadStateFromSupabase()
-      : await loadMetaCoachesGroupsTemplatesFromSupabase();
+    const remote = !includeTrainees
+      ? await loadMetaCoachesGroupsTemplatesFromSupabase()
+      : traineeScopeCoachId
+      ? await loadCoachScopedStateFromSupabase(traineeScopeCoachId)
+      : await loadStateFromSupabase();
 
     let templates = remote.templates;
     if (templates.length === 0) {
@@ -391,6 +395,17 @@ async function loadServerStateInternal(
   }
 
   const localState = loadLocalServerFile();
+  const rawTrainees = includeTrainees ? localState.trainees || [] : [];
+  const scopedTrainees =
+    includeTrainees && traineeScopeCoachId
+      ? rawTrainees.filter(
+          (t) =>
+            t.primaryCoachId === traineeScopeCoachId ||
+            (Array.isArray(t.sharedCoachIds) &&
+              t.sharedCoachIds.includes(traineeScopeCoachId))
+        )
+      : rawTrainees;
+
   return {
     ...localState,
     coachEmail,
@@ -399,11 +414,9 @@ async function loadServerStateInternal(
     templates: (localState.templates || []).map(
       (tpl) => stripLegacySeededRecommendedOptionsFromTemplate(tpl).template
     ),
-    trainees: includeTrainees
-      ? (localState.trainees || []).map(
-          (t) => stripLegacySeededRecommendedOptionsFromTrainee(t).trainee
-        )
-      : [],
+    trainees: scopedTrainees.map(
+      (t) => stripLegacySeededRecommendedOptionsFromTrainee(t).trainee
+    ),
     appReleasePolicy: localState.appReleasePolicy || {
       androidBlockedUpToVersionCode: 0,
     },
@@ -415,6 +428,15 @@ async function loadServerStateInternal(
  */
 export async function getServerMetaAndCoachesState(): Promise<ServerDatabaseState> {
   return loadServerStateInternal(false);
+}
+
+/**
+ * טוען רק את מתאמני המאמן המורשים יחד עם מטא-המערכת כדי להימנע מסריקת כל הטבלה.
+ */
+export async function getServerCoachRosterState(
+  coachId: string
+): Promise<ServerDatabaseState> {
+  return loadServerStateInternal(true, coachId);
 }
 
 export async function getServerDbState(): Promise<ServerDatabaseState> {
@@ -817,17 +839,44 @@ export async function getRosterSyncStampPartsOnServer(
     return await getRosterSyncStampPartsFromSupabase(previewTraineeId, viewer);
   }
   const localState = loadLocalServerFile();
+  const coachId = viewer?.role === 'coach' ? (viewer.coachId || '').trim() : '';
+  const isCoachScoped = Boolean(coachId);
+
   const visibleTemplates = (localState.templates || []).filter((tpl) => {
-    if (viewer?.role !== 'coach' || !viewer.coachId) return true;
+    if (!isCoachScoped) return true;
     const owner = tpl.ownerCoachId || 'coach-admin';
-    return owner === 'coach-admin' || owner === viewer.coachId;
+    return owner === 'coach-admin' || owner === coachId;
   });
+
+  const scopedCorePayload = isCoachScoped
+    ? {
+        globalQuickChips: localState.globalQuickChips || [],
+        globalCustomFoods: localState.globalCustomFoods || [],
+        myCoachCustomFoods: localState.coachCustomFoods?.[coachId] || [],
+        myCoachPushSettings: localState.coachPushSettings?.[coachId] || null,
+        semanticSearchEnabled: Boolean(localState.semanticSearchEnabled),
+        coaches: (localState.coaches || []).map((c) =>
+          c.id === coachId ? c : { id: c.id, name: c.name, status: c.status }
+        ),
+        groups: (localState.groups || []).filter((g) => {
+          const owner = g.ownerCoachId || 'coach-admin';
+          return owner === 'coach-admin' || owner === coachId;
+        }),
+        trainees: (localState.trainees || []).filter(
+          (t) =>
+            t.primaryCoachId === coachId ||
+            (Array.isArray(t.sharedCoachIds) && t.sharedCoachIds.includes(coachId))
+        ),
+        preview: previewTraineeId || '',
+      }
+    : {
+        ...localState,
+        templates: undefined,
+        preview: previewTraineeId || '',
+      };
+
   const coreDigest = computeSyncStampDigest([
-    JSON.stringify({
-      ...localState,
-      templates: undefined,
-      preview: previewTraineeId || '',
-    }),
+    JSON.stringify(scopedCorePayload),
   ]);
   const tplDigest = computeSyncStampDigest([JSON.stringify(visibleTemplates)]);
   return {
@@ -1144,20 +1193,22 @@ export async function updateTraineeAtomic(
       );
     }
 
-    const current = await getServerDbState();
-    const existing = current.trainees.find((t) => t.id === traineeId);
-    if (!existing) return { prev: null, next: null };
-    const updated = updater(existing);
-    if (!updated || updated === existing) {
-      return { prev: existing, next: existing };
-    }
-    const nextState: ServerDatabaseState = {
-      ...current,
-      trainees: current.trainees.map((t) => (t.id === traineeId ? updated : t)),
-    };
-    saveLocalServerFile(nextState);
-    bumpLocalTraineeChatVersion(traineeId);
-    return { prev: existing, next: updated };
+    return runWithMetaLock(async () => {
+      const current = await getServerDbState();
+      const existing = current.trainees.find((t) => t.id === traineeId);
+      if (!existing) return { prev: null, next: null };
+      const updated = updater(existing);
+      if (!updated || updated === existing) {
+        return { prev: existing, next: existing };
+      }
+      const nextState: ServerDatabaseState = {
+        ...current,
+        trainees: current.trainees.map((t) => (t.id === traineeId ? updated : t)),
+      };
+      saveLocalServerFile(nextState);
+      bumpLocalTraineeChatVersion(traineeId);
+      return { prev: existing, next: updated };
+    });
   });
 }
 

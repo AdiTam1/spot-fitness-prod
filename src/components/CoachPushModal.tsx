@@ -13,6 +13,7 @@ import {
 import { DayType, TraineeProfile } from '@/types/nutrition';
 import {
   decodeCombinedSlotKey,
+  encodeCombinedSlotKey,
   getCombinedTraineeMealSlots,
 } from '@/lib/mealSlots';
 
@@ -44,11 +45,21 @@ export function CoachPushModal({
   } | null>(null);
 
   const mealSlots = getCombinedTraineeMealSlots(trainee || undefined);
-  const firstSlotKey = mealSlots[0]?.optionKey || 'workout::breakfast';
-  const lunchSlotKey =
-    mealSlots.find((m) => m.name.includes('צהר'))?.optionKey ||
-    mealSlots[1]?.optionKey ||
-    firstSlotKey;
+  const firstSlotKey =
+    mealSlots[0]?.optionKey ||
+    encodeCombinedSlotKey(
+      'workout',
+      trainee?.workoutTemplate?.meals?.[0]?.id || 'meal-1'
+    );
+  const breakfastSlot =
+    mealSlots.find((m) => m.name.includes('בוקר')) || mealSlots[0];
+  const breakfastSlotKey = breakfastSlot?.optionKey || firstSlotKey;
+  const breakfastSlotName = breakfastSlot?.name || 'ארוחת בוקר';
+  const lunchSlot =
+    mealSlots.find((m) => m.name.includes('צהר')) ||
+    mealSlots[1] ||
+    mealSlots[0];
+  const lunchSlotKey = lunchSlot?.optionKey || firstSlotKey;
 
   const activeTraineeId = trainee?.id || '';
   const activeTraineeName = trainee?.name || '';
@@ -56,11 +67,11 @@ export function CoachPushModal({
   useEffect(() => {
     if (!activeTraineeId || !opened) return;
     setTitle(`תזכורת עבור ${activeTraineeName}`);
-    setBody(`${activeTraineeName}, עדיין לא הזנת ארוחת בוקר — היכנסי עכשיו`);
+    setBody(`${activeTraineeName}, עדיין לא הזנת ${breakfastSlotName} — היכנסי עכשיו`);
     setTargetScreen('meal');
-    setTargetMealSlotKey(firstSlotKey);
+    setTargetMealSlotKey(breakfastSlotKey);
     setFeedback(null);
-  }, [activeTraineeId, activeTraineeName, opened, firstSlotKey]);
+  }, [activeTraineeId, activeTraineeName, opened, breakfastSlotKey, breakfastSlotName]);
 
   if (!trainee) return null;
 
@@ -83,14 +94,14 @@ export function CoachPushModal({
     {
       label: 'ארוחת בוקר חסרה',
       title: `בוקר טוב ${trainee.name}!`,
-      body: `${trainee.name}, עדיין לא הזנת ארוחת בוקר — היכנסי עכשיו`,
+      body: `${trainee.name}, עדיין לא הזנת ${breakfastSlotName} — היכנסי עכשיו`,
       screen: 'meal' as const,
-      slotId: firstSlotKey,
+      slotId: breakfastSlotKey,
     },
     {
       label: 'תיעוד צהריים',
       title: `תזכורת צהריים — ${trainee.name}`,
-      body: `${trainee.name}, אל תשכחי לתעד את ארוחת הצהריים ביומן`,
+      body: `${trainee.name}, אל תשכחי לתעד את ${lunchSlot?.name || 'ארוחת הצהריים'} ביומן`,
       screen: 'meal' as const,
       slotId: lunchSlotKey,
     },
