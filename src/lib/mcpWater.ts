@@ -10,6 +10,7 @@
  */
 import { checkAgentCall } from '@/lib/mcpGuard';
 import { updateTraineeAtomic } from '@/lib/serverStore';
+import { notifyCoachesOfAgentWrite } from '@/lib/mcpCoachNotify';
 import type { DailyLog, TraineeProfile } from '@/types/nutrition';
 
 export const WATER_CUP_ML = 250;
@@ -89,7 +90,7 @@ export async function logWaterForTrainee(
 
   let outcome: LogWaterResult | null = null;
 
-  const { prev } = await updateTraineeAtomic(traineeId, (t: TraineeProfile) => {
+  const { prev, next: writtenNext } = await updateTraineeAtomic(traineeId, (t: TraineeProfile) => {
     outcome = null; // the updater can run again after a CAS conflict
     const curDay: DailyLog | undefined = t.logs?.[date];
 
@@ -192,7 +193,7 @@ export async function logWaterForTrainee(
   if (!prev) {
     return { ok: false, code: 'NOT_FOUND', message: 'Trainee not found' };
   }
-  return (
-    outcome ?? { ok: false, code: 'NOT_FOUND', message: 'Trainee not found' }
-  );
+  const done = outcome as LogWaterResult | null;
+  if (done && done.ok) notifyCoachesOfAgentWrite(prev, writtenNext);
+  return done ?? { ok: false, code: 'NOT_FOUND', message: 'Trainee not found' };
 }

@@ -14,6 +14,8 @@ import crypto from 'node:crypto';
 import { getSingleTraineeFromServer, getSingleTraineeWindowFromServer, updateTraineeAtomic } from '@/lib/serverStore';
 import { checkAgentCall, type AgentCallContext, type GuardFailure } from '@/lib/mcpGuard';
 import { israelDateKey, MCP_IDEMPOTENCY_KEY_RE } from '@/lib/mcpWater';
+import { notifyCoachesOfAgentWrite } from '@/lib/mcpCoachNotify';
+import { isMetricScheduledForDate, getResolvedTraineeDateRange, isDateActiveForTrainee, isTodayObservationRestricted } from '@/lib/dateUtils';
 import { getActiveTraineeTemplate, resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import { appendMealHistoryEntry } from '@/lib/mealHistory';
 import { getCardioSessions } from '@/lib/cardio';
@@ -48,6 +50,7 @@ export type DiaryErrorCode =
   | 'INACTIVE'
   | 'REVOKED'
   | 'DATE_BLOCKED'
+  | 'DATE_NOT_ACTIVE'
   | 'UNKNOWN_SLOT'
   | 'NOT_OPEN'
   | 'NOT_ENABLED_ON_DEVICE'
@@ -380,7 +383,7 @@ export async function agentWrite<T extends object>(
     }
   }
   let outcome: TxOutcome<T> = null;
-  const { prev } = await updateTraineeAtomic(traineeId, (t: TraineeProfile) => {
+  const { prev, next: writtenNext } = await updateTraineeAtomic(traineeId, (t: TraineeProfile) => {
     outcome = null; // the updater can re-run after a CAS conflict
     const denied =
       checkAgentCall(t, ctx, p.scope ?? 'diary:write', now.getTime()) ??
@@ -393,6 +396,20 @@ export async function agentWrite<T extends object>(
     if (p.date !== undefined && (t.blockedDates || []).includes(p.date)) {
       outcome = fail('DATE_BLOCKED', 'This date is locked for editing by the coach');
       return t;
+    }
+    if (p.date !== undefined) {
+      // The coach decides which days the trainee may open (past/future window, observation-day lock): same rule as the app's day picker.
+      const today = israelDateKey(now);
+      if (!isDateActiveForTrainee(p.date, t, today)) {
+        const r = getResolvedTraineeDateRange(t, today);
+        outcome = fail(
+          'DATE_NOT_ACTIVE',
+          isTodayObservationRestricted(t, today)
+            ? 'Today is an observation day and the coach limits this trainee to observation days; this date cannot be changed'
+            : `The coach lets this trainee change only ${r.minIso} to ${r.maxIso} (plus days that already have meals); this date cannot be changed`
+        );
+        return t;
+      }
     }
     const seen = (t.recentMcpIdempotencyKeys || []).find((e) => e && e.key === p.key);
     if (seen) {
@@ -419,7 +436,9 @@ export async function agentWrite<T extends object>(
     return { ...applied.next, recentMcpIdempotencyKeys: keys, ...(agentTokens ? { agentTokens } : {}) };
   });
   if (!prev) return fail('NOT_FOUND', 'Trainee not found');
-  return outcome ?? fail('NOT_FOUND', 'Trainee not found');
+  const done = outcome as DiaryResult<T> | null;
+  if (done && done.ok) notifyCoachesOfAgentWrite(prev, writtenNext);
+  return done ?? fail('NOT_FOUND', 'Trainee not found');
 }
 
 export function emptyDay(t: TraineeProfile, date: string): DailyLog {
@@ -682,6 +701,10 @@ export async function logMetricsForAgent(
     date,
     replay: (t) => ({ ok: true, ...view(t.logs?.[date], true) }),
     apply: (t) => {
+      if (w !== undefined && !isMetricScheduledForDate(t, 'weight', date)) {
+        // The coach schedules weigh-ins; the app hides the weight field on other days.
+        return fail('NOT_OPEN', `Weight is not open for this trainee on ${date} (see get_body_overview.open_for_date)`);
+      }
       const day = t.logs?.[date] ?? emptyDay(t, date);
       const nextDay: DailyLog = { ...day };
       if (w !== undefined) nextDay.weightKg = Math.round(w * 10) / 10;

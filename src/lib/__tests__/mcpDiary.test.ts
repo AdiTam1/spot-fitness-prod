@@ -259,6 +259,82 @@ describe('writes', () => {
     assert.equal((await logToday({ completed: true, type: 'full body' })).data!.workout.type, 'Full Body');
     assert.equal((await logToday({ completed: true, type: 'Yoga' })).isError, true);
   });
+
+  it('writes follow the coach window (activeDateRange, observation lock) and the weigh-in schedule', async () => {
+    // own token: the shared one may be at its per-minute call limit by now
+    const f = await newToken('food_diary');
+    const today = water.israelDateKey();
+    const back = (n: number) => {
+      const d = new Date(`${today}T12:00:00Z`);
+      d.setUTCDate(d.getUTCDate() - n);
+      return d.toISOString().slice(0, 10);
+    };
+    const reset = () =>
+      store.updateTraineeAtomic(traineeId, (t) => ({ ...t, activeDateRange: undefined, observationDates: [], restrictToObservationDaysWhenTodayIsObservation: false, metricsSchedule: undefined }));
+    const sleepOn = (date: string) => call(f.token, 'log_metrics', { idempotency_key: key(), date, sleep_hours: 7 });
+    await reset();
+
+    // default coach window: today and yesterday only
+    assert.equal((await sleepOn(back(1))).isError, false);
+    const tooOld = await sleepOn(back(3));
+    assert.equal(tooOld.isError, true);
+    assert.match(tooOld.text, /DATE_NOT_ACTIVE/);
+    // the coach widens the window
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, activeDateRange: { pastDays: 7, futureDays: 0 } }));
+    assert.equal((await sleepOn(back(3))).isError, false);
+    assert.match((await sleepOn(back(9))).text, /DATE_NOT_ACTIVE|Only the last/);
+    // a day that already has meals stays editable even outside the window (same as the app's day picker)
+    await store.updateTraineeAtomic(traineeId, (t) => ({
+      ...t,
+      activeDateRange: { pastDays: 1, futureDays: 0 },
+      logs: { ...t.logs, [back(5)]: { date: back(5), dayType: 'workout', waterCups: 0, waterGoal: 12, meals: { 'slot-b': { mealSlotId: 'slot-b', items: [{ id: 'x1', name: 'x', grams: 10, macros: { calories: 10, protein: 1, carbs: 1, fat: 1 } }], updatedAt: '' } } } as never },
+    }));
+    assert.equal((await sleepOn(back(5))).isError, false);
+
+    // observation lock: today is an observation day and the coach restricts the trainee to observation days
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, activeDateRange: undefined, observationDates: [today], restrictToObservationDaysWhenTodayIsObservation: true }));
+    const locked = await sleepOn(back(1));
+    assert.equal(locked.isError, true);
+    assert.match(locked.text, /DATE_NOT_ACTIVE/);
+    assert.equal((await sleepOn(today)).isError, false);
+    await reset();
+
+    // weigh-ins the coach hid: log_metrics refuses weight (like log_body) but still takes sleep
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, metricsSchedule: { weight: { mode: 'hidden' } } as never }));
+    const w = await call(f.token, 'log_metrics', { idempotency_key: key(), weight_kg: 70 });
+    assert.equal(w.isError, true);
+    assert.match(w.text, /NOT_OPEN/);
+    assert.equal((await call(f.token, 'log_metrics', { idempotency_key: key(), sleep_hours: 6 })).isError, false);
+    await reset();
+    assert.equal((await call(f.token, 'log_metrics', { idempotency_key: key(), weight_kg: 70 })).isError, false);
+    await mgmt.POST(mk('/api/agent-tokens', 'POST', { cookie }, { action: 'revoke', id: f.id })); // keep the per-trainee token cap free
+  });
+
+  it('agent writes alert subscribed coaches like the app does (and a replay does not)', async () => {
+    // own token: the shared one may be at its per-minute call limit by now
+    const f = await newToken('food_diary');
+    const notify = await import('../mcpCoachNotify');
+    const seen: string[][] = [];
+    notify.setCoachNotifierForTests(async ({ events }) => { seen.push(events.map((e) => e.type)); });
+    try {
+      const idem = key();
+      const add = await call(f.token, 'add_food_item', { meal_slot_id: 'slot-l', grams: 120, catalog_id: catalogId, idempotency_key: idem });
+      assert.equal(add.isError, false, add.raw);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(seen.some((e) => e.includes('meals' as never) || e.length > 0), JSON.stringify(seen));
+      const before = seen.length;
+      await call(f.token, 'add_food_item', { meal_slot_id: 'slot-l', grams: 120, catalog_id: catalogId, idempotency_key: idem });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(seen.length, before, 'a replay changes nothing, so no alert');
+      const wk = await call(f.token, 'log_metrics', { idempotency_key: key(), workout: { completed: true } });
+      assert.equal(wk.isError, false, wk.raw);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(seen.slice(before).some((e) => e.includes('workouts')), JSON.stringify(seen));
+    } finally {
+      notify.setCoachNotifierForTests(null);
+      await mgmt.POST(mk('/api/agent-tokens', 'POST', { cookie }, { action: 'revoke', id: f.id }));
+    }
+  });
 });
 
 describe('revocation and isolation', () => {
