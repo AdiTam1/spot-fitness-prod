@@ -1,6 +1,6 @@
 # MCP stage 2 — read/write tools for trainee and coach (DRAFT for owner review)
 
-Status: phases 2a + 2b (trainee read/write) IMPLEMENTED behind `MCP_AGENT_TOKENS_ENABLED`; 2c/2d (coach) NOT started and need the owner's decisions below. Stage 1 (personal agent tokens, `water:write`) is the base.
+Status: trainee side IMPLEMENTED behind `MCP_AGENT_TOKENS_ENABLED`: diary read/write, edits, history, cardio, body, preferences, personal foods, AI meal analysis and recommendations, image upload, barcode photo, meal photos, meal chat and coach edits (see GAPS H24/H25 for limits). Coach side NOT started and need the owner's decisions below. Stage 1 (personal agent tokens, `water:write`) is the base.
 
 ## Goal (owner)
 Expose all read and write actions of the app through MCP, for trainees and for coaches.
