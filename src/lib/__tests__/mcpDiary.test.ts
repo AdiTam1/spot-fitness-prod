@@ -310,6 +310,74 @@ describe('writes', () => {
     await mgmt.POST(mk('/api/agent-tokens', 'POST', { cookie }, { action: 'revoke', id: f.id })); // keep the per-trainee token cap free
   });
 
+  it('changes to items the coach edited are held back as a dilemma until the user decides', async () => {
+    const f = await newToken('food_diary');
+    const today0 = water.israelDateKey();
+    const savedMeal = (await store.getSingleTraineeFromServer(traineeId))!.logs?.[today0]?.meals?.['slot-b'];
+    try {
+      const today = today0;
+      const mkItem = (id: string, extra: Record<string, unknown> = {}) => ({ id, name: `food ${id}`, grams: 100, macros: { calories: 200, protein: 10, carbs: 20, fat: 5 }, ...extra });
+      const seed = (items: unknown[], extra: Record<string, unknown> = {}) =>
+        store.updateTraineeAtomic(traineeId, (t) => {
+          const day = t.logs?.[today] ?? { date: today, dayType: 'workout' as const, waterCups: 0, waterGoal: 12, meals: {} };
+          return { ...t, logs: { ...t.logs, [today]: { ...day, meals: { ...day.meals, 'slot-b': { mealSlotId: 'slot-b', items, updatedAt: '', ...extra } } } as never } };
+        });
+      const badge = { coachBadge: 'edited', coachPrevSummary: 'was 80 g', coachEditedAt: '2026-12-08T08:00:00.000Z', coachEditedBy: 'Dan' };
+      await seed([mkItem('c1', badge), mkItem('p1')]);
+      const upd = (extra: Record<string, unknown>) => call(f.token, 'update_food_item', { meal_slot_id: 'slot-b', item_id: 'c1', grams: 150, idempotency_key: key(), ...extra });
+
+      // 1. held back, with the dilemma and a token
+      const held = await upd({});
+      assert.equal(held.isError, true);
+      assert.match(held.text, /COACH_EDIT_UNSEEN/);
+      assert.match(held.text, /was 80 g/);
+      assert.equal(held.data!.options.length, 4);
+      const token = held.data!.coach_edit_decision_token as string;
+      assert.ok(token.length > 20);
+      assert.equal((await water.israelDateKey(), (await call(f.token, 'get_day', {})).data!.slots.find((x: any) => x.slot_id === 'slot-b').items?.find?.((i: any) => i.id === 'c1')?.grams ?? 100), 100, 'nothing changed');
+
+      // 2. an item the coach did not touch is not held back
+      assert.equal((await call(f.token, 'update_food_item', { meal_slot_id: 'slot-b', item_id: 'p1', grams: 120, idempotency_key: key() })).isError, false);
+      // adding is never held back
+      assert.equal((await call(f.token, 'add_food_item', { meal_slot_id: 'slot-b', grams: 50, catalog_id: catalogId, idempotency_key: key() })).isError, false);
+
+      // 3. a made-up token does nothing; the real one applies the change AND marks the coach edits as seen
+      assert.match((await upd({ coach_edit_decision_token: 'x'.repeat(40) })).text, /COACH_EDIT_UNSEEN/);
+      const applied = await upd({ coach_edit_decision_token: token });
+      assert.equal(applied.isError, false, applied.raw);
+      const after = await store.getSingleTraineeFromServer(traineeId);
+      const items = after!.logs[today].meals['slot-b'].items;
+      assert.equal(items.find((i) => i.id === 'c1')!.grams, 150);
+      assert.equal(items.find((i) => i.id === 'c1')!.coachBadge, undefined, 'the user saw it, so the badge is cleared');
+      // and the next change on that item is no longer held back
+      assert.equal((await upd({ grams: 160 })).isError, false);
+
+      // 4. a token is tied to the coach's version: a newer coach edit makes it invalid
+      await seed([mkItem('c2', badge)]);
+      const d2 = await call(f.token, 'remove_food_item', { meal_slot_id: 'slot-b', item_id: 'c2', idempotency_key: key() });
+      assert.match(d2.text, /COACH_EDIT_UNSEEN/);
+      await seed([mkItem('c2', { ...badge, coachEditedAt: '2026-12-08T09:30:00.000Z', grams: 100 })]);
+      assert.match((await call(f.token, 'remove_food_item', { meal_slot_id: 'slot-b', item_id: 'c2', idempotency_key: key(), coach_edit_decision_token: d2.data!.coach_edit_decision_token })).text, /COACH_EDIT_UNSEEN/);
+
+      // 5. removal after a fresh decision works; restoring a whole meal with coach edits is held back too
+      const d3 = await call(f.token, 'remove_food_item', { meal_slot_id: 'slot-b', item_id: 'c2', idempotency_key: key() });
+      assert.equal((await call(f.token, 'remove_food_item', { meal_slot_id: 'slot-b', item_id: 'c2', idempotency_key: key(), coach_edit_decision_token: d3.data!.coach_edit_decision_token })).isError, false);
+      await seed([mkItem('c3', badge)], { history: [{ id: 'h1', timestamp: '2026-12-08T07:00:00.000Z', kind: 'manual_add', actorId: 'x', actorName: 'x', actorRole: 'trainee', itemsSnapshot: [mkItem('old')] }] });
+      assert.match((await call(f.token, 'restore_meal_history', { meal_slot_id: 'slot-b', history_entry_id: 'h1', idempotency_key: key() })).text, /COACH_EDIT_UNSEEN/);
+    } finally {
+      // leave the shared trainee exactly as this test found it
+      await store.updateTraineeAtomic(traineeId, (t) => {
+        const day = t.logs?.[today0];
+        if (!day) return t;
+        const meals = { ...day.meals };
+        if (savedMeal) meals['slot-b'] = savedMeal;
+        else delete meals['slot-b'];
+        return { ...t, logs: { ...t.logs, [today0]: { ...day, meals } } };
+      });
+      await mgmt.POST(mk('/api/agent-tokens', 'POST', { cookie }, { action: 'revoke', id: f.id }));
+    }
+  });
+
   it('agent writes alert subscribed coaches like the app does (and a replay does not)', async () => {
     // own token: the shared one may be at its per-minute call limit by now
     const f = await newToken('food_diary');

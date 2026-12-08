@@ -26,6 +26,7 @@ import {
 } from '@/lib/mcpDiary';
 import { israelDateKey } from '@/lib/mcpWater';
 import { appendMealHistoryEntry, stripTransientCoachBadges } from '@/lib/mealHistory';
+import { acknowledgeCoachEdits, coachEditGate } from '@/lib/mcpCoachEdits';
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
 import { buildCardioLog, getCardioSessions, isCardioIntensity, newCardioSessionId } from '@/lib/cardio';
@@ -171,7 +172,7 @@ function patchAtPath(items: LoggedFoodItem[], itemId: string, path: string[], p:
 
 export async function updateFoodItemForAgent(
   traineeId: string,
-  input: { date?: string; meal_slot_id: string; item_id: string; component_path?: string[]; idempotency_key: string } & ItemPatch,
+  input: { date?: string; meal_slot_id: string; item_id: string; component_path?: string[]; idempotency_key: string; coach_edit_decision_token?: string } & ItemPatch,
   ctx: AgentCallContext,
   now: Date = new Date()
 ) {
@@ -207,6 +208,8 @@ export async function updateFoodItemForAgent(
         const day = t.logs?.[date];
         const meal = day?.meals?.[slotId];
         if (!day || !meal) return fail('NOT_FOUND', 'No such meal (see get_day)');
+        const gate = coachEditGate({ traineeId, date, slotId, meal, itemId, token: input.coach_edit_decision_token, tool: 'update_food_item', requestSummary: `change ${Object.entries(patch).map(([k, v]) => `${k}=${String(v)}`).join(', ')} on item ${itemId}` });
+        if ('block' in gate) return gate.block;
         const patched = patchAtPath(meal.items, itemId, path, patch);
         if (typeof patched === 'string') return fail(patched.includes('not found') ? 'NOT_FOUND' : 'INVALID_INPUT', patched);
         const nextItems = clampLoggedItems(patched);
@@ -217,7 +220,8 @@ export async function updateFoodItemForAgent(
           actorRole: 'trainee',
           summary: 'עודכן דרך סוכן AI',
         });
-        const nextMeal: LoggedMealEntry = { ...meal, items: nextItems, history, updatedAt: now.toISOString() };
+        const changedMeal: LoggedMealEntry = { ...meal, items: nextItems, history, updatedAt: now.toISOString() };
+        const nextMeal = gate.cleared ? acknowledgeCoachEdits(changedMeal) : changedMeal;
         const nextDay: DailyLog = { ...day, meals: { ...day.meals, [slotId]: nextMeal } };
         return {
           next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } },
@@ -321,7 +325,7 @@ export async function getMealHistoryForAgent(
 
 export async function restoreMealHistoryForAgent(
   traineeId: string,
-  input: { date?: string; meal_slot_id: string; history_entry_id: string; idempotency_key: string },
+  input: { date?: string; meal_slot_id: string; history_entry_id: string; idempotency_key: string; coach_edit_decision_token?: string },
   ctx: AgentCallContext,
   now: Date = new Date()
 ) {
@@ -340,6 +344,8 @@ export async function restoreMealHistoryForAgent(
       const meal = day?.meals?.[slotId];
       const ev = (meal?.history || []).find((h) => h.id === entryId);
       if (!day || !meal || !ev || !Array.isArray(ev.itemsSnapshot)) return fail('NOT_FOUND', 'That history entry was not found or cannot be restored');
+      const gate = coachEditGate({ traineeId, date, slotId, meal, token: input.coach_edit_decision_token, tool: 'restore_meal_history', requestSummary: `restore the whole meal to the version from ${safeText(ev.timeLabel, 20)}` });
+      if ('block' in gate) return gate.block;
       const restored = stripTransientCoachBadges(ev.itemsSnapshot);
       const restoredTime = ev.mealTimeSnapshot !== undefined ? ev.mealTimeSnapshot : meal.mealTime;
       const { history } = appendMealHistoryEntry(meal, restored, {
@@ -352,7 +358,8 @@ export async function restoreMealHistoryForAgent(
         nextMealTime: restoredTime,
         summary: `הוחזר למצב מתוך ההיסטוריה (${safeText(ev.timeLabel, 20)}) דרך סוכן AI`,
       });
-      const nextMeal: LoggedMealEntry = { ...meal, items: restored, mealTime: restoredTime || undefined, history, updatedAt: now.toISOString() };
+      const restoredMeal: LoggedMealEntry = { ...meal, items: restored, mealTime: restoredTime || undefined, history, updatedAt: now.toISOString() };
+      const nextMeal = gate.cleared ? acknowledgeCoachEdits(restoredMeal) : restoredMeal;
       const nextDay: DailyLog = { ...day, meals: { ...day.meals, [slotId]: nextMeal } };
       return {
         next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } },

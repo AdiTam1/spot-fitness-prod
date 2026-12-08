@@ -24,7 +24,7 @@ const DIARY_HE_WRITE = [
   'לפני שאתה רושם אוכל: אסוף פרטים מדויקים ואשר איתי. איזה מאכל, כמה גרם (או קטנה/בינונית/גדולה, ואז בקש גרמים), עם/בלי קליפה או עצם, נא או מבושל, ולאיזו ארוחה. ברירת המחדל לארוחה היא זו שמתאימה לשעה עכשיו (10:00 = בוקר), ושאל אותי לאשר. שאל שאלה אחת בכל פעם עם אפשרויות ממוספרות.',
   'סדר עבודה: get_day (כדי לראות slot_id ומה כבר נרשם) ← search_food ← הצג לי 2-4 תוצאות ממוספרות, קודם מה שאני אוכל בדרך כלל בארוחה הזו ← אחרי שבחרתי, add_food_item עם catalog_id וגרמים. השתמש בערכים תזונתיים משלך (per_100g) רק אם אין התאמה במאגר, ואמור לי שזו הערכה.',
   'כל פעולת כתיבה דורשת idempotency_key חדש וייחודי. אל תרשום את אותו אוכל פעמיים: לפני כתיבה בדוק ב-get_day שהפריט לא קיים. אחרי כתיבה הצג לי את הסיכום (קלוריות הארוחה והיום). אם טעית או שביקשתי לבטל, השתמש ב-remove_food_item.',
-  'אפשר לרשום רק להיום ועד 14 ימים אחורה, ובפועל רק בטווח שהמאמן פתח למתאמן (ברירת מחדל: היום ואתמול). אם התאריך נעול על ידי המאמן (DATE_BLOCKED) או מחוץ לטווח שלו (DATE_NOT_ACTIVE), אל תנסה לעקוף. צעדים נרשמים רק מהמכשיר ואי אפשר להזין אותם.',
+  'אפשר לרשום רק להיום ועד 14 ימים אחורה, ובפועל רק בטווח שהמאמן פתח למתאמן (ברירת מחדל: היום ואתמול). אם התאריך נעול על ידי המאמן (DATE_BLOCKED) או מחוץ לטווח שלו (DATE_NOT_ACTIVE), אל תנסה לעקוף. אם המאמן שינה פריט והמשתמש עוד לא ראה (COACH_EDIT_UNSEEN), שום דבר לא משתנה: הצג למשתמש מה המאמן עשה ואת האפשרויות מהשגיאה, חכה להחלטה שלו, ורק אז קרא שוב עם coach_edit_decision_token. צעדים נרשמים רק מהמכשיר ואי אפשר להזין אותם.',
   'בקשות למחוק או לשנות הרבה פריטים בבת אחת: אשר איתי את הרשימה המלאה לפני שאתה מתחיל.',
 ];
 const DIARY_EN_READ = [
@@ -39,7 +39,7 @@ const DIARY_EN_WRITE = [
   'Before you record food, collect precise details and confirm with me: which food, how many grams (or small/medium/large, then ask for grams), with or without peel or bone, raw or cooked, and which meal. Default to the meal that fits the current time (10:00 = breakfast) and ask me to confirm. Ask one question at a time with numbered options.',
   'Workflow: get_day (to see slot_id values and what is already logged) > search_food > show me 2-4 numbered results, what I usually eat for this meal first > after I choose, add_food_item with catalog_id and grams. Use your own per_100g values only when the catalog has no match, and tell me it is an estimate.',
   'Every write needs a NEW unique idempotency_key. Never record the same food twice: check get_day first. After a write, show me the summary (meal and day calories). If you made a mistake or I ask to undo, use remove_food_item.',
-  'You can record only for today and up to 14 days back, and in practice only within the window the coach opened for this trainee (default: today and yesterday). If the coach locked the date (DATE_BLOCKED) or it is outside their window (DATE_NOT_ACTIVE) do not try to work around it. Steps come only from the device and cannot be entered.',
+  'You can record only for today and up to 14 days back, and in practice only within the window the coach opened for this trainee (default: today and yesterday). If the coach locked the date (DATE_BLOCKED) or it is outside their window (DATE_NOT_ACTIVE) do not try to work around it. If the coach changed an item the user has not seen yet (COACH_EDIT_UNSEEN) nothing is changed: show the user what the coach did and the options from the error, wait for their decision, and only then call again with coach_edit_decision_token. Steps come only from the device and cannot be entered.',
   'For deleting or changing many items at once, confirm the full list with me before you start.',
 ];
 

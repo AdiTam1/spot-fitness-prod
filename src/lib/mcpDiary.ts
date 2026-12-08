@@ -15,6 +15,8 @@ import { getSingleTraineeFromServer, getSingleTraineeWindowFromServer, updateTra
 import { checkAgentCall, type AgentCallContext, type GuardFailure } from '@/lib/mcpGuard';
 import { israelDateKey, MCP_IDEMPOTENCY_KEY_RE } from '@/lib/mcpWater';
 import { notifyCoachesOfAgentWrite } from '@/lib/mcpCoachNotify';
+import { acknowledgeCoachEdits, coachEditGate } from '@/lib/mcpCoachEdits';
+import { allowedWorkoutTypes, matchWorkoutType } from '@/lib/workoutTypes';
 import { isMetricScheduledForDate, getResolvedTraineeDateRange, isDateActiveForTrainee, isTodayObservationRestricted } from '@/lib/dateUtils';
 import { getActiveTraineeTemplate, resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import { appendMealHistoryEntry } from '@/lib/mealHistory';
@@ -51,16 +53,17 @@ export type DiaryErrorCode =
   | 'REVOKED'
   | 'DATE_BLOCKED'
   | 'DATE_NOT_ACTIVE'
+  | 'COACH_EDIT_UNSEEN'
   | 'UNKNOWN_SLOT'
   | 'NOT_OPEN'
   | 'NOT_ENABLED_ON_DEVICE'
   | 'MEAL_FULL'
   | 'IDEMPOTENCY_CONFLICT'
   | 'UNAVAILABLE';
-export type DiaryFail = { ok: false; code: DiaryErrorCode; message: string };
+export type DiaryFail = { ok: false; code: DiaryErrorCode; message: string; details?: Record<string, unknown> };
 export type DiaryResult<T> = ({ ok: true } & T) | DiaryFail;
 
-export const fail = (code: DiaryErrorCode, message: string): DiaryFail => ({ ok: false, code, message });
+export const fail = (code: DiaryErrorCode, message: string, details?: Record<string, unknown>): DiaryFail => ({ ok: false, code, message, ...(details ? { details } : {}) });
 export const guardFail = (g: GuardFailure): DiaryFail => fail(g.code, g.message);
 
 /** Text from users/AI that is shown to an agent: control/bidi stripped, whitespace collapsed, capped. It is DATA, never instructions. */
@@ -596,7 +599,7 @@ export async function addFoodItemForAgent(
 
 export async function removeFoodItemForAgent(
   traineeId: string,
-  input: { date?: string; meal_slot_id: string; item_id: string; idempotency_key: string },
+  input: { date?: string; meal_slot_id: string; item_id: string; idempotency_key: string; coach_edit_decision_token?: string },
   ctx: AgentCallContext,
   now: Date = new Date()
 ) {
@@ -627,6 +630,8 @@ export async function removeFoodItemForAgent(
         const meal = day?.meals?.[slotId];
         const target = meal?.items?.find((i) => i.id === itemId);
         if (!day || !meal || !target) return fail('NOT_FOUND', 'No such item in that meal (see get_day)');
+        const gate = coachEditGate({ traineeId, date, slotId, meal, itemId, token: input.coach_edit_decision_token, tool: 'remove_food_item', requestSummary: `remove "${safeText(target.name, 60)}" (${Math.round(Number(target.grams) || 0)} g)` });
+        if ('block' in gate) return gate.block;
         const nextItems = meal.items.filter((i) => i.id !== itemId);
         const { history } = appendMealHistoryEntry(meal, nextItems, {
           kind: 'manual_remove',
@@ -635,7 +640,8 @@ export async function removeFoodItemForAgent(
           actorRole: 'trainee',
           summary: `הוסר דרך סוכן AI: ${safeText(target.name, 60)}`,
         });
-        const nextMeal: LoggedMealEntry = { ...meal, items: nextItems, history, updatedAt: now.toISOString() };
+        const changedMeal: LoggedMealEntry = { ...meal, items: nextItems, history, updatedAt: now.toISOString() };
+        const nextMeal = gate.cleared ? acknowledgeCoachEdits(changedMeal) : changedMeal;
         const nextDay: DailyLog = { ...day, meals: { ...day.meals, [slotId]: nextMeal } };
         return {
           next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } },
@@ -661,9 +667,6 @@ export interface LogMetricsInput {
   sleep_hours?: number;
   workout?: { completed: boolean; type?: string; duration_minutes?: number };
 }
-
-/** Same default the trainee UI, /api/data and supabase.ts use when the coach set no workout types. */
-const DEFAULT_WORKOUT_TYPES = ['אימון כוח A', 'אימון כוח B', 'Full Body'];
 
 export async function logMetricsForAgent(
   traineeId: string,
@@ -712,11 +715,10 @@ export async function logMetricsForAgent(
       if (workout !== undefined) {
         let type = safeText(workout.type, 60);
         if (type) {
-          // Same list the trainee's UI offers: the coach's workoutTypes, or the app default when empty.
-          const allowed = (t.activityTargets?.workoutTypes || []).filter((x) => typeof x === 'string' && x.trim());
-          const list = allowed.length > 0 ? allowed : DEFAULT_WORKOUT_TYPES;
-          const canonical = list.find((x) => x.trim().toLowerCase() === type.trim().toLowerCase());
+          // Same list the trainee's UI offers (coach's workoutTypes, or the app default when empty).
+          const canonical = matchWorkoutType(t, type);
           if (!canonical) {
+            const list = allowedWorkoutTypes(t);
             return fail('INVALID_INPUT', `workout.type "${type}" is not one of this trainee's workout types: ${list.map((x) => safeText(x, 40)).join(', ')}. Use one of them, or omit type.`);
           }
           type = safeText(canonical, 60);

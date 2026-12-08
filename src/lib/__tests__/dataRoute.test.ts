@@ -54,6 +54,9 @@ before(async () => {
   data = (await import('../../app/api/data/route')) as unknown as Record<string, Handler>;
   await signUp(A, 'Trainee A', sess);
   await signUp(B, 'Trainee B', sess);
+  // these tests use fixed past dates; the coach-window rule has its own tests (traineeWritePolicy.test.ts)
+  const storeForWindow = await import('../serverStore');
+  for (const u of [A, B]) await storeForWindow.updateTraineeAtomic(u.id, (t) => ({ ...t, activeDateRange: { pastDays: 365, futureDays: 365 } }));
   const adm = await sess.POST(mk('/api/auth/session', 'POST', '', { action: 'login', email: 'admin@data.test', password: 'Admin-Pass-1' }));
   adminCookie = adm.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))!.split(';')[0];
 });

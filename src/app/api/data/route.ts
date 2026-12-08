@@ -71,6 +71,7 @@ import {
   detectTraineeActivityEvents,
 } from '@/lib/coachAlertEngine';
 import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
+import { revertDisallowedTraineeLogChanges, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
 import {
   buildPlanMealChangeSummary,
   detectCoachChangedLoggedMeals,
@@ -2621,6 +2622,12 @@ async function handleDataPost(
       ) {
         return NextResponse.json({ error: 'אין הרשאה' }, { status: 403 });
       }
+      if (session.role === 'trainee') {
+        const rollbackDenied = traineeDateWriteError(existingCheck, dateKey, getTodayIso());
+        if (rollbackDenied) {
+          return NextResponse.json({ error: rollbackDenied }, { status: 403 });
+        }
+      }
 
       const nowIso = new Date().toISOString();
       const nowTime = new Date().toLocaleTimeString('he-IL', {
@@ -2741,11 +2748,9 @@ async function handleDataPost(
         if (!selfOutcome.trainee || selfOutcome.trainee.status !== 'active') {
           return NextResponse.json({ error: 'חשבון אינו פעיל' }, { status: 403 });
         }
-        if ((selfOutcome.trainee.blockedDates || []).includes(dateKey)) {
-          return NextResponse.json(
-            { error: 'תאריך זה נחסם לעריכה ע"י המאמן' },
-            { status: 403 }
-          );
+        const dateDenied = traineeDateWriteError(selfOutcome.trainee, dateKey, getTodayIso());
+        if (dateDenied) {
+          return NextResponse.json({ error: dateDenied }, { status: 403 });
         }
       } else {
         const access = await requireAccessibleTraineeForCoach(session, targetId);
@@ -2753,20 +2758,25 @@ async function handleDataPost(
       }
 
       let blockedRejected = false;
+      let policyError = '';
       let replayedByDbIdem = false;
 
       const { prev: prevSnap, next: nextSnap } = await updateTraineeAtomic(
         targetId,
         (t) => {
           blockedRejected = false;
+          policyError = '';
           replayedByDbIdem = false;
           if (idemScopeKey && hasTraineeDbIdempotencyKey(t, idemScopeKey)) {
             replayedByDbIdem = true;
             return t;
           }
-          if (session.role === 'trainee' && (t.blockedDates || []).includes(dateKey)) {
-            blockedRejected = true;
-            return t;
+          if (session.role === 'trainee') {
+            policyError = traineeDateWriteError(t, dateKey, getTodayIso()) || '';
+            if (policyError) {
+              blockedRejected = true;
+              return t;
+            }
           }
           const curDay: DailyLog = t.logs?.[dateKey] || {
           date: dateKey,
@@ -2777,6 +2787,24 @@ async function handleDataPost(
           meals: {},
         };
         const nextDay: DailyLog = { ...curDay };
+
+        if (session.role === 'trainee') {
+          // Coach schedule and workout list: the UI hides what is closed, the server refuses it too.
+          if ('weightKg' in rawPatch && rawPatch.weightKg !== null && rawPatch.weightKg !== undefined) {
+            const incomingW = Math.round(sanitizeNumber(rawPatch.weightKg, 25, 300, curDay.weightKg || t.currentWeight) * 10) / 10;
+            if (incomingW !== curDay.weightKg) {
+              policyError = traineeWeightWriteError(t, dateKey) || '';
+            }
+          }
+          const rawWlType = (rawPatch.workoutLog as Record<string, unknown> | null | undefined)?.workoutType;
+          if (!policyError && rawWlType) {
+            policyError = traineeWorkoutTypeError(t, sanitizeText(rawWlType, 60), curDay.workoutLog?.workoutType) || '';
+          }
+          if (policyError) {
+            blockedRejected = true;
+            return t;
+          }
+        }
 
         if (rawPatch.dayType === 'workout' || rawPatch.dayType === 'rest') {
           nextDay.dayType = rawPatch.dayType;
@@ -2940,7 +2968,7 @@ async function handleDataPost(
 
       if (blockedRejected) {
         return NextResponse.json(
-          { error: 'תאריך זה נחסם לעריכה ע"י המאמן' },
+          { error: policyError || 'תאריך זה נחסם לעריכה ע"י המאמן' },
           { status: 403 }
         );
       }
@@ -2996,11 +3024,9 @@ async function handleDataPost(
         if (!selfOutcome.trainee || selfOutcome.trainee.status !== 'active') {
           return NextResponse.json({ error: 'חשבון אינו פעיל' }, { status: 403 });
         }
-        if ((selfOutcome.trainee.blockedDates || []).includes(dateKey)) {
-          return NextResponse.json(
-            { error: 'תאריך זה נחסם לעריכה ע"י המאמן' },
-            { status: 403 }
-          );
+        const dateDenied = traineeDateWriteError(selfOutcome.trainee, dateKey, getTodayIso());
+        if (dateDenied) {
+          return NextResponse.json({ error: dateDenied }, { status: 403 });
         }
       } else {
         const access = await requireAccessibleTraineeForCoach(session, targetId);
@@ -3008,6 +3034,7 @@ async function handleDataPost(
       }
 
       let blockedRejected = false;
+      let policyError = '';
       let replayedByDbIdem = false;
       let editConflict: { code: MealConflictCode; eventId: string } | null = null;
       let conflictDetail: ConflictServerDetail | null = null;
@@ -3027,15 +3054,19 @@ async function handleDataPost(
         targetId,
         (t) => {
           blockedRejected = false;
+          policyError = '';
           replayedByDbIdem = false;
           editConflict = null;
           if (idemScopeKey && hasTraineeDbIdempotencyKey(t, idemScopeKey)) {
             replayedByDbIdem = true;
             return t;
           }
-          if (session.role === 'trainee' && (t.blockedDates || []).includes(dateKey)) {
-            blockedRejected = true;
-            return t;
+          if (session.role === 'trainee') {
+            policyError = traineeDateWriteError(t, dateKey, getTodayIso()) || '';
+            if (policyError) {
+              blockedRejected = true;
+              return t;
+            }
           }
           const storedMeal = t.logs?.[dateKey]?.meals?.[mealSlotId];
           const conflictNowIso = new Date().toISOString();
@@ -3266,7 +3297,7 @@ async function handleDataPost(
 
       if (blockedRejected) {
         return NextResponse.json(
-          { error: 'תאריך זה נחסם לעריכה ע"י המאמן' },
+          { error: policyError || 'תאריך זה נחסם לעריכה ע"י המאמן' },
           { status: 403 }
         );
       }
@@ -3399,7 +3430,11 @@ async function handleDataPost(
       await updateTraineeAtomic(session.id, (existing) => {
         prevTraineeSnapshot = existing;
         const todayBlocked = (existing.blockedDates || []).includes(getTodayIso());
-        const mergedLogs = mergeLogsPreservingPendingAi(existing, traineeInput.logs, true);
+        const mergedLogs = revertDisallowedTraineeLogChanges(
+          existing,
+          mergeLogsPreservingPendingAi(existing, traineeInput.logs, true),
+          getTodayIso()
+        );
         // meals this client never touched but holds in an older version must not overwrite the other side's edit
         const staleGuard = reconcileIncomingLogs(existing.logs, mergedLogs || {});
         const historyAwareLogs = appendOverrideEvents(

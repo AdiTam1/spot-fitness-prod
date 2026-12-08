@@ -200,7 +200,12 @@ function asToolResult(
 ) {
   if (!r.ok) {
     deps.onToolResult?.({ tool, status: 'denied', result: { code: r.code } });
-    return { isError: true, content: [{ type: 'text' as const, text: `${r.code}: ${r.message}` }] };
+    const details = (r as { details?: Record<string, unknown> }).details;
+    return {
+      isError: true,
+      content: [{ type: 'text' as const, text: `${r.code}: ${r.message}` }],
+      ...(details ? { structuredContent: { code: r.code, ...details } } : {}),
+    };
   }
   deps.onToolResult?.({ tool, status: 'success' });
   const { ok: _ok, ...rest } = r as Record<string, unknown>;
@@ -489,6 +494,7 @@ function registerDiaryTools(
           item_id: z.string().min(1).max(80),
           idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC),
           date: z.string().optional().describe(DATE_DESC),
+          coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error'),
         },
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
       },
@@ -541,6 +547,7 @@ function registerDiaryTools(
           carbs: z.number().min(0).max(2000).optional(),
           fat: z.number().min(0).max(2000).optional(),
           item_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable().optional().describe('HH:MM, or null to clear'),
+          coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error'),
         },
         annotations: wAnn,
       },
@@ -561,7 +568,7 @@ function registerDiaryTools(
       {
         title: 'Restore a meal to an earlier version',
         description: 'Bring a meal back to a snapshot from get_meal_history (items and meal time). The current version stays in the history. Confirm with the user first.',
-        inputSchema: { meal_slot_id: z.string().min(1).max(60), history_entry_id: z.string().min(1).max(80), idempotency_key: IDEM, date: z.string().optional().describe(DATE_DESC) },
+        inputSchema: { meal_slot_id: z.string().min(1).max(60), history_entry_id: z.string().min(1).max(80), idempotency_key: IDEM, date: z.string().optional().describe(DATE_DESC), coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error') },
         annotations: { ...wAnn, destructiveHint: true },
       },
       async (a) => guarded('restore_meal_history', deps, async () => asToolResult('restore_meal_history', await restoreMealHistoryForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already restored.' : 'Restored.')))

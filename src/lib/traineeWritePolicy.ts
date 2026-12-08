@@ -1,0 +1,74 @@
+/**
+ * Coach restrictions that the trainee UI applies and the server must enforce too, for anyone who talks to the API directly.
+ * Pure functions: each returns a Hebrew error message (the app's UI language) or null when the write is allowed.
+ */
+import { addDaysIso, getResolvedTraineeDateRange, isDateActiveForTrainee, isMetricScheduledForDate, isTodayObservationRestricted } from '@/lib/dateUtils';
+import { matchWorkoutType } from '@/lib/workoutTypes';
+import type { TraineeProfile } from '@/types/nutrition';
+
+/**
+ * Extra days before the coach's window that are still accepted. The offline outbox replays a save later, possibly after
+ * midnight; refusing it would silently lose what the trainee entered while the day was open.
+ */
+export const DATE_WINDOW_GRACE_DAYS = 2;
+
+type DateFields = Pick<TraineeProfile, 'blockedDates' | 'activeDateRange' | 'observationDates' | 'logs' | 'restrictToObservationDaysWhenTodayIsObservation'>;
+
+export function traineeDateWriteError(t: DateFields, dateKey: string, todayIso: string): string | null {
+  if ((t.blockedDates || []).includes(dateKey)) return 'תאריך זה נחסם לעריכה ע"י המאמן';
+  if (isDateActiveForTrainee(dateKey, t, todayIso)) return null;
+  if (!isTodayObservationRestricted(t, todayIso)) {
+    const { minIso, maxIso } = getResolvedTraineeDateRange(t, todayIso);
+    if (dateKey >= addDaysIso(minIso, -DATE_WINDOW_GRACE_DAYS) && dateKey <= maxIso) return null;
+    return 'התאריך הזה אינו פתוח לעדכון (המאמן קובע אילו ימים פתוחים)';
+  }
+  return 'היום הוא יום תשקיף והמאמן הגביל את ההזנה לימי תשקיף בלבד';
+}
+
+export function traineeWeightWriteError(t: Pick<TraineeProfile, 'metricsSchedule'>, dateKey: string): string | null {
+  return isMetricScheduledForDate(t, 'weight', dateKey) ? null : 'השקילה אינה פתוחה בתאריך הזה לפי תזמון המאמן';
+}
+
+/** `current` is the type already stored for that day: keeping it is never an error (the coach may have removed it since). */
+export function traineeWorkoutTypeError(t: Pick<TraineeProfile, 'activityTargets'>, type: string, current?: string): string | null {
+  const clean = type.trim();
+  if (!clean) return null;
+  if (current && current.trim().toLowerCase() === clean.toLowerCase()) return null;
+  return matchWorkoutType(t, clean) ? null : 'סוג האימון הזה אינו ברשימה שהמאמן הגדיר';
+}
+
+/**
+ * Full-save path (`trainee-self-update`): the client sends every day, so a day that differs from the stored one is a change.
+ * Changes to days the trainee may not edit, and workout types / weights the coach closed, are undone; everything else passes.
+ */
+export function revertDisallowedTraineeLogChanges(
+  existing: Pick<TraineeProfile, 'blockedDates' | 'activeDateRange' | 'observationDates' | 'logs' | 'restrictToObservationDaysWhenTodayIsObservation' | 'metricsSchedule' | 'activityTargets'>,
+  incoming: TraineeProfile['logs'],
+  todayIso: string
+): TraineeProfile['logs'] {
+  const out: TraineeProfile['logs'] = { ...incoming };
+  for (const [dateKey, day] of Object.entries(incoming || {})) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || !day) continue;
+    const stored = existing.logs?.[dateKey];
+    if (stored && JSON.stringify(stored) === JSON.stringify(day)) continue;
+    if (traineeDateWriteError(existing, dateKey, todayIso)) {
+      if (stored) out[dateKey] = stored;
+      else delete out[dateKey];
+      continue;
+    }
+    let next = day;
+    const wt = day.workoutLog?.workoutType;
+    if (wt && traineeWorkoutTypeError(existing, wt, stored?.workoutLog?.workoutType)) {
+      const { workoutLog: _drop, ...rest } = next;
+      void _drop;
+      next = stored?.workoutLog ? { ...rest, workoutLog: stored.workoutLog } : (rest as typeof day);
+    }
+    if (next.weightKg !== undefined && next.weightKg !== stored?.weightKg && traineeWeightWriteError(existing, dateKey)) {
+      const { weightKg: _w, ...rest } = next;
+      void _w;
+      next = stored?.weightKg !== undefined ? { ...rest, weightKg: stored.weightKg } : (rest as typeof day);
+    }
+    if (next !== day) out[dateKey] = next;
+  }
+  return out;
+}
