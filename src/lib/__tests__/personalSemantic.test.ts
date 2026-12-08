@@ -84,7 +84,7 @@ const cache = new Map<string, string>();
 
 let F: { token: string; id: string };
 let RD: { token: string; id: string };
-let sem: typeof import('../mcpSemantic');
+let sem: typeof import('../personalSemantic');
 
 before(async () => {
   const sess = (await import('../../app/api/auth/session/route')) as unknown as Record<string, Handler>;
@@ -93,7 +93,7 @@ before(async () => {
   store = await import('../serverStore');
   diary = await import('../mcpDiary');
   water = await import('../mcpWater');
-  sem = await import('../mcpSemantic');
+  sem = await import('../personalSemantic');
   sem.setVectorSourceForTests({
     cached: async (t) => {
       cachedReads++;
@@ -106,6 +106,9 @@ before(async () => {
       return v;
     },
   });
+  // semantic search is an admin switch (off by default): on for these tests, one test switches it off
+  await store.updateServerMetaState((m) => ({ ...m, semanticSearchEnabled: true }));
+  store.invalidateSemanticSearchFlagCache();
   const res = await sess.POST(mk('/api/auth/session', 'POST', {}, { action: 'register', name: 'Sem Trainee', email: 's@semantic.test', password: PASSWORD, inviteCode: 'semantic-invite' }));
   traineeId = (await res.json()).user.id;
   cookie = res.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))!.split(';')[0];
@@ -186,6 +189,61 @@ describe('search_food finds saved meals by meaning', () => {
     assert.ok((r.data!.saved_meals as unknown[]).length >= 1);
     const w = await call(RD.token, 'log_saved_meal', { saved_meal_id: 'p-rice', meal_slot_id: 'slot-b', idempotency_key: key() });
     assert.ok(w.isError || w.error, w.raw.slice(0, 200));
+  });
+});
+
+describe('stem match and the admin switch', () => {
+  it('"קציצה" finds "קציצות ברוטב עגבניות" by stem even with semantic search switched off', async () => {
+    await store.updateTraineeAtomic(traineeId, (t) => ({
+      ...t,
+      savedMeals: [...(t.savedMeals || []), { id: 'p-kz', title: 'קציצות ברוטב עגבניות', items: [{ id: 'k1', name: 'קציצות בקר', grams: 200, quantity: 200, unitLabel: 'גרם', macros: { calories: 400, protein: 30, carbs: 10, fat: 25 } }], presetKind: 'meal', totalCalories: 400, totalProtein: 30, totalCarbs: 10, totalFat: 25, updatedAt: '2026-01-01T00:00:00Z' }] as never,
+    }));
+    await store.updateServerMetaState((m) => ({ ...m, semanticSearchEnabled: false }));
+    store.invalidateSemanticSearchFlagCache();
+    try {
+      const before = created;
+      const r = await call(F.token, 'search_food', { query: 'קציצה' });
+      const list = r.data!.saved_meals as { saved_meal_id: string; match: string }[];
+      assert.deepEqual(list.map((x) => x.saved_meal_id), ['p-kz']);
+      assert.equal(list[0].match, 'name');
+      // switched off: no semantic-only matches and no embedding work at all
+      const s2 = await call(F.token, 'search_food', { query: 'שייק חלבון' });
+      assert.deepEqual(s2.data!.saved_meals, []);
+      assert.equal(created, before, 'no embeddings created while the switch is off');
+    } finally {
+      await store.updateServerMetaState((m) => ({ ...m, semanticSearchEnabled: true }));
+      store.invalidateSemanticSearchFlagCache();
+    }
+  });
+});
+
+describe('app search box (/api/food/search) returns saved meals by meaning', () => {
+  const search = async (q: string, c = cookie) => {
+    const route = (await import('../../app/api/food/search/route')) as unknown as Record<string, Handler>;
+    const res = await route.GET(mk(`/api/food/search?q=${encodeURIComponent(q)}&mode=db`, 'GET', { cookie: c }));
+    const text = await res.text();
+    return { status: res.status, text, json: JSON.parse(text) as Record<string, any> };
+  };
+
+  it('a trainee query with no shared word gets the shake preset as an id + score only', async () => {
+    const r = await search('שייק חלבון');
+    assert.equal(r.status, 200, r.text.slice(0, 200));
+    const m = r.json.savedMealMatches as { id: string; score: number }[];
+    assert.deepEqual(m.map((x) => x.id), ['p-shake']);
+    assert.deepEqual(Object.keys(m[0]).sort(), ['id', 'score'], 'ids and scores only: no titles or items in the answer');
+    assert.ok(!r.text.includes('הקבוע של הבוקר'), 'saved meal titles never travel in the search answer');
+  });
+
+  it('a short query, or the switch off, adds nothing', async () => {
+    assert.equal((await search('של')).json.savedMealMatches, undefined);
+    await store.updateServerMetaState((m) => ({ ...m, semanticSearchEnabled: false }));
+    store.invalidateSemanticSearchFlagCache();
+    try {
+      assert.equal((await search('שייק חלבון')).json.savedMealMatches, undefined);
+    } finally {
+      await store.updateServerMetaState((m) => ({ ...m, semanticSearchEnabled: true }));
+      store.invalidateSemanticSearchFlagCache();
+    }
   });
 });
 

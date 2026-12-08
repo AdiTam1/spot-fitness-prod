@@ -1,5 +1,6 @@
 /**
- * Semantic (embedding) search for agents, on the same vectors the app's own food search uses:
+ * Semantic (embedding) search over a trainee's own lists, for agents (MCP search_food) and the app (/api/food/search),
+ * on the same vectors the app's catalog search uses:
  * - the public catalog: the query vector goes into the hybrid SQL search (lexical + vector, RRF), like /api/food/search;
  * - the trainee's own saved meals and personal foods: ranked in memory by cosine similarity to the query, next to a plain
  *   name match, so "שייק בוקר" finds a preset called "השייק של הבוקר" or one made of milk, banana and protein powder.
@@ -14,6 +15,7 @@
 import { consumeRoleRateLimit } from '@/lib/roleRateLimit';
 import { getCachedQueryEmbeddingTextSql, getOrCreateQueryEmbeddingText } from '@/lib/supabase';
 import { normalizeSemanticQueryText } from '@/lib/foodSynonyms';
+import { matchesByStem } from '@/lib/hebrewMatch';
 
 export const MAX_NEW_EMBEDS_PER_CALL = 4;
 /** How long a search waits for the query vector before answering with the lexical results only. */
@@ -122,12 +124,9 @@ export async function queryVectorLiteral(s: SemanticSession): Promise<{ literal:
   return Promise.race([run, new Promise<null>((r) => setTimeout(() => r(null), QUERY_VECTOR_BUDGET_MS))]);
 }
 
-/** Plain name match: every word of the query appears in the text (after the same normalisation the vectors use). */
+/** Name match by word stem ("קציצה" = "קציצות"), the same rule the app's saved-meal search uses (hebrewMatch.ts). */
 export function nameMatches(query: string, text: string): boolean {
-  const words = normalizeSemanticQueryText(query).split(' ').filter((w) => w.length >= 2);
-  if (words.length === 0) return false;
-  const hay = normalizeSemanticQueryText(text);
-  return words.every((w) => hay.includes(w));
+  return matchesByStem(query, text);
 }
 
 export type Ranked<T> = { entry: T; score: number; match: 'name' | 'semantic' | 'name+semantic' };
@@ -154,4 +153,26 @@ export async function rankPersonal<T>(s: SemanticSession, qvec: Float32Array | n
     else if (sim >= MIN_SEMANTIC_SCORE) out.push({ entry, score: sim, match: 'semantic' });
   }
   return out.sort((a, b) => b.score - a.score).slice(0, limit);
+}
+
+/**
+ * For the app's search box (/api/food/search): the trainee's saved meals that fit the query by name or meaning, as
+ * ids + scores only (a few bytes in the answer). The app already matches names by stem on the phone; this adds the
+ * meaning-level matches. [] when nothing fits, the texts are unavailable, or the time budget runs out.
+ */
+export async function savedMealMatchesForSearch(
+  traineeId: string,
+  query: string,
+  loadTexts: (id: string) => Promise<{ id: string; title: string; itemNames: string }[] | null>,
+  budgetMs = 2200
+): Promise<{ id: string; score: number }[]> {
+  const run = (async () => {
+    const texts = await loadTexts(traineeId);
+    if (!texts || texts.length === 0) return [];
+    const s = semanticSession(traineeId, query);
+    const qv = await queryVectorLiteral(s);
+    const ranked = await rankPersonal(s, qv?.vec ?? null, texts, (e) => `${e.title} | ${e.itemNames}`, 5);
+    return ranked.map((r) => ({ id: r.entry.id, score: Math.round(r.score * 100) / 100 }));
+  })().catch(() => [] as { id: string; score: number }[]);
+  return Promise.race([run, new Promise<{ id: string; score: number }[]>((r) => setTimeout(() => r([]), budgetMs))]);
 }

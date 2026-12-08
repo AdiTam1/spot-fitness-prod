@@ -11,7 +11,7 @@
  *   trusted from the agent.
  */
 import crypto from 'node:crypto';
-import { getSingleTraineeFromServer, getSingleTraineeWindowFromServer, updateTraineeAtomic } from '@/lib/serverStore';
+import { getSemanticSearchEnabledFast, getSingleTraineeFromServer, getSingleTraineeWindowFromServer, updateTraineeAtomic } from '@/lib/serverStore';
 import { checkAgentCall, type AgentCallContext, type GuardFailure } from '@/lib/mcpGuard';
 import { israelDateKey, MCP_IDEMPOTENCY_KEY_RE } from '@/lib/mcpWater';
 import { notifyCoachesOfAgentWrite } from '@/lib/mcpCoachNotify';
@@ -27,7 +27,7 @@ import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL } from '@/lib/itemLimits';
 import { fetchFoodCatalogItemByIdSql } from '@/lib/supabase';
 import { searchSqlAndCachedCatalog } from '@/lib/scrapers/scraperStore';
 import { shouldEscalateToSemanticSearch } from '@/lib/foodSynonyms';
-import { nameMatches, queryVectorLiteral, rankPersonal, semanticSession } from '@/lib/mcpSemantic';
+import { nameMatches, queryVectorLiteral, rankPersonal, semanticSession } from '@/lib/personalSemantic';
 import { barcodesEqual, normalizeBarcodeInput } from '@/lib/barcode';
 import { findExactBarcodeMatchesDb } from '@/lib/barcodeSearchServer';
 import { lookupLiveBarcodeMatches } from '@/lib/barcodeLookup';
@@ -373,7 +373,9 @@ export async function searchFoodForAgent(
       lexicalTotalHits: lexItems.length,
       isBarcode: false,
     });
-    const qv = escalate || presets.length > 0 || customs.length > 0 ? await queryVectorLiteral(sem) : null;
+    // The admin switch for semantic search (Gemini embedding cost) applies to agents as well: off = name/stem match only.
+    const semanticOn = await getSemanticSearchEnabledFast().catch(() => false);
+    const qv = semanticOn && (escalate || presets.length > 0 || customs.length > 0) ? await queryVectorLiteral(sem) : null;
     let catalogItems = lexItems;
     let semantic = false;
     if (qv && escalate) {

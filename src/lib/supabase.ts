@@ -1370,6 +1370,34 @@ export async function loadSingleTraineeWindowOutcomeFromSupabase(
   }
 }
 
+export type SavedMealText = { id: string; title: string; itemNames: string };
+let savedMealTextsRpcMissingUntil = 0;
+/**
+ * id + title + item names of one trainee's saved meals (RPC `get_trainee_saved_meal_texts`): what the semantic saved-meal
+ * search needs and nothing else (no photos, no diary). null = unavailable (RPC missing or failed): the caller then skips
+ * the semantic part. Deliberately NO fallback to the full row: this runs on search keystrokes.
+ */
+export async function loadTraineeSavedMealTextsFromSupabase(traineeId: string): Promise<SavedMealText[] | null> {
+  if (!supabase || Date.now() < savedMealTextsRpcMissingUntil) return null;
+  try {
+    const { data, error } = await supabase.rpc('get_trainee_saved_meal_texts', { p_id: traineeId });
+    if (error) {
+      // missing function (migration not run yet): do not retry on every keystroke
+      if (error.code === 'PGRST202' || error.code === '42883') savedMealTextsRpcMissingUntil = Date.now() + 10 * 60 * 1000;
+      return null;
+    }
+    return (Array.isArray(data) ? data : [])
+      .map((r: { id?: unknown; title?: unknown; item_names?: unknown }) => ({
+        id: String(r.id ?? ''),
+        title: String(r.title ?? ''),
+        itemNames: String(r.item_names ?? ''),
+      }))
+      .filter((r) => r.id);
+  } catch {
+    return null;
+  }
+}
+
 export async function loadTraineeAccessStateFromSupabase(
   traineeId: string
 ): Promise<TraineeAccessLookupResult> {

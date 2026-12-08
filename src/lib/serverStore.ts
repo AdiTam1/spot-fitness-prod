@@ -101,6 +101,8 @@ import {
   recordUserClientVersionInSupabase,
   appendAppUpdatePushHistoryInSupabase,
   replacePasswordHashInSupabase,
+  loadTraineeSavedMealTextsFromSupabase,
+  type SavedMealText,
 } from '@/lib/supabase';
 export { parseRosterSyncVersion };
 export type { RosterSyncStampParts, RosterSyncViewer };
@@ -710,6 +712,16 @@ export async function getSingleTraineeWindowFromServer(
   }
   const full = await getSingleTraineeFromServer(traineeId);
   return full ? { ...full, logs: filterLogsToRange(full.logs, from, to) } : null;
+}
+
+/** Texts of a trainee's saved meals for the semantic saved-meal search (see loadTraineeSavedMealTextsFromSupabase). */
+export async function getTraineeSavedMealTexts(traineeId: string): Promise<SavedMealText[] | null> {
+  if (isSupabaseConfigured) return loadTraineeSavedMealTextsFromSupabase(traineeId);
+  const t = await getSingleTraineeFromServer(traineeId);
+  if (!t) return null;
+  return (t.savedMeals || [])
+    .filter((p) => p && p.id)
+    .map((p) => ({ id: p.id, title: String(p.title || ''), itemNames: (p.items || []).slice(0, 12).map((i) => String(i.name || '')).join(', ') }));
 }
 
 export async function getSingleTraineeFromServer(
