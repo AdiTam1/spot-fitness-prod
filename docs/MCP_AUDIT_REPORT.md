@@ -1,6 +1,6 @@
 # MCP trainee side: audit report (scopes, parity with the app, bugs, Vercel budget)
 
-Scope of the audit: every tool a personal agent token can reach through `/api/mcp` (47 tools, 11 scopes, 4 presets),
+Scope of the audit: every tool a personal agent token can reach through `/api/mcp` (45 tools, 11 scopes, 4 presets),
 checked against what the app itself (UI and API) allows. Branch `claude/hopeful-newton-b2rthi`, nothing of it is on main
 except stage 1.
 
