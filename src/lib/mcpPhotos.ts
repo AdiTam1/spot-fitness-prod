@@ -5,7 +5,7 @@
 import type { LoggedMealEntry } from '@/types/nutrition';
 import { israelDateKey } from '@/lib/mcpWater';
 import type { AgentCallContext } from '@/lib/mcpGuard';
-import { agentWrite, fail, fingerprint, isValidDateKey, loadForRead, safeText, type DiaryResult } from '@/lib/mcpDiary';
+import { agentWrite, dayWindow, fail, fingerprint, isValidDateKey, loadForRead, safeText, type DiaryResult } from '@/lib/mcpDiary';
 import { decodeBase64Image, downscaleForAgent, imageBudgetOk, imageViewUrl, loadStoredImage, ownImagePath } from '@/lib/mcpMedia';
 import { extractMediaPathFromUrl } from '@/lib/mediaServer';
 import { resolveMealPhotos } from '@/lib/mealHistory';
@@ -21,7 +21,7 @@ function thread(input: { date?: string; meal_slot_id: string }, now: Date) {
 }
 
 export async function getMealPhotosForAgent(traineeId: string, input: { date?: string; meal_slot_id: string }, ctx: AgentCallContext, now: Date = new Date()) {
-  const loaded = await loadForRead(traineeId, ctx, now, 'media:read');
+  const loaded = await loadForRead(traineeId, ctx, now, 'media:read', dayWindow(input.date, now));
   if (!loaded.ok) return loaded;
   const th = thread(input, now);
   if ('ok' in th) return th;
@@ -39,7 +39,7 @@ export async function getMealPhotosForAgent(traineeId: string, input: { date?: s
 }
 
 export async function getMealPhotoForAgent(traineeId: string, input: { date?: string; meal_slot_id: string; index?: number }, ctx: AgentCallContext, now: Date = new Date()): Promise<DiaryResult<{ index: number; mime_type: string; data_base64: string }>> {
-  const loaded = await loadForRead(traineeId, ctx, now, 'media:read');
+  const loaded = await loadForRead(traineeId, ctx, now, 'media:read', dayWindow(input.date, now));
   if (!loaded.ok) return loaded;
   const th = thread(input, now);
   if ('ok' in th) return th;

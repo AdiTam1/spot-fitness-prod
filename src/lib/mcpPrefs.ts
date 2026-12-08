@@ -3,7 +3,7 @@
  * foods, push preferences. Own data only. Sharing a food with other trainees is a coach feature and is not exposed.
  */
 import type { AgentCallContext } from '@/lib/mcpGuard';
-import { agentWrite, fail, loadForRead, resolveCatalog, safeText } from '@/lib/mcpDiary';
+import { agentWrite, fail, loadForRead, NO_DAYS, resolveCatalog, safeText } from '@/lib/mcpDiary';
 import { buildSanitizedCustomFood } from '@/lib/customFoodBuild';
 import { sanitizeCustomUnits, sanitizeServingTools } from '@/lib/servingToolsSanitize';
 import type { CustomFoodItem, TraineeCustomUnit, TraineePushPreferences, TraineeServingTool } from '@/types/nutrition';
@@ -37,7 +37,7 @@ const projUnit = (x: TraineeCustomUnit) => ({
 // ───────── reads ─────────
 
 export async function getPrefsForAgent(traineeId: string, ctx: AgentCallContext, now: Date = new Date()) {
-  const loaded = await loadForRead(traineeId, ctx, now, R('prefs:read'));
+  const loaded = await loadForRead(traineeId, ctx, now, R('prefs:read'), NO_DAYS);
   if (!loaded.ok) return loaded;
   const t = loaded.t;
   const favs = await Promise.all(

@@ -24,7 +24,7 @@ import {
   isValidMediaObjectPath,
 } from '@/lib/mediaServer';
 import type { AgentCallContext } from '@/lib/mcpGuard';
-import { fail, loadForRead, guardFail, type DiaryResult } from '@/lib/mcpDiary';
+import { fail, loadForRead, guardFail, NO_DAYS, type DiaryResult } from '@/lib/mcpDiary';
 
 export const AGENT_UPLOAD_KIND = 'agent_upload';
 export type UploadPurpose = 'general' | 'chat' | 'meal';
@@ -122,7 +122,7 @@ export async function uploadImageForAgent(
   ctx: AgentCallContext,
   now: Date = new Date()
 ): Promise<DiaryResult<{ image_id: string; bytes: number; mime_type: string }>> {
-  const loaded = await loadForRead(traineeId, ctx, now, 'media:write' as AgentScope);
+  const loaded = await loadForRead(traineeId, ctx, now, 'media:write' as AgentScope, NO_DAYS);
   if (!loaded.ok) return loaded;
   const img = decodeBase64Image(String(input.data_base64 ?? ''));
   if (!img) return fail('INVALID_INPUT', `data_base64 must be a JPEG/PNG/WebP/HEIC image up to ${Math.round(MAX_MEAL_MEDIA_BYTES / 1e5) / 10} MB (raw base64 or a data: URL)`);
@@ -163,7 +163,7 @@ export async function getImageForAgent(
   ctx: AgentCallContext,
   now: Date = new Date()
 ): Promise<DiaryResult<{ image_id: string; mime_type: string; data_base64: string }>> {
-  const loaded = await loadForRead(traineeId, ctx, now, 'media:read' as AgentScope);
+  const loaded = await loadForRead(traineeId, ctx, now, 'media:read' as AgentScope, NO_DAYS);
   if (!loaded.ok) return loaded;
   if (!(await imageBudgetOk(traineeId, 'view'))) return fail('UNAVAILABLE', 'Image viewing limit reached for now. Try again later.');
   const path = ownImagePath(traineeId, input.image_id);

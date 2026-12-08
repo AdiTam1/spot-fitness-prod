@@ -14,6 +14,9 @@ import {
   fingerprint,
   isValidDateKey,
   loadForRead,
+  dayWindow,
+  rangeWindow,
+  NO_DAYS,
   MAX_KCAL_PER_ITEM,
   projectItem,
   r1,
@@ -293,7 +296,7 @@ export async function getMealHistoryForAgent(
 ) {
   const date = input.date ?? israelDateKey(now);
   if (!isValidDateKey(date)) return fail('INVALID_INPUT', 'date must be YYYY-MM-DD');
-  const loaded = await loadForRead(traineeId, ctx, now);
+  const loaded = await loadForRead(traineeId, ctx, now, 'diary:read', dayWindow(date, now));
   if (!loaded.ok) return loaded;
   const meal = loaded.t.logs?.[date]?.meals?.[safeText(input.meal_slot_id, 60)];
   if (!meal) return fail('NOT_FOUND', 'No such meal (see get_day)');
@@ -440,7 +443,7 @@ export async function getStepsForAgent(
   if (!isValidDateKey(from) || !isValidDateKey(to) || from > to) return fail('INVALID_INPUT', 'from/to must be valid YYYY-MM-DD with from <= to');
   const span = Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000) + 1;
   if (span > 31) return fail('INVALID_INPUT', 'The range is limited to 31 days');
-  const loaded = await loadForRead(traineeId, ctx, now);
+  const loaded = await loadForRead(traineeId, ctx, now, 'diary:read', rangeWindow(from, to));
   if (!loaded.ok) return loaded;
   const t = loaded.t;
   const days = Array.from({ length: span }, (_, i) => {
@@ -456,7 +459,7 @@ export async function getStepsForAgent(
 export async function getBodyOverviewForAgent(traineeId: string, input: { date?: string }, ctx: AgentCallContext, now: Date = new Date()) {
   const date = input.date ?? israelDateKey(now);
   if (!isValidDateKey(date)) return fail('INVALID_INPUT', 'date must be YYYY-MM-DD');
-  const loaded = await loadForRead(traineeId, ctx, now);
+  const loaded = await loadForRead(traineeId, ctx, now, 'diary:read', NO_DAYS);
   if (!loaded.ok) return loaded;
   const t = loaded.t;
   const a = t.activityTargets;
@@ -566,7 +569,7 @@ export async function exportMealsForAgent(traineeId: string, input: { from: stri
   if (!isValidDateKey(input.from) || !isValidDateKey(input.to) || input.from > input.to) return fail('INVALID_INPUT', 'from/to must be valid YYYY-MM-DD with from <= to');
   const span = Math.round((Date.parse(`${input.to}T00:00:00Z`) - Date.parse(`${input.from}T00:00:00Z`)) / 86400000) + 1;
   if (span > MAX_EXPORT_DAYS) return fail('INVALID_INPUT', `The export is limited to ${MAX_EXPORT_DAYS} days`);
-  const loaded = await loadForRead(traineeId, ctx, now);
+  const loaded = await loadForRead(traineeId, ctx, now, 'diary:read', rangeWindow(input.from, input.to));
   if (!loaded.ok) return loaded;
   const t = loaded.t;
   const proj = (it: LoggedFoodItem): Record<string, unknown> => ({

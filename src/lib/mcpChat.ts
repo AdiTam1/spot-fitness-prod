@@ -13,7 +13,7 @@
 import type { MealChatMessage, TraineeProfile } from '@/types/nutrition';
 import { israelDateKey, MCP_IDEMPOTENCY_KEY_RE } from '@/lib/mcpWater';
 import type { AgentCallContext } from '@/lib/mcpGuard';
-import { addDays, agentWrite, fail, fingerprint, isValidDateKey, loadForRead, safeText, MAX_RANGE_DAYS, type DiaryResult } from '@/lib/mcpDiary';
+import { addDays, agentWrite, dayWindow, fail, fingerprint, isValidDateKey, loadForRead, NO_DAYS, rangeWindow, safeText, MAX_RANGE_DAYS, type DiaryResult } from '@/lib/mcpDiary';
 import { callAppRoute } from '@/lib/mcpInternalCall';
 import { imageViewUrl, ownImagePath } from '@/lib/mcpMedia';
 import { extractMediaPathFromUrl } from '@/lib/mediaServer';
@@ -51,7 +51,7 @@ function checkThread(input: { date?: string; meal_slot_id: string }, now: Date) 
 }
 
 export async function getMealChatForAgent(traineeId: string, input: { date?: string; meal_slot_id: string; limit?: number }, ctx: AgentCallContext, now: Date = new Date()) {
-  const loaded = await loadForRead(traineeId, ctx, now, 'chat:read');
+  const loaded = await loadForRead(traineeId, ctx, now, 'chat:read', NO_DAYS);
   if (!loaded.ok) return loaded;
   const th = checkThread(input, now);
   if ('ok' in th) return th;
@@ -79,7 +79,7 @@ async function chatPost(
   now: Date,
   payload: Record<string, unknown>
 ): Promise<DiaryResult<{ message?: ReturnType<typeof projectMessage>; replayed?: boolean }>> {
-  const loaded = await loadForRead(traineeId, ctx, now, scopeCheck);
+  const loaded = await loadForRead(traineeId, ctx, now, scopeCheck, NO_DAYS);
   if (!loaded.ok) return loaded;
   const res = await callAppRoute(loaded.t, '/api/chat', () => import('@/app/api/chat/route'), payload);
   if (res.status === 429) return fail('UNAVAILABLE', 'Too many chat actions; wait a minute.');
@@ -115,7 +115,7 @@ export async function sendMealChatMessageForAgent(
   const th = checkThread(input, now);
   if ('ok' in th) return th;
   const text = safeText(input.text, MAX_CHAT_MESSAGE_LENGTH);
-  const mealCheck = await loadForRead(traineeId, ctx, now, 'chat:write');
+  const mealCheck = await loadForRead(traineeId, ctx, now, 'chat:write', dayWindow(input.date, now));
   if (!mealCheck.ok) return mealCheck;
   const target = mealCheck.t.logs?.[th.date]?.meals?.[th.slotId];
   if (!target || (!(target.items || []).length && !(target.chat || []).length)) return fail('NOT_FOUND', 'The chat belongs to a logged meal: that meal has no items on this date (see get_day)');
@@ -166,12 +166,12 @@ export async function markMealChatReadForAgent(traineeId: string, input: { date?
 // ───────────────────────────── coach edits ─────────────────────────────
 
 export async function getCoachEditsForAgent(traineeId: string, input: { from?: string; to?: string }, ctx: AgentCallContext, now: Date = new Date()) {
-  const loaded = await loadForRead(traineeId, ctx, now, 'chat:read');
-  if (!loaded.ok) return loaded;
-  const t: TraineeProfile = loaded.t;
   const today = israelDateKey(now);
   const to = input.to ?? today;
-  const from = input.from ?? addDays(to, -(MAX_RANGE_DAYS - 1));
+  const from = input.from ?? (isValidDateKey(to) ? addDays(to, -(MAX_RANGE_DAYS - 1)) : '');
+  const loaded = await loadForRead(traineeId, ctx, now, 'chat:read', rangeWindow(from, to));
+  if (!loaded.ok) return loaded;
+  const t: TraineeProfile = loaded.t;
   if (!isValidDateKey(from) || !isValidDateKey(to) || from > to) return fail('INVALID_INPUT', 'from/to must be YYYY-MM-DD with from <= to');
   if (addDays(from, MAX_RANGE_DAYS) <= to) return fail('INVALID_INPUT', `At most ${MAX_RANGE_DAYS} days`);
   const meals: Array<Record<string, unknown>> = [];

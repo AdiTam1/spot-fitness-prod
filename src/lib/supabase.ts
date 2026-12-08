@@ -1338,6 +1338,45 @@ export async function loadSingleTraineeOutcomeFromSupabase(
   }
 }
 
+/**
+ * Windowed single-trainee read: the DB (RPC `get_trainee_logs_window`) returns the full row
+ * with `logs` reduced to non-date keys (`__profile_meta`, ...) plus date keys in [from, to].
+ * READ-ONLY: the result must never be written back (older days are missing).
+ * Falls back to the full-row read if the RPC is missing or fails.
+ */
+export async function loadSingleTraineeWindowOutcomeFromSupabase(
+  traineeId: string,
+  fromDate: string,
+  toDate: string
+): Promise<{
+  trainee: TraineeProfile | null;
+  dbUnavailable?: boolean;
+  dbError?: string;
+}> {
+  if (!supabase) return { trainee: null };
+  try {
+    const { data, error } = await supabase.rpc('get_trainee_logs_window', {
+      p_id: traineeId,
+      p_from: fromDate,
+      p_to: toDate,
+    });
+    if (error) {
+      console.warn(
+        `[loadSingleTraineeWindow] RPC failed for ${traineeId}, falling back to full read: ${error.message || error.code}`
+      );
+      return loadSingleTraineeOutcomeFromSupabase(traineeId);
+    }
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row) return { trainee: null };
+    return { trainee: mapRowToTrainee(row) };
+  } catch (err) {
+    console.warn(
+      `[loadSingleTraineeWindow] exception for ${traineeId}, falling back: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return loadSingleTraineeOutcomeFromSupabase(traineeId);
+  }
+}
+
 export async function loadTraineeAccessStateFromSupabase(
   traineeId: string
 ): Promise<TraineeAccessLookupResult> {

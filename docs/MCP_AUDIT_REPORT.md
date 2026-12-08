@@ -76,7 +76,7 @@ Other free-plan limits considered:
 - **Active CPU**: image resizing (sharp) is about tens of milliseconds per image; Gemini waits do not use CPU.
 - **Gemini / AI quota**: AI tools draw from the same per-user AI quota as the phone (3/min), so agents cannot add Gemini cost beyond what a user could do in the app.
 - **Storage**: images go to R2/Supabase storage (not Vercel). Unused uploads are not cleaned yet (see open items), at most 40 per trainee per day, each normally under 400 KB.
-- **Supabase (Hetzner)**: reads use `getSingleTraineeFromServer` (no whole-table scans), the iron rules guard test passes. Each tool call reads one trainee row (H22); that is database egress on your server, not Vercel.
+- **Supabase (Hetzner)**: reads use `getSingleTraineeFromServer` (no whole-table scans), the iron rules guard test passes. MCP read tools fetch only the requested days through the RPC `get_trainee_logs_window` (migration 20261208, falls back to the full row if missing); writes and the in-process AI/chat routes still load the full row (H22); that is database egress on your server, not Vercel.
 
 What to do if FOT gets tight, in this order: (1) set `MCP_MEDIA_DISABLED=true` (image tools off, text tools keep working);
 (2) lower the upload/view constants at the top of `src/lib/mcpMedia.ts`; (3) set `MCP_AGENT_TOKENS_ENABLED=false` to stop all agent traffic.

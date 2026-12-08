@@ -18,7 +18,7 @@ import { appendMealHistoryEntry } from '@/lib/mealHistory';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import {
-  agentWrite, dayTotalsAll, emptyDay, fail, fingerprint, isValidDateKey, loadForRead, projectItem, r1, safeText, totalsOf,
+  agentWrite, dayTotalsAll, dayWindow, emptyDay, fail, fingerprint, isValidDateKey, loadForRead, NO_DAYS, projectItem, r1, safeText, totalsOf,
   type DiaryResult,
 } from '@/lib/mcpDiary';
 import { imageViewUrl, loadStoredImage, ownImagePath } from '@/lib/mcpMedia';
@@ -97,7 +97,7 @@ export async function analyzeMealForAgent(
   ctx: AgentCallContext,
   now: Date = new Date()
 ): Promise<DiaryResult<Record<string, unknown>>> {
-  const loaded = await loadForRead(traineeId, ctx, now, 'ai:use');
+  const loaded = await loadForRead(traineeId, ctx, now, 'ai:use', NO_DAYS);
   if (!loaded.ok) return loaded;
   const t = loaded.t;
   const text = typeof input.text === 'string' ? input.text.replace(/[\u0000-\u001f\u007f‪-‮⁦-⁩<>]/g, ' ').trim() : '';
@@ -218,7 +218,7 @@ export interface RecommendInput {
 }
 
 export async function recommendMealForAgent(traineeId: string, input: RecommendInput, ctx: AgentCallContext, now: Date = new Date()) {
-  const loaded = await loadForRead(traineeId, ctx, now, 'ai:use');
+  const loaded = await loadForRead(traineeId, ctx, now, 'ai:use', dayWindow(input.date, now));
   if (!loaded.ok) return loaded;
   const t = loaded.t;
   const date = input.date ?? israelDateKey(now);
@@ -267,7 +267,7 @@ export async function recommendMealForAgent(traineeId: string, input: RecommendI
 }
 
 export async function learnFoodPreferenceForAgent(traineeId: string, input: { text: string }, ctx: AgentCallContext, now: Date = new Date()) {
-  const loaded = await loadForRead(traineeId, ctx, now, 'ai:use');
+  const loaded = await loadForRead(traineeId, ctx, now, 'ai:use', NO_DAYS);
   if (!loaded.ok) return loaded;
   const text = safeText(input.text, 300);
   if (text.length < 3) return fail('INVALID_INPUT', 'text must describe a food preference (3-300 characters)');
@@ -314,7 +314,7 @@ async function readBarcodeDigits(image: { buffer: Buffer; mime: string }): Promi
 
 /** Finds a product from a PHOTO of its barcode: the server reads the digits (charged to the AI quota), checks the check digit, then runs the normal barcode search. */
 export async function searchFoodByBarcodePhotoForAgent(traineeId: string, input: { image_id: string; limit?: number }, ctx: AgentCallContext, now: Date = new Date()) {
-  const loaded = await loadForRead(traineeId, ctx, now, 'ai:use');
+  const loaded = await loadForRead(traineeId, ctx, now, 'ai:use', NO_DAYS);
   if (!loaded.ok) return loaded;
   const path = ownImagePath(traineeId, input.image_id);
   if (!path) return fail('INVALID_INPUT', 'image_id must be an id returned by upload_image');

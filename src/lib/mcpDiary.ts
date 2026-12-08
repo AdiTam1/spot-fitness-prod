@@ -11,7 +11,7 @@
  *   trusted from the agent.
  */
 import crypto from 'node:crypto';
-import { getSingleTraineeFromServer, updateTraineeAtomic } from '@/lib/serverStore';
+import { getSingleTraineeFromServer, getSingleTraineeWindowFromServer, updateTraineeAtomic } from '@/lib/serverStore';
 import { checkAgentCall, type AgentCallContext, type GuardFailure } from '@/lib/mcpGuard';
 import { israelDateKey, MCP_IDEMPOTENCY_KEY_RE } from '@/lib/mcpWater';
 import { getActiveTraineeTemplate, resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
@@ -119,15 +119,38 @@ export function dayTotalsAll(day: DailyLog | undefined): MacroTargets {
 
 // ───────────────────────────── reads ─────────────────────────────
 
+/** A window that matches no real diary day: profile + meta only (guard-only loads). */
+export const NO_DAYS: ReadWindow = { from: '9999-12-31', to: '9999-12-31' };
+export type ReadWindow = { from: string; to: string };
+
+/** Window for a single day; an invalid date yields NO_DAYS (the caller's own validation reports it). */
+export function dayWindow(date: string | undefined, now: Date): ReadWindow {
+  const d = date ?? israelDateKey(now);
+  return isValidDateKey(d) ? { from: d, to: d } : NO_DAYS;
+}
+
+/** Window for an inclusive range; invalid or reversed input yields NO_DAYS. */
+export function rangeWindow(from: string | undefined, to: string | undefined): ReadWindow {
+  return from && to && isValidDateKey(from) && isValidDateKey(to) && from <= to ? { from, to } : NO_DAYS;
+}
+
+/**
+ * Read-only load of the trainee. With `window`, only logs for days in [from, to] are fetched
+ * (profile + `__profile_meta` always intact, so guard checks are unaffected).
+ * The returned row must NEVER be written back; writes go through agentWrite (full row, CAS).
+ */
 export async function loadForRead(
   traineeId: string,
   ctx: AgentCallContext,
   now: Date,
-  scope: AgentScope = 'diary:read'
+  scope: AgentScope = 'diary:read',
+  window?: ReadWindow
 ): Promise<{ ok: true; t: TraineeProfile } | DiaryFail> {
   let t: TraineeProfile | null | undefined;
   try {
-    t = await getSingleTraineeFromServer(traineeId);
+    t = window
+      ? await getSingleTraineeWindowFromServer(traineeId, window.from, window.to)
+      : await getSingleTraineeFromServer(traineeId);
   } catch {
     return fail('UNAVAILABLE', 'Temporarily unavailable');
   }
@@ -145,7 +168,7 @@ export async function getDayForAgent(
 ) {
   const date = input.date ?? israelDateKey(now);
   if (!isValidDateKey(date)) return fail('INVALID_INPUT', 'date must be YYYY-MM-DD');
-  const loaded = await loadForRead(traineeId, ctx, now);
+  const loaded = await loadForRead(traineeId, ctx, now, 'diary:read', dayWindow(date, now));
   if (!loaded.ok) return loaded;
   const t = loaded.t;
   const day = t.logs?.[date];
@@ -219,7 +242,7 @@ export async function getRangeSummaryForAgent(
   if (input.from > input.to) return fail('INVALID_INPUT', 'from must not be after to');
   const span = Math.round((Date.parse(`${input.to}T00:00:00Z`) - Date.parse(`${input.from}T00:00:00Z`)) / 86400000) + 1;
   if (span > MAX_RANGE_DAYS) return fail('INVALID_INPUT', `The range is limited to ${MAX_RANGE_DAYS} days`);
-  const loaded = await loadForRead(traineeId, ctx, now);
+  const loaded = await loadForRead(traineeId, ctx, now, 'diary:read', rangeWindow(input.from, input.to));
   if (!loaded.ok) return loaded;
   const t = loaded.t;
   const days = [] as Array<Record<string, unknown>>;
