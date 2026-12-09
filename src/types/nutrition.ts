@@ -864,6 +864,11 @@ export interface AiContextParams {
   includePreviousMealPhotos?: boolean;
   customUnits?: TraineeCustomUnit[];
   strictUserList?: boolean;
+  /**
+   * AI correction only (`adjust-meal`): the subset of the request's images that the user added WITH this correction.
+   * The other images are the meal's original photos, sent as context. Lets the model tell new evidence from old.
+   */
+  correctionPhotoUrls?: string[];
 }
 
 export interface SavedMealCoachQuestion {

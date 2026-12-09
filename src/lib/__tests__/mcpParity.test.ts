@@ -105,7 +105,7 @@ const TOOL_SCOPES: Record<string, string[]> = {
   upload_image: ['media:write'], add_meal_photo: ['media:write', 'diary:write'], remove_meal_photo: ['media:write', 'diary:write'], set_meal_photo_note: ['media:write', 'diary:write'],
   get_image: ['media:read'], get_meal_photos: ['media:read'], get_meal_photo: ['media:read'],
   analyze_meal: ['ai:use'], recommend_meal: ['ai:use'], learn_food_preference: ['ai:use'],
-  search_food_by_barcode_photo: ['ai:use', 'foods:read'], commit_ai_analysis: ['ai:use', 'diary:write'],
+  search_food_by_barcode_photo: ['ai:use', 'foods:read'], commit_ai_analysis: ['ai:use', 'diary:write'], correct_meal_analysis: ['ai:use'],
   get_meal_chat: ['chat:read'], get_coach_edits: ['chat:read'],
   send_meal_chat_message: ['chat:write'], edit_meal_chat_message: ['chat:write'], delete_meal_chat_message: ['chat:write'], mark_meal_chat_read: ['chat:write'], mark_coach_edits_seen: ['chat:write'],
 };
@@ -208,6 +208,7 @@ describe('isolation between trainees', () => {
       ['add_meal_photo', { meal_slot_id: slotId, image_id: imageId, idempotency_key: key() }],
       ['send_meal_chat_message', { meal_slot_id: slotId, image_ids: [imageId], idempotency_key: key() }],
       ['search_food_by_barcode_photo', { image_id: imageId }],
+      ['correct_meal_analysis', { analysis_id: 'x'.repeat(30), image_ids: [imageId] }],
     ] as const) {
       const r = await call(y.token, tool, args as Record<string, unknown>);
       assert.ok(r.isError, `${tool}: ${r.raw.slice(0, 200)}`);
@@ -216,6 +217,8 @@ describe('isolation between trainees', () => {
     const an = await call(x.token, 'analyze_meal', { text: 'פסטה 150 גרם' });
     const stolen = await call(y.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
     assert.match(stolen.text, /INVALID_INPUT/);
+    const corrected = await call(y.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'אורז' });
+    assert.match(corrected.text, /INVALID_INPUT/);
     await call(x.token, 'send_meal_chat_message', { meal_slot_id: slotId, text: 'private note', idempotency_key: key() });
     const yChat = await call(y.token, 'get_meal_chat', { meal_slot_id: slotId });
     assert.ok(!yChat.raw.includes('private note'));

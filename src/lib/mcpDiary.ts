@@ -71,6 +71,7 @@ export type DiaryErrorCode =
   | 'NOT_ENABLED_ON_DEVICE'
   | 'MEAL_FULL'
   | 'IDEMPOTENCY_CONFLICT'
+  | 'MEAL_CHANGED'
   | 'UNAVAILABLE';
 export type DiaryFail = { ok: false; code: DiaryErrorCode; message: string; details?: Record<string, unknown> };
 export type DiaryResult<T> = ({ ok: true } & T) | DiaryFail;

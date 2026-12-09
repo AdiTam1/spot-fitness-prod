@@ -191,7 +191,8 @@ export function imageViewUrl(path: string): string {
 
 
 // ───────────────────────────── cleanup of unused uploads ─────────────────────────────
-// Uploads for analysis / barcode reading ("general") are never attached to anything, so they are deleted after a day.
+// Uploads for analysis / barcode reading ("general") are deleted after a day, unless commit_ai_analysis attached them to
+// the analysed meal first: it takes them off the tracked list (see planPhotoAttach in mcpAi), so the sweep never sees them.
 // Uploads meant for a meal or a chat message are deleted after a week UNLESS the trainee's diary still refers to them.
 // No global scan: every upload records itself in the trainee's own `agentUploads` list (max 100) and sweeps that list.
 const GENERAL_TTL_MS = 24 * 3600 * 1000;

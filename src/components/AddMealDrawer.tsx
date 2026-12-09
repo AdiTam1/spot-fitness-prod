@@ -889,6 +889,9 @@ export function AddMealDrawer({
   const [correctionLoading, setCorrectionLoading] = useState(false);
   const [correctionError, setCorrectionError] = useState<string | null>(null);
   const [correctionVoiceState, setCorrectionVoiceState] = useState<VoiceCaptureState>('idle');
+  /** Photos the user added from inside the correction dialog (they join the meal like any added photo). */
+  const [correctionPhotoUrls, setCorrectionPhotoUrls] = useState<string[]>([]);
+  const [correctionPhotoPickerOpen, setCorrectionPhotoPickerOpen] = useState(false);
   const [suggestedExtras, setSuggestedExtras] = useState<LoggedFoodItem[]>([]);
   const [preCorrectionItems, setPreCorrectionItems] = useState<LoggedFoodItem[] | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
@@ -1288,6 +1291,8 @@ export function AddMealDrawer({
         setGroupModalOpen(false);
         setGroupDishTitle('');
         setCorrectionHistory([]);
+        setCorrectionPhotoUrls([]);
+        setCorrectionPhotoPickerOpen(false);
         setLearnedRuleHint(null);
         setTargetDishIdForAdd(null);
         stopCorrectionVoice(false);
@@ -1578,6 +1583,9 @@ export function AddMealDrawer({
         }
       } else if (targetMode === 'adjust') {
         if (draft.adjustmentPrompt) setCorrectionText(draft.adjustmentPrompt);
+        if (draft.contextParams?.correctionPhotoUrls?.length) {
+          setCorrectionPhotoUrls(draft.contextParams.correctionPhotoUrls);
+        }
         if (draft.selectedTargetIds && draft.selectedTargetIds.length > 0) {
           setSelectionMode(true);
           setSelectedIds(new Set(draft.selectedTargetIds));
@@ -2798,6 +2806,7 @@ export function AddMealDrawer({
 
     if (mode === 'adjust') {
       setCorrectionText(d?.adjustmentPrompt || histEvent?.aiDetail?.adjustmentPrompt || '');
+      setCorrectionPhotoUrls(d?.contextParams?.correctionPhotoUrls || []);
       if (d?.selectedTargetIds?.length) {
         setSelectionMode(true);
         setSelectedIds(new Set(d.selectedTargetIds));
@@ -2928,7 +2937,14 @@ export function AddMealDrawer({
         selectedTargetIds:
           retryMode === 'adjust' ? resolvedDraft?.selectedTargetIds : undefined,
         adjustmentPrompt: retryMode === 'adjust' ? adjustPrompt : undefined,
-        contextParams: resolvedDraft?.contextParams,
+        // Photo order may differ from the failed attempt: rebuild the per-photo context for the photos sent now.
+        contextParams:
+          retryMode === 'adjust'
+            ? {
+                ...resolvedDraft?.contextParams,
+                ...buildCorrectionPhotoContext(resolvedDraft?.contextParams?.correctionPhotoUrls || []),
+              }
+            : resolvedDraft?.contextParams,
       });
       return;
     }
@@ -2943,7 +2959,7 @@ export function AddMealDrawer({
   const handlePhotoUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
     preferredAngle?: PhotoAngleKind,
-    options?: { stayOnTab?: boolean }
+    options?: { stayOnTab?: boolean; onAdded?: (urls: string[]) => void }
   ) => {
     const rawFiles = Array.from(e.target.files || []);
     if (rawFiles.length === 0) {
@@ -3047,6 +3063,7 @@ export function AddMealDrawer({
         setPhotoFormatLabel(merged[0]?.formatLabel ?? 'WebP');
         return merged;
       });
+      if (newEntries.length > 0) options?.onAdded?.(newEntries.map((n) => n.dataUrl));
       setCameraChooserOpen(false);
       setMealItemsPhotoPickerOpen(false);
       if (options?.stayOnTab) {
@@ -4052,17 +4069,85 @@ export function AddMealDrawer({
     });
   };
 
+  /** Correction photos that are still part of the meal (the user may have removed one meanwhile). */
+  const activeCorrectionPhotoUrls = correctionPhotoUrls.filter((u) => allMealPhotos.includes(u));
+  const canSendCorrection =
+    (Boolean(correctionText.trim()) || activeCorrectionPhotoUrls.length > 0) &&
+    !correctionLoading &&
+    !photoUploading &&
+    items.length > 0;
+
+  /** Angle / label product of a meal photo: from this session's photo cards, else from the saved meal's photo metas. */
+  const resolveMealPhotoMeta = (url: string): { angle: PhotoAngleKind; labelProductName?: string } => {
+    const card = photoItems.find((p) => p.dataUrl === url);
+    if (card) {
+      return {
+        angle: card.angle || 'unset',
+        labelProductName:
+          card.angle === 'label' && card.labelProductName?.trim() ? card.labelProductName.trim() : undefined,
+      };
+    }
+    const store = existingEntry?.photoStore;
+    const metas = existingEntry?.photoMetas;
+    if (store && Array.isArray(metas)) {
+      const hash = Object.keys(store).find((h) => store[h] === url);
+      const meta = hash ? metas.find((m) => m.hash === hash) : undefined;
+      if (meta) return { angle: meta.angle || 'unset', labelProductName: meta.labelProductName };
+    }
+    return { angle: 'unset' };
+  };
+
+  /**
+   * Context for an AI correction: which of the photos are new (added with this correction) and the angle / label
+   * product of every photo, aligned with `allMealPhotos` (the order the photos are sent in), so a nutrition-label
+   * photo keeps its meaning in a correction exactly as in the first analysis.
+   */
+  const buildCorrectionPhotoContext = (
+    newPhotoUrls: string[]
+  ): Pick<AiContextParams, 'imageAngles' | 'imageLabelProducts' | 'correctionPhotoUrls'> => {
+    const metas = allMealPhotos.map(resolveMealPhotoMeta);
+    const hasKnownAngle = metas.some((m) => m.angle !== 'unset');
+    const labelProducts = metas.map((m) => (m.angle === 'label' ? m.labelProductName : undefined));
+    const activeNew = newPhotoUrls.filter((u) => allMealPhotos.includes(u));
+    return {
+      imageAngles: hasKnownAngle ? metas.map((m) => (m.angle === 'unset' ? 'other' : m.angle)) : undefined,
+      imageLabelProducts: labelProducts.some(Boolean) ? labelProducts : undefined,
+      correctionPhotoUrls: activeNew.length > 0 ? activeNew : undefined,
+    };
+  };
+  const buildCorrectionContextParams = (newPhotoUrls: string[]): AiContextParams => ({
+    ...contextParams,
+    customUnits: customFoodUnits,
+    ...buildCorrectionPhotoContext(newPhotoUrls),
+  });
+
   const handleRunAiCorrection = async () => {
     const cleanPrompt = correctionText.trim();
-    if (!cleanPrompt || correctionLoading || isSlotBgProcessing || items.length === 0) return;
+    const newCorrectionPhotos = activeCorrectionPhotoUrls;
+    if (
+      (!cleanPrompt && newCorrectionPhotos.length === 0) ||
+      correctionLoading ||
+      photoUploading ||
+      isSlotBgProcessing ||
+      items.length === 0
+    ) {
+      return;
+    }
     stopCorrectionVoice(false);
     setCorrectionError(null);
+    const correctionContextParams = buildCorrectionContextParams(newCorrectionPhotos);
+    const historyPrompt =
+      cleanPrompt ||
+      `[צורפו ${newCorrectionPhotos.length} תמונות חדשות לתיקון]`;
 
     const scopedIds =
       selectionMode && selectedIds.size > 0 ? Array.from(selectedIds) : undefined;
     const nextHistoryEntry = {
       beforeNames: items.map((i) => i.name),
-      prompt: cleanPrompt,
+      prompt:
+        newCorrectionPhotos.length > 0 && cleanPrompt
+          ? `${cleanPrompt} [+${newCorrectionPhotos.length} תמונות]`
+          : historyPrompt,
       at: new Date().toISOString(),
     };
     const nextHistory = [...correctionHistory, nextHistoryEntry].slice(-6);
@@ -4081,6 +4166,8 @@ export function AddMealDrawer({
       pendingAdjustReplaceRef.current = true;
       setCorrectionOpen(false);
       setCorrectionText('');
+      setCorrectionPhotoUrls([]);
+      setCorrectionPhotoPickerOpen(false);
       setSelectionMode(false);
       setSelectedIds(new Set());
       setAiSummary(null);
@@ -4093,8 +4180,8 @@ export function AddMealDrawer({
         baseItems: baseSnapshot,
         selectedTargetIds: scopedIds,
         correctionHistory: nextHistory,
-        adjustmentPrompt: cleanPrompt,
-        contextParams: { ...contextParams, customUnits: customFoodUnits },
+        adjustmentPrompt: cleanPrompt || undefined,
+        contextParams: correctionContextParams,
         imageDataUrls: allMealPhotos.length > 0 ? allMealPhotos : undefined,
       });
       return;
@@ -4107,10 +4194,10 @@ export function AddMealDrawer({
             date: selectedDate,
             mealSlotId: mealSlot.id,
             mode: 'adjust' as const,
-            adjustmentPrompt: cleanPrompt,
+            adjustmentPrompt: cleanPrompt || undefined,
             selectedTargetIds: scopedIds,
             baseItems: [...items],
-            contextParams: { ...contextParams, customUnits: customFoodUnits },
+            contextParams: correctionContextParams,
             failedAt: new Date().toISOString(),
           }
         : null;
@@ -4129,8 +4216,8 @@ export function AddMealDrawer({
           baseItems: items,
           selectedTargetIds: scopedIds,
           correctionHistory: nextHistory,
-          adjustmentPrompt: cleanPrompt,
-          contextParams: { ...contextParams, customUnits: customFoodUnits },
+          adjustmentPrompt: cleanPrompt || undefined,
+          contextParams: correctionContextParams,
           traineeId,
           date: selectedDate,
           mealSlotId: mealSlot?.id,
@@ -4193,6 +4280,8 @@ export function AddMealDrawer({
       });
       setCorrectionOpen(false);
       setCorrectionText('');
+      setCorrectionPhotoUrls([]);
+      setCorrectionPhotoPickerOpen(false);
     } catch {
       if (adjCtrl.signal.aborted) return;
       if (adjustDraft) {
@@ -4706,8 +4795,10 @@ export function AddMealDrawer({
 
   const renderPhotoSourceOptions = (
     stayOnTab: boolean,
-    onCloseChooser?: () => void
+    onCloseChooser?: () => void,
+    onAdded?: (urls: string[]) => void
   ) => {
+    const uploadOptions = stayOnTab || onAdded ? { stayOnTab, onAdded } : undefined;
     const usedCount = allMealPhotos.length;
     const remainingSlots = Math.max(0, 8 - usedCount);
     const limitReached = remainingSlots <= 0;
@@ -4790,9 +4881,7 @@ export function AddMealDrawer({
               capture="environment"
               hidden
               disabled={photoUploading || limitReached}
-              onChange={(e) =>
-                void handlePhotoUpload(e, undefined, stayOnTab ? { stayOnTab: true } : undefined)
-              }
+              onChange={(e) => void handlePhotoUpload(e, undefined, uploadOptions)}
             />
           </label>
           <label
@@ -4816,9 +4905,7 @@ export function AddMealDrawer({
               multiple
               hidden
               disabled={photoUploading || limitReached}
-              onChange={(e) =>
-                void handlePhotoUpload(e, undefined, stayOnTab ? { stayOnTab: true } : undefined)
-              }
+              onChange={(e) => void handlePhotoUpload(e, undefined, uploadOptions)}
             />
           </label>
           <label
@@ -4842,9 +4929,7 @@ export function AddMealDrawer({
               multiple
               hidden
               disabled={photoUploading || limitReached}
-              onChange={(e) =>
-                void handlePhotoUpload(e, undefined, stayOnTab ? { stayOnTab: true } : undefined)
-              }
+              onChange={(e) => void handlePhotoUpload(e, undefined, uploadOptions)}
             />
           </label>
         </div>
@@ -10385,6 +10470,93 @@ export function AddMealDrawer({
             disabled={correctionLoading}
             aria-label="הוראת תיקון ל-AI"
           />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-2)' }}>
+                תמונות לתיקון (לא חובה):
+              </span>
+              <button
+                type="button"
+                disabled={correctionLoading || photoUploading}
+                onClick={() => setCorrectionPhotoPickerOpen((o) => !o)}
+                aria-expanded={correctionPhotoPickerOpen}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '5px 11px',
+                  borderRadius: 999,
+                  border: '1px solid var(--line-2)',
+                  background: 'var(--card)',
+                  color: 'var(--text)',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  fontFamily: 'inherit',
+                  cursor: correctionLoading || photoUploading ? 'wait' : 'pointer',
+                }}
+              >
+                {photoUploading ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <Camera size={13} />
+                )}
+                <span>{activeCorrectionPhotoUrls.length > 0 ? 'הוסף עוד תמונה' : 'צרף תמונה'}</span>
+              </button>
+            </div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-3, var(--text-2))', lineHeight: 1.45 }}>
+              למשל פריט שלא זוהה, זווית נוספת שמראה את הכמות או תווית ערכים. התמונות נשמרות בארוחה ונשלחות
+              ל-AI יחד עם התמונות המקוריות.
+            </div>
+            {correctionPhotoPickerOpen &&
+              renderPhotoSourceOptions(
+                true,
+                () => setCorrectionPhotoPickerOpen(false),
+                (urls) => {
+                  setCorrectionPhotoUrls((prev) => Array.from(new Set([...urls, ...prev])));
+                  setCorrectionPhotoPickerOpen(false);
+                }
+              )}
+            {activeCorrectionPhotoUrls.length > 0 && (
+              <div style={{ display: 'flex', gap: 8, overflowX: 'auto', padding: '6px 0 2px' }}>
+                {activeCorrectionPhotoUrls.map((url, idx) => (
+                  <div key={`${url.slice(0, 24)}-${idx}`} style={{ position: 'relative', flex: '0 0 auto' }}>
+                    <ResilientImage
+                      src={url}
+                      alt={`תמונה לתיקון ${idx + 1}`}
+                      style={{ width: 60, height: 60, objectFit: 'cover', borderRadius: 12, display: 'block' }}
+                    />
+                    <button
+                      type="button"
+                      aria-label={`הסר תמונה לתיקון ${idx + 1}`}
+                      disabled={correctionLoading}
+                      onClick={() => {
+                        removeMealPhoto(url);
+                        setCorrectionPhotoUrls((prev) => prev.filter((u) => u !== url));
+                      }}
+                      style={{
+                        position: 'absolute',
+                        insetBlockStart: -6,
+                        insetInlineStart: -6,
+                        width: 22,
+                        height: 22,
+                        borderRadius: 999,
+                        border: 0,
+                        background: 'var(--danger, #e5484d)',
+                        color: '#fff',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        cursor: 'pointer',
+                        padding: 0,
+                      }}
+                    >
+                      <X size={12} strokeWidth={2.6} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
           {correctionError && (
             <div
               style={{
@@ -10404,7 +10576,7 @@ export function AddMealDrawer({
             <button
               type="button"
               className="btn-volt"
-              disabled={!correctionText.trim() || correctionLoading || items.length === 0}
+              disabled={!canSendCorrection}
               onClick={handleRunAiCorrection}
               style={{
                 flex: 1,
@@ -10414,9 +10586,8 @@ export function AddMealDrawer({
                 alignItems: 'center',
                 justifyContent: 'center',
                 gap: 8,
-                cursor:
-                  !correctionText.trim() || correctionLoading ? 'not-allowed' : 'pointer',
-                opacity: !correctionText.trim() || correctionLoading ? 0.65 : 1,
+                cursor: canSendCorrection ? 'pointer' : 'not-allowed',
+                opacity: canSendCorrection ? 1 : 0.65,
               }}
             >
               {correctionLoading ? (
