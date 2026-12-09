@@ -126,6 +126,13 @@ docker exec <container> node scripts/catalog-sync-worker.mjs --personal-embeddin
 - `gemini_cooldown`: Gemini החזיר 429 או חריגת מכסה. עוצר בלי להציף, וממשיך בריצה הבאה.
 - `not_configured`: חסר `GEMINI_API_KEY` בסביבת ה-worker. `db_error`: בעיית חיבור ל-Supabase.
 
+### אבחון: למה ארוחה נמצאת או לא נמצאת לפי משמעות
+קריאה בלבד, בלי כתיבה לקאש, כמה עשרות קריאות embedding:
+```bash
+node scripts/catalog-sync-worker.mjs --embed-compare --text="קובה" --text="קציצה" --query="קציצה"
+```
+מדפיס מטריצת דמיון בין המילים (עם שתי מילים לא קשורות כבסיס השוואה), ולכל `--query` את כל הארוחות השמורות והמזונות האישיים של המתאמנים הפעילים, מדורגים כמו בפרודקשן מול הסף. `--trainee=<id>` מצמצם למתאמן אחד.
+
 ## פתרון תקלות
 - `exit 2` + `[worker-config]`: חסר/שגוי משתנה סביבה.
 - OOM: העלה `--max-old-space-size` ל-`384` ב-`Dockerfile.worker` (שורת `ENV NODE_OPTIONS`) ופרוס מחדש.

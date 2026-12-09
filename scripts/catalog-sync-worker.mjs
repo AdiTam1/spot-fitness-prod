@@ -26,6 +26,8 @@
  *   --personal-embeddings        Embed every active trainee's saved meals and personal foods into the shared search cache
  *                                (semantic saved-meal search). Re-runs only embed new/changed texts.
  *                                Extras: --max-new=3000  --max-minutes=30  --dry-run (count what is missing)
+ *   --embed-compare              Diagnostic, read-only: cosine similarity of words (repeat --text="...") and how real saved
+ *                                meals rank for a query (repeat --query="..."; optional --trainee=<id>, default all active).
  *
  * Env (direct mode):
  *   SUPABASE_URL                 Public HTTPS URL (https://fitness-db.spot-base.com) — no /rest/v1 suffix
@@ -81,6 +83,10 @@ function parseArgs(argv) {
     maxEmbedBatches: 40,
     offDump: false,
     personalEmbeddings: false,
+    embedCompare: false,
+    texts: [],
+    queries: [],
+    trainee: '',
     maxNew: 3000,
     maxMinutesSet: false,
     dryRun: false,
@@ -91,6 +97,10 @@ function parseArgs(argv) {
     if (arg === '--direct') opts.direct = true;
     else if (arg === '--off-dump') opts.offDump = true;
     else if (arg === '--personal-embeddings') opts.personalEmbeddings = true;
+    else if (arg === '--embed-compare') opts.embedCompare = true;
+    else if (arg.startsWith('--text=')) opts.texts.push(arg.slice(7).trim());
+    else if (arg.startsWith('--query=')) opts.queries.push(arg.slice(8).trim());
+    else if (arg.startsWith('--trainee=')) opts.trainee = arg.slice(10).trim();
     else if (arg.startsWith('--max-new=')) opts.maxNew = Math.max(1, Number(arg.slice(10)) || 3000);
     else if (arg === '--dry-run') opts.dryRun = true;
     else if (arg.startsWith('--max-minutes=')) {
@@ -132,7 +142,8 @@ function ensureWorkerCompiled() {
   const entryJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'catalogSyncEntry.js');
   const offDumpJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'offDumpEntry.js');
   const personalJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'personalEmbeddingsEntry.js');
-  if (fs.existsSync(entryJs) && fs.existsSync(offDumpJs) && fs.existsSync(personalJs)) return entryJs;
+  const compareJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'embedCompareEntry.js');
+  if ([entryJs, offDumpJs, personalJs, compareJs].every((f) => fs.existsSync(f))) return entryJs;
 
   console.log('[worker-boot] Compiling TypeScript worker via tsc -p tsconfig.worker.json...');
   const tscBin = path.join(
@@ -325,6 +336,21 @@ async function main() {
 
   if (opts.apiUrl && !opts.direct) {
     await runHttpApiBatchLoop(opts);
+    return;
+  }
+
+  if (opts.embedCompare) {
+    assertDirectModeEnv();
+    ensureWorkerCompiled();
+    registerBuildWorkerAliasHook();
+    const require = Module.createRequire(import.meta.url);
+    const { runEmbedCompare } = require(path.join(REPO_ROOT, 'build-worker', 'workers', 'embedCompareEntry.js'));
+    const texts = opts.texts.filter(Boolean);
+    console.log(await runEmbedCompare({
+      texts: texts.length > 0 ? texts : ['קובה', 'קובות', 'קציצה', 'קציצות'],
+      queries: opts.queries.filter(Boolean),
+      traineeId: opts.trainee || undefined,
+    }));
     return;
   }
 
