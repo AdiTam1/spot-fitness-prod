@@ -142,6 +142,8 @@ import {
   CLIENT_WEB_BUILD_ID,
   isSpotEditingBusy,
   isWebVersionMismatch,
+  canAutoHardRefresh,
+  reportAutoRefreshBlocked,
   performHardRefresh,
   subscribeAuthKicked,
   subscribeSpotEditingBusy,
@@ -1186,7 +1188,11 @@ export default function HomePage() {
       }
 
       if (data?.webBuildId && isWebVersionMismatch(data.webBuildId)) {
-        if (
+        if (!canAutoHardRefresh(data.webBuildId)) {
+          // Already auto-refreshed once for this build in this opening: banner + button only.
+          reportAutoRefreshBlocked(data.webBuildId);
+          setPendingWebUpdateBuildId(data.webBuildId);
+        } else if (
           isSpotEditingBusy() ||
           syncingCountRef.current > 0 ||
           liveBgJobIdsRef.current.length > 0
@@ -6029,7 +6035,9 @@ export default function HomePage() {
         >
           <RefreshCw size={14} />
           <span>
-            גרסה חדשה של SPOT זמינה — תתרענן אוטומטית בסגירת החלונית
+            {canAutoHardRefresh(pendingWebUpdateBuildId)
+              ? 'גרסה חדשה של SPOT זמינה — תתרענן אוטומטית בסגירת החלונית'
+              : 'גרסה חדשה של SPOT זמינה — לחץ לרענון'}
           </span>
           <button
             type="button"

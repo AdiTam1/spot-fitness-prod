@@ -7,8 +7,9 @@ export const CLIENT_WEB_BUILD_ID = (
   process.env.NEXT_PUBLIC_WEB_BUILD_ID || ''
 ).trim();
 
-const REFRESH_GUARD_STORAGE_KEY = 'spot_web_refresh_guard_v1';
-const REFRESH_LOOP_COOLDOWN_MS = 90_000;
+// sessionStorage lives as long as this tab / app WebView is open and survives the reload itself,
+// so it remembers which server build this opening already auto-refreshed for.
+const REFRESH_GUARD_STORAGE_KEY = 'spot_web_refresh_guard_v2';
 
 const activeEditingKeys = new Set<string>();
 const editingListeners = new Set<() => void>();
@@ -77,25 +78,70 @@ export function isWebVersionMismatch(serverBuildId?: string | null): boolean {
   return cleanServer !== CLIENT_WEB_BUILD_ID;
 }
 
+/**
+ * At most ONE automatic refresh per server build per app opening. If the page still runs another
+ * build after that refresh (a stale cache, two deployments answering), refreshing again would loop
+ * forever, so from then on the user gets the update banner and refreshes by hand.
+ * When sessionStorage cannot be read or written there is no way to remember the refresh across
+ * the reload, so no automatic refresh at all.
+ */
 export function canAutoHardRefresh(serverBuildId: string): boolean {
   if (!isWebVersionMismatch(serverBuildId)) return false;
   if (typeof window === 'undefined') return false;
+  return !autoRefreshAlreadyUsed(serverBuildId.trim());
+}
+
+function autoRefreshAlreadyUsed(serverBuildId: string): boolean {
   try {
     const raw = window.sessionStorage.getItem(REFRESH_GUARD_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { buildId?: string; at?: number };
-      if (
-        parsed.buildId === serverBuildId &&
-        typeof parsed.at === 'number' &&
-        Date.now() - parsed.at < REFRESH_LOOP_COOLDOWN_MS
-      ) {
-        return false;
-      }
-    }
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { buildIds?: unknown };
+    return Array.isArray(parsed.buildIds) && parsed.buildIds.includes(serverBuildId);
   } catch {
-    // ignore storage access issues
+    return true;
   }
-  return true;
+}
+
+function rememberAutoRefresh(serverBuildId: string): boolean {
+  try {
+    const raw = window.sessionStorage.getItem(REFRESH_GUARD_STORAGE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as { buildIds?: unknown }) : {};
+    const prev = Array.isArray(parsed.buildIds)
+      ? parsed.buildIds.filter((x): x is string => typeof x === 'string')
+      : [];
+    const buildIds = [...prev.filter((x) => x !== serverBuildId), serverBuildId].slice(-10);
+    window.sessionStorage.setItem(REFRESH_GUARD_STORAGE_KEY, JSON.stringify({ buildIds }));
+    return autoRefreshAlreadyUsed(serverBuildId);
+  } catch {
+    return false;
+  }
+}
+
+const reportedBlockedBuilds = new Set<string>();
+
+/** Telemetry: one event per refresh and one per build whose automatic refresh was refused. */
+async function reportVersionRefresh(
+  name: 'web_version_refresh' | 'web_version_refresh_blocked',
+  serverBuildId: string,
+  details: Record<string, unknown>
+): Promise<void> {
+  try {
+    // Dynamic import: clientTracker imports this module, a static import would be circular.
+    const t = await import('@/lib/telemetry/clientTracker');
+    t.trackClientEvent('performance', name, {
+      details: { clientBuildId: CLIENT_WEB_BUILD_ID, serverBuildId, ...details },
+    });
+    t.flushClientTelemetry(name === 'web_version_refresh');
+  } catch {
+    // telemetry never blocks the refresh
+  }
+}
+
+/** Called when a newer build is seen but this opening already used its automatic refresh. */
+export function reportAutoRefreshBlocked(serverBuildId: string): void {
+  if (typeof window === 'undefined' || reportedBlockedBuilds.has(serverBuildId)) return;
+  reportedBlockedBuilds.add(serverBuildId);
+  void reportVersionRefresh('web_version_refresh_blocked', serverBuildId, {});
 }
 
 export async function performHardRefresh(
@@ -108,15 +154,14 @@ export async function performHardRefresh(
     return false;
   }
 
-  hardRefreshStarted = true;
-  try {
-    window.sessionStorage.setItem(
-      REFRESH_GUARD_STORAGE_KEY,
-      JSON.stringify({ buildId: serverBuildId, at: Date.now() })
-    );
-  } catch {
-    // ignore
+  if (!options?.force && !rememberAutoRefresh(serverBuildId.trim())) {
+    // Could not record it, so the page could not tell after the reload that it already refreshed.
+    return false;
   }
+  hardRefreshStarted = true;
+  await reportVersionRefresh('web_version_refresh', serverBuildId, {
+    trigger: options?.force ? 'button' : 'auto',
+  });
 
   // עדכון Service Worker וניקוי מטמוני Cache Storage לפני טעינה קשיחה
   try {
