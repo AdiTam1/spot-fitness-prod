@@ -536,7 +536,7 @@ export async function logBodyForAgent(traineeId: string, input: LogBodyInput, ct
       if (w !== undefined && !isMetricScheduledForDate(t, 'weight', date)) closed.push('weight');
       if (m && !isMetricScheduledForDate(t, 'measurements', date)) closed.push('measurements');
       if (c && !isMetricScheduledForDate(t, 'weeklyCheckIn', date)) closed.push('check_in');
-      if (closed.length) return fail('NOT_OPEN', `Not open for this trainee on ${date}: ${closed.join(', ')} (see get_body_overview.open_for_date)`) as DiaryFail;
+      if (closed.length) return fail('NOT_OPEN', `Not open for this trainee on ${date}: ${closed.join(', ')}. The coach schedules these (get_body_overview.open_for_date shows the open dates). Save the parts that are open without the closed ones, and tell the user about the rest; do not retry the same call.`) as DiaryFail;
       let next: TraineeProfile = { ...t };
       if (w !== undefined) {
         const wh = sanitizeWeightHistory([...(t.weightHistory || []).filter((x) => x.date !== date), { date, weight: Math.round(w * 10) / 10 }]).sort((a, b) => a.date.localeCompare(b.date)).slice(-60);

@@ -690,3 +690,55 @@ describe('preferences, personal foods, barcode, push prefs (full access)', () =>
     }
   });
 });
+
+describe('tool routing: one weight, steering hints, size limits', () => {
+  // Earlier suites revoke their tokens: this one uses its own.
+  let T: { token: string; id: string };
+  before(async () => {
+    T = await newToken('full_access');
+  });
+  it('a weight logged in the app shows in get_day, and log_metrics weight reaches the app history', async () => {
+    const today = water.israelDateKey(new Date());
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, metricsSchedule: undefined, blockedDates: [], weightHistory: [...(t.weightHistory || []).filter((w) => w.date !== today), { date: today, weight: 68.4 }] }));
+    const day = await call(T.token, 'get_day', {});
+    assert.equal(day.data!.weight_kg, 68.4, day.raw.slice(0, 300));
+    const lm = await call(T.token, 'log_metrics', { idempotency_key: key(), weight_kg: 69.1 });
+    assert.equal(lm.isError, false, lm.raw);
+    const t = await store.getSingleTraineeFromServer(traineeId);
+    assert.equal(t!.weightHistory.filter((w) => w.date === today).at(-1)!.weight, 69.1);
+    assert.equal(t!.currentWeight, 69.1);
+    assert.equal((await call(T.token, 'get_day', {})).data!.weight_kg, 69.1);
+  });
+
+  it('add_food_item named like a saved meal returns a routing_hint to log_saved_meal', async () => {
+    await store.updateTraineeAtomic(traineeId, (t) => ({
+      ...t,
+      savedMeals: [{ id: 'sm-kz', title: 'קציצות ברוטב עגבניות', items: [{ id: 'i1', name: 'קציצות', grams: 200, quantity: 200, unitLabel: 'גרם', macros: { calories: 400, protein: 30, carbs: 10, fat: 25 } }] }] as never,
+    }));
+    const r = await call(T.token, 'add_food_item', { idempotency_key: key(), meal_slot_id: 'slot-l', grams: 150, name: 'קציצות ברוטב', per_100g: { calories: 200, protein: 15, carbs: 5, fat: 13 } });
+    assert.equal(r.isError, false, r.raw);
+    assert.equal(r.data!.routing_hint.code, 'SAVED_MEAL_AVAILABLE');
+    assert.equal(r.data!.routing_hint.saved_meal_id, 'sm-kz');
+    const plain = await call(T.token, 'add_food_item', { idempotency_key: key(), meal_slot_id: 'slot-l', grams: 100, catalog_id: catalogId });
+    assert.equal(plain.data!.routing_hint, undefined);
+  });
+
+  it('NOT_OPEN tells the agent what to do next instead of retrying', async () => {
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, metricsSchedule: { weight: { mode: 'hidden' } } as never }));
+    const r = await call(T.token, 'log_body', { idempotency_key: key(), weight_kg: 70 });
+    assert.match(r.text, /NOT_OPEN/);
+    assert.match(r.text, /do not retry/i);
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, metricsSchedule: undefined }));
+  });
+
+  it('every tool description and the server instructions fit the 2 KB that Claude Code keeps', async () => {
+    const j = await (await rpc('tools/list', {}, T.token)).json();
+    for (const tool of j.result.tools as { name: string; description: string }[]) {
+      assert.ok(tool.description.length <= 2000, `${tool.name}: ${tool.description.length} chars`);
+    }
+    const init = await (await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } }, T.token)).json();
+    const instructions = String(init.result.instructions || '');
+    assert.ok(instructions.length > 200 && instructions.length <= 2000, `instructions ${instructions.length}`);
+    assert.match(instructions, /Which tool/);
+  });
+});

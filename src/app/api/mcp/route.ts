@@ -214,6 +214,7 @@ async function handlePost(request: NextRequest, ctx: ApiTelemetryContext): Promi
             : result && 'code' in result && result.code
               ? { code: result.code }
               : {}),
+          ...(result && 'hint' in result && result.hint ? { hint: result.hint } : {}),
         },
       }),
     onInternalError: (error) => console.error('[mcp] tool failed:', error),

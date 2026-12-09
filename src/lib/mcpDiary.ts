@@ -22,6 +22,7 @@ import { isMetricScheduledForDate, getResolvedTraineeDateRange, isDateActiveForT
 import { getActiveTraineeTemplate, resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import { appendMealHistoryEntry } from '@/lib/mealHistory';
 import { getCardioSessions } from '@/lib/cardio';
+import { applyWeighIn, getWeightForDate } from '@/lib/weightHistory';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
 import { cloneFoodItemWithFreshIds, groupItemsAsCompositeDish, scaleCompositeDishByFactor } from '@/lib/compositeDishes';
 import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL } from '@/lib/itemLimits';
@@ -174,6 +175,14 @@ export async function loadForRead(
   return { ok: true, t };
 }
 
+/**
+ * The app keeps a day's weight in the weigh-in history (handleUpdateWeight -> applyWeighIn) and
+ * shows it from there; the per-day weightKg field is only a legacy fallback.
+ */
+function weightOfDate(t: TraineeProfile, date: string, day: DailyLog | undefined): number | null {
+  return getWeightForDate(t.weightHistory || [], date) ?? day?.weightKg ?? null;
+}
+
 export async function getDayForAgent(
   traineeId: string,
   input: { date?: string },
@@ -224,7 +233,7 @@ export async function getDayForAgent(
     day_type: dayType,
     water_ml: Math.round((day?.waterCups || 0) * WATER_CUP_ML),
     water_goal_cups: day?.waterGoal || 12,
-    weight_kg: day?.weightKg ?? null,
+    weight_kg: weightOfDate(t, date, day),
     sleep_hours: day?.sleepHours ?? null,
     steps: day?.steps ?? null,
     workout: day?.workoutLog
@@ -278,7 +287,7 @@ export async function getRangeSummaryForAgent(
       date,
       consumed,
       water_ml: Math.round((day?.waterCups || 0) * WATER_CUP_ML),
-      weight_kg: day?.weightKg ?? null,
+      weight_kg: weightOfDate(t, date, day),
       steps: day?.steps ?? null,
       workout_done: Boolean(day?.workoutLog?.completed),
     });
@@ -550,6 +559,27 @@ export interface AddFoodInput {
   meal_time?: string;
 }
 
+/**
+ * Soft steering after add_food_item: the user has a saved meal with this name, which is what they
+ * really eat and what log_saved_meal logs with their own portions. The item is already added; the
+ * agent is told so it can ask the user (and fix it with remove_food_item + log_saved_meal).
+ */
+function savedMealRoutingHint(t: TraineeProfile, itemName: string) {
+  const name = safeText(itemName, 80);
+  if (!name) return null;
+  const hit = (t.savedMeals || []).find(
+    (p) => p && Array.isArray(p.items) && p.items.length > 0 && p.title && (nameMatches(name, p.title) || nameMatches(p.title, name))
+  );
+  if (!hit) return null;
+  return {
+    code: 'SAVED_MEAL_AVAILABLE',
+    saved_meal_id: hit.id,
+    title: safeText(hit.title, 70),
+    message:
+      'The user has a saved meal with this name. If this is that meal, log_saved_meal records it with the user\'s own items and portions: ask the user, and if so remove this item (remove_food_item) and use log_saved_meal. Next time check search_food.saved_meals first.',
+  };
+}
+
 export async function addFoodItemForAgent(
   traineeId: string,
   input: AddFoodInput,
@@ -649,6 +679,7 @@ export async function addFoodItemForAgent(
         });
         const meal: LoggedMealEntry = { ...(existing ?? { mealSlotId: slotId, items: [], updatedAt: '' }), mealSlotId: slotId, items: nextItems, history, updatedAt: now.toISOString() };
         const nextDay: DailyLog = { ...day, meals: { ...(day.meals || {}), [slotId]: meal } };
+        const savedMealHint = savedMealRoutingHint(t, name);
         return {
           next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } },
           result: {
@@ -661,6 +692,7 @@ export async function addFoodItemForAgent(
             day_consumed: dayTotalsAll(nextDay),
             replayed: false,
             ...(valueWarning ? { value_warning: valueWarning } : {}),
+            ...(savedMealHint ? { routing_hint: savedMealHint } : {}),
           },
         };
       },
@@ -844,9 +876,9 @@ export async function logMetricsForAgent(
   }
   const action = `mcp.log_metrics:${fingerprint([date, w ?? null, sl ?? null, workout ?? null])}`;
   type R = { date: string; weight_kg: number | null; sleep_hours: number | null; workout: { completed: boolean; type: string | null; duration_minutes: number | null } | null; replayed: boolean };
-  const view = (d: DailyLog | undefined, replayed: boolean): R => ({
+  const view = (d: DailyLog | undefined, replayed: boolean, tt?: TraineeProfile): R => ({
     date,
-    weight_kg: d?.weightKg ?? null,
+    weight_kg: tt ? weightOfDate(tt, date, d) : d?.weightKg ?? null,
     sleep_hours: d?.sleepHours ?? null,
     workout: d?.workoutLog
       ? { completed: Boolean(d.workoutLog.completed), type: safeText(d.workoutLog.workoutType, 60) || null, duration_minutes: d.workoutLog.durationMinutes ?? null }
@@ -857,11 +889,11 @@ export async function logMetricsForAgent(
     key: input.idempotency_key,
     action,
     date,
-    replay: (t) => ({ ok: true, ...view(t.logs?.[date], true) }),
+    replay: (t) => ({ ok: true, ...view(t.logs?.[date], true, t) }),
     apply: (t) => {
       if (w !== undefined && !isMetricScheduledForDate(t, 'weight', date)) {
         // The coach schedules weigh-ins; the app hides the weight field on other days.
-        return fail('NOT_OPEN', `Weight is not open for this trainee on ${date} (see get_body_overview.open_for_date)`);
+        return fail('NOT_OPEN', `Weight is not open for this trainee on ${date}: the coach schedules weigh-ins (get_body_overview.open_for_date shows the open dates). Tell the user; do not retry with log_body, it has the same rule.`);
       }
       const day = t.logs?.[date] ?? emptyDay(t, date);
       const nextDay: DailyLog = { ...day };
@@ -884,7 +916,10 @@ export async function logMetricsForAgent(
           ...(workout.duration_minutes ? { durationMinutes: Math.round(workout.duration_minutes) } : {}),
         });
       }
-      return { next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } }, result: { ok: true, ...view(nextDay, false) } };
+      // Weight goes where the app keeps it (weigh-in history + current weight), like log_body.
+      const weighIn = w !== undefined ? applyWeighIn(t.weightHistory || [], t.currentWeight, date, Math.round(w * 10) / 10) : null;
+      const next: TraineeProfile = { ...t, ...(weighIn || {}), logs: { ...(t.logs || {}), [date]: nextDay } };
+      return { next, result: { ok: true, ...view(nextDay, false, next) } };
     },
   });
 }
