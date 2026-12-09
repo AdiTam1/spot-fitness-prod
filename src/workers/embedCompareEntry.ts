@@ -5,9 +5,13 @@
  * 2. For each query, the real saved meals / personal foods ranked like production (savedMealEmbedText, 0.62 floor), next
  *    to two variants: title only, and the entry embedded as RETRIEVAL_DOCUMENT. That separates "the model does not see
  *    them as related" from "the threshold is too high" from "the text we embed (item names) dilutes the title".
- * Writes nothing (no cache rows). A few dozen embedding calls per run.
+ * 3. Experiments (same entries, same queries): (a) context template "מאכל: <text>" on both sides; (b) an English
+ *    description written once per text by a Flash model, embedded instead of the Hebrew; (c) relative score: how far an
+ *    entry stands above the median of all entries for that query (instead of an absolute floor).
+ * Writes nothing (no cache rows). A few dozen embedding calls and one short Flash call per distinct text.
  */
 import { FOOD_EMBEDDING_DIMS, GEMINI_EMBEDDING_MODEL, getGeminiEmbeddingApiKey } from '@/lib/foodSemanticEngine';
+import { GEMINI_TEXT_MODELS } from '@/lib/geminiClient';
 import { MIN_SEMANTIC_SCORE, cosine, customFoodEmbedText, embedKey, savedMealEmbedText } from '@/lib/personalSemantic';
 import { matchesByStem } from '@/lib/hebrewMatch';
 import { getSingleTraineeWindowFromServer } from '@/lib/serverStore';
@@ -27,9 +31,9 @@ export interface EmbedCompareOptions {
 
 const memo = new Map<string, Float32Array | null>();
 
-async function embed(text: string, taskType: TaskType): Promise<Float32Array | null> {
-  // Production embeds the normalized key (lowercase, punctuation removed), so do the same.
-  const key = embedKey(text);
+async function embed(text: string, taskType: TaskType, raw = false): Promise<Float32Array | null> {
+  // Production embeds the normalized key (lowercase, punctuation removed), so do the same (raw: English descriptions).
+  const key = raw ? text.trim().slice(0, 300) : embedKey(text);
   const id = `${taskType}|${key}`;
   if (memo.has(id)) return memo.get(id)!;
   const apiKey = getGeminiEmbeddingApiKey();
@@ -56,12 +60,59 @@ async function embed(text: string, taskType: TaskType): Promise<Float32Array | n
   return v;
 }
 
+const englishMemo = new Map<string, string | null>();
+
+/** One short English description of a Hebrew food text, from the first Flash model that answers (temperature 0). */
+async function englishOf(text: string): Promise<string | null> {
+  const k = embedKey(text);
+  if (englishMemo.has(k)) return englishMemo.get(k)!;
+  const apiKey = getGeminiEmbeddingApiKey();
+  const prompt =
+    'Describe this Hebrew food or meal name in English in at most 15 words: what the dish or product is and its main ' +
+    'ingredients. Answer with the description only, no quotes.\nName: ' + text.slice(0, 200);
+  let out: string | null = null;
+  for (const model of GEMINI_TEXT_MODELS) {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: { temperature: 0, maxOutputTokens: 60 } }),
+    }).catch(() => null);
+    if (!res?.ok) continue;
+    const j = (await res.json().catch(() => null)) as { candidates?: { content?: { parts?: { text?: string }[] } }[] } | null;
+    const t = j?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('').trim();
+    if (t) {
+      out = t.replace(/\s+/g, ' ').slice(0, 200);
+      break;
+    }
+  }
+  englishMemo.set(k, out);
+  return out;
+}
+
+const median = (xs: number[]) => {
+  const a = xs.filter((x) => Number.isFinite(x)).sort((x, y) => x - y);
+  return a.length ? (a.length % 2 ? a[(a.length - 1) / 2] : (a[a.length / 2 - 1] + a[a.length / 2]) / 2) : 0;
+};
+
 const f2 = (n: number | null) => (n === null ? '  -  ' : n.toFixed(2));
 const pad = (s: string, n: number) => (s.length >= n ? s.slice(0, n) : s + ' '.repeat(n - s.length));
 
-async function matrix(words: string[], taskType: TaskType): Promise<string[]> {
-  const vecs = await Promise.all(words.map((w) => embed(w, taskType)));
-  const lines = [`-- ${taskType}${taskType === 'RETRIEVAL_QUERY' ? ' (what production uses)' : ''}`];
+type Variant = 'prod' | 'ctx' | 'en';
+
+async function embedVariant(text: string, v: Variant): Promise<Float32Array | null> {
+  if (v === 'ctx') return embed(`מאכל: ${text}`, 'RETRIEVAL_QUERY');
+  if (v === 'en') {
+    const en = await englishOf(text);
+    return en ? embed(en, 'RETRIEVAL_QUERY', true) : null;
+  }
+  return embed(text, 'RETRIEVAL_QUERY');
+}
+
+async function matrix(words: string[], taskType: TaskType, variant?: Variant): Promise<string[]> {
+  const vecs: (Float32Array | null)[] = [];
+  for (const w of words) vecs.push(variant ? await embedVariant(w, variant) : await embed(w, taskType));
+  const title = variant === 'ctx' ? 'context template "מאכל: ..."' : variant === 'en' ? 'English description (Flash) then embedded' : taskType;
+  const lines = [`-- ${title}${!variant && taskType === 'RETRIEVAL_QUERY' ? ' (what production uses)' : ''}`];
   lines.push(pad('', 14) + words.map((w) => pad(w, 12)).join(''));
   words.forEach((w, i) => {
     lines.push(pad(w, 14) + words.map((_, j) => pad(vecs[i] && vecs[j] ? f2(cosine(vecs[i]!, vecs[j]!)) : '  -  ', 12)).join(''));
@@ -135,6 +186,38 @@ export async function runEmbedCompare(opts: EmbedCompareOptions): Promise<string
       }
       rows.sort((a, b) => b.prod - a.prod);
       out.push('', `query "${q}":`, ...rows.map((r) => r.line));
+    }
+  }
+  // ---- 3. experiments
+  out.push('', '== 3. Experiments');
+  out.push(...(await matrix(words, 'RETRIEVAL_QUERY', 'ctx')), '');
+  out.push(...(await matrix(words, 'RETRIEVAL_QUERY', 'en')), '');
+  out.push('English descriptions used:');
+  for (const w of words) out.push(`  ${pad(w, 14)} -> ${(await englishOf(w)) ?? '(none)'}`);
+
+  if (opts.queries.length > 0) {
+    const entries = await loadEntries(opts.traineeId);
+    out.push('', 'Per query: score per variant, and +margin = score minus the median of all entries for that query (relative score).');
+    out.push('A good variant puts the truly related entries clearly above the rest (big margin gap).');
+    for (const q of opts.queries.slice(0, 5)) {
+      const cols: Record<Variant, number[]> = { prod: [], ctx: [], en: [] };
+      const qv: Record<Variant, Float32Array | null> = { prod: await embedVariant(q, 'prod'), ctx: await embedVariant(q, 'ctx'), en: await embedVariant(q, 'en') };
+      const scored: { e: Entry; s: Record<Variant, number | null>; en: string | null }[] = [];
+      for (const e of entries) {
+        const s = {} as Record<Variant, number | null>;
+        for (const v of ['prod', 'ctx', 'en'] as Variant[]) {
+          const ev = await embedVariant(e.prodText, v);
+          s[v] = qv[v] && ev ? cosine(qv[v]!, ev) : null;
+          if (s[v] !== null) cols[v].push(s[v]!);
+        }
+        scored.push({ e, s, en: await englishOf(e.prodText) });
+      }
+      const med = { prod: median(cols.prod), ctx: median(cols.ctx), en: median(cols.en) };
+      const m = (v: Variant, x: number | null) => (x === null ? '   -   ' : `${f2(x)} ${x - med[v] >= 0 ? '+' : '-'}${Math.abs(x - med[v]).toFixed(2)}`);
+      out.push('', `query "${q}"  (en: ${(await englishOf(q)) ?? '-'})  medians prod ${f2(med.prod)} ctx ${f2(med.ctx)} en ${f2(med.en)}`);
+      for (const r of [...scored].sort((a, b) => (b.s.en ?? -1) - (a.s.en ?? -1))) {
+        out.push(`  ${pad(r.e.label, 34)} prod ${m('prod', r.s.prod)}  ctx ${m('ctx', r.s.ctx)}  en ${m('en', r.s.en)}   [${(r.en ?? '').slice(0, 60)}]`);
+      }
     }
   }
   return out.join('\n');
