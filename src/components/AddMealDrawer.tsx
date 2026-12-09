@@ -519,6 +519,9 @@ interface AddMealDrawerProps {
   }) => Promise<{ chatSyncStamp?: string }>;
 }
 
+/** Saved-meal related matches per query + saved-meal list (this page session only). */
+const savedMealMatchCache = new Map<string, string[]>();
+
 export function AddMealDrawer({
   opened,
   onClose,
@@ -947,6 +950,41 @@ export function AddMealDrawer({
   // Saved meals the server matched to the current query by meaning, keyed by that query (stale ids never leak to another).
   const [semanticSavedMeals, setSemanticSavedMeals] = useState<{ q: string; ids: string[] }>({ q: '', ids: [] });
   const [searchQuery, setSearchQuery] = useState('');
+  // Related / meaning matches among the saved meals, asked separately (mode=saved) and only when no saved meal matches
+  // the query by name: the catalog search never waits for it, and most searches (a name hit, or no saved meals) skip it.
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (!semanticSearchActive || savedMeals.length === 0 || normalizeBarcodeInput(q)) return;
+    if (normalizeMatchText(q).replace(/\s+/g, '').length < 3) return;
+    if (savedMeals.some((m) => matchesByStem(q, m.title) || m.items.some((it) => matchesByStem(q, it.name)))) return;
+    const sig = `${normalizeMatchText(q)}|${savedMeals.map((m) => `${m.id}:${m.title}`).join('|')}`;
+    const cached = savedMealMatchCache.get(sig);
+    if (cached) {
+      setSemanticSavedMeals({ q, ids: cached });
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/food/search?mode=saved&q=${encodeURIComponent(q)}`, { signal: ctrl.signal });
+        if (!res.ok) return;
+        const data = (await res.json().catch(() => null)) as { savedMealMatches?: { id?: unknown }[] } | null;
+        const ids = (Array.isArray(data?.savedMealMatches) ? data!.savedMealMatches : [])
+          .map((m) => (typeof m?.id === 'string' ? m.id : ''))
+          .filter(Boolean)
+          .slice(0, 5);
+        if (savedMealMatchCache.size >= 100) savedMealMatchCache.delete(savedMealMatchCache.keys().next().value as string);
+        savedMealMatchCache.set(sig, ids);
+        setSemanticSavedMeals({ q, ids });
+      } catch {
+        // aborted (the query changed) or offline: name matches still show
+      }
+    }, 450);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [searchQuery, savedMeals, semanticSearchActive]);
   // A barcode typed, pasted or scanned into the search bar is a "barcode query" (6-16 digits).
   const barcodeQueryCode = useMemo(() => normalizeBarcodeInput(searchQuery), [searchQuery]);
   const [barcodeSearch, setBarcodeSearch] = useState<BarcodeSearchPayload | null>(null);
@@ -1950,7 +1988,6 @@ export function AddMealDrawer({
         setSemanticSearchActive(cached.semanticSearchEnabled);
       }
       setUsedSemanticRrf(Boolean(cached.usedSemanticRrf));
-      setSemanticSavedMeals({ q: qServer, ids: cached.savedMealIds ?? [] });
       setHasRemoteSynced(true);
       setSearchLoading(false);
       setShowSkeletons(false);
@@ -2074,11 +2111,6 @@ export function AddMealDrawer({
           ? data.semanticSearchEnabled
           : semanticSearchActive;
         const semRrf = Boolean(data.usedSemanticRrf);
-        const savedMealIds = (Array.isArray(data.savedMealMatches) ? data.savedMealMatches : [])
-          .map((m: { id?: unknown }) => (typeof m?.id === 'string' ? m.id : ''))
-          .filter(Boolean)
-          .slice(0, 5) as string[];
-        setSemanticSavedMeals({ q: qServer, ids: savedMealIds });
 
         const dbBarcodeSearch = (data.barcodeSearch ?? null) as BarcodeSearchPayload | null;
         setBarcodeSearch(dbBarcodeSearch);
@@ -2111,7 +2143,6 @@ export function AddMealDrawer({
           semanticSearchEnabled: semOn,
           usedSemanticRrf: semRrf,
           barcodeSearch: dbBarcodeSearch,
-          savedMealIds,
         });
 
         // שלב 2 אוטומטי לא-חוסם: מרחיב ברקע מול מאגרי מוצרים חיים רק כשחסרות תוצאות ב-DB
@@ -2188,7 +2219,6 @@ export function AddMealDrawer({
                 semanticSearchEnabled: semOn,
                 usedSemanticRrf: liveSemRrf,
                 barcodeSearch: liveBarcodeSearch,
-                savedMealIds,
               });
             } else {
               setCanManualExpandLive(true);
@@ -2394,7 +2424,6 @@ export function AddMealDrawer({
           semanticSearchEnabled: semOn,
           usedSemanticRrf: semRrf,
           barcodeSearch: manualBarcodeSearch,
-          savedMealIds: getCachedFoodSearch(cacheKey)?.savedMealIds,
         });
       }
     } catch {
@@ -4620,7 +4649,7 @@ export function AddMealDrawer({
   };
 
   const trimmedQuery = searchQuery.trim();
-  // Name matches by Hebrew stem first ("קציצה" finds "קציצות ברוטב"), then the server's meaning matches for this query.
+  // Name matches by Hebrew stem first ("קציצה" finds "קציצות ברוטב"), then the server's related/meaning matches for this query.
   // Plain computation (no hook): this runs after the component's early return.
   const matchedSavedPresets = ((): SavedMealPreset[] => {
     if (!trimmedQuery) return [];

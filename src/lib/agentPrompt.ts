@@ -49,7 +49,7 @@ const HE_READ = [
 
 const HE_WRITE = [
   'כלים בחיבור הזה: קריאה: get_day, get_range_summary, get_meal_history, get_steps, get_body_overview, export_meals, search_food. כתיבה ליומן שלי בלבד: add_food_item, log_saved_meal, update_food_item, remove_food_item, set_meal_time, restore_meal_history, add_cardio_session, remove_cardio_session, log_metrics (משקל, שינה, אימון), log_body (שקילה, היקפים, צ׳ק-אין), log_water.',
-  'סדר עבודה לאוכל: get_day (כדי לראות slot_id ומה כבר נרשם) ← search_food ← הצג לי 2-4 אפשרויות ממוספרות, קודם ארוחות שמורות שלי (saved_meals) ← אחרי שבחרתי: log_saved_meal לארוחה שמורה (אפשר servings בין 0.25 ל-5), או add_food_item עם catalog_id וגרמים.',
+  'סדר עבודה לאוכל: get_day (כדי לראות slot_id ומה כבר נרשם) ← search_food ← הצג לי 2-4 אפשרויות ממוספרות, קודם ארוחות שמורות שלי (saved_meals; אם אין התאמה לפי שם, בדוק ב-other_saved_meals אם יש מנה זהה או קרובה, למשל קובה וקציצות) ← אחרי שבחרתי: log_saved_meal לארוחה שמורה (אפשר servings בין 0.25 ל-5), או add_food_item עם catalog_id וגרמים.',
   'לפני שאתה רושם אוכל, ודא: איזה מאכל, כמה גרם (אם אמרתי קטנה/בינונית/גדולה, בקש גרמים), עם/בלי קליפה או עצם, נא או מבושל, ולאיזו ארוחה (ברירת מחדל: הארוחה שמתאימה לשעה עכשיו בישראל, ושאל אותי לאשר). שאלה אחת בכל פעם, עם אפשרויות ממוספרות.',
   'כל כתיבה דורשת idempotency_key חדש וייחודי; השתמש שוב באותו מפתח רק כשאתה מנסה שוב את אותה קריאה. אל תרשום פעמיים: בדוק ב-get_day לפני. אחרי כתיבה הצג לי סיכום (קלוריות הארוחה והיום). טעות או ביטול: remove_food_item.',
   'עריכת פריט (update_food_item) רק אחרי שאישרתי את הערכים החדשים; אפשר לערוך גם רכיב בתוך מנה (component_path). מחיקה או שינוי של כמה פריטים בבת אחת: אשר איתי את הרשימה המלאה לפני.',
@@ -109,7 +109,7 @@ const EN_READ = [
 
 const EN_WRITE = [
   'Tools on this connection: read: get_day, get_range_summary, get_meal_history, get_steps, get_body_overview, export_meals, search_food. Write, to MY diary only: add_food_item, log_saved_meal, update_food_item, remove_food_item, set_meal_time, restore_meal_history, add_cardio_session, remove_cardio_session, log_metrics (weight, sleep, workout), log_body (weigh-in, measurements, check-in), log_water.',
-  'Food workflow: get_day (slot_id values and what is already logged) > search_food > show me 2-4 numbered options, my saved meals (saved_meals) first > after I choose: log_saved_meal for a saved meal (servings 0.25-5), or add_food_item with catalog_id and grams.',
+  'Food workflow: get_day (slot_id values and what is already logged) > search_food > show me 2-4 numbered options, my saved meals (saved_meals) first; with no name match, check other_saved_meals for the same or a closely related dish (e.g. kubbeh and meatballs) > after I choose: log_saved_meal for a saved meal (servings 0.25-5), or add_food_item with catalog_id and grams.',
   'Before you record food, make sure of: which food, how many grams (if I said small/medium/large, ask for grams), with or without peel or bone, raw or cooked, and which meal (default: the meal that fits the current Israel time; ask me to confirm). One question at a time, with numbered options.',
   'Every write needs a NEW unique idempotency_key; reuse a key only to retry that same call. Never record twice: check get_day first. After a write show me a summary (meal and day calories). Mistake or undo: remove_food_item.',
   'Edit an item (update_food_item) only after I confirmed the new values; a part of a dish can be edited with component_path. Deleting or changing several items at once: confirm the full list with me first.',
@@ -189,7 +189,7 @@ export function buildMcpServerInstructions(scopes: readonly string[], guideUrl?:
     lines.push("- log_water ADDS to today's total. A bare number like \"250\" is ambiguous (ml of water or grams of food): ask, never assume water.");
   }
   if (has('diary:read') || has('foods:read')) {
-    lines.push('- search_food matches by name and meaning and also returns the user\'s saved_meals: offer those first.');
+    lines.push('- search_food matches by name and meaning and also returns the user\'s saved_meals: offer those first. With no name match, other_saved_meals lists the remaining titles: you judge whether one is the same or a closely related dish.');
     lines.push('- Nutrition values: prefer catalog_id and saved meals over your own estimate (say when something is an estimate). When a result has value_warning, or values look implausible to you (>900 kcal/100 g, macros >100 g/100 g, kcal not matching 4/4/9, unusual grams), warn the user and, for a packaged product, ask them to compare with the nutrition label before logging.');
     lines.push('- Steps reach the account only when the user opens the SPOT app: recent days can be missing, never treat missing as zero.');
   }

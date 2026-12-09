@@ -217,29 +217,75 @@ describe('stem match and the admin switch', () => {
   });
 });
 
-describe('app search box (/api/food/search) returns saved meals by meaning', () => {
-  const search = async (q: string, c = cookie) => {
+describe('app search box (/api/food/search?mode=saved): related dishes and meaning', () => {
+  const search = async (q: string, mode = 'saved') => {
     const route = (await import('../../app/api/food/search/route')) as unknown as Record<string, Handler>;
-    const res = await route.GET(mk(`/api/food/search?q=${encodeURIComponent(q)}&mode=db`, 'GET', { cookie: c }));
+    const res = await route.GET(mk(`/api/food/search?q=${encodeURIComponent(q)}&mode=${mode}`, 'GET', { cookie }));
     const text = await res.text();
     return { status: res.status, text, json: JSON.parse(text) as Record<string, any> };
   };
+  let pickerCalls = 0;
+  before(() => {
+    // Fake LLM: for "קובה" it picks the meatball dish (what Flash does for real); nothing for other queries.
+    sem.setRelatedPickerForTests(async (q, texts) => {
+      pickerCalls++;
+      return q.includes('קובה') ? texts.filter((t) => t.title.includes('קציצות')).map((t) => t.id) : [];
+    });
+  });
+  after(() => sem.setRelatedPickerForTests(null));
 
-  it('a trainee query with no shared word gets the shake preset as an id + score only', async () => {
+  it('a meaning match comes back as an id + score only, no titles', async () => {
     const r = await search('שייק חלבון');
     assert.equal(r.status, 200, r.text.slice(0, 200));
-    const m = r.json.savedMealMatches as { id: string; score: number }[];
+    const m = r.json.savedMealMatches as { id: string; match: string; score?: number }[];
     assert.deepEqual(m.map((x) => x.id), ['p-shake']);
-    assert.deepEqual(Object.keys(m[0]).sort(), ['id', 'score'], 'ids and scores only: no titles or items in the answer');
+    assert.equal(m[0].match, 'semantic');
     assert.ok(!r.text.includes('הקבוע של הבוקר'), 'saved meal titles never travel in the search answer');
   });
 
-  it('a short query, or the switch off, adds nothing', async () => {
-    assert.equal((await search('של')).json.savedMealMatches, undefined);
+  it('with no name match a related dish is picked ("קובה" -> "קציצות ברוטב"), and the answer is cached', async () => {
+    const before = pickerCalls;
+    const r = await search('קובה');
+    const m = r.json.savedMealMatches as { id: string; match: string }[];
+    assert.equal(m[0].id, 'p-kz', r.text);
+    assert.equal(m[0].match, 'related');
+    assert.equal(pickerCalls, before + 1);
+    await search('קובה');
+    assert.equal(pickerCalls, before + 1, 'the same query and list is answered from the cache');
+  });
+
+  it('a name match never asks the LLM', async () => {
+    const before = pickerCalls;
+    await search('אורז');
+    assert.equal(pickerCalls, before);
+  });
+
+  it('the catalog search answer carries none of it; a short query or the switch off returns nothing', async () => {
+    assert.equal((await search('קובה', 'db')).json.savedMealMatches, undefined);
+    assert.deepEqual((await search('של')).json.savedMealMatches, []);
     await store.updateServerMetaState((m) => ({ ...m, semanticSearchEnabled: false }));
     store.invalidateSemanticSearchFlagCache();
     try {
-      assert.equal((await search('שייק חלבון')).json.savedMealMatches, undefined);
+      assert.deepEqual((await search('שייק חלבון')).json.savedMealMatches, []);
+    } finally {
+      await store.updateServerMetaState((m) => ({ ...m, semanticSearchEnabled: true }));
+      store.invalidateSemanticSearchFlagCache();
+    }
+  });
+});
+
+describe('MCP lists the other saved meal titles when nothing matches by name', () => {
+  it('"קובה" (no name match) returns other_saved_meals; "אורז" (a name match) does not', async () => {
+    // switch off: the fake vectors would call a concept-less word "similar" to everything
+    await store.updateServerMetaState((m) => ({ ...m, semanticSearchEnabled: false }));
+    store.invalidateSemanticSearchFlagCache();
+    try {
+      const r = await call(F.token, 'search_food', { query: 'קובה' });
+      const others = r.data!.other_saved_meals as { saved_meal_id: string; title: string }[];
+      assert.ok(others.some((o) => o.saved_meal_id === 'p-kz' && o.title.includes('קציצות')), r.raw.slice(0, 400));
+      assert.deepEqual(Object.keys(others[0]).sort(), ['saved_meal_id', 'title']);
+      const n = await call(F.token, 'search_food', { query: 'אורז' });
+      assert.equal(n.data!.other_saved_meals, undefined);
     } finally {
       await store.updateServerMetaState((m) => ({ ...m, semanticSearchEnabled: true }));
       store.invalidateSemanticSearchFlagCache();

@@ -451,7 +451,7 @@ function registerDiaryTools(
       'search_food',
       {
         title: 'Search foods by name or barcode',
-        description: `Search the public food catalog and the user's personal foods by name and by meaning (a descriptive query like "something sweet with protein" works), or look up a product by barcode (digits). Returns catalog_id, per-100g values and units, plus the user's own saved meals that fit (saved_meals; log one with log_saved_meal). When a saved meal fits, offer it first: it is what the user really eats. For a PHOTO of a barcode, read the digits yourself from the image and pass them as barcode: the server does not decode images. Prefer add_food_item with a catalog_id over free per-100g values. ${DATA_NOTE}`,
+        description: `Search the public food catalog and the user's personal foods by name and by meaning (a descriptive query like "something sweet with protein" works), or look up a product by barcode (digits). Returns catalog_id, per-100g values and units, plus the user's own saved meals that fit (saved_meals; log one with log_saved_meal). When no saved meal matches by name, other_saved_meals lists the user's other saved meal titles: judge yourself whether one is the same or a closely related dish (e.g. kubbeh and meatballs; sharing one ingredient is not enough) and offer it. When a saved meal fits, offer it first: it is what the user really eats. For a PHOTO of a barcode, read the digits yourself from the image and pass them as barcode: the server does not decode images. Prefer add_food_item with a catalog_id over free per-100g values. ${DATA_NOTE}`,
         inputSchema: {
           query: z.string().max(80).optional().describe('Food name, Hebrew or English'),
           barcode: z.string().max(20).optional().describe('Barcode digits (EAN/UPC), 6-14 digits'),
@@ -501,7 +501,7 @@ function registerDiaryTools(
         description:
           'Add one of the user\'s saved meals (search_food returns them in saved_meals, matched by name and by meaning) to a meal slot, like the app\'s "add saved meal" button: a saved dish becomes one composite item, a saved meal adds all its items. servings scales it (0.5 = half). Confirm the saved meal, portion and meal with the user first; the change is added to the meal history.',
         inputSchema: {
-          saved_meal_id: z.string().min(1).max(60).describe('saved_meal_id from search_food.saved_meals'),
+          saved_meal_id: z.string().min(1).max(60).describe('saved_meal_id from search_food.saved_meals or other_saved_meals'),
           meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots'),
           idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC),
           date: z.string().optional().describe(DATE_DESC),

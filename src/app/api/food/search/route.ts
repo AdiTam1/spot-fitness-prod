@@ -348,6 +348,18 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
   const rawQuery = sanitizeText(searchParams.get('q') || '', 80);
   const sourceFilter = sanitizeText(searchParams.get('source') || 'all', 30);
   const brandFilter = sanitizeText(searchParams.get('brand') || 'all', 60);
+  // The trainee's saved meals beyond a name match (related dishes + meaning), asked by the app in parallel to the catalog
+  // search so the catalog results never wait for an AI call. Answer: ids only.
+  if (searchParams.get('mode') === 'saved') {
+    ctx.setActionName('search_saved_meals');
+    const empty = NextResponse.json({ savedMealMatches: [] });
+    if (session.role !== 'trainee' || normalizeBarcodeInput(rawQuery)) return empty;
+    if (normalizeSemanticQueryText(rawQuery).replace(/\s+/g, '').length < 3) return empty;
+    if (!(await getSemanticSearchEnabledFast().catch(() => false))) return empty;
+    if (!checkRateLimit(`saved-meal-search:${session.id}`, 30, 60).allowed) return empty;
+    const savedMealMatches = await savedMealMatchesForSearch(session.id, rawQuery, getTraineeSavedMealTexts);
+    return NextResponse.json({ savedMealMatches });
+  }
   const requestedMode = searchParams.get('mode') === 'live' || searchParams.get('forceLive') === '1'
     ? 'live'
     : 'db';
@@ -553,16 +565,6 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
 
   const localPool = filterLocalCatalog(sourceFilter);
   const semanticSearchEnabled = await getSemanticSearchEnabledFast().catch(() => false);
-  // The trainee's own saved meals by meaning ("קציצה" -> "קציצות ברוטב עגבניות" / a related dish), in parallel with the
-  // catalog search; only for a trainee's own text search with the admin switch on. Answer: ids + scores only.
-  const savedMealTask =
-    semanticSearchEnabled &&
-    session.role === 'trainee' &&
-    requestedMode === 'db' &&
-    !earlyBarcode &&
-    normalizeSemanticQueryText(rawQuery).replace(/\s+/g, '').length >= 3
-      ? savedMealMatchesForSearch(session.id, rawQuery, getTraineeSavedMealTexts)
-      : null;
 
   // מצב דפדוף ריק: מחזיר מקומי + שורה קלה מה-SQL בלי לטעון BLOB או סקרייפרים
   if (!qNorm && !isBarcodeQuery) {
@@ -767,11 +769,9 @@ export const GET = withTelemetryHandler('/api/food/search', async (request: Next
         needsLiveFallback,
       },
     });
-    const savedMealMatches = savedMealTask ? await savedMealTask : [];
     return NextResponse.json({
       items,
       availableBrands,
-      ...(savedMealMatches.length > 0 ? { savedMealMatches } : {}),
       mode: 'db',
       fastPath: true,
       needsLiveFallback,

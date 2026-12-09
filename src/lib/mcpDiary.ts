@@ -49,6 +49,8 @@ export const MAX_RANGE_DAYS = 14;
 export const MAX_GRAMS_PER_ITEM = MAX_ITEM_GRAMS;
 export const MAX_KCAL_PER_ITEM = MAX_ITEM_KCAL;
 export const MAX_SEARCH_RESULTS = 25;
+/** Titles listed for the agent to judge when no saved meal matches by name (~60 bytes each). */
+export const MAX_OTHER_SAVED_MEALS = 100;
 const MCP_IDEMPOTENCY_WINDOW = 50;
 const WATER_CUP_ML = 250;
 
@@ -398,10 +400,21 @@ export async function searchFoodForAgent(
       rankPersonal(sem, qv?.vec ?? null, presets, (p) => savedMealEmbedText(p.title, p.items.map((i) => i.name)), Math.min(limit, 10)),
     ]);
     const customOut = rankedCustoms.map((r) => ({ ...projectCatalogItem(r.entry as unknown as FoodCatalogItem), custom: true, match: r.match }));
+    // No saved meal matches by name: list the other titles so the agent (itself a language model) can spot a related
+    // dish ("קובה" -> "קציצות ברוטב"), which embeddings cannot do reliably on short Hebrew names. Titles + ids only.
+    const nameHit = rankedPresets.some((r) => r.match !== 'semantic');
+    const shown = new Set(rankedPresets.map((r) => r.entry.id));
+    const otherSaved = nameHit
+      ? []
+      : presets
+          .filter((p) => !shown.has(p.id))
+          .slice(0, MAX_OTHER_SAVED_MEALS)
+          .map((p) => ({ saved_meal_id: p.id, title: safeText(p.title, 70) }));
     return {
       ok: true as const,
       results: [...customOut, ...catalogItems.map(projectCatalogItem)].slice(0, limit),
       saved_meals: rankedPresets.map((r) => projectSavedMeal(r.entry, r.score, r.match)),
+      ...(otherSaved.length > 0 ? { other_saved_meals: otherSaved } : {}),
       semantic,
     };
   } catch {
