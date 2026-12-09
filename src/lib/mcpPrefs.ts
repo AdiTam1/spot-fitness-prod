@@ -200,7 +200,7 @@ export interface CustomFoodInput {
 export async function upsertCustomFoodForAgent(traineeId: string, input: CustomFoodInput, ctx: AgentCallContext, now: Date = new Date()) {
   return agentWrite<{ food: ReturnType<typeof projFood>; replayed: boolean }>(traineeId, ctx, now, {
     key: input.idempotency_key,
-    action: `mcp.upsert_food:${input.id ?? ''}:${input.name}:${input.input_mode ?? 'per100g'}:${input.calories}:${input.protein}:${input.carbs}:${input.fat}:${input.serving_grams ?? ''}:${input.barcode ?? ''}`,
+    action: `mcp.upsert_food:${input.id ?? ''}:${input.name}:${input.input_mode ?? 'per100g'}:${input.calories}:${input.protein}:${input.carbs}:${input.fat}:${input.serving_grams ?? ''}:${input.serving_label ?? ''}:${input.barcode ?? ''}:${input.brand ?? ''}:${input.category ?? ''}`,
     scope: 'prefs:write',
     replay: (t) => {
       const f = (t.customFoods || []).find((c) => c.name === safeText(input.name, 140));
@@ -211,11 +211,20 @@ export async function upsertCustomFoodForAgent(traineeId: string, input: CustomF
       const existing = input.id ? cur.find((c) => c.id === input.id) : undefined;
       if (input.id && !existing) return fail('NOT_FOUND', 'No such personal food (see get_preferences)');
       if (!existing && cur.length >= MAX_CUSTOM_FOODS) return fail('INVALID_INPUT', `At most ${MAX_CUSTOM_FOODS} personal foods`);
+      // Edit = change only what the agent sent: omitted fields keep the stored value (the app's form always sends the
+      // whole food, so without this an agent fixing one number wiped the units, barcode, brand and category).
+      // An explicit empty string clears brand / barcode.
+      const keep = <T,>(sent: T | undefined, stored: T | undefined) => (sent !== undefined ? sent : stored);
       const built = buildSanitizedCustomFood(
         {
-          name: input.name, brand: input.brand, category: input.category, barcode: input.barcode,
+          name: input.name,
+          brand: keep(input.brand, existing?.brand),
+          category: keep(input.category, existing?.category),
+          barcode: keep(input.barcode, existing?.barcode),
           inputMode: input.input_mode, calories: input.calories, protein: input.protein, carbs: input.carbs, fat: input.fat,
-          defaultServingLabel: input.serving_label, defaultServingGrams: input.serving_grams,
+          defaultServingLabel: keep(input.serving_label, existing?.defaultServingLabel),
+          defaultServingGrams: keep(input.serving_grams, existing?.defaultServingGrams),
+          ...(existing?.units ? { units: existing.units } : {}),
         },
         { scope: 'trainee', ownerId: t.id, ownerRole: 'trainee', ownerName: t.name, traineeId: t.id, existingItem: existing }
       );

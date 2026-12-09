@@ -11,12 +11,15 @@
 import { checkAgentCall } from '@/lib/mcpGuard';
 import { updateTraineeAtomic } from '@/lib/serverStore';
 import { notifyCoachesOfAgentWrite } from '@/lib/mcpCoachNotify';
+import { agentDateDenial, agentDateInputError } from '@/lib/mcpDateGuard';
 import type { DailyLog, TraineeProfile } from '@/types/nutrition';
 
 export const WATER_CUP_ML = 250;
 export const WATER_MAX_CUPS_PER_DAY = 50;
 export const WATER_MIN_ML = 50;
 export const WATER_MAX_ML_PER_CALL = 2000;
+/** mode 'set': the day's total, 0 up to the daily cap. */
+export const WATER_MAX_TOTAL_ML = WATER_MAX_CUPS_PER_DAY * WATER_CUP_ML;
 export const MCP_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const MCP_IDEMPOTENCY_WINDOW = 50;
 
@@ -47,6 +50,7 @@ export type LogWaterResult =
         | 'INACTIVE'
         | 'REVOKED'
         | 'DATE_BLOCKED'
+        | 'DATE_NOT_ACTIVE'
         | 'DAILY_CAP'
         | 'IDEMPOTENCY_CONFLICT';
       message: string;
@@ -62,19 +66,31 @@ export async function logWaterForTrainee(
     requiredSessionVersion?: number;
     /** Personal agent token that authorised this call; re-validated inside the write so a revoke is immediate. */
     agentToken?: { id: string; hash: string };
+    /** YYYY-MM-DD (Israel time); defaults to today. Same date rules as the diary tools. */
+    date?: string;
+    /** 'add' (default): add to the day's total. 'set': the day's total becomes amountMl (to fix a mistake). */
+    mode?: 'add' | 'set';
   } = {}
 ): Promise<LogWaterResult> {
   const now = opts.now ?? new Date();
-  if (
-    !Number.isInteger(amountMl) ||
-    amountMl < WATER_MIN_ML ||
-    amountMl > WATER_MAX_ML_PER_CALL
-  ) {
+  const mode = opts.mode ?? 'add';
+  if (mode !== 'add' && mode !== 'set') {
+    return { ok: false, code: 'INVALID_INPUT', message: "mode must be 'add' or 'set'" };
+  }
+  const [minMl, maxMl] = mode === 'set' ? [0, WATER_MAX_TOTAL_ML] : [WATER_MIN_ML, WATER_MAX_ML_PER_CALL];
+  if (!Number.isInteger(amountMl) || amountMl < minMl || amountMl > maxMl) {
     return {
       ok: false,
       code: 'INVALID_INPUT',
-      message: `amount_ml must be an integer between ${WATER_MIN_ML} and ${WATER_MAX_ML_PER_CALL}`,
+      message:
+        mode === 'set'
+          ? `with mode 'set', amount_ml is the day's total: an integer between 0 and ${WATER_MAX_TOTAL_ML}`
+          : `amount_ml must be an integer between ${WATER_MIN_ML} and ${WATER_MAX_ML_PER_CALL}`,
     };
+  }
+  if (opts.date !== undefined) {
+    const dateError = agentDateInputError(opts.date, israelDateKey(now));
+    if (dateError) return { ok: false, code: 'INVALID_INPUT', message: dateError };
   }
   if (typeof idempotencyKey !== 'string' || !MCP_IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
     return {
@@ -84,9 +100,11 @@ export async function logWaterForTrainee(
     };
   }
 
-  const date = israelDateKey(now);
-  const action = `mcp.log_water:${amountMl}`;
-  const addCups = amountMl / WATER_CUP_ML;
+  const today = israelDateKey(now);
+  const date = opts.date ?? today;
+  // The plain "add today" fingerprint is unchanged so keys stored before date/mode existed still replay.
+  const action = mode === 'add' && opts.date === undefined ? `mcp.log_water:${amountMl}` : `mcp.log_water:${mode}:${date}:${amountMl}`;
+  const amountCups = amountMl / WATER_CUP_ML;
 
   let outcome: LogWaterResult | null = null;
 
@@ -99,12 +117,10 @@ export async function logWaterForTrainee(
       outcome = { ok: false, code: denied.code, message: denied.message };
       return t;
     }
-    if ((t.blockedDates || []).includes(date)) {
-      outcome = {
-        ok: false,
-        code: 'DATE_BLOCKED',
-        message: 'This date is locked for editing by the coach',
-      };
+    // Coach lock, coach window, observation-day lock: the same rules as every diary write.
+    const dateDenied = agentDateDenial(t, date, today);
+    if (dateDenied) {
+      outcome = { ok: false, code: dateDenied.code, message: dateDenied.message };
       return t;
     }
 
@@ -135,7 +151,7 @@ export async function logWaterForTrainee(
       return t;
     }
 
-    const nextCups = Math.round((curCups + addCups) * 100) / 100;
+    const nextCups = Math.round((mode === 'set' ? amountCups : curCups + amountCups) * 100) / 100;
     if (nextCups > WATER_MAX_CUPS_PER_DAY) {
       outcome = {
         ok: false,
@@ -159,7 +175,7 @@ export async function logWaterForTrainee(
     outcome = {
       ok: true,
       date,
-      addedMl: amountMl,
+      addedMl: Math.round((nextCups - curCups) * WATER_CUP_ML),
       totalMl: Math.round(nextCups * WATER_CUP_ML),
       totalCups: nextCups,
       goalCups: nextDay.waterGoal || goalCups,

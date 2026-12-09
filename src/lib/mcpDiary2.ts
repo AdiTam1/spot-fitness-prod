@@ -25,7 +25,7 @@ import {
   type DiaryFail,
 } from '@/lib/mcpDiary';
 import { israelDateKey } from '@/lib/mcpWater';
-import { appendMealHistoryEntry, stripTransientCoachBadges } from '@/lib/mealHistory';
+import { appendMealHistoryEntry, dismissCoachMealAlerts, stripTransientCoachBadges } from '@/lib/mealHistory';
 import { acknowledgeCoachEdits, coachEditGate } from '@/lib/mcpCoachEdits';
 import { allowedWorkoutTypes, catalogFor } from '@/lib/workoutTypes';
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
@@ -34,6 +34,7 @@ import { buildCardioLog, getCardioSessions, isCardioIntensity, newCardioSessionI
 import { isMetricScheduledForDate } from '@/lib/dateUtils';
 import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL } from '@/lib/itemLimits';
 import { sanitizeMeasurementsHistory, sanitizeWeeklyCheckIns, sanitizeWeightHistory } from '@/lib/traineeHistorySanitize';
+import { applyWeighIn, getWeightForDate } from '@/lib/weightHistory';
 import type {
   BodyMeasurementEntry,
   DailyLog,
@@ -220,10 +221,11 @@ export async function updateFoodItemForAgent(
           summary: 'עודכן דרך סוכן AI',
         });
         const changedMeal: LoggedMealEntry = { ...meal, items: nextItems, history, updatedAt: now.toISOString() };
-        const nextMeal = gate.cleared ? acknowledgeCoachEdits(changedMeal) : changedMeal;
+        const nextMeal = gate.cleared ? acknowledgeCoachEdits(changedMeal, now.toISOString()) : changedMeal;
         const nextDay: DailyLog = { ...day, meals: { ...day.meals, [slotId]: nextMeal } };
+        const nextT: TraineeProfile = { ...t, logs: { ...(t.logs || {}), [date]: nextDay } };
         return {
-          next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } },
+          next: gate.cleared ? dismissCoachMealAlerts(nextT, date, slotId) : nextT,
           result: {
             ok: true,
             date,
@@ -358,10 +360,11 @@ export async function restoreMealHistoryForAgent(
         summary: `הוחזר למצב מתוך ההיסטוריה (${safeText(ev.timeLabel, 20)}) דרך סוכן AI`,
       });
       const restoredMeal: LoggedMealEntry = { ...meal, items: restored, mealTime: restoredTime || undefined, history, updatedAt: now.toISOString() };
-      const nextMeal = gate.cleared ? acknowledgeCoachEdits(restoredMeal) : restoredMeal;
+      const nextMeal = gate.cleared ? acknowledgeCoachEdits(restoredMeal, now.toISOString()) : restoredMeal;
       const nextDay: DailyLog = { ...day, meals: { ...day.meals, [slotId]: nextMeal } };
+      const nextT: TraineeProfile = { ...t, logs: { ...(t.logs || {}), [date]: nextDay } };
       return {
-        next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } },
+        next: gate.cleared ? dismissCoachMealAlerts(nextT, date, slotId) : nextT,
         result: { ok: true, date, meal_slot_id: slotId, slot_totals: totalsOf(restored), day_consumed: dayTotalsAll(nextDay), replayed: false },
       };
     },
@@ -539,9 +542,11 @@ export async function logBodyForAgent(traineeId: string, input: LogBodyInput, ct
       if (closed.length) return fail('NOT_OPEN', `Not open for this trainee on ${date}: ${closed.join(', ')}. The coach schedules these (get_body_overview.open_for_date shows the open dates). Save the parts that are open without the closed ones, and tell the user about the rest; do not retry the same call.`) as DiaryFail;
       let next: TraineeProfile = { ...t };
       if (w !== undefined) {
-        const wh = sanitizeWeightHistory([...(t.weightHistory || []).filter((x) => x.date !== date), { date, weight: Math.round(w * 10) / 10 }]).sort((a, b) => a.date.localeCompare(b.date)).slice(-60);
-        next.weightHistory = wh;
-        if (wh.length && wh[wh.length - 1].date === date) next.currentWeight = Math.round(w * 10) / 10;
+        // Same rule as the app (handleUpdateWeight): undated entries such as the "התחלה" start weight keep their
+        // place, no cap here (the server caps the history), current weight moves only for the latest date.
+        const weighIn = applyWeighIn(sanitizeWeightHistory(t.weightHistory || []), t.currentWeight, date, Math.round(w * 10) / 10);
+        next.weightHistory = weighIn.weightHistory;
+        next.currentWeight = weighIn.currentWeight;
         const day = t.logs?.[date] ?? emptyDay(t, date);
         next.logs = { ...(t.logs || {}), [date]: { ...day, weightKg: Math.round(w * 10) / 10 } };
       }
@@ -552,13 +557,16 @@ export async function logBodyForAgent(traineeId: string, input: LogBodyInput, ct
         if (m.waist_navel_cm !== undefined) entry.waistNavelCm = m.waist_navel_cm;
         if (m.arm_cm !== undefined) entry.armCm = m.arm_cm;
         if (m.thigh_cm !== undefined) entry.thighCm = m.thigh_cm;
+        // The app stores the weight next to each measurement (TraineeMobileView onSaveBodyMeasurement).
+        entry.weightKg = getWeightForDate(next.weightHistory || [], date) ?? next.currentWeight ?? entry.weightKg;
         next.measurementsHistory = sanitizeMeasurementsHistory([...(t.measurementsHistory || []).filter((x) => x.date !== date), entry]).sort((a, b) => a.date.localeCompare(b.date)).slice(-60);
       }
       if (c) {
         const entry: WeeklyCheckInEntry = {
           id: checkInId,
           date,
-          weightKg: c.weight_kg ?? w ?? t.logs?.[date]?.weightKg ?? t.currentWeight ?? 0,
+          // Not logs[date].weightKg: that is a snapshot taken when the day was created.
+          weightKg: c.weight_kg ?? w ?? getWeightForDate(next.weightHistory || [], date) ?? next.currentWeight ?? 0,
           energyLevel: c.energy,
           hungerLevel: c.hunger,
           sleepQuality: c.sleep_quality,

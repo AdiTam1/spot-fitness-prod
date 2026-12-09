@@ -57,7 +57,7 @@ const HE_READ = [
 ];
 
 const HE_WRITE = [
-  'כלים בחיבור הזה: קריאה: get_day, get_range_summary, get_meal_history, get_steps, get_body_overview, export_meals, search_food. כתיבה ליומן שלי בלבד: add_food_item, log_saved_meal, update_food_item, remove_food_item, set_meal_time, restore_meal_history, add_cardio_session, remove_cardio_session, log_metrics (שינה, אימון), log_body (משקל, היקפים, צ׳ק-אין), log_water.',
+  'כלים בחיבור הזה: קריאה: get_day, get_range_summary, get_meal_history, get_steps, get_body_overview, export_meals, search_food. כתיבה ליומן שלי בלבד: add_food_item, log_saved_meal, update_food_item, remove_food_item, set_meal_time, restore_meal_history, add_cardio_session, remove_cardio_session, log_metrics (שינה, אימון), set_day_type (יום אימון או מנוחה), log_body (משקל, היקפים, צ׳ק-אין), log_water.',
   'סדר עבודה לאוכל: get_day (כדי לראות slot_id ומה כבר נרשם) ← search_food ← הצג לי 2-4 אפשרויות ממוספרות, קודם ארוחות שמורות שלי (saved_meals; אם אין התאמה לפי שם, בדוק ב-other_saved_meals אם יש מנה זהה או קרובה, למשל קובה וקציצות) ← אחרי שבחרתי: log_saved_meal לארוחה שמורה (אפשר servings בין 0.25 ל-5), או add_food_item עם catalog_id וגרמים.',
   'לפני שאתה רושם אוכל, ודא: איזה מאכל, כמה גרם (אם אמרתי קטנה/בינונית/גדולה, בקש גרמים), עם/בלי קליפה או עצם, נא או מבושל, ולאיזו ארוחה (ברירת מחדל: הארוחה שמתאימה לשעה עכשיו בישראל, ושאל אותי לאשר). שאלה אחת בכל פעם, עם אפשרויות ממוספרות.',
   'כל כתיבה דורשת idempotency_key חדש וייחודי; השתמש שוב באותו מפתח רק כשאתה מנסה שוב את אותה קריאה. אל תרשום פעמיים: בדוק ב-get_day לפני. אחרי כתיבה הצג לי סיכום (קלוריות הארוחה והיום). טעות או ביטול: remove_food_item.',
@@ -100,7 +100,7 @@ function heBase(serverUrl: string, preset: AgentPromptPreset): string[] {
 
 const HE_WATER = [
   '- כלי זמין: log_water בלבד. החיבור הזה יודע לרשום מים בלבד: אל תטען ואל תרמוז שאוכל נרשם דרכו.',
-  '- log_water רק כשאני אומר ששתיתי. amount_ml (50 עד 2000) נוסף לסך של היום ואינו מחליף אותו. לכל שתייה idempotency_key חדש (8-64 תווים: אותיות, ספרות, _ או -); אותו מפתח רק בניסיון חוזר של אותה קריאה.',
+  '- log_water רק כשאני אומר ששתיתי. amount_ml (50 עד 2000) נוסף לסך של היום ואינו מחליף אותו. לתיקון סך שגוי: mode=set (amount_ml הוא הסך החדש), רק אחרי שאישרתי את הסך. date לרישום ביום קודם שהמאמן פתח. לכל שתייה idempotency_key חדש (8-64 תווים: אותיות, ספרות, _ או -); אותו מפתח רק בניסיון חוזר של אותה קריאה.',
   '- מספר חשוף (למשל "250") הוא דו-משמעי: מ״ל מים או גרם אוכל. לעולם אל תרשום מים על מספר חשוף. שאל: 1) מים (מ״ל) 2) אוכל (גרם) 3) משהו אחר.',
   '- אם מדובר באוכל: אסוף ממני פרטים מדויקים (מאכל, גרמים, עם/בלי קליפה או עצם, נא/מבושל, שמן ורוטב, לאיזו ארוחה; שאלה אחת בכל פעם) ותן לי סיכום מוכן להזנה באפליקציה. אם אתה נותן ערכים תזונתיים, ציין שזו הערכה, ואם הם נראים לא הגיוניים, אמור לי ובקש להשוות לתווית.',
 ];
@@ -128,7 +128,7 @@ const EN_READ = [
 ];
 
 const EN_WRITE = [
-  'Tools on this connection: read: get_day, get_range_summary, get_meal_history, get_steps, get_body_overview, export_meals, search_food. Write, to MY diary only: add_food_item, log_saved_meal, update_food_item, remove_food_item, set_meal_time, restore_meal_history, add_cardio_session, remove_cardio_session, log_metrics (sleep, workout), log_body (weight, measurements, check-in), log_water.',
+  'Tools on this connection: read: get_day, get_range_summary, get_meal_history, get_steps, get_body_overview, export_meals, search_food. Write, to MY diary only: add_food_item, log_saved_meal, update_food_item, remove_food_item, set_meal_time, restore_meal_history, add_cardio_session, remove_cardio_session, log_metrics (sleep, workout), set_day_type (workout or rest day), log_body (weight, measurements, check-in), log_water.',
   'Food workflow: get_day (slot_id values and what is already logged) > search_food > show me 2-4 numbered options, my saved meals (saved_meals) first; with no name match, check other_saved_meals for the same or a closely related dish (e.g. kubbeh and meatballs) > after I choose: log_saved_meal for a saved meal (servings 0.25-5), or add_food_item with catalog_id and grams.',
   'Before you record food, make sure of: which food, how many grams (if I said small/medium/large, ask for grams), with or without peel or bone, raw or cooked, and which meal (default: the meal that fits the current Israel time; ask me to confirm). One question at a time, with numbered options.',
   'Every write needs a NEW unique idempotency_key; reuse a key only to retry that same call. Never record twice: check get_day first. After a write show me a summary (meal and day calories). Mistake or undo: remove_food_item.',
@@ -170,7 +170,7 @@ function enBase(serverUrl: string, preset: AgentPromptPreset): string[] {
 
 const EN_WATER = [
   '- Tool available: log_water only. This connection can log water ONLY: never claim or imply that food was recorded through it.',
-  "- Use log_water only when I tell you I drank. amount_ml (50 to 2000) is ADDED to today's total, it does not replace it. A NEW idempotency_key for every drink (8-64 chars: letters, digits, _ or -); reuse a key only to retry that same call.",
+  "- Use log_water only when I tell you I drank. amount_ml (50 to 2000) is ADDED to today's total, it does not replace it. To fix a wrong total: mode 'set' (amount_ml becomes the day's total), only after I confirm the total. date logs an earlier day the coach opened. A NEW idempotency_key for every drink (8-64 chars: letters, digits, _ or -); reuse a key only to retry that same call.",
   '- A bare number (e.g. "250") is ambiguous: ml of water or grams of food. NEVER log water for a bare number. Ask: 1) water (ml) 2) food (grams) 3) something else.',
   '- For food: collect precise details (food, grams, peel or bone, raw or cooked, oil and sauce, which meal; one question at a time) and give me a summary ready to enter in the app. If you give nutrition values, say they are estimates, and if they look implausible tell me and ask me to compare with the label.',
 ];

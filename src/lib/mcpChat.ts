@@ -17,7 +17,7 @@ import { addDays, agentWrite, dayWindow, fail, fingerprint, isValidDateKey, load
 import { callAppRoute } from '@/lib/mcpInternalCall';
 import { imageViewUrl, ownImagePath } from '@/lib/mcpMedia';
 import { extractMediaPathFromUrl } from '@/lib/mediaServer';
-import { clearCoachEditBadgesOnMeal } from '@/lib/mealHistory';
+import { dismissCoachMealAlerts, markCoachMealEditsSeen } from '@/lib/mealHistory';
 import { MAX_CHAT_MESSAGE_LENGTH } from '@/lib/mealChat';
 
 export const CHAT_DATA_NOTE =
@@ -227,9 +227,11 @@ export async function markCoachEditsSeenForAgent(
     apply: (t) => {
       const meal = t.logs?.[date]?.meals?.[slotId];
       if (!meal) return fail('NOT_FOUND', 'No such meal on that date');
-      const nextMeal = { ...clearCoachEditBadgesOnMeal(meal), pendingCoachDeletedItems: [] };
+      // Same as opening the meal in the app: badges off, removals marked seen (their restore cards stay), alerts dismissed.
+      const nextMeal = markCoachMealEditsSeen(meal, now.toISOString());
       const day = t.logs[date];
-      return { next: { ...t, logs: { ...t.logs, [date]: { ...day, meals: { ...day.meals, [slotId]: nextMeal } } } }, result: { ok: true, date, meal_slot_id: slotId, replayed: false } };
+      const nextT = { ...t, logs: { ...t.logs, [date]: { ...day, meals: { ...day.meals, [slotId]: nextMeal } } } };
+      return { next: dismissCoachMealAlerts(nextT, date, slotId), result: { ok: true, date, meal_slot_id: slotId, replayed: false } };
     },
   });
 }

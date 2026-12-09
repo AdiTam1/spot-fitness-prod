@@ -37,6 +37,7 @@ import {
   getDayForAgent,
   getRangeSummaryForAgent,
   logMetricsForAgent,
+  setDayTypeForAgent,
   removeFoodItemForAgent,
   searchFoodForAgent,
   type DiaryResult,
@@ -44,8 +45,7 @@ import {
 import {
   logWaterForTrainee,
   MCP_IDEMPOTENCY_KEY_RE,
-  WATER_MAX_ML_PER_CALL,
-  WATER_MIN_ML,
+  WATER_MAX_TOTAL_ML,
   type LogWaterResult,
 } from '@/lib/mcpWater';
 import { getImageForAgent, mediaToolsEnabled, uploadImageForAgent } from '@/lib/mcpMedia';
@@ -65,6 +65,7 @@ export type McpToolName =
   | 'remove_food_item'
   | 'log_saved_meal'
   | 'log_metrics'
+  | 'set_day_type'
   | 'get_meal_history'
   | 'get_steps'
   | 'get_body_overview'
@@ -142,14 +143,16 @@ export function createMcpServer(traineeId: string, deps: McpServerDeps = {}): Mc
     {
       title: 'Log water intake',
       description:
-        "Add water to the user's intake for today (Israel time). The amount is ADDED to today's total, not set. Generate a NEW unique idempotency_key for each drink and reuse the same key only when retrying that same call.",
+        "Log water. Default: ADD amount_ml (50-2000) to the day's total, for today (Israel time) or a date the coach opened (date). To fix a wrong total the user reports, mode 'set' makes amount_ml (0-12500) the day's total: only after the user confirms the new total. Generate a NEW unique idempotency_key for each drink and reuse the same key only when retrying that same call.",
       inputSchema: {
         amount_ml: z
           .number()
           .int()
-          .min(WATER_MIN_ML)
-          .max(WATER_MAX_ML_PER_CALL)
-          .describe('Amount of water in milliliters'),
+          .min(0)
+          .max(WATER_MAX_TOTAL_ML)
+          .describe("Milliliters: the amount to add, or with mode 'set' the day's new total"),
+        date: z.string().optional().describe(DATE_DESC),
+        mode: z.enum(['add', 'set']).optional().describe("'add' (default) or 'set' (correct the day's total)"),
         idempotency_key: z
           .string()
           .regex(MCP_IDEMPOTENCY_KEY_RE)
@@ -162,12 +165,14 @@ export function createMcpServer(traineeId: string, deps: McpServerDeps = {}): Mc
         openWorldHint: false,
       },
     },
-    async ({ amount_ml, idempotency_key }) => {
+    async ({ amount_ml, idempotency_key, date, mode }) => {
       let result: LogWaterResult;
       try {
         result = await logWater(traineeId, amount_ml, idempotency_key, {
           requiredSessionVersion: deps.requiredSessionVersion,
           agentToken: deps.agentToken,
+          ...(date !== undefined ? { date } : {}),
+          ...(mode !== undefined ? { mode } : {}),
         });
       } catch (error) {
         // Never forward DB/driver error text to the agent: it can contain internals.
@@ -187,8 +192,10 @@ export function createMcpServer(traineeId: string, deps: McpServerDeps = {}): Mc
       }
       deps.onToolResult?.({ tool: 'log_water', status: 'success', result });
       const text = result.replayed
-        ? `Already recorded. Today's total: ${result.totalMl} ml (goal ${result.goalCups} cups).`
-        : `Added ${result.addedMl} ml. Today's total: ${result.totalMl} ml (goal ${result.goalCups} cups).`;
+        ? `Already recorded. Total for ${result.date}: ${result.totalMl} ml (goal ${result.goalCups} cups).`
+        : mode === 'set'
+          ? `Set the total for ${result.date} to ${result.totalMl} ml (goal ${result.goalCups} cups).`
+          : `Added ${result.addedMl} ml. Total for ${result.date}: ${result.totalMl} ml (goal ${result.goalCups} cups).`;
       return {
         content: [{ type: 'text' as const, text }],
         structuredContent: { ...result },
@@ -407,7 +414,7 @@ function registerDiaryTools(
       'upsert_custom_food',
       {
         title: 'Create or edit a personal food',
-        description: 'Save a food for reuse that only this user sees (sharing is a coach feature): typically a product missing from search_food, with values from its nutrition label. input_mode "per100g": calories/protein/carbs/fat are per 100 g. input_mode "serving": per ONE serving of serving_grams (serving_label e.g. "bar"). Edit by id (from get_preferences). Then log it with add_food_item using its id as catalog_id. For a one-off food the user will not eat again, add_food_item with name + per_100g is enough. A dish of several foods the user eats often is a saved meal (created in the app), not a personal food.',
+        description: 'Save a food for reuse that only this user sees (sharing is a coach feature): typically a product missing from search_food, with values from its nutrition label. input_mode "per100g": calories/protein/carbs/fat are per 100 g. input_mode "serving": per ONE serving of serving_grams (serving_label e.g. "bar"). Edit by id (from get_preferences): fields you omit keep their current value (units, barcode, brand, category, serving); send an empty string to clear brand or barcode. Then log it with add_food_item using its id as catalog_id. For a one-off food the user will not eat again, add_food_item with name + per_100g is enough. A dish of several foods the user eats often is a saved meal (created in the app), not a personal food.',
         inputSchema: {
           id: z.string().max(80).optional().describe('Omit to create'),
           name: z.string().min(2).max(140),
@@ -486,6 +493,9 @@ function registerDiaryTools(
             .optional()
             .describe('Per-100g values (only without catalog_id)'),
           meal_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional().describe('HH:MM the item was eaten'),
+          unit_name: z.string().max(60).optional().describe('Optional, with catalog_id: the unit the user said (a label from search_food units[]); grams must equal unit grams x quantity'),
+          quantity: z.number().gt(0).max(50).optional().describe('How many of unit_name (default 1)'),
+          via_barcode: z.boolean().optional().describe('true when the product came from a barcode search'),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       },
@@ -544,7 +554,7 @@ function registerDiaryTools(
       'log_metrics',
       {
         title: 'Log weight, sleep or a workout',
-        description: 'Set sleep hours and/or the workout (gym, sport, a training session) of a day, today or up to 14 days back. workout.type must be one of the trainee\'s workout types (get_body_overview.activity_targets.workout_types) or omitted. Walks and runs are cardio: add_cardio_session, not a workout. Weight: prefer log_body (same weigh-in; this tool accepts weight_kg too and records it the same way). Steps cannot be set by agents (device-synced only).',
+        description: 'Set sleep hours and/or the workout (gym, sport, a training session) of a day, today or up to 14 days back. workout.type must be one of the trainee\'s workout types (get_body_overview.activity_targets.workout_types) or omitted. A done workout also makes the day a workout day when the coach splits workout/rest targets. Walks and runs are cardio: add_cardio_session, not a workout. Weight: prefer log_body (same weigh-in; this tool accepts weight_kg too and records it the same way). Steps cannot be set by agents (device-synced only).',
         inputSchema: {
           idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC),
           date: z.string().optional().describe(DATE_DESC),
@@ -559,6 +569,23 @@ function registerDiaryTools(
       async (args) =>
         guarded('log_metrics', deps, async () =>
           asToolResult('log_metrics', await logMetricsForAgent(traineeId, args, ctx), deps, (r) => (r.replayed ? 'Already recorded.' : `Saved metrics for ${r.date}.`))
+        )
+    );
+    server.registerTool(
+      'set_day_type',
+      {
+        title: 'Set a workout or rest day',
+        description: 'Mark a day as a workout day or a rest day, like the app\'s day switch. Only for trainees whose coach set separate workout/rest targets (otherwise NOT_OPEN: tell the user). The day\'s meal targets change with it: the result has the new daily_targets, tell the user. Marking a workout done with log_metrics already makes it a workout day; use this for rest days or to correct the type.',
+        inputSchema: {
+          idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC),
+          date: z.string().optional().describe(DATE_DESC),
+          day_type: z.enum(['workout', 'rest']),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async (args) =>
+        guarded('set_day_type', deps, async () =>
+          asToolResult('set_day_type', await setDayTypeForAgent(traineeId, args, ctx), deps, (r) => (r.replayed ? 'Already set.' : `${r.date} is now a ${r.day_type} day.`))
         )
     );
     const wAnn = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };

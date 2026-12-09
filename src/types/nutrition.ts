@@ -471,6 +471,8 @@ export interface CoachMealEditState {
   lastCoachId?: string;
   lastEditedAt: string;
   summaryText: string;
+  /** When the trainee last saw the coach's removals; pending removals deleted before it no longer count as unseen. */
+  removedSeenAt?: string;
 }
 
 export type MealChatTargetKind = 'logged_meal' | 'saved_preset';

@@ -26,6 +26,8 @@
  *   --personal-embeddings        Embed every active trainee's saved meals and personal foods into the shared search cache
  *                                (semantic saved-meal search). Re-runs only embed new/changed texts.
  *                                Extras: --max-new=3000  --max-minutes=30  --dry-run (count what is missing)
+ *   --repair-weight-history      One-off: put undated weigh-ins ("התחלה") back first and fix the current weight in
+ *                                histories broken by the old MCP log_body. Run with --dry-run first.
  *   --embed-compare              Diagnostic, read-only: cosine similarity of words (repeat --text="...") and how real saved
  *                                meals rank for a query (repeat --query="..."; optional --trainee=<id>, default all active).
  *
@@ -98,6 +100,7 @@ function parseArgs(argv) {
     else if (arg === '--off-dump') opts.offDump = true;
     else if (arg === '--personal-embeddings') opts.personalEmbeddings = true;
     else if (arg === '--embed-compare') opts.embedCompare = true;
+    else if (arg === '--repair-weight-history') opts.repairWeightHistory = true;
     else if (arg.startsWith('--text=')) opts.texts.push(arg.slice(7).trim());
     else if (arg.startsWith('--query=')) opts.queries.push(arg.slice(8).trim());
     else if (arg.startsWith('--trainee=')) opts.trainee = arg.slice(10).trim();
@@ -143,7 +146,8 @@ function ensureWorkerCompiled() {
   const offDumpJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'offDumpEntry.js');
   const personalJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'personalEmbeddingsEntry.js');
   const compareJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'embedCompareEntry.js');
-  if ([entryJs, offDumpJs, personalJs, compareJs].every((f) => fs.existsSync(f))) return entryJs;
+  const weightJs = path.join(REPO_ROOT, 'build-worker', 'workers', 'weightHistoryRepairEntry.js');
+  if ([entryJs, offDumpJs, personalJs, compareJs, weightJs].every((f) => fs.existsSync(f))) return entryJs;
 
   console.log('[worker-boot] Compiling TypeScript worker via tsc -p tsconfig.worker.json...');
   const tscBin = path.join(
@@ -351,6 +355,18 @@ async function main() {
       queries: opts.queries.filter(Boolean),
       traineeId: opts.trainee || undefined,
     }));
+    return;
+  }
+
+  if (opts.repairWeightHistory) {
+    assertDirectModeEnv();
+    ensureWorkerCompiled();
+    registerBuildWorkerAliasHook();
+    const require = Module.createRequire(import.meta.url);
+    const { runWeightHistoryRepair } = require(path.join(REPO_ROOT, 'build-worker', 'workers', 'weightHistoryRepairEntry.js'));
+    const result = await runWeightHistoryRepair({ dryRun: opts.dryRun });
+    console.log(`[weight-repair] ${opts.dryRun ? 'DRY RUN (nothing written)' : 'Complete'}:`, JSON.stringify(result, null, 2));
+    if (result.stoppedBecause !== 'done' || result.failed > 0) process.exitCode = 1;
     return;
   }
 

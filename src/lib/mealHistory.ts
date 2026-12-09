@@ -55,6 +55,29 @@ export function stripTransientCoachBadges(
   });
 }
 
+/**
+ * The trainee saw the coach's changes to this meal: badges and banner off, and the removals seen so far stop counting
+ * as unseen. The pending removals themselves stay: they drive the app's "removed by the coach, tap to restore" cards.
+ */
+export function markCoachMealEditsSeen(meal: LoggedMealEntry, nowIso: string): LoggedMealEntry {
+  const cleared = clearCoachEditBadgesOnMeal(meal);
+  const state = cleared.coachEditState ?? { unreadBanner: false, unreadBadges: false, lastCoachName: '', lastEditedAt: nowIso, summaryText: '' };
+  return { ...cleared, coachEditState: { ...state, removedSeenAt: nowIso } };
+}
+
+/** Dismisses the coach-change alerts of one meal, as the app does when the meal's badges are cleared. */
+export function dismissCoachMealAlerts<T extends { coachMealAlerts?: { date: string; mealSlotId: string; dismissed?: boolean; shownOnJournalVisit?: boolean }[] }>(
+  t: T,
+  date: string,
+  slotId: string
+): T {
+  if (!t.coachMealAlerts?.some((a) => a.date === date && a.mealSlotId === slotId && !a.dismissed)) return t;
+  return {
+    ...t,
+    coachMealAlerts: t.coachMealAlerts.map((a) => (a.date === date && a.mealSlotId === slotId ? { ...a, dismissed: true, shownOnJournalVisit: true } : a)),
+  };
+}
+
 export function clearCoachEditBadgesOnMeal(
   meal: LoggedMealEntry
 ): LoggedMealEntry {
@@ -506,6 +529,8 @@ export function applyCoachDiffToMeal(params: {
         lastCoachId: coachId,
         lastEditedAt: nowIso,
         summaryText,
+        // Keep when the trainee saw earlier removals: only removals after it count as unseen (new ones are later).
+        ...(prevMeal?.coachEditState?.removedSeenAt ? { removedSeenAt: prevMeal.coachEditState.removedSeenAt } : {}),
       },
     },
     changed: true,

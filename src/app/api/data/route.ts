@@ -98,7 +98,7 @@ import {
   buildConflictHistoryEvent,
   prependHistoryEvent,
   applyCoachDiffToMeal,
-  clearCoachEditBadgesOnMeal,
+  markCoachMealEditsSeen,
   resolveMealPhotos,
   stripTransientCoachBadges,
 } from '@/lib/mealHistory';
@@ -2300,7 +2300,8 @@ async function handleDataPost(
         }
 
         if (mode === 'badges' && dateKey && mealSlotId && t.logs[dateKey]?.meals?.[mealSlotId]) {
-          const clearedMeal = clearCoachEditBadgesOnMeal(t.logs[dateKey].meals[mealSlotId]);
+          // Removals seen now stop counting as unseen for agents too (restore cards stay).
+          const clearedMeal = markCoachMealEditsSeen(t.logs[dateKey].meals[mealSlotId], new Date().toISOString());
           const alerts = (t.coachMealAlerts || []).map((a) =>
             a.date === dateKey && a.mealSlotId === mealSlotId
               ? { ...a, dismissed: true, shownOnJournalVisit: true }

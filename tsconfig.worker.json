@@ -13,6 +13,7 @@
     "src/workers/catalogSyncEntry.ts",
     "src/workers/offDumpEntry.ts",
     "src/workers/personalEmbeddingsEntry.ts",
-    "src/workers/embedCompareEntry.ts"
+    "src/workers/embedCompareEntry.ts",
+    "src/workers/weightHistoryRepairEntry.ts"
   ]
 }

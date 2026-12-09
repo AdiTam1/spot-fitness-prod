@@ -9,7 +9,7 @@
 import crypto from 'node:crypto';
 import { signScopedBlob, verifyScopedBlob } from '@/lib/serverAuth';
 import { fail, safeText, type DiaryFail } from '@/lib/mcpDiary';
-import { clearCoachEditBadgesOnMeal } from '@/lib/mealHistory';
+import { markCoachMealEditsSeen } from '@/lib/mealHistory';
 import type { LoggedFoodItem, LoggedMealEntry } from '@/types/nutrition';
 
 const SCOPE = 'mcp-coach-edit';
@@ -45,7 +45,12 @@ function flaggedItems(items: LoggedFoodItem[] | undefined, only?: string): Flagg
 export function unseenCoachEdits(meal: LoggedMealEntry | undefined, itemId?: string) {
   if (!meal) return null;
   const items = flaggedItems(meal.items, itemId);
-  const removed = itemId ? [] : (meal.pendingCoachDeletedItems || []).map((x) => ({ name: safeText(x.item?.name, 80), by: safeText(x.coachName, 40), at: x.deletedAt }));
+  const seenAt = meal.coachEditState?.removedSeenAt || '';
+  const removed = itemId
+    ? []
+    : (meal.pendingCoachDeletedItems || [])
+        .filter((x) => !seenAt || String(x.deletedAt || '') > seenAt)
+        .map((x) => ({ name: safeText(x.item?.name, 80), by: safeText(x.coachName, 40), at: x.deletedAt }));
   if (items.length === 0 && removed.length === 0) return null;
   return { items, removed };
 }
@@ -106,7 +111,10 @@ export function coachEditGate(p: CoachEditGateInput): { block: DiaryFail } | { c
   };
 }
 
-/** Same meal with the coach badges and pending-deleted notices cleared (the user decided after seeing them). */
-export function acknowledgeCoachEdits(meal: LoggedMealEntry): LoggedMealEntry {
-  return { ...clearCoachEditBadgesOnMeal(meal), pendingCoachDeletedItems: [] };
+/**
+ * The user decided after seeing the coach's changes: same as opening the meal in the app (badges off, removals marked
+ * seen). The restore cards for removed items stay, like in the app. The caller also dismisses the meal's coach alerts.
+ */
+export function acknowledgeCoachEdits(meal: LoggedMealEntry, nowIso: string = new Date().toISOString()): LoggedMealEntry {
+  return markCoachMealEditsSeen(meal, nowIso);
 }
