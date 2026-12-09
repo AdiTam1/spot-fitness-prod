@@ -401,6 +401,8 @@ export async function GET(request: NextRequest) {
   const aiOutcome = sanitizeIdentifier(sp.get('aiOutcome'), 20);
   const aiReasonCode = sanitizeIdentifier(sp.get('aiReasonCode'), 50);
   const errorsOnly = sp.get('errorsOnly') === '1';
+  // Client tab: part of an event name (letters, digits, . _ - only, so it is safe in a LIKE pattern).
+  const eventNameFilter = sanitizeIdentifier(sp.get('eventName'), 60);
   const traceSearch = sanitizeText(sp.get('traceSearch'), 80);
 
   if (!isSupabaseConfigured || !supabase || !hasServiceRole) {
@@ -580,6 +582,10 @@ export async function GET(request: NextRequest) {
     }
     if (errorsOnly) {
       clientQuery = clientQuery.eq('event_type', 'client_error');
+    }
+    if (eventNameFilter) {
+      // '_' is a LIKE wildcard: escape it so 'web_version' matches only that text.
+      clientQuery = clientQuery.ilike('event_name', `%${eventNameFilter.replace(/_/g, '\\_')}%`);
     }
 
     let diagApiQuery = supabase

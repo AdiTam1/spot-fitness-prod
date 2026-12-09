@@ -257,6 +257,16 @@ export function AdminMonitoringPanel({
   const [aiReasonFilter, setAiReasonFilter] = useState<string>('');
   const [requestIdSearch, setRequestIdSearch] = useState<string>('');
   const [errorsOnly, setErrorsOnly] = useState<boolean>(false);
+  const [eventNameInput, setEventNameInput] = useState<string>('');
+  const [eventNameFilter, setEventNameFilter] = useState<string>('');
+  useEffect(() => {
+    // Debounced: one request after typing stops, not one per key.
+    const t = setTimeout(() => {
+      setPage(0);
+      setEventNameFilter(eventNameInput.trim());
+    }, 400);
+    return () => clearTimeout(t);
+  }, [eventNameInput]);
   const [page, setPage] = useState<number>(0);
 
   const [loading, setLoading] = useState<boolean>(false);
@@ -328,6 +338,7 @@ export function AdminMonitoringPanel({
         params.set('requestId', requestIdSearch.trim());
       }
       if (errorsOnly) params.set('errorsOnly', '1');
+      if (eventNameFilter) params.set('eventName', eventNameFilter);
 
       const res = await fetch(`/api/admin/monitoring?${params.toString()}`, {
         cache: 'no-store',
@@ -363,6 +374,7 @@ export function AdminMonitoringPanel({
     aiReasonFilter,
     categoryFilter,
     errorsOnly,
+    eventNameFilter,
     hours,
     onNotify,
     page,
@@ -1547,9 +1559,19 @@ export function AdminMonitoringPanel({
 
       {viewTab === 'client' && (
         <div className="pro-card" style={{ padding: 14, borderRadius: 22, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <TextInput
+            dir="ltr"
+            label="סינון לפי שם אירוע"
+            placeholder="למשל web_version_refresh"
+            leftSection={<Search size={14} />}
+            value={eventNameInput}
+            onChange={(e) => setEventNameInput(e.currentTarget.value)}
+          />
           {clientEvents.length === 0 ? (
             <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-2)', fontSize: 13.5 }}>
-              אין אירועי לקוח מתועדים בטווח זה.
+              {eventNameFilter
+                ? `אין אירועי לקוח בשם שמכיל "${eventNameFilter}" בטווח זה.`
+                : 'אין אירועי לקוח מתועדים בטווח זה.'}
             </div>
           ) : (
             clientEvents.map((row) => (
