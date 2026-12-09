@@ -17,7 +17,7 @@ import { israelDateKey } from '@/lib/mcpWater';
 import type { AgentCallContext } from '@/lib/mcpGuard';
 import { appendMealHistoryEntry } from '@/lib/mealHistory';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
-import { MAX_ITEM_GRAMS } from '@/lib/itemLimits';
+import { MAX_AI_COMPONENTS, MAX_ITEM_GRAMS, MAX_ITEM_QUANTITY } from '@/lib/itemLimits';
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import {
   agentWrite, dayTotalsAll, dayWindow, emptyDay, fail, fingerprint, guardFail, isValidDateKey, loadForRead, NO_DAYS, projectItem, r1, safeText, totalsOf,
@@ -26,7 +26,7 @@ import {
 import { imageViewUrl, loadStoredImage, ownImagePath } from '@/lib/mcpMedia';
 import { checkAgentCall } from '@/lib/mcpGuard';
 import { acknowledgeCoachEdits, coachEditGate } from '@/lib/mcpCoachEdits';
-import { resolveMealPhotos } from '@/lib/mealHistory';
+import { mergeMealPhotoStore, resolveMealPhotos } from '@/lib/mealHistory';
 import { searchFoodForAgent } from '@/lib/mcpDiary';
 import { consumeRoleRateLimit, refundRoleRateLimit } from '@/lib/roleRateLimit';
 import { cleanGeminiKey, callGeminiJson, GEMINI_VISION_MODELS } from '@/lib/geminiClient';
@@ -43,10 +43,18 @@ const MAX_CORRECTION_BASE_ITEMS = 30;
 const PROPOSAL_TTL_S = 30 * 60;
 const PROPOSAL_SCOPE = 'mcp-ai-proposal';
 
+/**
+ * One proposed item, in short keys: the signed proposal travels through the agent, so it stays small (no prep text,
+ * no images). n name, g grams, m macros, p per 100 g, c catalog id, u unit label, q quantity (in that unit),
+ * ic input confidence (r reported / v visual estimate / c catalog), ut 1 = from the user's own text, k components.
+ */
 interface CompactItem {
-  n: string; g: number; m: MacroTargets; p?: MacroTargets; c?: string; ph?: boolean; q?: number; u?: string;
+  n: string; g: number; m: MacroTargets; p?: MacroTargets; c?: string; q?: number; u?: string;
+  ic?: 'r' | 'v' | 'c'; ut?: 1;
   k?: CompactItem[];
 }
+const IC_SHORT: Record<string, CompactItem['ic']> = { reported: 'r', 'visual-estimate': 'v', catalog: 'c' };
+const IC_LONG = { r: 'reported', v: 'visual-estimate', c: 'catalog' } as const;
 interface Proposal {
   tid: string;
   photo: boolean;
@@ -58,6 +66,9 @@ interface Proposal {
   h?: { b: string[]; p: string }[];
   /** The proposal corrects a LOGGED meal: commit replaces that meal's items (d: date, s: slot, f: items fingerprint). */
   r?: { d: string; s: string; f: string };
+  /** For the meal history entry, like the app records it: what the user asked (max 200 chars) and the AI engine. */
+  pr?: string;
+  e?: string;
 }
 
 function macros(m: Partial<MacroTargets> | undefined): MacroTargets {
@@ -69,15 +80,44 @@ function macros(m: Partial<MacroTargets> | undefined): MacroTargets {
   };
 }
 
+function clampGrams(v: unknown): number {
+  return Math.max(1, Math.min(MAX_ITEM_GRAMS, Math.round(Number(v) || 0)));
+}
+
+/** Test seam: the proposal round trip (compact -> expand) without the AI. */
+export function proposalRoundTripForTests(it: LoggedFoodItem, photo = false): LoggedFoodItem {
+  return expand(compact(it), photo, 'test');
+}
+
 function compact(it: LoggedFoodItem, depth = 0): CompactItem {
-  return {
+  const unit = safeText(it.unitLabel, 40);
+  const qty = Number(it.quantity);
+  const ic = IC_SHORT[String(it.inputConfidence)];
+  const out: CompactItem = {
     n: safeText(it.name, 80) || 'פריט',
-    g: Math.max(1, Math.min(MAX_ITEM_GRAMS, Math.round(Number(it.grams) || 0))),
+    g: clampGrams(it.grams),
     m: macros(it.macros),
     ...(it.per100g ? { p: macros(it.per100g) } : {}),
     ...(it.matchedCatalogId ? { c: String(it.matchedCatalogId).slice(0, 80) } : {}),
-    ...(depth < 2 && it.components?.length ? { k: it.components.slice(0, 12).map((c) => compact(c, depth + 1)) } : {}),
+    // A plain gram unit is the default on expand; only a real serving unit is worth carrying.
+    ...(unit && unit !== 'גרם' && Number.isFinite(qty) && qty > 0 ? { u: unit, q: Math.min(MAX_ITEM_QUANTITY, Math.round(qty * 100) / 100) } : {}),
+    ...(ic ? { ic } : {}),
+    ...(it.fromUserText === true ? { ut: 1 as const } : {}),
   };
+  const comps = depth < 2 && Array.isArray(it.components) ? it.components : [];
+  if (comps.length) {
+    out.k = comps.slice(0, MAX_AI_COMPONENTS).map((c) => compact(c, depth + 1));
+    // Cut components: the parent must equal the sum of what is kept, never keep the old total.
+    if (comps.length > MAX_AI_COMPONENTS) {
+      const sum = (f: (x: CompactItem) => number) => out.k!.reduce((a, x) => a + f(x), 0);
+      out.m = macros({ calories: sum((x) => x.m.calories), protein: sum((x) => x.m.protein), carbs: sum((x) => x.m.carbs), fat: sum((x) => x.m.fat) });
+      out.g = clampGrams(sum((x) => x.g));
+      out.p = macros({ calories: (out.m.calories * 100) / out.g, protein: (out.m.protein * 100) / out.g, carbs: (out.m.carbs * 100) / out.g, fat: (out.m.fat * 100) / out.g });
+      delete out.u;
+      delete out.q;
+    }
+  }
+  return out;
 }
 
 function expand(c: CompactItem, photo: boolean, seed: string, depth = 0): LoggedFoodItem {
@@ -85,14 +125,15 @@ function expand(c: CompactItem, photo: boolean, seed: string, depth = 0): Logged
   return {
     id,
     name: c.n,
-    unitLabel: 'גרם',
-    quantity: c.g,
+    unitLabel: c.u && c.q ? c.u : 'גרם',
+    quantity: c.u && c.q ? c.q : c.g,
     grams: c.g,
     macros: c.m,
     ...(c.p ? { per100g: c.p } : {}),
     source: photo ? 'ai-photo' : 'ai-text',
     ...(c.c ? { matchedCatalogId: c.c } : {}),
-    inputConfidence: photo ? 'visual-estimate' : 'reported',
+    inputConfidence: c.ic && IC_LONG[c.ic] ? IC_LONG[c.ic] : photo ? 'visual-estimate' : 'reported',
+    ...(c.ut === 1 ? { fromUserText: true } : {}),
     ...(depth < 2 && c.k?.length ? { components: c.k.map((x) => expand(x, photo, `${seed}|${id}`, depth + 1)) } : {}),
   };
 }
@@ -123,7 +164,7 @@ function itemValueWarning(c: CompactItem): { value_warning?: string } {
 }
 
 
-export interface AnalyzeInput { text?: string; image_ids?: string[] }
+export interface AnalyzeInput { text?: string; image_ids?: string[]; date?: string; meal_slot_id?: string }
 
 export async function analyzeMealForAgent(
   traineeId: string,
@@ -146,9 +187,17 @@ export async function analyzeMealForAgent(
   }
   const urls = paths.map(imageViewUrl);
   if (!text && urls.length === 0) return fail('INVALID_INPUT', 'Give text, image_ids, or both');
+  // Optional meal context, like the app's drawer: the route then sees what is already logged in that meal (and does
+  // not propose it again). proposeOnly: the route must not write; commit_ai_analysis saves after the user agreed.
+  // No extra load: the route reads this trainee once per call either way.
+  const slotId = input.meal_slot_id === undefined ? '' : safeText(input.meal_slot_id, 60);
+  if (input.meal_slot_id !== undefined && !slotId) return fail('INVALID_INPUT', 'meal_slot_id must be a slot_id from get_day');
+  const mealDate = input.date ?? israelDateKey(now);
+  if (slotId && !isValidDateKey(mealDate)) return fail('INVALID_INPUT', 'date must be YYYY-MM-DD');
 
   const res = await callAppRoute(t, '/api/ai/analyze-meal', () => import('@/app/api/ai/analyze-meal/route'), {
     mode: 'analyze', ...(text ? { textPrompt: text } : {}), ...(urls.length ? { imageDataUrls: urls } : {}),
+    ...(slotId ? { traineeId: t.id, date: mealDate, mealSlotId: slotId, proposeOnly: true } : {}),
   });
   const json = res.json;
   if (res.status === 429) return fail('UNAVAILABLE', safeText(json.error, 200) || 'AI quota reached for now. Try again later or add the foods with search_food.');
@@ -167,7 +216,10 @@ export async function analyzeMealForAgent(
   const analysisId = items.length
     ? signScopedBlob(
         PROPOSAL_SCOPE,
-        { tid: t.id, photo, items, at: now.getTime(), ...(paths.length ? { im: paths } : {}) } satisfies Proposal,
+        {
+          tid: t.id, photo, items, at: now.getTime(), ...(paths.length ? { im: paths } : {}),
+          ...(text ? { pr: text.slice(0, 200) } : {}), ...(json.engine ? { e: safeText(json.engine, 40) } : {}),
+        } satisfies Proposal,
         PROPOSAL_TTL_S
       )
     : undefined;
@@ -305,6 +357,8 @@ export async function correctMealAnalysisForAgent(
     ...(history.length ? { correctionHistory: history.map((h) => ({ beforeNames: h.b, prompt: h.p })) } : {}),
     ...(imageUrls.length ? { imageDataUrls: imageUrls } : {}),
     ...(newUrls.length ? { contextParams: { correctionPhotoUrls: newUrls } } : {}),
+    // A logged meal: same meal context as the app's correction (its history timeline), but the route writes nothing.
+    ...(replaceRef ? { traineeId: t.id, date: replaceRef.d, mealSlotId: replaceRef.s, proposeOnly: true } : {}),
   });
   const json = res.json;
   if (res.status === 429) return fail('UNAVAILABLE', safeText(json.error, 200) || 'AI quota reached for now. Fix the items with update_food_item instead.');
@@ -332,6 +386,7 @@ export async function correctMealAnalysisForAgent(
       ...(im.length ? { im } : {}),
       h: nextHistory,
       ...(replaceRef ? { r: replaceRef } : {}),
+      ...(json.engine ? { e: safeText(json.engine, 40) } : {}),
     } satisfies Proposal,
     PROPOSAL_TTL_S
   );
@@ -492,6 +547,7 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
         let photosNote: string | undefined;
         let agentUploads = t.agentUploads;
         let photoFields: Partial<LoggedMealEntry> = {};
+        let photoMetasForHistory: ReturnType<typeof mergeMealPhotoStore>['metas'] = [];
         if (attachPhotos && proposal.im?.length) {
           if (checkAgentCall(t, ctx, 'media:write', now.getTime())) {
             photosNote = 'Photos were not attached: this connection has no permission to change meal photos.';
@@ -499,7 +555,11 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
             const plan = planPhotoAttach(t, traineeId, proposal.im, resolveMealPhotos(existing));
             photosAttached = plan.attachedPaths.length;
             if (photosAttached > 0) {
-              photoFields = { photoDataUrls: plan.urls, photoDataUrl: plan.urls[0] };
+              // Same photo store + metas the app's AI route writes, so the meal history can show this event's photos.
+              // The history entry itself only keeps the hashes (no image data, no URLs).
+              const store = mergeMealPhotoStore(existing?.photoStore, plan.attachedPaths.map((p) => ({ dataUrl: imageViewUrl(p) })));
+              photoMetasForHistory = store.metas;
+              photoFields = { photoDataUrls: plan.urls, photoDataUrl: plan.urls[0], photoStore: store.photoStore, photoMetas: store.metas };
               const handed = new Set(plan.attachedPaths);
               agentUploads = (t.agentUploads || []).filter((e) => !handed.has(e.path));
             }
@@ -517,11 +577,22 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
               kind: 'ai_adjust', actorId: t.id, actorName: t.name, actorRole: 'trainee',
               summary: `תוקן דרך סוכן AI (תיקון ארוחה): ${lastCorrection.slice(0, 100)}`,
               // Same field the app records, so a later correction (app or agent) sees this one in its history.
-              ...(lastCorrection ? { aiDetail: { mode: 'adjust' as const, adjustmentPrompt: lastCorrection.slice(0, 400) } } : {}),
+              aiDetail: {
+                mode: 'adjust' as const,
+                ...(lastCorrection ? { adjustmentPrompt: lastCorrection.slice(0, 200) } : {}),
+                ...(proposal.e ? { engine: proposal.e } : {}),
+                ...(photoMetasForHistory.length ? { photos: photoMetasForHistory } : {}),
+              },
             }
           : {
-              kind: 'manual_add', actorId: t.id, actorName: t.name, actorRole: 'trainee',
+              kind: 'ai_analyze', actorId: t.id, actorName: t.name, actorRole: 'trainee',
               summary: `נוסף דרך סוכן AI (ניתוח ארוחה): ${fresh.map((f) => f.name).join(', ').slice(0, 120)}`,
+              aiDetail: {
+                mode: proposal.photo ? ('photo' as const) : ('text' as const),
+                ...(proposal.pr ? { prompt: proposal.pr.slice(0, 200) } : {}),
+                ...(proposal.e ? { engine: proposal.e } : {}),
+                ...(photoMetasForHistory.length ? { photos: photoMetasForHistory } : {}),
+              },
             });
         const baseMeal: LoggedMealEntry = { ...(existing ?? { mealSlotId: slotId, items: [], updatedAt: '' }), mealSlotId: slotId, items: nextItems, history, updatedAt: now.toISOString(), ...photoFields };
         const meal = clearedCoach ? acknowledgeCoachEdits(baseMeal) : baseMeal;
@@ -583,7 +654,16 @@ export async function recommendMealForAgent(traineeId: string, input: RecommendI
       why_it_fits: safeText(o.whyItFits, 240),
       items: items.map(view),
       totals: totalsOf(items.map((c) => ({ macros: c.m }) as LoggedFoodItem)),
-      analysis_id: items.length ? signScopedBlob(PROPOSAL_SCOPE, { tid: t.id, photo: false, items, at: now.getTime() } satisfies Proposal, PROPOSAL_TTL_S) : undefined,
+      analysis_id: items.length
+        ? signScopedBlob(
+            PROPOSAL_SCOPE,
+            {
+              tid: t.id, photo: false, items, at: now.getTime(),
+              ...(o.title ? { pr: safeText(o.title, 200) } : {}), ...(res.json.engine ? { e: safeText(res.json.engine, 40) } : {}),
+            } satisfies Proposal,
+            PROPOSAL_TTL_S
+          )
+        : undefined,
     };
   });
   return {

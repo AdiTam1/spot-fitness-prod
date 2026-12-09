@@ -45,7 +45,7 @@ const realFetch = globalThis.fetch;
 
 /** Every Gemini request (its parts) and the answer the next ones get. */
 const geminiRequests: Part[][] = [];
-type StubItem = { name: string; grams: number; calories: number; protein?: number; carbs?: number; fat?: number };
+type StubItem = { name: string; grams: number; calories: number; protein?: number; carbs?: number; fat?: number; raw?: Record<string, unknown> };
 let geminiItems: StubItem[] = [{ name: 'פסטה ברוטב עגבניות', grams: 200, calories: 300 }];
 
 function geminiAnswer() {
@@ -63,6 +63,7 @@ function geminiAnswer() {
       inputConfidence: 'reported',
       per100g: { calories: it.calories * f, protein: protein * f, carbs: carbs * f, fat: fat * f },
       macros: { calories: it.calories, protein, carbs, fat },
+      ...(it.raw || {}),
     };
   });
   return { summary: 'stub', items };
@@ -419,5 +420,77 @@ describe('MCP: correct_meal_analysis and photos on commit', () => {
     assert.match((await call(user.token, 'correct_meal_analysis', { analysis_id: id, text: 'x', item_ids: ['a'] })).text, /INVALID_INPUT/);
     assert.match((await call(user.token, 'correct_meal_analysis', { analysis_id: `${id.slice(0, -2)}xx`, text: 'x' })).text, /INVALID_INPUT/);
     assert.equal(geminiRequests.length, before, 'invalid input never reaches the AI');
+  });
+});
+
+describe('MCP parity: per-item AI data, history kind, meal context (spec items 4-6)', () => {
+  it('commit keeps unit, quantity, input confidence, fromUserText and up to 20 components', async () => {
+    const user = await makeUser();
+    const comps = Array.from({ length: 20 }, (_, i) => ({
+      name: `רכיב ${i + 1}`, unitLabel: '10 גרם', quantity: 1, grams: 10, inputConfidence: 'visual-estimate', componentRole: 'ingredient',
+      per100g: { calories: 100, protein: 5, carbs: 10, fat: 4 }, macros: { calories: 10, protein: 0.5, carbs: 1, fat: 0.4 },
+    }));
+    geminiItems = [{ name: 'קערת פוקי', grams: 200, calories: 200, raw: { unitLabel: 'קערה (200 גרם)', quantity: 1, inputConfidence: 'reported', fromUserText: true, components: comps } }];
+    const an = await call(user.token, 'analyze_meal', { text: 'קערת פוקי אחת' });
+    assert.equal(an.isError, false, an.raw);
+    const c = await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    assert.equal(c.isError, false, c.raw);
+    const item = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId].items[0];
+    assert.notEqual(item.unitLabel, 'גרם', 'the serving unit the route produced survives the proposal');
+    assert.match(item.unitLabel, /200 גרם/);
+    assert.equal(item.quantity, 1);
+    assert.equal(item.inputConfidence, 'reported');
+    assert.equal(item.fromUserText, true);
+    assert.equal(item.components?.length, 20, 'was cut to 12 before');
+  });
+
+  it('components beyond the cap are cut and the parent is re-summed from what is kept', async () => {
+    const { proposalRoundTripForTests } = await import('../mcpAi');
+    const comp = (i: number) => ({ id: `c${i}`, name: `רכיב ${i}`, unitLabel: 'גרם', quantity: 10, grams: 10, source: 'ai-text' as const, macros: { calories: 10, protein: 1, carbs: 1, fat: 0.5 } });
+    const parent = { id: 'p', name: 'מנה', unitLabel: 'מנה', quantity: 1, grams: 250, source: 'ai-text' as const, macros: { calories: 250, protein: 25, carbs: 25, fat: 12.5 }, components: Array.from({ length: 25 }, (_, i) => comp(i)) };
+    const out = proposalRoundTripForTests(parent);
+    assert.equal(out.components?.length, 20);
+    assert.equal(out.macros.calories, 200);
+    assert.equal(out.grams, 200);
+    assert.equal(out.unitLabel, 'גרם', 'a re-summed parent falls back to grams');
+    assert.equal(out.per100g?.calories, 100);
+  });
+
+  it('the commit is an ai_analyze history event with a short prompt, the engine and photo hashes only', async () => {
+    const user = await makeUser();
+    const img = await upload(user);
+    geminiItems = [{ name: 'שקשוקה', grams: 250, calories: 280 }];
+    const longText = 'שקשוקה עם שתי ביצים '.repeat(20).slice(0, 400);
+    const an = await call(user.token, 'analyze_meal', { text: longText, image_ids: [img] });
+    await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const meal = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId];
+    const ev = meal.history![0];
+    assert.equal(ev.kind, 'ai_analyze');
+    assert.equal(ev.aiDetail?.mode, 'photo');
+    assert.ok((ev.aiDetail?.prompt || '').length > 0 && (ev.aiDetail?.prompt || '').length <= 200);
+    assert.ok(ev.aiDetail?.engine);
+    assert.equal(ev.aiDetail?.photos?.length, 1);
+    assert.doesNotMatch(JSON.stringify(ev), /base64|\/api\/media|trainees\//, 'no image data or URLs in history');
+    const hash = ev.aiDetail!.photos![0].hash;
+    assert.ok(meal.photoStore?.[hash], 'the photo store resolves the hash, like after an app analysis');
+  });
+
+  it('analyze_meal with meal_slot_id sees what is already logged there and writes nothing', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'חביתה', grams: 120, calories: 200 }];
+    const an0 = await call(user.token, 'analyze_meal', { text: 'חביתה' });
+    await call(user.token, 'commit_ai_analysis', { analysis_id: an0.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const before = JSON.stringify((await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId]);
+
+    geminiItems = [{ name: 'לחם מחמצת', grams: 60, calories: 150 }];
+    const an = await call(user.token, 'analyze_meal', { text: 'ועוד פרוסת לחם', meal_slot_id: slotId });
+    assert.equal(an.isError, false, an.raw);
+    const prompt = textOf(lastRequest());
+    assert.match(prompt, /אל תכפיל פריטים שכבר רשומים/);
+    assert.match(prompt, /חביתה/);
+    const t = (await store.getSingleTraineeFromServer(user.id))!;
+    assert.equal(JSON.stringify(t.logs[today()].meals[slotId]), before, 'the route did not write the proposal');
+    assert.equal((t.pendingAiJobs || []).length, 0);
+    assert.match((await call(user.token, 'analyze_meal', { text: 'x', meal_slot_id: slotId, date: '2026-13-40' })).text, /INVALID_INPUT/);
   });
 });

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { readJsonBounded } from '@/lib/boundedBody';
-import { MAX_ITEM_GRAMS, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
+import { MAX_AI_COMPONENTS, MAX_ITEM_GRAMS, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import { createChargedCaller } from '@/lib/chargedCall';
 import { parsePrepFields } from '@/lib/prepState';
 import { waitUntil } from '@vercel/functions';
@@ -460,7 +460,7 @@ function mapSingleRawGeminiItem(
   const rawComponents =
     allowComponents && Array.isArray(it.components) && it.components.length > 0
       ? (it.components as Record<string, unknown>[])
-          .slice(0, 20)
+          .slice(0, MAX_AI_COMPONENTS)
           .map((comp, cIdx) =>
             mapSingleRawGeminiItem(comp, sourceType, modelName, false, cIdx)
           )
@@ -670,6 +670,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       clarificationQuestions: incomingClarificationQuestions,
       clarificationAnswers: incomingClarificationAnswers,
       dryRun: bodyDryRun,
+      proposeOnly: bodyProposeOnly,
       backgroundJob,
     } = body as {
       mode?:
@@ -698,6 +699,8 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       clarificationQuestions?: AiClarificationQuestion[];
       clarificationAnswers?: AiClarificationAnswer[];
       dryRun?: boolean;
+      /** Analyse with the meal's context (date + slot) but write nothing: the caller saves after the user agreed (MCP). */
+      proposeOnly?: boolean;
       backgroundJob?: {
         jobId: string;
         traineeId: string;
@@ -723,6 +726,8 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
     }
 
     const isDryRun = Boolean(bodyDryRun && sessionUser.role === 'admin');
+    // Only ever prevents a write, so any signed-in caller may ask for it. Never combined with a background job.
+    const isProposeOnly = bodyProposeOnly === true && !backgroundJob;
     const resolvedDate = sanitizeText(backgroundJob?.date || bodyDate || '', 20);
     const resolvedSlotId = sanitizeText(
       backgroundJob?.mealSlotId || bodyMealSlotId || '',
@@ -1325,7 +1330,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       const targetSlotId = authorizedBgJob?.mealSlotId || resolvedSlotId;
       const targetSlotName = authorizedBgJob?.mealSlotName || 'ארוחה';
 
-      if (isDryRun || !targetTid || !targetDate || !targetSlotId) return undefined;
+      if (isDryRun || isProposeOnly || !targetTid || !targetDate || !targetSlotId) return undefined;
 
       const nowIso = new Date().toISOString();
       const nowTime = new Date().toLocaleTimeString('he-IL', {

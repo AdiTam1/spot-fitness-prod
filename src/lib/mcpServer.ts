@@ -701,10 +701,12 @@ function registerAiMediaTools(
       {
         title: 'Analyze a meal with the SPOT AI',
         description:
-          'Runs the app\'s own meal analysis (same AI, catalog grounding and daily quota as the user\'s phone) on a text description and/or up to 4 images (image_id from upload_image) and RETURNS a proposal; nothing is saved. Use it for a meal described in free text or shown in a photo, or a dish without known grams. Not for: a saved meal of the user (log_saved_meal), one known food with grams (search_food + add_food_item, no AI quota), fixing a result you already have (correct_meal_analysis). Show the items and totals to the user, then call commit_ai_analysis with the analysis_id (pass it back unchanged); it also attaches the analysed photos to the meal. If clarification_questions come back, ask the user and call this tool again with the answers added to the text. AI results are estimates: say so. Text up to 600 chars.',
+          'Runs the app\'s own meal analysis (same AI, catalog grounding and daily quota as the user\'s phone) on a text description and/or up to 4 images (image_id from upload_image) and RETURNS a proposal; nothing is saved. Use it for a meal described in free text or shown in a photo, or a dish without known grams. Not for: a saved meal of the user (log_saved_meal), one known food with grams (search_food + add_food_item, no AI quota), fixing a result you already have (correct_meal_analysis). Show the items and totals to the user, then call commit_ai_analysis with the analysis_id (pass it back unchanged); it also attaches the analysed photos to the meal. If clarification_questions come back, ask the user and call this tool again with the answers added to the text. When you know the meal it goes to, pass meal_slot_id (+ date): the analysis then sees what is already logged there and does not propose it twice (nothing is saved). AI results are estimates: say so. Text up to 600 chars.',
         inputSchema: {
           text: z.string().max(600).optional().describe('What the user ate, in the user\'s words (Hebrew is best)'),
           image_ids: z.array(z.string().min(10).max(200)).max(4).optional(),
+          meal_slot_id: z.string().min(1).max(60).optional().describe('slot_id (from get_day) of the meal this goes to: context only, nothing is saved'),
+          date: z.string().optional().describe(DATE_DESC),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },

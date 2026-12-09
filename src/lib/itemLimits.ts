@@ -16,6 +16,8 @@ export const MAX_ITEM_QUANTITY = 1000;
 /** the weight one serving unit ("slice", "bowl") may be defined with. */
 export const MAX_UNIT_GRAMS = MAX_ITEM_GRAMS;
 export const MAX_ITEM_NAME_CHARS = 200;
+/** components of one AI-analysed item (one level): the analyze-meal route and MCP proposals cut at the same number. */
+export const MAX_AI_COMPONENTS = 20;
 
 /**
  * Recipes (saved dishes) describe a whole pot, not a portion, so they are bigger by design.
