@@ -220,6 +220,14 @@ export async function canSessionAccessMediaPath(
   return authorizeTraineeAccess(ownerTraineeId);
 }
 
+/** Storage seam for in-process tests (the local-file store has no object storage). Never set in production. */
+let mealMediaDownloadOverride: ((objectPath: string) => Promise<{ buffer: Buffer; mime: string } | null>) | null = null;
+export function setMealMediaDownloadForTests(
+  fn: ((objectPath: string) => Promise<{ buffer: Buffer; mime: string } | null>) | null
+) {
+  mealMediaDownloadOverride = fn;
+}
+
 export async function downloadMealMediaFromStorage(objectPath: string): Promise<{
   ok: boolean;
   buffer?: Buffer;
@@ -232,6 +240,10 @@ export async function downloadMealMediaFromStorage(objectPath: string): Promise<
 }> {
   if (!isValidMediaObjectPath(objectPath)) {
     return { ok: false, error: 'נתיב קובץ אינו תקין' };
+  }
+  if (mealMediaDownloadOverride) {
+    const hit = await mealMediaDownloadOverride(objectPath);
+    return hit ? { ok: true, buffer: hit.buffer, mimeType: hit.mime } : { ok: false, notFound: true };
   }
 
   const cfg = getR2Config();

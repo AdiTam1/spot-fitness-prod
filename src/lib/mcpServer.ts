@@ -54,7 +54,7 @@ import {
   markCoachEditsSeenForAgent, markMealChatReadForAgent, sendMealChatMessageForAgent,
 } from '@/lib/mcpChat';
 import { addMealPhotoForAgent, getMealPhotoForAgent, getMealPhotosForAgent, removeMealPhotoForAgent, setMealPhotoNoteForAgent } from '@/lib/mcpPhotos';
-import { analyzeMealForAgent, commitAiAnalysisForAgent, learnFoodPreferenceForAgent, recommendMealForAgent, searchFoodByBarcodePhotoForAgent } from '@/lib/mcpAi';
+import { analyzeMealForAgent, commitAiAnalysisForAgent, correctMealAnalysisForAgent, learnFoodPreferenceForAgent, recommendMealForAgent, searchFoodByBarcodePhotoForAgent } from '@/lib/mcpAi';
 
 export type McpToolName =
   | 'log_water'
@@ -88,6 +88,7 @@ export type McpToolName =
   | 'get_image'
   | 'analyze_meal'
   | 'commit_ai_analysis'
+  | 'correct_meal_analysis'
   | 'search_food_by_barcode_photo'
   | 'get_meal_chat'
   | 'get_coach_edits'
@@ -663,10 +664,10 @@ function registerAiMediaTools(
       {
         title: 'Upload an image',
         description:
-          'Hand over one image of the user as base64 and get back an image_id. Next step by purpose: log the food in a meal photo -> analyze_meal; keep a photo on a meal already logged -> add_meal_photo; a barcode -> read the digits yourself and call search_food (search_food_by_barcode_photo only if you cannot); a nutrition label -> read the values and use upsert_custom_food or add_food_item per_100g. Send the image once, not again for every call. JPEG, PNG, WebP or HEIC, up to 1.5 MB: always resize to 1280 px on the long side and JPEG first (a phone photo is then about 0.3 MB). Up to 40 uploads a day, failed attempts included; never resend a file that was refused. The server checks the real file type.',
+          'Hand over one image of the user as base64 and get back an image_id. Next step by purpose: log the food in a meal photo -> analyze_meal (commit_ai_analysis then attaches it to the meal); new photo for a correction -> correct_meal_analysis; keep a photo on a meal already logged -> add_meal_photo; a barcode -> read the digits yourself and call search_food (search_food_by_barcode_photo only if you cannot); a nutrition label -> read the values and use upsert_custom_food or add_food_item per_100g. Send the image once, not again for every call. JPEG, PNG, WebP or HEIC, up to 1.5 MB: always resize to 1280 px on the long side and JPEG first (a phone photo is then about 0.3 MB). Up to 40 uploads a day, failed attempts included; never resend a file that was refused. The server checks the real file type.',
         inputSchema: {
           data_base64: z.string().min(100).describe('Base64 of the image bytes (a data: URL is also accepted)'),
-          purpose: z.enum(['general', 'chat', 'meal']).optional().describe('general (default): for analysis and barcode reading, deleted after a day. chat: an image you will attach to a message to the coach. meal: a photo to attach to a logged meal. The purpose cannot be changed later; upload again for another use.'),
+          purpose: z.enum(['general', 'chat', 'meal']).optional().describe('general (default): for analysis, corrections and barcode reading; deleted after a day unless commit_ai_analysis attached it to a meal. chat: an image you will attach to a message to the coach. meal: a photo to attach to a logged meal. The purpose cannot be changed later; upload again for another use.'),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
       },
@@ -700,7 +701,7 @@ function registerAiMediaTools(
       {
         title: 'Analyze a meal with the SPOT AI',
         description:
-          'Runs the app\'s own meal analysis (same AI, catalog grounding and daily quota as the user\'s phone) on a text description and/or up to 4 images (image_id from upload_image) and RETURNS a proposal; nothing is saved. Use it for a meal described in free text or shown in a photo, or a dish without known grams. Not for: a saved meal of the user (log_saved_meal), one known food with grams (search_food + add_food_item, no AI quota). Show the items and totals to the user, then call commit_ai_analysis with the analysis_id (pass it back unchanged). If clarification_questions come back, ask the user and call this tool again with the answers added to the text. AI results are estimates: say so. Text up to 600 chars.',
+          'Runs the app\'s own meal analysis (same AI, catalog grounding and daily quota as the user\'s phone) on a text description and/or up to 4 images (image_id from upload_image) and RETURNS a proposal; nothing is saved. Use it for a meal described in free text or shown in a photo, or a dish without known grams. Not for: a saved meal of the user (log_saved_meal), one known food with grams (search_food + add_food_item, no AI quota), fixing a result you already have (correct_meal_analysis). Show the items and totals to the user, then call commit_ai_analysis with the analysis_id (pass it back unchanged); it also attaches the analysed photos to the meal. If clarification_questions come back, ask the user and call this tool again with the answers added to the text. AI results are estimates: say so. Text up to 600 chars.',
         inputSchema: {
           text: z.string().max(600).optional().describe('What the user ate, in the user\'s words (Hebrew is best)'),
           image_ids: z.array(z.string().min(10).max(200)).max(4).optional(),
@@ -708,6 +709,25 @@ function registerAiMediaTools(
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },
       async (a) => guarded('analyze_meal', deps, async () => asToolResult('analyze_meal', await analyzeMealForAgent(traineeId, a, ctx), deps, (r) => `${(r.items as unknown[]).length} items proposed. ${r.note}`))
+    );
+    server.registerTool(
+      'correct_meal_analysis',
+      {
+        title: 'Correct an AI meal analysis',
+        description:
+          'The app\'s "correct with AI" (same AI, grounding and daily quota as the correction dialog in the app): the user says what is wrong with an AI result and SPOT re-analyses it. Source, exactly one: analysis_id of a proposal not saved yet (from analyze_meal, recommend_meal or an earlier correction), or meal_slot_id (+ date) of a meal already in the diary. Give text (what is wrong, in the user\'s words: "the rice is 120 g", "that is liver, not beets", "no oil") and/or up to 4 NEW image_ids (upload_image), e.g. a missed item, another angle that shows the amount, a nutrition label. The original photos are sent along automatically. Optional: item_indexes (analysis_id) or item_ids (logged meal, from get_day) to change only those items; the rest stay locked. RETURNS a new proposal of the WHOLE meal; nothing is saved. Show it, and after the user agreed call commit_ai_analysis with the new analysis_id: for a proposal it adds the items as usual; for a logged meal it REPLACES that meal\'s items (same meal_slot_id and date; the old version stays in the meal history). Use it when the user disputes several items or the identification itself. Not for: one item with known new grams or values (update_food_item, no AI quota), removing one item (remove_food_item), a new meal (analyze_meal). Text up to 500 chars. AI results are estimates: say so.',
+        inputSchema: {
+          analysis_id: z.string().min(20).max(60000).optional().describe('A proposal to correct (not saved yet). Omit when correcting a logged meal.'),
+          meal_slot_id: z.string().min(1).max(60).optional().describe('slot_id (from get_day) of a logged meal to correct. Omit when correcting an analysis_id.'),
+          date: z.string().optional().describe(DATE_DESC),
+          text: z.string().max(500).optional().describe('What is wrong, in the user\'s words (Hebrew is best)'),
+          image_ids: z.array(z.string().min(10).max(200)).max(4).optional().describe('New photos for this correction (from upload_image)'),
+          item_indexes: z.array(z.number().int().min(0).max(40)).max(40).optional().describe('analysis_id only: indexes of the items to change'),
+          item_ids: z.array(z.string().min(1).max(80)).max(40).optional().describe('Logged meal only: item ids (from get_day) to change'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      async (a) => guarded('correct_meal_analysis', deps, async () => asToolResult('correct_meal_analysis', await correctMealAnalysisForAgent(traineeId, a, ctx), deps, (r) => `${(r.items as unknown[]).length} items in the corrected proposal. ${r.note}`))
     );
     if (scopes.includes('foods:read')) {
       server.registerTool(
@@ -754,7 +774,7 @@ function registerAiMediaTools(
         {
           title: 'Save an analysed meal to the diary',
           description:
-            'Adds the items of an analyze_meal proposal to a meal slot (slot_id from get_day). Pass analysis_id unchanged; optionally item_indexes to save only some items. Use a NEW unique idempotency_key per save. The change stays in the meal history, so the user can restore it in the app. Only after the user agreed.',
+            'Saves a proposal (analyze_meal, recommend_meal or correct_meal_analysis) to a meal slot (slot_id from get_day). Pass analysis_id unchanged; optionally item_indexes to save only some items. A correct_meal_analysis proposal of a logged meal REPLACES that meal\'s items instead (same meal_slot_id and date, no item_indexes; MEAL_CHANGED if the meal changed since: correct again). The photos the analysis was made from are attached to the meal like in the app (max 8 per meal; attach_photos=false to skip), so do not upload them again for add_meal_photo. Use a NEW unique idempotency_key per save. The change stays in the meal history, so the user can restore it in the app. Only after the user agreed.',
           inputSchema: {
             analysis_id: z.string().min(20).max(60000),
             meal_slot_id: z.string().min(1).max(60),
@@ -762,10 +782,12 @@ function registerAiMediaTools(
             date: z.string().optional().describe(DATE_DESC),
             item_indexes: z.array(z.number().int().min(0).max(40)).max(40).optional(),
             meal_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+            attach_photos: z.boolean().optional().describe('Default true: attach the analysed photos to the meal'),
+            coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error'),
           },
           annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         },
-        async (a) => guarded('commit_ai_analysis', deps, async () => asToolResult('commit_ai_analysis', await commitAiAnalysisForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already saved.' : `Saved ${(r.added as unknown[]).length} items.`)))
+        async (a) => guarded('commit_ai_analysis', deps, async () => asToolResult('commit_ai_analysis', await commitAiAnalysisForAgent(traineeId, a, ctx), deps, (r) => (r.replayed ? 'Already saved.' : `${r.replaced ? 'Meal replaced with the correction' : 'Saved'}: ${(r.added as unknown[]).length} new items, ${r.photos_attached} photos attached.${r.photos_note ? ` ${r.photos_note}` : ''}`)))
       );
     }
   }

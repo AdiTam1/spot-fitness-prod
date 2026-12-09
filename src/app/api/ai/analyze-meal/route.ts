@@ -2104,7 +2104,25 @@ ${nonSkippedPairs
           { status: 400 }
         );
       }
-      if (!cleanAdjustment && !hasRealImage) {
+      // Images the user added WITH this correction (the rest are the meal's original photos, sent as context).
+      // Older clients do not send the list: then every image counts as new, as before.
+      const correctionPhotoSet = new Set(
+        (Array.isArray(contextParams?.correctionPhotoUrls) ? contextParams!.correctionPhotoUrls : [])
+          .filter((u): u is string => typeof u === 'string' && u.length > 0)
+          .slice(0, 8)
+      );
+      const marksNewPhotos = correctionPhotoSet.size > 0;
+      const isNewCorrectionPhoto = (img: ValidatedAiImage) =>
+        !marksNewPhotos || correctionPhotoSet.has(img.rawDataUrl);
+      const newCorrectionPhotoCount = validatedImages.filter(isNewCorrectionPhoto).length;
+      if (marksNewPhotos) {
+        pushTraceStep(
+          'correction_photos',
+          `${newCorrectionPhotoCount} תמונות חדשות לתיקון, ${validatedImages.length - newCorrectionPhotoCount} תמונות מקוריות כהקשר`,
+          newCorrectionPhotoCount > 0 ? 'ok' : 'warn'
+        );
+      }
+      if (!cleanAdjustment && newCorrectionPhotoCount === 0) {
         return NextResponse.json(
           { error: 'יש לכתוב מה לתקן בארוחה או לצרף תמונה מעודכנת' },
           { status: 400 }
@@ -2213,11 +2231,27 @@ ${
 ${JSON.stringify(cleanBaseItems)}
 ${historyBlock}`;
 
+        const originalPhotoCount = validatedImages.length - newCorrectionPhotoCount;
+        // Only when the client marked which photos are new: older clients always send the meal's original photos,
+        // which must not be presented to the model as new evidence.
+        const correctionPhotosBlock =
+          marksNewPhotos && newCorrectionPhotoCount > 0
+            ? `\nתמונות חדשות לתיקון: המתאמן צירף ${newCorrectionPhotoCount} תמונות חדשות יחד עם התיקון (מסומנות "תמונה חדשה לתיקון")${
+                originalPhotoCount > 0
+                  ? `, ובנוסף נשלחו ${originalPhotoCount} התמונות המקוריות שמהן הארוחה כבר נותחה (מסומנות "תמונה מקורית" — הקשר בלבד, אל תספור שוב את מה שכבר מופיע ברשימה)`
+                  : ''
+              }.
+- התמונות החדשות הן ראיה עדכנית: זהה מה הן מראות (מנה או פריט שלא נרשמו, זווית נוספת שמבהירה כמות, מה שנשאר בצלחת, תווית ערכים של מוצר) ועדכן את הארוחה בהתאם, יחד עם הוראת הטקסט אם יש.
+- בסתירה בין תמונה חדשה לתמונה מקורית — התמונה החדשה גוברת. בסתירה בין תמונה להוראת טקסט מפורשת — הטקסט גובר.
+- תווית ערכים תזונתיים קריאה בתמונה חדשה = ערכי per100g מחייבים לאותו מוצר.
+- פריטים שהתמונות החדשות וההוראה לא נוגעים בהם — השאר בדיוק כמו שהם.\n`
+            : '';
         const adjustInstruction = `אתה תזונאי קליני וספורט מומחה בישראל.
 המתאמן מבקש לתקן, להחליף, להסיר או לעדכן ארוחה שכבר פוענחה.
 ${scopedPromptBlock}
 ${mealTimelineForAdj ? `\nהיסטוריית השליחות והעריכות הכללית של הארוחה:\n${mealTimelineForAdj}\n` : ''}
-${cleanAdjustment ? `הוראת התיקון של המתאמן (עובדה מחייבת — עדיפות עליונה!): "${cleanAdjustment}"` : ''}
+${cleanAdjustment ? `הוראת התיקון של המתאמן (עובדה מחייבת — עדיפות עליונה!): "${cleanAdjustment}"` : 'המתאמן לא כתב הוראת תיקון — התיקון הוא התמונות החדשות שצירף בלבד.'}
+${correctionPhotosBlock}
 ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : ''}${traineeProfileContext ? `\n\n${traineeProfileContext}` : ''}${customFoodsHint}
 
 כללי חובה להבנת כוונת התיקון (החלפה / הסרה / שימור / מנות מורכבות):
@@ -2253,7 +2287,12 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
 }`;
         const parts: GeminiPart[] = [{ text: adjustInstruction }];
         validatedImages.forEach((img, idx) => {
-          parts.push({ text: `תמונה מהארוחה ${idx + 1}: ${img.angleLabel}` });
+          const label = !marksNewPhotos
+            ? 'תמונה מהארוחה'
+            : isNewCorrectionPhoto(img)
+            ? 'תמונה חדשה לתיקון'
+            : 'תמונה מקורית (הקשר בלבד)';
+          parts.push({ text: `${label} ${idx + 1}: ${img.angleLabel}` });
           parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
         });
         recordSentPrompt(parts, imageTraceCtx);

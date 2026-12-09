@@ -20,10 +20,13 @@ import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
 import { MAX_ITEM_GRAMS } from '@/lib/itemLimits';
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import {
-  agentWrite, dayTotalsAll, dayWindow, emptyDay, fail, fingerprint, isValidDateKey, loadForRead, NO_DAYS, projectItem, r1, safeText, totalsOf,
+  agentWrite, dayTotalsAll, dayWindow, emptyDay, fail, fingerprint, guardFail, isValidDateKey, loadForRead, NO_DAYS, projectItem, r1, safeText, totalsOf,
   type DiaryResult,
 } from '@/lib/mcpDiary';
 import { imageViewUrl, loadStoredImage, ownImagePath } from '@/lib/mcpMedia';
+import { checkAgentCall } from '@/lib/mcpGuard';
+import { acknowledgeCoachEdits, coachEditGate } from '@/lib/mcpCoachEdits';
+import { resolveMealPhotos } from '@/lib/mealHistory';
 import { searchFoodForAgent } from '@/lib/mcpDiary';
 import { consumeRoleRateLimit, refundRoleRateLimit } from '@/lib/roleRateLimit';
 import { cleanGeminiKey, callGeminiJson, GEMINI_VISION_MODELS } from '@/lib/geminiClient';
@@ -31,6 +34,12 @@ import { normalizeBarcodeInput } from '@/lib/barcode';
 
 const MAX_IMAGES = 4;
 const MAX_TEXT = 600;
+/** Same limits as the app's own correction dialog / adjust-meal route. */
+const MAX_CORRECTION_TEXT = 500;
+const MAX_ROUTE_IMAGES = 8;
+const MAX_MEAL_PHOTOS = 8;
+const MAX_CORRECTION_HISTORY = 6;
+const MAX_CORRECTION_BASE_ITEMS = 30;
 const PROPOSAL_TTL_S = 30 * 60;
 const PROPOSAL_SCOPE = 'mcp-ai-proposal';
 
@@ -38,7 +47,18 @@ interface CompactItem {
   n: string; g: number; m: MacroTargets; p?: MacroTargets; c?: string; ph?: boolean; q?: number; u?: string;
   k?: CompactItem[];
 }
-interface Proposal { tid: string; photo: boolean; items: CompactItem[]; at: number }
+interface Proposal {
+  tid: string;
+  photo: boolean;
+  items: CompactItem[];
+  at: number;
+  /** Storage paths of the images the proposal was made from: commit_ai_analysis attaches them to the meal. */
+  im?: string[];
+  /** Corrections already applied to this proposal (b: item names before, p: what the user asked), oldest first. */
+  h?: { b: string[]; p: string }[];
+  /** The proposal corrects a LOGGED meal: commit replaces that meal's items (d: date, s: slot, f: items fingerprint). */
+  r?: { d: string; s: string; f: string };
+}
 
 function macros(m: Partial<MacroTargets> | undefined): MacroTargets {
   return {
@@ -118,12 +138,13 @@ export async function analyzeMealForAgent(
   if (text.length > MAX_TEXT) return fail('INVALID_INPUT', `text is limited to ${MAX_TEXT} characters`);
   const rawIds = Array.isArray(input.image_ids) ? input.image_ids : [];
   if (rawIds.length > MAX_IMAGES) return fail('INVALID_INPUT', `At most ${MAX_IMAGES} images per analysis`);
-  const urls: string[] = [];
+  const paths: string[] = [];
   for (const id of rawIds) {
     const p = ownImagePath(traineeId, id);
     if (!p) return fail('INVALID_INPUT', 'image_ids must be ids returned by upload_image');
-    urls.push(imageViewUrl(p));
+    if (!paths.includes(p)) paths.push(p);
   }
+  const urls = paths.map(imageViewUrl);
   if (!text && urls.length === 0) return fail('INVALID_INPUT', 'Give text, image_ids, or both');
 
   const res = await callAppRoute(t, '/api/ai/analyze-meal', () => import('@/app/api/ai/analyze-meal/route'), {
@@ -144,7 +165,11 @@ export async function analyzeMealForAgent(
     : [];
   const photo = urls.length > 0;
   const analysisId = items.length
-    ? signScopedBlob(PROPOSAL_SCOPE, { tid: t.id, photo, items, at: now.getTime() } satisfies Proposal, PROPOSAL_TTL_S)
+    ? signScopedBlob(
+        PROPOSAL_SCOPE,
+        { tid: t.id, photo, items, at: now.getTime(), ...(paths.length ? { im: paths } : {}) } satisfies Proposal,
+        PROPOSAL_TTL_S
+      )
     : undefined;
   return {
     ok: true,
@@ -155,7 +180,175 @@ export async function analyzeMealForAgent(
     totals: totalsOf(items.map((c) => ({ macros: c.m }) as LoggedFoodItem)),
     ...(analysisId ? { analysis_id: analysisId, expires_in_minutes: PROPOSAL_TTL_S / 60 } : {}),
     ...(questions.length ? { clarification_questions: questions } : {}),
-    note: 'Nothing was saved. Show the user the items and totals; after they agree call commit_ai_analysis. If clarification_questions exist, ask the user and call analyze_meal again with the answers added to the text.',
+    note: 'Nothing was saved. Show the user the items and totals; after they agree call commit_ai_analysis (it also attaches the analysed photos to the meal). If the user says something is wrong, call correct_meal_analysis with this analysis_id. If clarification_questions exist, ask the user and call analyze_meal again with the answers added to the text.',
+  };
+}
+
+// ───────────────────────────── correction ─────────────────────────────
+
+/** Fingerprint of a logged meal's items: a correction proposal may only replace the exact version it was made from. */
+function mealItemsFingerprint(items: LoggedFoodItem[] | undefined): string {
+  return fingerprint((items || []).map((it) => [it.id, Math.round(Number(it.grams) || 0), Math.round(Number(it.macros?.calories) || 0), it.name]));
+}
+
+export interface CorrectInput {
+  analysis_id?: string;
+  meal_slot_id?: string;
+  date?: string;
+  text?: string;
+  image_ids?: string[];
+  item_indexes?: number[];
+  item_ids?: string[];
+}
+
+/**
+ * The app's "correct with AI" for agents: the same `/api/ai/analyze-meal` handler in `adjust-meal` mode the
+ * correction dialog uses (same prompt, grounding, quota, image validation). The source is either a proposal
+ * (analysis_id from analyze_meal / recommend_meal / an earlier correction) or a meal already in the diary. New images
+ * are marked as new for the model; the original photos are sent as context, like the app does. Nothing is saved: the
+ * answer is a new analysis_id for commit_ai_analysis (which replaces the logged meal's items when that was the source).
+ */
+export async function correctMealAnalysisForAgent(
+  traineeId: string,
+  input: CorrectInput,
+  ctx: AgentCallContext,
+  now: Date = new Date()
+): Promise<DiaryResult<Record<string, unknown>>> {
+  const fromProposal = typeof input.analysis_id === 'string' && input.analysis_id.length > 0;
+  const fromMeal = typeof input.meal_slot_id === 'string' && input.meal_slot_id.length > 0;
+  if (fromProposal === fromMeal) {
+    return fail('INVALID_INPUT', 'Give exactly one source: analysis_id (a proposal not saved yet) or meal_slot_id (+ date) of a meal already logged');
+  }
+  const text = typeof input.text === 'string' ? input.text.replace(/[\u0000-\u001f\u007f‪-‮⁦-⁩<>]/g, ' ').trim() : '';
+  if (text.length > MAX_CORRECTION_TEXT) return fail('INVALID_INPUT', `text is limited to ${MAX_CORRECTION_TEXT} characters`);
+  const rawIds = Array.isArray(input.image_ids) ? input.image_ids : [];
+  if (rawIds.length > MAX_IMAGES) return fail('INVALID_INPUT', `At most ${MAX_IMAGES} new images per correction`);
+  const newPaths: string[] = [];
+  for (const id of rawIds) {
+    const p = ownImagePath(traineeId, id);
+    if (!p) return fail('INVALID_INPUT', 'image_ids must be ids returned by upload_image');
+    if (!newPaths.includes(p)) newPaths.push(p);
+  }
+  if (!text && newPaths.length === 0) return fail('INVALID_INPUT', 'Say what is wrong (text), add new image_ids, or both');
+
+  const date = input.date ?? israelDateKey(now);
+  if (fromMeal && !isValidDateKey(date)) return fail('INVALID_INPUT', 'date must be YYYY-MM-DD');
+  const loaded = await loadForRead(traineeId, ctx, now, 'ai:use', fromMeal ? dayWindow(date, now) : NO_DAYS);
+  if (!loaded.ok) return loaded;
+  const t = loaded.t;
+  if (fromMeal) {
+    const denied = checkAgentCall(t, ctx, 'diary:read', now.getTime());
+    if (denied) return guardFail(denied);
+  }
+
+  let baseItems: LoggedFoodItem[];
+  let contextUrls: string[];
+  let priorPaths: string[] = [];
+  let history: { b: string[]; p: string }[] = [];
+  let replaceRef: Proposal['r'];
+  let wasPhoto = false;
+  let selectedIds: string[] | undefined;
+  if (fromProposal) {
+    if (input.item_ids?.length) return fail('INVALID_INPUT', 'item_ids is for a logged meal; for an analysis_id use item_indexes');
+    const proposal = verifyScopedBlob<Proposal>(PROPOSAL_SCOPE, input.analysis_id!);
+    if (!proposal || proposal.tid !== traineeId || !Array.isArray(proposal.items) || proposal.items.length === 0) {
+      return fail('INVALID_INPUT', 'analysis_id is invalid or expired. Run analyze_meal again.');
+    }
+    const seed = `${proposal.at}|${traineeId}`;
+    baseItems = proposal.items.map((c) => expand(c, proposal.photo, seed));
+    priorPaths = (proposal.im || []).map((p) => ownImagePath(traineeId, p)).filter((p): p is string => Boolean(p));
+    contextUrls = priorPaths.map(imageViewUrl);
+    history = Array.isArray(proposal.h) ? proposal.h : [];
+    replaceRef = proposal.r;
+    wasPhoto = proposal.photo;
+    if (input.item_indexes?.length) {
+      const idx = [...new Set(input.item_indexes)].filter((i) => Number.isInteger(i) && i >= 0 && i < baseItems.length);
+      if (!idx.length) return fail('INVALID_INPUT', 'item_indexes match no item of this analysis');
+      selectedIds = idx.map((i) => baseItems[i].id);
+    }
+  } else {
+    if (input.item_indexes?.length) return fail('INVALID_INPUT', 'item_indexes is for an analysis_id; for a logged meal use item_ids from get_day');
+    const slotId = safeText(input.meal_slot_id, 60);
+    const meal = t.logs?.[date]?.meals?.[slotId];
+    if (!meal || !Array.isArray(meal.items) || meal.items.length === 0) {
+      return fail('NOT_FOUND', 'That meal has no items to correct (see get_day). For a new meal use analyze_meal.');
+    }
+    baseItems = meal.items;
+    contextUrls = resolveMealPhotos(meal);
+    wasPhoto = contextUrls.length > 0 || meal.items.some((it) => it.source === 'ai-photo');
+    // Meal history is newest first; the route wants the last corrections oldest first.
+    history = (meal.history || [])
+      .filter((h) => h.aiDetail?.adjustmentPrompt)
+      .slice(0, MAX_CORRECTION_HISTORY)
+      .reverse()
+      .map((h) => ({ b: [], p: safeText(h.aiDetail!.adjustmentPrompt, 240) }));
+    replaceRef = { d: date, s: slotId, f: mealItemsFingerprint(meal.items) };
+    if (input.item_ids?.length) {
+      const known = new Set(meal.items.map((it) => it.id));
+      selectedIds = [...new Set(input.item_ids.map((id) => safeText(id, 80)))].filter((id) => known.has(id));
+      if (!selectedIds.length) return fail('INVALID_INPUT', 'item_ids match no item of that meal (see get_day)');
+    }
+  }
+
+  // The route corrects at most 30 base items and would silently drop the rest.
+  if (baseItems.length > MAX_CORRECTION_BASE_ITEMS) {
+    return fail('INVALID_INPUT', `More than ${MAX_CORRECTION_BASE_ITEMS} items cannot be corrected with AI at once; fix single items with update_food_item instead`);
+  }
+  const newUrls = newPaths.map(imageViewUrl);
+  // New images first, so they survive the route's 8-image cap; then the photos the meal / proposal was made from.
+  const imageUrls = [...new Set([...newUrls, ...contextUrls])].slice(0, MAX_ROUTE_IMAGES);
+  const res = await callAppRoute(t, '/api/ai/analyze-meal', () => import('@/app/api/ai/analyze-meal/route'), {
+    mode: 'adjust-meal',
+    baseItems,
+    ...(text ? { adjustmentPrompt: text } : {}),
+    ...(selectedIds ? { selectedTargetIds: selectedIds } : {}),
+    ...(history.length ? { correctionHistory: history.map((h) => ({ beforeNames: h.b, prompt: h.p })) } : {}),
+    ...(imageUrls.length ? { imageDataUrls: imageUrls } : {}),
+    ...(newUrls.length ? { contextParams: { correctionPhotoUrls: newUrls } } : {}),
+  });
+  const json = res.json;
+  if (res.status === 429) return fail('UNAVAILABLE', safeText(json.error, 200) || 'AI quota reached for now. Fix the items with update_food_item instead.');
+  if (res.status >= 400) {
+    const msg = safeText(json.error, 240) || 'The correction failed';
+    return fail(res.status < 500 ? 'INVALID_INPUT' : 'UNAVAILABLE', msg);
+  }
+  const items = (Array.isArray(json.items) ? (json.items as LoggedFoodItem[]) : []).slice(0, MAX_ITEMS_PER_MEAL).map((x) => compact(x));
+  if (items.length === 0) {
+    return fail('INVALID_INPUT', 'The correction removed every item. To empty a meal, remove the items with remove_food_item after the user confirmed.');
+  }
+  const photo = wasPhoto || newPaths.length > 0;
+  const im = [...new Set([...priorPaths, ...newPaths])].slice(0, MAX_MEAL_PHOTOS);
+  const nextHistory = [
+    ...history,
+    { b: baseItems.slice(0, 15).map((it) => safeText(it.name, 60)), p: safeText(text || `[${newPaths.length} new photos]`, 240) },
+  ].slice(-MAX_CORRECTION_HISTORY);
+  const analysisId = signScopedBlob(
+    PROPOSAL_SCOPE,
+    {
+      tid: t.id,
+      photo,
+      items,
+      at: now.getTime(),
+      ...(im.length ? { im } : {}),
+      h: nextHistory,
+      ...(replaceRef ? { r: replaceRef } : {}),
+    } satisfies Proposal,
+    PROPOSAL_TTL_S
+  );
+  const replaces = replaceRef ? { date: replaceRef.d, meal_slot_id: replaceRef.s } : undefined;
+  return {
+    ok: true,
+    engine: safeText(json.engine, 40),
+    is_fallback: Boolean(json.isAiFallback),
+    summary: safeText(json.summary, 400),
+    items: items.map(view),
+    totals: totalsOf(items.map((c) => ({ macros: c.m }) as LoggedFoodItem)),
+    analysis_id: analysisId,
+    expires_in_minutes: PROPOSAL_TTL_S / 60,
+    ...(replaces ? { replaces_meal: replaces } : {}),
+    note: replaces
+      ? `Nothing was saved. Show the user the corrected meal (it is the WHOLE meal). After they agree call commit_ai_analysis with this analysis_id, meal_slot_id ${replaces.meal_slot_id} and date ${replaces.date}: it REPLACES that meal's items; the old version stays in the meal history.`
+      : 'Nothing was saved. The previous analysis_id is superseded: show the user the corrected items and, after they agree, commit only this analysis_id. Correct again with this analysis_id if something is still wrong.',
   };
 }
 
@@ -166,7 +359,61 @@ export interface CommitInput {
   date?: string;
   item_indexes?: number[];
   meal_time?: string;
+  /** Default true: attach the photos the analysis was made from to the meal, like the app does. */
+  attach_photos?: boolean;
+  /** Only for a correction that replaces a logged meal, after the user decided on a COACH_EDIT_UNSEEN dilemma. */
+  coach_edit_decision_token?: string;
 }
+
+/**
+ * Which of the proposal's images can be attached to the meal. An upload is attachable while this trainee's upload
+ * list still tracks it (tracked = not swept yet, so the file exists; "general" uploads are swept after a day). Taking it
+ * off the list hands it to the diary, exactly like an attached "meal" upload after its week: no copy, no bytes moved.
+ * A photo the app stored in the meal folder (not tracked) is attachable as is. Max 8 photos per meal, like the app.
+ */
+function planPhotoAttach(
+  t: TraineeProfile,
+  traineeId: string,
+  paths: string[] | undefined,
+  currentUrls: string[]
+): { urls: string[]; attachedPaths: string[]; skipped: number; full: boolean } {
+  const tracked = new Set((t.agentUploads || []).map((e) => e.path));
+  const urls = [...currentUrls];
+  const attachedPaths: string[] = [];
+  let skipped = 0;
+  let full = false;
+  for (const raw of paths || []) {
+    const p = ownImagePath(traineeId, raw);
+    if (!p) { skipped++; continue; }
+    const url = imageViewUrl(p);
+    if (urls.includes(url)) continue;
+    if (!tracked.has(p) && !p.startsWith(`trainees/${traineeId}/meal/`)) { skipped++; continue; }
+    if (urls.length >= MAX_MEAL_PHOTOS) { full = true; skipped++; continue; }
+    urls.push(url);
+    attachedPaths.push(p);
+  }
+  return { urls, attachedPaths, skipped, full };
+}
+
+function sameItem(a: LoggedFoodItem, c: CompactItem): boolean {
+  return (
+    safeText(a.name, 80) === c.n &&
+    Math.round(Number(a.grams) || 0) === c.g &&
+    Math.round(Number(a.macros?.calories) || 0) === c.m.calories
+  );
+}
+
+type CommitResult = {
+  date: string;
+  meal_slot_id: string;
+  added: ReturnType<typeof projectItem>[];
+  replaced: boolean;
+  photos_attached: number;
+  photos_note?: string;
+  slot_totals: MacroTargets;
+  day_consumed: MacroTargets;
+  replayed: boolean;
+};
 
 export async function commitAiAnalysisForAgent(traineeId: string, input: CommitInput, ctx: AgentCallContext, now: Date = new Date()) {
   const proposal = verifyScopedBlob<Proposal>(PROPOSAL_SCOPE, input.analysis_id);
@@ -176,22 +423,30 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
   const slotId = safeText(input.meal_slot_id, 60);
   if (!slotId) return fail('INVALID_INPUT', 'meal_slot_id is required (see get_day.slots)');
   if (input.meal_time !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(input.meal_time)) return fail('INVALID_INPUT', 'meal_time must be HH:MM');
-  const idx = Array.isArray(input.item_indexes) && input.item_indexes.length
+  const replace = proposal.r;
+  const date = input.date ?? (replace ? replace.d : israelDateKey(now));
+  if (replace) {
+    if (slotId !== replace.s || date !== replace.d) {
+      return fail('INVALID_INPUT', `This analysis corrects the meal ${replace.s} of ${replace.d}; commit it with that meal_slot_id and date`);
+    }
+    if (input.item_indexes?.length) return fail('INVALID_INPUT', 'A correction of a logged meal is saved whole; item_indexes is not allowed. Correct again to drop items.');
+  }
+  const idx = !replace && Array.isArray(input.item_indexes) && input.item_indexes.length
     ? [...new Set(input.item_indexes)].filter((i) => Number.isInteger(i) && i >= 0 && i < proposal.items.length)
     : proposal.items.map((_, i) => i);
   if (!idx.length) return fail('INVALID_INPUT', 'item_indexes match no item of this analysis');
-  const date = input.date ?? israelDateKey(now);
   const chosen = idx.map((i) => proposal.items[i]);
-  const action = `mcp.commit_ai_analysis:${fingerprint([date, slotId, chosen, input.meal_time ?? ''])}`;
+  const attachPhotos = input.attach_photos !== false;
+  const action = `mcp.commit_ai_analysis:${fingerprint([date, slotId, chosen, input.meal_time ?? '', replace ? replace.f : '', attachPhotos ? proposal.im ?? [] : []])}`;
 
-  return agentWrite<{ date: string; meal_slot_id: string; added: ReturnType<typeof projectItem>[]; slot_totals: MacroTargets; day_consumed: MacroTargets; replayed: boolean }>(
+  return agentWrite<CommitResult>(
     traineeId, ctx, now,
     {
       key: input.idempotency_key,
       action,
       date,
       replay: (t) => ({
-        ok: true, date, meal_slot_id: slotId, added: [],
+        ok: true, date, meal_slot_id: slotId, added: [], replaced: Boolean(replace), photos_attached: 0,
         slot_totals: totalsOf(t.logs?.[date]?.meals?.[slotId]?.items || []),
         day_consumed: dayTotalsAll(t.logs?.[date]),
         replayed: true,
@@ -202,20 +457,82 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
         const { isOrphan } = resolveTraineeMealSlotForEditing(t, slotId, { date, dayType: day.dayType });
         if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee today (see get_day.slots)');
         const prev = existing?.items || [];
-        if (prev.length + chosen.length > MAX_ITEMS_PER_MEAL) return fail('MEAL_FULL', 'This meal does not have room for these items');
         const seed = `${proposal.at}|${t.id}`;
-        if (chosen.some((c) => prev.some((p) => p.id === expand(c, proposal.photo, seed).id))) return fail('IDEMPOTENCY_CONFLICT', 'This analysis was already saved to this meal. Run analyze_meal again if you want to add it again.');
-        const fresh = chosen.map((c) => ({ ...expand(c, proposal.photo, seed), ...(input.meal_time ? { itemTime: input.meal_time } : {}) }));
-        const nextItems = clampLoggedItems([...prev, ...fresh]);
-        const { history } = appendMealHistoryEntry(existing, nextItems, {
-          kind: 'manual_add', actorId: t.id, actorName: t.name, actorRole: 'trainee',
-          summary: `נוסף דרך סוכן AI (ניתוח ארוחה): ${fresh.map((f) => f.name).join(', ').slice(0, 120)}`,
-        });
-        const meal: LoggedMealEntry = { ...(existing ?? { mealSlotId: slotId, items: [], updatedAt: '' }), mealSlotId: slotId, items: nextItems, history, updatedAt: now.toISOString() };
+        let nextItems: LoggedFoodItem[];
+        let fresh: LoggedFoodItem[];
+        let clearedCoach = false;
+        if (replace) {
+          if (!existing || mealItemsFingerprint(prev) !== replace.f) {
+            return fail('MEAL_CHANGED', 'The meal changed after this correction was made, so nothing was saved. Run correct_meal_analysis again on the meal as it is now.');
+          }
+          const gate = coachEditGate({ traineeId, date, slotId, meal: existing, token: input.coach_edit_decision_token, tool: 'commit_ai_analysis', requestSummary: `replace the whole meal with the corrected AI analysis (${chosen.length} items)` });
+          if ('block' in gate) return gate.block;
+          clearedCoach = gate.cleared;
+          // An item the correction left untouched keeps its id, time and source; the rest are new.
+          const unused = [...prev];
+          const prevTimeByName = new Map(prev.filter((p) => p.itemTime).map((p) => [safeText(p.name, 80), p.itemTime!]));
+          const merged = chosen.map((c) => {
+            const k = unused.findIndex((p) => sameItem(p, c));
+            if (k >= 0) return { kept: true, item: unused.splice(k, 1)[0] };
+            const item = expand(c, proposal.photo, seed);
+            const time = input.meal_time || prevTimeByName.get(c.n);
+            return { kept: false, item: time ? { ...item, itemTime: time } : item };
+          });
+          fresh = merged.filter((m) => !m.kept).map((m) => m.item);
+          nextItems = clampLoggedItems(merged.map((m) => m.item));
+        } else {
+          if (prev.length + chosen.length > MAX_ITEMS_PER_MEAL) return fail('MEAL_FULL', 'This meal does not have room for these items');
+          if (chosen.some((c) => prev.some((p) => p.id === expand(c, proposal.photo, seed).id))) return fail('IDEMPOTENCY_CONFLICT', 'This analysis was already saved to this meal. Run analyze_meal again if you want to add it again.');
+          fresh = chosen.map((c) => ({ ...expand(c, proposal.photo, seed), ...(input.meal_time ? { itemTime: input.meal_time } : {}) }));
+          nextItems = clampLoggedItems([...prev, ...fresh]);
+        }
+
+        // Photos: like the app after an AI photo analysis, the analysed photos join the meal.
+        let photosAttached = 0;
+        let photosNote: string | undefined;
+        let agentUploads = t.agentUploads;
+        let photoFields: Partial<LoggedMealEntry> = {};
+        if (attachPhotos && proposal.im?.length) {
+          if (checkAgentCall(t, ctx, 'media:write', now.getTime())) {
+            photosNote = 'Photos were not attached: this connection has no permission to change meal photos.';
+          } else {
+            const plan = planPhotoAttach(t, traineeId, proposal.im, resolveMealPhotos(existing));
+            photosAttached = plan.attachedPaths.length;
+            if (photosAttached > 0) {
+              photoFields = { photoDataUrls: plan.urls, photoDataUrl: plan.urls[0] };
+              const handed = new Set(plan.attachedPaths);
+              agentUploads = (t.agentUploads || []).filter((e) => !handed.has(e.path));
+            }
+            if (plan.skipped > 0) {
+              photosNote = plan.full
+                ? `A meal holds at most ${MAX_MEAL_PHOTOS} photos: ${plan.skipped} photo(s) were not attached.`
+                : `${plan.skipped} photo(s) were no longer available and were not attached.`;
+            }
+          }
+        }
+
+        const lastCorrection = proposal.h?.[proposal.h.length - 1]?.p || '';
+        const { history } = appendMealHistoryEntry(existing, nextItems, replace
+          ? {
+              kind: 'ai_adjust', actorId: t.id, actorName: t.name, actorRole: 'trainee',
+              summary: `תוקן דרך סוכן AI (תיקון ארוחה): ${lastCorrection.slice(0, 100)}`,
+              // Same field the app records, so a later correction (app or agent) sees this one in its history.
+              ...(lastCorrection ? { aiDetail: { mode: 'adjust' as const, adjustmentPrompt: lastCorrection.slice(0, 400) } } : {}),
+            }
+          : {
+              kind: 'manual_add', actorId: t.id, actorName: t.name, actorRole: 'trainee',
+              summary: `נוסף דרך סוכן AI (ניתוח ארוחה): ${fresh.map((f) => f.name).join(', ').slice(0, 120)}`,
+            });
+        const baseMeal: LoggedMealEntry = { ...(existing ?? { mealSlotId: slotId, items: [], updatedAt: '' }), mealSlotId: slotId, items: nextItems, history, updatedAt: now.toISOString(), ...photoFields };
+        const meal = clearedCoach ? acknowledgeCoachEdits(baseMeal) : baseMeal;
         const nextDay: DailyLog = { ...day, meals: { ...(day.meals || {}), [slotId]: meal } };
         return {
-          next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } },
-          result: { ok: true, date, meal_slot_id: slotId, added: fresh.map(projectItem), slot_totals: totalsOf(nextItems), day_consumed: dayTotalsAll(nextDay), replayed: false },
+          next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay }, ...(agentUploads !== t.agentUploads ? { agentUploads } : {}) },
+          result: {
+            ok: true, date, meal_slot_id: slotId, added: fresh.map(projectItem), replaced: Boolean(replace),
+            photos_attached: photosAttached, ...(photosNote ? { photos_note: photosNote } : {}),
+            slot_totals: totalsOf(nextItems), day_consumed: dayTotalsAll(nextDay), replayed: false,
+          },
         };
       },
     }

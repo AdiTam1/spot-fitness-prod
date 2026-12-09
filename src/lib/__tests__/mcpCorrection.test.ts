@@ -1,0 +1,423 @@
+/**
+ * AI meal correction: the app route (`adjust-meal` with optional new photos) and the MCP path
+ * (correct_meal_analysis -> commit_ai_analysis, including attaching analysed photos to the meal).
+ * In-process against the local store; Gemini HTTP is stubbed and every request to it is captured,
+ * images are served from an in-memory media backend.
+ */
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { NextRequest } from 'next/server';
+
+const env = process.env as Record<string, string | undefined>;
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'spot-correction-it-'));
+const originalCwd = process.cwd();
+process.chdir(tmp);
+for (const k of ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_ANON_KEY', 'NEXT_PUBLIC_SUPABASE_URL', 'NEXT_PUBLIC_SUPABASE_ANON_KEY']) delete env[k];
+env.NODE_ENV = 'test';
+env.AUTH_SECRET = 'correction-test-secret';
+env.COACH_EMAIL = 'admin@correction.test';
+env.COACH_PASSWORD = 'Admin-Pass-1';
+env.COACH_INVITE_CODE = 'correction-invite';
+env.MCP_AGENT_TOKENS_ENABLED = 'true';
+env.GEMINI_API_KEY = 'test-key-not-real';
+delete env.MCP_POC_TOKEN;
+delete env.MCP_POC_TRAINEE_ID;
+
+type Handler = (req: NextRequest) => Promise<Response> | Response;
+type Part = { text?: string; inlineData?: { mimeType: string; data: string } };
+let mcp: Record<string, Handler>;
+let mgmt: Record<string, Handler>;
+let sess: Record<string, Handler>;
+let analyze: Record<string, Handler>;
+let store: typeof import('../serverStore');
+let n = 0;
+let rpcId = 0;
+let k = 0;
+let u = 0;
+const PASSWORD = 'M-Pass-12345';
+const slotId = 'slot-b';
+const blobs = new Map<string, { buffer: Buffer; mime: string }>();
+let png: string;
+const realFetch = globalThis.fetch;
+
+/** Every Gemini request (its parts) and the answer the next ones get. */
+const geminiRequests: Part[][] = [];
+type StubItem = { name: string; grams: number; calories: number; protein?: number; carbs?: number; fat?: number };
+let geminiItems: StubItem[] = [{ name: 'פסטה ברוטב עגבניות', grams: 200, calories: 300 }];
+
+function geminiAnswer() {
+  const items = geminiItems.map((it) => {
+    const f = 100 / it.grams;
+    const protein = it.protein ?? 8;
+    const carbs = it.carbs ?? 40;
+    const fat = it.fat ?? 6;
+    return {
+      name: it.name,
+      unitLabel: `${it.grams} גרם`,
+      quantity: 1,
+      grams: it.grams,
+      fromUserText: true,
+      inputConfidence: 'reported',
+      per100g: { calories: it.calories * f, protein: protein * f, carbs: carbs * f, fat: fat * f },
+      macros: { calories: it.calories, protein, carbs, fat },
+    };
+  });
+  return { summary: 'stub', items };
+}
+
+function mk(url: string, method: string, headers: Record<string, string>, body?: unknown) {
+  const h: Record<string, string> = { 'x-real-ip': `198.51.100.${(n++ % 250) + 1}`, ...headers };
+  if (body !== undefined) h['content-type'] = 'application/json';
+  return new NextRequest(`http://localhost${url}`, { method, headers: h, body: body !== undefined ? JSON.stringify(body) : undefined });
+}
+const rpc = (method: string, params: unknown, token: string) =>
+  mcp.POST(mk('/api/mcp', 'POST', { accept: 'application/json, text/event-stream', authorization: `Bearer ${token}` }, { jsonrpc: '2.0', id: ++rpcId, method, params }));
+async function call(token: string, name: string, args: Record<string, unknown>) {
+  const res = await rpc('tools/call', { name, arguments: args }, token);
+  const j = await res.json();
+  return { status: res.status, raw: JSON.stringify(j), isError: Boolean(j.result?.isError), text: String(j.result?.content?.[0]?.text ?? ''), data: j.result?.structuredContent as Record<string, any> | undefined };
+}
+const key = () => `corr-key-${String(++k).padStart(6, '0')}`;
+
+interface User { id: string; cookie: string; token: string }
+async function makeUser(preset: 'food_diary' | 'full_access' = 'full_access'): Promise<User> {
+  const i = ++u;
+  const res = await sess.POST(mk('/api/auth/session', 'POST', {}, { action: 'register', name: `Corr ${i}`, email: `c${i}@correction.test`, password: PASSWORD, inviteCode: 'correction-invite' }));
+  const id = (await res.json()).user.id as string;
+  const cookie = res.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))!.split(';')[0];
+  const r = await mgmt.POST(mk('/api/agent-tokens', 'POST', { cookie }, { action: 'create', name: preset, preset, password: PASSWORD, acknowledgedNoPaste: true, promptSentToAgent: true }));
+  const j = await r.json();
+  assert.equal(r.status, 201, JSON.stringify(j).slice(0, 300));
+  const slots = [{ id: slotId, name: 'ארוחת בוקר', timeHint: '08:00', targets: { calories: 500, protein: 30, carbs: 50, fat: 15 } }];
+  await store.updateTraineeAtomic(id, (t) => ({
+    ...t,
+    workoutTemplate: { ...t.workoutTemplate, meals: slots },
+    restTemplate: { ...(t as any).restTemplate, meals: slots },
+  }));
+  return { id, cookie, token: j.token };
+}
+
+async function upload(user: User, purpose?: 'general' | 'meal'): Promise<string> {
+  const up = await call(user.token, 'upload_image', { data_base64: png, ...(purpose ? { purpose } : {}) });
+  assert.equal(up.isError, false, up.raw);
+  return up.data!.image_id as string;
+}
+
+const textOf = (parts: Part[]) => parts.filter((p) => p.text).map((p) => p.text).join('\n');
+const imageLabels = (parts: Part[]) =>
+  parts
+    .map((p, i) => (p.inlineData ? parts[i - 1]?.text ?? '' : null))
+    .filter((x): x is string => x !== null);
+const lastRequest = () => geminiRequests[geminiRequests.length - 1];
+const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jerusalem' });
+
+before(async () => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (/generativelanguage|googleapis/.test(url)) {
+      const body = JSON.parse(String(init?.body ?? (input instanceof Request ? await input.text() : '{}')));
+      geminiRequests.push((body.contents?.[0]?.parts ?? []) as Part[]);
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: JSON.stringify(geminiAnswer()) }] }, finishReason: 'STOP' }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    return realFetch(input, init);
+  }) as typeof fetch;
+
+  sess = (await import('../../app/api/auth/session/route')) as unknown as Record<string, Handler>;
+  mcp = (await import('../../app/api/mcp/route')) as unknown as Record<string, Handler>;
+  mgmt = (await import('../../app/api/agent-tokens/route')) as unknown as Record<string, Handler>;
+  analyze = (await import('../../app/api/ai/analyze-meal/route')) as unknown as Record<string, Handler>;
+  store = await import('../serverStore');
+  const media = await import('../mcpMedia');
+  media.setAgentMediaBackendForTests({
+    put: async (p, b, m) => { blobs.set(p, { buffer: b, mime: m }); return true; },
+    get: async (p) => blobs.get(p) ?? null,
+    remove: async (p) => { blobs.delete(p); },
+  });
+  (await import('../mediaServer')).setMealMediaDownloadForTests(async (p) => blobs.get(p) ?? null);
+  // Many AI calls per trainee in a few seconds: lift the per-minute quota (the quota itself is covered elsewhere).
+  const rl = await import('../roleRateLimit');
+  rl.ROLE_RATE_LIMIT_POLICIES.ai_analyze.byRole.trainee = { perMinute: 1000, perHour: 1000, perDay: 1000 };
+  const sharp = (await import('sharp')).default;
+  png = (await sharp({ create: { width: 16, height: 16, channels: 3, background: '#3a3' } }).png().toBuffer()).toString('base64');
+});
+after(() => {
+  globalThis.fetch = realFetch;
+  process.chdir(originalCwd);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+describe('app route: AI correction with optional new photos', () => {
+  const base = [{ id: 'b1', name: 'פסטה ברוטב עגבניות', unitLabel: 'גרם', quantity: 200, grams: 200, macros: { calories: 300, protein: 8, carbs: 40, fat: 6 } }];
+  const post = (user: User, body: Record<string, unknown>) =>
+    analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, body));
+
+  it('new vs original: only the listed photo is "new", the other is context', async () => {
+    const user = await makeUser();
+    const sharp = (await import('sharp')).default;
+    const other = (await sharp({ create: { width: 20, height: 20, channels: 3, background: '#33a' } }).png().toBuffer()).toString('base64');
+    const original = `data:image/png;base64,${png}`;
+    const newPhoto = `data:image/png;base64,${other}`;
+    geminiItems = [{ name: 'אורז לבן מבושל', grams: 150, calories: 195 }, { name: 'סלט ירקות', grams: 100, calories: 40 }];
+    const res = await post(user, {
+      mode: 'adjust-meal',
+      baseItems: base,
+      imageDataUrls: [newPhoto, original],
+      contextParams: { correctionPhotoUrls: [newPhoto] },
+    });
+    const j = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(j).slice(0, 300));
+    const labels = imageLabels(lastRequest());
+    assert.equal(labels.length, 2);
+    assert.match(labels[0], /^תמונה חדשה לתיקון 1/);
+    assert.match(labels[1], /^תמונה מקורית \(הקשר בלבד\) 2/);
+    // Photo-only correction: no text needed, the prompt says the photos are the correction.
+    assert.match(textOf(lastRequest()), /לא כתב הוראת תיקון/);
+    assert.equal((j.items as unknown[]).length, 2);
+  });
+
+  it('refuses a correction with neither text nor a new photo (original photos alone are not a correction)', async () => {
+    const user = await makeUser();
+    const before = geminiRequests.length;
+    const res = await post(user, {
+      mode: 'adjust-meal',
+      baseItems: base,
+      imageDataUrls: [`data:image/png;base64,${png}`],
+      contextParams: { correctionPhotoUrls: ['data:image/png;base64,somethingElse'] },
+    });
+    assert.equal(res.status, 400);
+    assert.equal(geminiRequests.length, before, 'no AI call, no quota used');
+  });
+
+  it('older clients (no correctionPhotoUrls) keep the old behaviour: same labels, no new-photo block', async () => {
+    const user = await makeUser();
+    const res = await post(user, { mode: 'adjust-meal', baseItems: base, imageDataUrls: [`data:image/png;base64,${png}`] });
+    assert.equal(res.status, 200);
+    assert.match(imageLabels(lastRequest())[0], /^תמונה מהארוחה 1/);
+    assert.doesNotMatch(textOf(lastRequest()), /תמונות חדשות לתיקון/, 'original photos are not presented as new evidence');
+  });
+});
+
+describe('MCP: correct_meal_analysis and photos on commit', () => {
+  it('only tokens with AI access list the tool', async () => {
+    const full = await makeUser('full_access');
+    const food = await makeUser('food_diary');
+    const names = async (t: string) => ((await (await rpc('tools/list', {}, t)).json()).result.tools as { name: string }[]).map((x) => x.name);
+    assert.ok((await names(full.token)).includes('correct_meal_analysis'));
+    assert.ok(!(await names(food.token)).includes('correct_meal_analysis'));
+  });
+
+  it('corrects a proposal with text + a new photo, then commit saves it and attaches all analysed photos', async () => {
+    const user = await makeUser();
+    const imgA = await upload(user);
+    const imgB = await upload(user);
+    geminiItems = [{ name: 'פסטה ברוטב עגבניות', grams: 200, calories: 300 }];
+    const an = await call(user.token, 'analyze_meal', { text: 'פסטה', image_ids: [imgA] });
+    assert.equal(an.isError, false, an.raw);
+
+    geminiItems = [{ name: 'אורז לבן מבושל', grams: 150, calories: 195 }];
+    const before = geminiRequests.length;
+    const cor = await call(user.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'זה אורז ולא פסטה', image_ids: [imgB] });
+    assert.equal(cor.isError, false, cor.raw);
+    assert.equal(geminiRequests.length, before + 1, 'one AI call for the correction');
+    const parts = lastRequest();
+    const labels = imageLabels(parts);
+    assert.equal(labels.length, 2, labels.join(' | '));
+    assert.match(labels[0], /תמונה חדשה לתיקון/);
+    assert.match(labels[1], /תמונה מקורית/);
+    assert.match(textOf(parts), /זה אורז ולא פסטה/);
+    assert.match(textOf(parts), /פסטה ברוטב עגבניות/, 'the previous items are the base');
+    assert.equal(cor.data!.replaces_meal, undefined);
+    assert.notEqual(cor.data!.analysis_id, an.data!.analysis_id);
+    assert.equal((cor.data!.items as Array<{ name: string }>)[0].name, 'אורז לבן מבושל');
+
+    const day0 = await call(user.token, 'get_day', {});
+    assert.equal(day0.data!.slots.find((s: any) => s.slot_id === slotId)?.items?.length ?? 0, 0, 'correction saves nothing');
+
+    const c = await call(user.token, 'commit_ai_analysis', { analysis_id: cor.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    assert.equal(c.isError, false, c.raw);
+    assert.equal(c.data!.replaced, false);
+    assert.equal(c.data!.photos_attached, 2);
+    const photos = await call(user.token, 'get_meal_photos', { meal_slot_id: slotId });
+    assert.equal(photos.data!.count, 2);
+    const t = await store.getSingleTraineeFromServer(user.id);
+    const tracked = new Set((t!.agentUploads || []).map((e) => e.path));
+    assert.ok(!tracked.has(imgA) && !tracked.has(imgB), 'attached uploads leave the sweep list, so they are never deleted');
+    assert.ok(blobs.has(imgA) && blobs.has(imgB));
+  });
+
+  it('analyze_meal -> commit attaches the photo (no second upload), attach_photos=false skips it', async () => {
+    const user = await makeUser();
+    const img = await upload(user);
+    geminiItems = [{ name: 'שקשוקה', grams: 250, calories: 280 }];
+    const an = await call(user.token, 'analyze_meal', { image_ids: [img] });
+    const c = await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    assert.equal(c.data!.photos_attached, 1, c.raw);
+    assert.match(c.text, /1 photos attached/);
+
+    const user2 = await makeUser();
+    const img2 = await upload(user2);
+    const an2 = await call(user2.token, 'analyze_meal', { image_ids: [img2] });
+    const c2 = await call(user2.token, 'commit_ai_analysis', { analysis_id: an2.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key(), attach_photos: false });
+    assert.equal(c2.data!.photos_attached, 0);
+    assert.equal((await call(user2.token, 'get_meal_photos', { meal_slot_id: slotId })).data!.count, 0);
+  });
+
+  it('a swept (no longer tracked) analysis photo is skipped, and the 8-photo cap is respected', async () => {
+    const user = await makeUser();
+    const gone = await upload(user);
+    const kept = await upload(user);
+    geminiItems = [{ name: 'טוסט', grams: 120, calories: 300 }];
+    const an = await call(user.token, 'analyze_meal', { image_ids: [gone, kept] });
+    // The sweep already deleted one of them.
+    await store.updateTraineeAtomic(user.id, (t) => ({ ...t, agentUploads: (t.agentUploads || []).filter((e) => e.path !== gone) }));
+    // The meal already has 7 photos.
+    const date = today();
+    await store.updateTraineeAtomic(user.id, (t) => {
+      const day = t.logs?.[date] ?? ({ date, dayType: 'workout', waterCups: 0, waterGoal: 12, meals: {} } as any);
+      const urls = Array.from({ length: 7 }, (_, i) => `data:image/png;base64,${png}${'A'.repeat(i)}`);
+      return {
+        ...t,
+        logs: { ...t.logs, [date]: { ...day, meals: { ...day.meals, [slotId]: { mealSlotId: slotId, items: [{ id: 'x1', name: 'קפה', grams: 200, quantity: 200, unitLabel: 'גרם', source: 'manual', macros: { calories: 10, protein: 1, carbs: 1, fat: 0 } }], photoDataUrls: urls, photoDataUrl: urls[0], updatedAt: '' } } } },
+      };
+    });
+    const c = await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    assert.equal(c.isError, false, c.raw);
+    assert.equal(c.data!.photos_attached, 1);
+    assert.match(String(c.data!.photos_note), /no longer available/);
+    assert.equal((await call(user.token, 'get_meal_photos', { meal_slot_id: slotId })).data!.count, 8);
+
+    const more = await upload(user);
+    const an2 = await call(user.token, 'analyze_meal', { image_ids: [more] });
+    const c2 = await call(user.token, 'commit_ai_analysis', { analysis_id: an2.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    assert.equal(c2.data!.photos_attached, 0);
+    assert.match(String(c2.data!.photos_note), /at most 8/);
+  });
+
+  it('corrects a LOGGED meal: original photos go along, commit replaces the items, history and idempotency hold', async () => {
+    const user = await makeUser();
+    const img = await upload(user);
+    geminiItems = [
+      { name: 'פסטה ברוטב עגבניות', grams: 200, calories: 300 },
+      { name: 'סלט ירקות', grams: 100, calories: 40 },
+    ];
+    const an = await call(user.token, 'analyze_meal', { text: 'פסטה וסלט', image_ids: [img] });
+    const c0 = await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key(), meal_time: '08:30' });
+    assert.equal(c0.isError, false, c0.raw);
+    const salad = (c0.data!.added as Array<{ id: string; name: string }>).find((x) => x.name === 'סלט ירקות')!;
+
+    geminiItems = [
+      { name: 'אורז לבן מבושל', grams: 150, calories: 195 },
+      { name: 'סלט ירקות', grams: 100, calories: 40 },
+    ];
+    const cor = await call(user.token, 'correct_meal_analysis', { meal_slot_id: slotId, text: 'הפסטה היא בעצם אורז 150 גרם' });
+    assert.equal(cor.isError, false, cor.raw);
+    const labels = imageLabels(lastRequest());
+    assert.equal(labels.length, 1, 'the meal photo is sent as context');
+    assert.match(labels[0], /^תמונה מהארוחה 1/, 'no new photos: the route keeps the legacy label');
+    assert.deepEqual(cor.data!.replaces_meal, { date: today(), meal_slot_id: slotId });
+
+    // Wrong target / partial save are refused.
+    assert.match((await call(user.token, 'commit_ai_analysis', { analysis_id: cor.data!.analysis_id, meal_slot_id: 'slot-x', idempotency_key: key() })).text, /INVALID_INPUT/);
+    assert.match((await call(user.token, 'commit_ai_analysis', { analysis_id: cor.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key(), item_indexes: [0] })).text, /INVALID_INPUT/);
+
+    const k1 = key();
+    const c1 = await call(user.token, 'commit_ai_analysis', { analysis_id: cor.data!.analysis_id, meal_slot_id: slotId, idempotency_key: k1 });
+    assert.equal(c1.isError, false, c1.raw);
+    assert.equal(c1.data!.replaced, true);
+    assert.match(c1.text, /Meal replaced/);
+    const t = await store.getSingleTraineeFromServer(user.id);
+    const meal = t!.logs[today()].meals[slotId];
+    assert.deepEqual(meal.items.map((i) => i.name).sort(), ['אורז לבן מבושל', 'סלט ירקות'].sort());
+    assert.equal(meal.items.find((i) => i.name === 'סלט ירקות')!.id, salad.id, 'an untouched item keeps its id');
+    assert.equal(meal.items.find((i) => i.name === 'אורז לבן מבושל')!.itemTime, undefined);
+    assert.equal(meal.history![0].kind, 'ai_adjust', 'history is newest first');
+    assert.equal(meal.photoDataUrls?.length, 1, 'no duplicate photo');
+
+    const replay = await call(user.token, 'commit_ai_analysis', { analysis_id: cor.data!.analysis_id, meal_slot_id: slotId, idempotency_key: k1 });
+    assert.equal(replay.data!.replayed, true);
+    const again = await call(user.token, 'commit_ai_analysis', { analysis_id: cor.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    assert.match(again.text, /MEAL_CHANGED/, 'the same correction cannot be applied twice');
+
+    // A later correction of the same meal carries the earlier one as history (as the app does).
+    const cor2 = await call(user.token, 'correct_meal_analysis', { meal_slot_id: slotId, text: 'בלי סלט' });
+    assert.equal(cor2.isError, false, cor2.raw);
+    assert.match(textOf(lastRequest()), /היסטוריית תיקונים[\s\S]*הפסטה היא בעצם אורז 150 גרם/);
+  });
+
+  it('MEAL_CHANGED when the meal changed between the correction and the commit', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'חביתה', grams: 120, calories: 200 }];
+    const an = await call(user.token, 'analyze_meal', { text: 'חביתה' });
+    await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const cor = await call(user.token, 'correct_meal_analysis', { meal_slot_id: slotId, text: 'שתי ביצים' });
+    assert.equal(cor.isError, false, cor.raw);
+    const add = await call(user.token, 'add_food_item', { idempotency_key: key(), meal_slot_id: slotId, grams: 30, name: 'לחם', per_100g: { calories: 250, protein: 9, carbs: 48, fat: 3 } });
+    assert.equal(add.isError, false, add.raw);
+    const c = await call(user.token, 'commit_ai_analysis', { analysis_id: cor.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    assert.match(c.text, /MEAL_CHANGED/);
+  });
+
+  it('a coach edit the user has not seen blocks the replacement until the user decided', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'יוגורט', grams: 150, calories: 120 }];
+    const an = await call(user.token, 'analyze_meal', { text: 'יוגורט' });
+    await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const cor = await call(user.token, 'correct_meal_analysis', { meal_slot_id: slotId, text: 'יוגורט 3%' });
+    await store.updateTraineeAtomic(user.id, (t) => {
+      const day = t.logs[today()];
+      const meal = day.meals[slotId];
+      return { ...t, logs: { ...t.logs, [today()]: { ...day, meals: { ...day.meals, [slotId]: { ...meal, items: meal.items.map((i) => ({ ...i, coachBadge: 'edited' as const })) } } } } };
+    });
+    const blocked = await call(user.token, 'commit_ai_analysis', { analysis_id: cor.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    assert.match(blocked.text, /COACH_EDIT_UNSEEN/);
+    const token = blocked.data!.coach_edit_decision_token as string;
+    const ok = await call(user.token, 'commit_ai_analysis', { analysis_id: cor.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key(), coach_edit_decision_token: token });
+    assert.equal(ok.isError, false, ok.raw);
+    const meal = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId];
+    assert.ok(meal.items.every((i) => !i.coachBadge), 'badges cleared after the user decided');
+  });
+
+  it('scoped correction (item_ids) and photo-only correction reach the route as in the app', async () => {
+    const user = await makeUser();
+    geminiItems = [
+      { name: 'פסטה ברוטב עגבניות', grams: 200, calories: 300 },
+      { name: 'סלט ירקות', grams: 100, calories: 40 },
+    ];
+    const an = await call(user.token, 'analyze_meal', { text: 'פסטה וסלט' });
+    const c0 = await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const pasta = (c0.data!.added as Array<{ id: string; name: string }>).find((x) => x.name.startsWith('פסטה'))!;
+    geminiItems = [{ name: 'פסטה ברוטב עגבניות', grams: 300, calories: 450 }];
+    const cor = await call(user.token, 'correct_meal_analysis', { meal_slot_id: slotId, text: 'הפסטה 300 גרם', item_ids: [pasta.id] });
+    assert.equal(cor.isError, false, cor.raw);
+    assert.match(textOf(lastRequest()), /מצב תיקון ממוקד/);
+    const names = (cor.data!.items as Array<{ name: string }>).map((x) => x.name);
+    assert.ok(names.includes('סלט ירקות'), 'locked items stay in the whole-meal proposal');
+
+    const img = await upload(user);
+    const photoOnly = await call(user.token, 'correct_meal_analysis', { meal_slot_id: slotId, image_ids: [img] });
+    assert.equal(photoOnly.isError, false, photoOnly.raw);
+    assert.match(imageLabels(lastRequest())[0], /תמונה חדשה לתיקון/);
+  });
+
+  it('input validation', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'בננה', grams: 120, calories: 105 }];
+    const an = await call(user.token, 'analyze_meal', { text: 'בננה' });
+    const id = an.data!.analysis_id as string;
+    const before = geminiRequests.length;
+    assert.match((await call(user.token, 'correct_meal_analysis', { analysis_id: id })).text, /INVALID_INPUT/, 'needs text or images');
+    assert.match((await call(user.token, 'correct_meal_analysis', { analysis_id: id, meal_slot_id: slotId, text: 'x' })).text, /INVALID_INPUT/, 'one source only');
+    assert.match((await call(user.token, 'correct_meal_analysis', { text: 'x' })).text, /INVALID_INPUT/, 'a source is required');
+    assert.match((await call(user.token, 'correct_meal_analysis', { meal_slot_id: slotId, text: 'x' })).text, /NOT_FOUND/, 'empty meal');
+    assert.match((await call(user.token, 'correct_meal_analysis', { analysis_id: id, text: 'x', image_ids: ['trainees/someone-else/agent_upload/2026-01-01/img-abcdef12.png'] })).text, /INVALID_INPUT/);
+    assert.match((await call(user.token, 'correct_meal_analysis', { analysis_id: id, text: 'x', item_ids: ['a'] })).text, /INVALID_INPUT/);
+    assert.match((await call(user.token, 'correct_meal_analysis', { analysis_id: `${id.slice(0, -2)}xx`, text: 'x' })).text, /INVALID_INPUT/);
+    assert.equal(geminiRequests.length, before, 'invalid input never reaches the AI');
+  });
+});
