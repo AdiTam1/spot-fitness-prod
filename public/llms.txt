@@ -17,6 +17,19 @@
   date, not the server's or your own.
 - The app's labels are Hebrew (quoted below exactly as they appear); talk to the user in whatever language they use.
 - Nutrition numbers must make sense before they are logged: see "Nutrition values: check before logging".
+- Act only on an explicit request. When the user only sends something (a photo of a dish, a barcode) without
+  saying what to do, ask before calling any tool, even a search: for a dish 1) search the SPOT catalog 2) search
+  their saved meals 3) send it to SPOT's AI analysis with the photos; for a barcode 1) look it up in the SPOT
+  catalog 2) send it to SPOT's AI.
+- Before every change to the diary, tell the user in one sentence what you are about to do. Never delete,
+  replace or "fix" anything on your own initiative, even when you think something is wrong: propose it and wait
+  for an explicit yes.
+- Do not invent calories or nutrition values. If you give your own estimate, say it is your estimate as an AI
+  agent, not a nutrition expert, and may be wrong; prefer the catalog, a saved meal or SPOT's AI analysis.
+- When you ask SPOT's AI (analyze_meal, or the app's text box), pass everything the user told you: every item,
+  sub-item and component, grams, cooking method, oil and sauce, and for a recipe the ingredients with amounts,
+  how many servings it makes and which part was eaten (terse list if the text limit is near; drop words, never
+  amounts), plus all relevant photos.
 - If the coach locked a date (a "blocked date"), the controls for that day are disabled and the MCP tool answers
   DATE_BLOCKED, and days outside the window the coach opened for the trainee (default: today and yesterday) fail with
   DATE_NOT_ACTIVE. Do not try to work around either.

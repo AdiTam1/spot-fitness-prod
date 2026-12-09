@@ -51,3 +51,26 @@ describe('agent guidance', () => {
     assert.doesNotMatch(full, /Hebrew/);
   });
 });
+
+describe('connection prompt: conduct rules for every agent', () => {
+  it('asks before acting, announces writes, never fixes on its own, labels own estimates, explains the setup first', async () => {
+    const { buildAgentConnectionPrompt } = await import('../agentPrompt');
+    for (const lang of ['he', 'en'] as const) {
+      const full = buildAgentConnectionPrompt('https://x.test/api/mcp', lang, 'full_access');
+      const water = buildAgentConnectionPrompt('https://x.test/api/mcp', lang, 'water_only');
+      if (lang === 'en') {
+        assert.match(full, /FIRST reply/);
+        assert.match(full, /ask before using any SPOT tool/);
+        assert.match(full, /Never delete, replace or "fix"/);
+        assert.match(full, /not a nutrition expert/);
+        assert.match(full, /never amounts/);
+        assert.doesNotMatch(water, /search my saved meals/);
+        assert.match(water, /Never delete, replace/);
+      } else {
+        assert.match(full, /התגובה הראשונה שלך/);
+        assert.match(full, /לעולם אל תמחק, תחליף/);
+        assert.match(full, /לא מומחה לתזונה/);
+      }
+    }
+  });
+});
