@@ -14,6 +14,7 @@ import {
   fingerprint,
   isValidDateKey,
   loadForRead,
+  MAX_RANGE_DAYS,
   dayWindow,
   rangeWindow,
   NO_DAYS,
@@ -45,7 +46,8 @@ import type {
   WeeklyCheckInEntry,
 } from '@/types/nutrition';
 
-const MAX_EXPORT_DAYS = 31;
+/** Multi-day reads answer at most MAX_RANGE_DAYS days per call (any past dates; page with more calls). */
+const MAX_EXPORT_DAYS = MAX_RANGE_DAYS;
 
 // ───────────────────────── editing an existing item ─────────────────────────
 
@@ -451,7 +453,7 @@ export async function getStepsForAgent(
   const from = input.from ?? addDays(to, -6);
   if (!isValidDateKey(from) || !isValidDateKey(to) || from > to) return fail('INVALID_INPUT', 'from/to must be valid YYYY-MM-DD with from <= to');
   const span = Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000) + 1;
-  if (span > 31) return fail('INVALID_INPUT', 'The range is limited to 31 days');
+  if (span > MAX_RANGE_DAYS) return fail('INVALID_INPUT', `The range is limited to ${MAX_RANGE_DAYS} days per call (any past dates: split a longer period into several calls)`);
   const loaded = await loadForRead(traineeId, ctx, now, 'diary:read', rangeWindow(from, to));
   if (!loaded.ok) return loaded;
   const t = loaded.t;
@@ -584,7 +586,7 @@ export async function logBodyForAgent(traineeId: string, input: LogBodyInput, ct
 export async function exportMealsForAgent(traineeId: string, input: { from: string; to: string }, ctx: AgentCallContext, now: Date = new Date()) {
   if (!isValidDateKey(input.from) || !isValidDateKey(input.to) || input.from > input.to) return fail('INVALID_INPUT', 'from/to must be valid YYYY-MM-DD with from <= to');
   const span = Math.round((Date.parse(`${input.to}T00:00:00Z`) - Date.parse(`${input.from}T00:00:00Z`)) / 86400000) + 1;
-  if (span > MAX_EXPORT_DAYS) return fail('INVALID_INPUT', `The export is limited to ${MAX_EXPORT_DAYS} days`);
+  if (span > MAX_EXPORT_DAYS) return fail('INVALID_INPUT', `The export is limited to ${MAX_EXPORT_DAYS} days per call (any past dates: split a longer period into several calls)`);
   const loaded = await loadForRead(traineeId, ctx, now, 'diary:read', rangeWindow(input.from, input.to));
   if (!loaded.ok) return loaded;
   const t = loaded.t;

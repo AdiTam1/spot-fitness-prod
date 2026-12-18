@@ -267,6 +267,25 @@ describe('writes', () => {
     assert.equal((await store.getSingleTraineeFromServer(traineeId))!.logs[today].workoutLog!.workoutTypeId, 'full_body');
   });
 
+  it('reads reach any past date, but one answer covers at most 14 days', async () => {
+    const r = await newToken('diary_read');
+    const today = water.israelDateKey();
+    const back = (n: number) => {
+      const d = new Date(`${today}T12:00:00Z`);
+      d.setUTCDate(d.getUTCDate() - n);
+      return d.toISOString().slice(0, 10);
+    };
+    const old = await call(r.token, 'get_day', { date: back(40) });
+    assert.equal(old.isError, false, old.raw);
+    for (const tool of ['get_range_summary', 'export_meals', 'get_steps']) {
+      const ok = await call(r.token, tool, { from: back(60), to: back(47) });
+      assert.equal(ok.isError, false, `${tool} 14 days long ago: ${ok.raw.slice(0, 200)}`);
+      const tooLong = await call(r.token, tool, { from: back(60), to: back(46) });
+      assert.equal(tooLong.isError, true, `${tool} 15 days`);
+      assert.match(tooLong.text, /14 days per call/);
+    }
+  });
+
   it('writes follow the coach window (activeDateRange, observation lock) and the weigh-in schedule', async () => {
     // own token: the shared one may be at its per-minute call limit by now
     const f = await newToken('food_diary');

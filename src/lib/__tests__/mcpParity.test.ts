@@ -314,7 +314,7 @@ describe('payload sizes (Vercel Fast Origin Transfer)', () => {
       sizes[label] = Buffer.byteLength(text);
     };
     await measure('get_day', 'get_day', {});
-    await measure('export_meals(31d)', 'export_meals', { from: dayOffset(-30), to: today() });
+    await measure('export_meals(14d)', 'export_meals', { from: dayOffset(-13), to: today() });
     await measure('get_range_summary(14d)', 'get_range_summary', { from: dayOffset(-13), to: today() });
     await measure('get_image', 'get_image', { image_id: up.data!.image_id });
     await measure('get_meal_photo', 'get_meal_photo', { meal_slot_id: slotId, index: 0 });

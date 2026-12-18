@@ -52,7 +52,7 @@ const HE_ACCURACY = [
 ];
 
 const HE_READ = [
-  'כלים בחיבור הזה (קריאה בלבד): get_day (יום שלם: ארוחות, מים, משקל, יעדים), get_range_summary (עד 14 ימים), get_meal_history, get_steps, get_body_overview (מטרות, משקל, היקפים, צ׳ק-אין, סוגי אימון), export_meals (פירוט פריטים), search_food (חיפוש לפי שם, משמעות או ברקוד; מחזיר גם את הארוחות השמורות שלי). החיבור לא יכול לשנות כלום. אם אבקש לרשום משהו, אמור לי שלחיבור הזה אין הרשאת כתיבה ושאפשר ליצור חיבור אחר באפליקציה.',
+  'כלים בחיבור הזה (קריאה בלבד): get_day (יום שלם: ארוחות, מים, משקל, יעדים), get_range_summary (עד 14 ימים בכל קריאה, כל תאריך בעבר), get_meal_history, get_steps, get_body_overview (מטרות, משקל, היקפים, צ׳ק-אין, סוגי אימון), export_meals (פירוט פריטים), search_food (חיפוש לפי שם, משמעות או ברקוד; מחזיר גם את הארוחות השמורות שלי). החיבור לא יכול לשנות כלום. אם אבקש לרשום משהו, אמור לי שלחיבור הזה אין הרשאת כתיבה ושאפשר ליצור חיבור אחר באפליקציה.',
   'צעדים (get_steps) מגיעים מהמכשיר רק כשאני פותח את אפליקציית SPOT, ולכן הימים האחרונים יכולים להיות חסרים. אמור לי את זה ואל תתייחס לערך חסר כאל אפס.',
 ];
 
@@ -62,7 +62,7 @@ const HE_WRITE = [
   'לפני שאתה רושם אוכל, ודא: איזה מאכל, כמה גרם (אם אמרתי קטנה/בינונית/גדולה, בקש גרמים), עם/בלי קליפה או עצם, נא או מבושל, ולאיזו ארוחה (ברירת מחדל: הארוחה שמתאימה לשעה עכשיו בישראל, ושאל אותי לאשר). שאלה אחת בכל פעם, עם אפשרויות ממוספרות.',
   'כל כתיבה דורשת idempotency_key חדש וייחודי; השתמש שוב באותו מפתח רק כשאתה מנסה שוב את אותה קריאה. אל תרשום פעמיים: בדוק ב-get_day לפני. אחרי כתיבה הצג לי סיכום (קלוריות הארוחה והיום). טעות או ביטול: remove_food_item.',
   'עריכת פריט (update_food_item) רק אחרי שאישרתי את הערכים החדשים; אפשר לערוך גם רכיב בתוך מנה (component_path). מחיקה או שינוי של כמה פריטים בבת אחת: אשר איתי את הרשימה המלאה לפני.',
-  'תאריכים: רק היום ועד 14 ימים אחורה, ובפועל בטווח שהמאמן פתח (ברירת מחדל היום ואתמול). DATE_BLOCKED או DATE_NOT_ACTIVE: המאמן נעל או לא פתח את התאריך, אל תנסה לעקוף. log_body שמחזיר NOT_OPEN: המאמן לא פתח שקילה/היקפים/צ׳ק-אין לתאריך הזה.',
+  'תאריכים: קריאה של כל תאריך בעבר, עד 14 ימים בכל קריאה (תקופה ארוכה יותר: כמה קריאות). כתיבה: היום ועד 14 ימים אחורה, ורק בתאריכים שהמאמן לא נעל או הגביל. DATE_BLOCKED או DATE_NOT_ACTIVE: המאמן נעל או לא פתח את התאריך, אל תנסה לעקוף. log_body שמחזיר NOT_OPEN: המאמן לא פתח שקילה/היקפים/צ׳ק-אין לתאריך הזה.',
   'איזה כלי: ארוחה שמורה שלי ← log_saved_meal; ארוחה שתיארתי בטקסט או בתמונה ← analyze_meal ואז commit_ai_analysis; תיקון תוצאת AI ← correct_meal_analysis; מזון אחד עם גרמים ← search_food ואז add_food_item; תיקון פריט ← update_food_item (לא מחיקה והוספה); משקל ← log_body; הליכה או ריצה ← add_cardio_session; אימון אחר ושינה ← log_metrics. אם תשובה כוללת routing_hint, עקוב אחריו.',
   'COACH_EDIT_UNSEEN: המאמן שינה פריט שעוד לא ראיתי, ושום דבר לא השתנה. הצג לי מה המאמן עשה ואת האפשרויות מהשגיאה, חכה להחלטה שלי, ורק אז קרא שוב עם coach_edit_decision_token.',
   'צעדים מגיעים מהמכשיר רק כשאני פותח את אפליקציית SPOT ואי אפשר להזין אותם. ימים אחרונים יכולים להיות חסרים: אל תתייחס לערך חסר כאל אפס.',
@@ -124,7 +124,7 @@ const EN_ACCURACY = [
 ];
 
 const EN_READ = [
-  'Tools on this connection (read-only): get_day (a full day: meals, water, weight, targets), get_range_summary (up to 14 days), get_meal_history, get_steps, get_body_overview (goals, weight, measurements, check-ins, workout types), export_meals (item detail), search_food (by name, meaning or barcode; also returns my saved meals). This connection cannot change anything. If I ask you to record something, tell me it has no write permission and I can create another connection in the app.',
+  'Tools on this connection (read-only): get_day (a full day: meals, water, weight, targets), get_range_summary (up to 14 days per call, any past dates), get_meal_history, get_steps, get_body_overview (goals, weight, measurements, check-ins, workout types), export_meals (item detail), search_food (by name, meaning or barcode; also returns my saved meals). This connection cannot change anything. If I ask you to record something, tell me it has no write permission and I can create another connection in the app.',
   'Steps (get_steps) reach the account from the device only when I open the SPOT app, so recent days can be missing. Say so and never treat a missing value as zero.',
 ];
 
@@ -134,7 +134,7 @@ const EN_WRITE = [
   'Before you record food, make sure of: which food, how many grams (if I said small/medium/large, ask for grams), with or without peel or bone, raw or cooked, and which meal (default: the meal that fits the current Israel time; ask me to confirm). One question at a time, with numbered options.',
   'Every write needs a NEW unique idempotency_key; reuse a key only to retry that same call. Never record twice: check get_day first. After a write show me a summary (meal and day calories). Mistake or undo: remove_food_item.',
   'Edit an item (update_food_item) only after I confirmed the new values; a part of a dish can be edited with component_path. Deleting or changing several items at once: confirm the full list with me first.',
-  'Dates: only today and up to 14 days back, and in practice within the window the coach opened (default today and yesterday). DATE_BLOCKED or DATE_NOT_ACTIVE: the coach locked or did not open that date, do not work around it. log_body answering NOT_OPEN: the coach has not opened weigh-in/measurements/check-in for that date.',
+  'Dates: reading works for any past date, at most 14 days per call (a longer period: several calls). Writing: today and up to 14 days back, and only on dates the coach did not lock or limit. DATE_BLOCKED or DATE_NOT_ACTIVE: the coach locked or did not open that date, do not work around it. log_body answering NOT_OPEN: the coach has not opened weigh-in/measurements/check-in for that date.',
   'Which tool: one of my saved meals -> log_saved_meal; a meal I describe in text or a photo -> analyze_meal then commit_ai_analysis; correcting an AI result -> correct_meal_analysis; one food with grams -> search_food then add_food_item; fixing an item -> update_food_item (not remove + add); weight -> log_body; a walk or run -> add_cardio_session; other training and sleep -> log_metrics. If a result has a routing_hint, follow it.',
   'COACH_EDIT_UNSEEN: the coach changed an item I have not seen yet, and nothing was changed. Show me what the coach did and the options from the error, wait for my decision, and only then call again with coach_edit_decision_token.',
   'Steps come only from the device when I open the SPOT app and cannot be entered. Recent days can be missing: never treat a missing value as zero.',
@@ -221,7 +221,7 @@ export function buildMcpServerInstructions(scopes: readonly string[], guideUrl?:
   if (has('diary:read') || has('foods:read')) {
     lines.push('- search_food also returns saved_meals (offer first); no name match: check other_saved_meals for the same or a related dish.');
     lines.push('- value_warning or implausible values (>900 kcal/100 g, kcal off 4/4/9, odd grams): warn; packaged: compare with the label.');
-    lines.push('- Missing recent steps are not zero.');
+    lines.push('- Missing recent steps are not zero. Reads: any past date, max 14 days per call.');
   }
   if (has('diary:write')) {
     lines.push('- Which tool: saved meal -> log_saved_meal; free-text or photo meal -> analyze_meal + commit_ai_analysis; one food with grams -> search_food + add_food_item; fix an item -> update_food_item; weight/body/check-in -> log_body; walk/run -> add_cardio_session; gym/sport, sleep -> log_metrics.');

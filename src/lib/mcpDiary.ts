@@ -49,6 +49,7 @@ import type {
   TraineeProfile,
 } from '@/types/nutrition';
 
+/** Most days one multi-day read answers. The dates themselves have no lower bound for reads (writes: see mcpDateGuard). */
 export const MAX_RANGE_DAYS = 14;
 export const MAX_GRAMS_PER_ITEM = MAX_ITEM_GRAMS;
 export const MAX_KCAL_PER_ITEM = MAX_ITEM_KCAL;
@@ -268,7 +269,7 @@ export async function getRangeSummaryForAgent(
   if (!isValidDateKey(input.from) || !isValidDateKey(input.to)) return fail('INVALID_INPUT', 'from and to must be YYYY-MM-DD');
   if (input.from > input.to) return fail('INVALID_INPUT', 'from must not be after to');
   const span = Math.round((Date.parse(`${input.to}T00:00:00Z`) - Date.parse(`${input.from}T00:00:00Z`)) / 86400000) + 1;
-  if (span > MAX_RANGE_DAYS) return fail('INVALID_INPUT', `The range is limited to ${MAX_RANGE_DAYS} days`);
+  if (span > MAX_RANGE_DAYS) return fail('INVALID_INPUT', `The range is limited to ${MAX_RANGE_DAYS} days per call (any past dates: split a longer period into several calls)`);
   const loaded = await loadForRead(traineeId, ctx, now, 'diary:read', rangeWindow(input.from, input.to));
   if (!loaded.ok) return loaded;
   const t = loaded.t;
