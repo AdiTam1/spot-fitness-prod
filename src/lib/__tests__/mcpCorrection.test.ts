@@ -494,3 +494,27 @@ describe('MCP parity: per-item AI data, history kind, meal context (spec items 4
     assert.match((await call(user.token, 'analyze_meal', { text: 'x', meal_slot_id: slotId, date: '2026-13-40' })).text, /INVALID_INPUT/);
   });
 });
+
+describe('proposal lifetime: 6 hours, with reminder times for the agent', () => {
+  it('analyze and correct answers carry the deadline and two reminders; commit works within it', async () => {
+    const { proposalExpiry, PROPOSAL_TTL_S } = await import('../mcpAi');
+    assert.equal(PROPOSAL_TTL_S, 6 * 3600);
+    const e = proposalExpiry(new Date('2026-12-18T10:00:00Z')); // 12:00 Israel time
+    assert.equal(e.expires_in_minutes, 360);
+    assert.equal(e.expires_at, '2026-12-18T16:00:00.000Z');
+    assert.equal(e.expires_at_israel, '2026-12-18 18:00');
+    assert.deepEqual(e.remind_user_at, [{ minutes_left: 120, at_israel: '2026-12-18 16:00' }, { minutes_left: 30, at_israel: '2026-12-18 17:30' }]);
+    assert.match(e.expiry_note, /2 hours before \(16:00\) and again 30 minutes before \(17:30\)/);
+
+    const user = await makeUser();
+    geminiItems = [{ name: 'בננה', grams: 120, calories: 105 }];
+    const an = await call(user.token, 'analyze_meal', { text: 'בננה' });
+    assert.equal(an.data!.expires_in_minutes, 360);
+    assert.equal((an.data!.remind_user_at as unknown[]).length, 2);
+    const cor = await call(user.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'בננה קטנה 90 גרם' });
+    assert.equal(cor.data!.expires_in_minutes, 360);
+    assert.ok(cor.data!.expiry_note);
+    const c = await call(user.token, 'commit_ai_analysis', { analysis_id: cor.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    assert.equal(c.isError, false, c.raw);
+  });
+});

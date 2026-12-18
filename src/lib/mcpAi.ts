@@ -40,7 +40,34 @@ const MAX_ROUTE_IMAGES = 8;
 const MAX_MEAL_PHOTOS = 8;
 const MAX_CORRECTION_HISTORY = 6;
 const MAX_CORRECTION_BASE_ITEMS = 30;
-const PROPOSAL_TTL_S = 30 * 60;
+/** A proposal waits this long for the user's OK (a chat reply can come hours later; under the 24 h photo sweep). */
+export const PROPOSAL_TTL_S = 6 * 3600;
+/** Minutes before expiry at which the agent should remind the user to approve. */
+const PROPOSAL_REMINDERS_MIN = [120, 30] as const;
+
+function israelClock(d: Date): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(d);
+  const v = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
+  return `${v('year')}-${v('month')}-${v('day')} ${v('hour')}:${v('minute')}`;
+}
+
+/** Expiry of a proposal made at `now` and when to remind the user, for the agent (Israel time, like every MCP date). */
+export function proposalExpiry(now: Date) {
+  const end = new Date(now.getTime() + PROPOSAL_TTL_S * 1000);
+  const reminders = PROPOSAL_REMINDERS_MIN.map((m) => ({ minutes_left: m, at_israel: israelClock(new Date(end.getTime() - m * 60_000)) }));
+  return {
+    expires_in_minutes: PROPOSAL_TTL_S / 60,
+    expires_at: end.toISOString(),
+    expires_at_israel: israelClock(end),
+    remind_user_at: reminders,
+    expiry_note:
+      `This proposal can be saved until ${israelClock(end)} (Israel time). Tell the user the deadline now, and remind them to approve or decline ` +
+      `${reminders.map((r) => `${r.minutes_left / 60 >= 1 ? `${r.minutes_left / 60} hours` : `${r.minutes_left} minutes`} before (${r.at_israel.slice(11)})`).join(' and again ')}, ` +
+      'if your client lets you send a message or schedule a reminder; otherwise mention the deadline when the user next writes. After it expires the meal must be analysed again, which uses the AI quota again.',
+  };
+}
 const PROPOSAL_SCOPE = 'mcp-ai-proposal';
 
 /**
@@ -230,7 +257,7 @@ export async function analyzeMealForAgent(
     summary: safeText(json.summary, 400),
     items: items.map(view),
     totals: totalsOf(items.map((c) => ({ macros: c.m }) as LoggedFoodItem)),
-    ...(analysisId ? { analysis_id: analysisId, expires_in_minutes: PROPOSAL_TTL_S / 60 } : {}),
+    ...(analysisId ? { analysis_id: analysisId, ...proposalExpiry(now) } : {}),
     ...(questions.length ? { clarification_questions: questions } : {}),
     note: 'Nothing was saved. Show the user the items and totals; after they agree call commit_ai_analysis (it also attaches the analysed photos to the meal). If the user says something is wrong, call correct_meal_analysis with this analysis_id. If clarification_questions exist, ask the user and call analyze_meal again with the answers added to the text.',
   };
@@ -304,7 +331,7 @@ export async function correctMealAnalysisForAgent(
     if (input.item_ids?.length) return fail('INVALID_INPUT', 'item_ids is for a logged meal; for an analysis_id use item_indexes');
     const proposal = verifyScopedBlob<Proposal>(PROPOSAL_SCOPE, input.analysis_id!);
     if (!proposal || proposal.tid !== traineeId || !Array.isArray(proposal.items) || proposal.items.length === 0) {
-      return fail('INVALID_INPUT', 'analysis_id is invalid or expired. Run analyze_meal again.');
+      return fail('INVALID_INPUT', 'analysis_id is invalid or expired. Run analyze_meal again (a proposal can be saved for 6 hours).');
     }
     const seed = `${proposal.at}|${traineeId}`;
     baseItems = proposal.items.map((c) => expand(c, proposal.photo, seed));
@@ -399,7 +426,7 @@ export async function correctMealAnalysisForAgent(
     items: items.map(view),
     totals: totalsOf(items.map((c) => ({ macros: c.m }) as LoggedFoodItem)),
     analysis_id: analysisId,
-    expires_in_minutes: PROPOSAL_TTL_S / 60,
+    ...proposalExpiry(now),
     ...(replaces ? { replaces_meal: replaces } : {}),
     note: replaces
       ? `Nothing was saved. Show the user the corrected meal (it is the WHOLE meal). After they agree call commit_ai_analysis with this analysis_id, meal_slot_id ${replaces.meal_slot_id} and date ${replaces.date}: it REPLACES that meal's items; the old version stays in the meal history.`
@@ -473,7 +500,7 @@ type CommitResult = {
 export async function commitAiAnalysisForAgent(traineeId: string, input: CommitInput, ctx: AgentCallContext, now: Date = new Date()) {
   const proposal = verifyScopedBlob<Proposal>(PROPOSAL_SCOPE, input.analysis_id);
   if (!proposal || proposal.tid !== traineeId || !Array.isArray(proposal.items)) {
-    return fail('INVALID_INPUT', 'analysis_id is invalid or expired. Run analyze_meal again.');
+    return fail('INVALID_INPUT', 'analysis_id is invalid or expired. Run analyze_meal again (a proposal can be saved for 6 hours).');
   }
   const slotId = safeText(input.meal_slot_id, 60);
   if (!slotId) return fail('INVALID_INPUT', 'meal_slot_id is required (see get_day.slots)');
@@ -673,6 +700,7 @@ export async function recommendMealForAgent(traineeId: string, input: RecommendI
     engine: safeText(res.json.engine, 40),
     is_fallback: Boolean(res.json.isAiFallback),
     summary: safeText(res.json.appliedContextSummary, 300),
+    ...(options.some((o) => o.analysis_id) ? proposalExpiry(now) : {}),
     note: "Nothing was saved. Offer the options to the user; to save one, call commit_ai_analysis with that option's analysis_id.",
   };
 }
