@@ -3,7 +3,7 @@
 import { defaultActivityTargets } from '@/lib/activityDefaults';
 import { catalogFor, isWorkoutTypeSelected } from '@/lib/workoutTypes';
 import { ResilientImage } from './ui/ResilientImage';
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { readViewState, writeViewState } from '@/lib/viewState';
 import { titleClampStyle } from './ui/titleClamp';
 import { CoachEditedMark } from './ui/CoachEditedMark';
@@ -312,7 +312,8 @@ interface TraineeMobileViewProps {
   }) => Promise<{ chatSyncStamp?: string }>;
   onMarkAllNotificationsRead?: () => Promise<void> | void;
   onMarkSingleNotificationRead?: (item: NormalizedTraineeNotification) => Promise<void> | void;
-  onLoadSpecificDate?: (dateIso: string) => Promise<void>;
+  /** Loads one day outside the 14-day window (windowed fetch + that date). Resolves true when the fetch succeeded. */
+  onLoadSpecificDate?: (dateIso: string) => Promise<boolean | void>;
   externalOpenMealRequest?: {
     traineeId: string;
     date: string;
@@ -457,6 +458,29 @@ export function TraineeMobileView({
   const restoredView = useRef(isCoachPreview ? null : readViewState(trainee.id, todayIso)).current;
   const [selectedDate, setSelectedDate] = useState<string>(restoredView?.date ?? todayIso);
 
+  // An old day (before the 14-day window) is fetched on its own, NOT through the full history: loading the full
+  // history switches every later poll of the session to `fullHistory=1` (Vercel FOT). One automatic attempt per day;
+  // the banner offers a retry. A day fetched without a stored log is known to be empty (`checkedOldDates`).
+  const [checkedOldDates, setCheckedOldDates] = useState<Set<string>>(() => new Set());
+  const [loadingOldDay, setLoadingOldDay] = useState<string | null>(null);
+  const attemptedOldDatesRef = useRef<Set<string>>(new Set());
+  const loadOldDay = useCallback(
+    async (date: string) => {
+      if (!onLoadSpecificDate) {
+        await onLoadOlderLogs?.();
+        return;
+      }
+      attemptedOldDatesRef.current.add(date);
+      setLoadingOldDay(date);
+      try {
+        const ok = await onLoadSpecificDate(date);
+        if (ok !== false) setCheckedOldDates((prev) => new Set(prev).add(date));
+      } finally {
+        setLoadingOldDay((cur) => (cur === date ? null : cur));
+      }
+    },
+    [onLoadSpecificDate, onLoadOlderLogs]
+  );
   useEffect(() => {
     if (
       !isCoachPreview &&
@@ -464,9 +488,10 @@ export function TraineeMobileView({
       !loadingOlderLogs &&
       olderLogsInfo.cutoffDateIso &&
       selectedDate < olderLogsInfo.cutoffDateIso &&
-      !trainee.logs[selectedDate]
+      !trainee.logs[selectedDate] &&
+      !attemptedOldDatesRef.current.has(selectedDate)
     ) {
-      void onLoadOlderLogs?.();
+      void loadOldDay(selectedDate);
     }
   }, [
     isCoachPreview,
@@ -475,7 +500,7 @@ export function TraineeMobileView({
     loadingOlderLogs,
     selectedDate,
     trainee.logs,
-    onLoadOlderLogs,
+    loadOldDay,
   ]);
   const [notificationsSheetOpen, setNotificationsSheetOpen] = useState(false);
   const lastHeaderBellNonceRef = useRef(0);
@@ -884,7 +909,8 @@ export function TraineeMobileView({
       olderLogsInfo?.hasOlderLogs &&
         olderLogsInfo.cutoffDateIso &&
         selectedDate < olderLogsInfo.cutoffDateIso &&
-        !trainee.logs[selectedDate]
+        !trainee.logs[selectedDate] &&
+        !checkedOldDates.has(selectedDate)
     );
   const isBlockedDay = isCoachBlockedDay || isOutsideWindowDay || isDayDataPending;
   const obsLockedToObservation = isTodayObservationRestricted(trainee, todayIso);
@@ -1644,7 +1670,7 @@ export function TraineeMobileView({
                       ? 'יום חסום להזנה'
                       : isOutsideWindowDay
                       ? 'היום הזה סגור להזנה'
-                      : loadingOlderLogs
+                      : loadingOlderLogs || loadingOldDay === selectedDate
                       ? 'טוען את נתוני היום...'
                       : 'נתוני היום עוד לא נטענו'}
                   </div>
@@ -1655,10 +1681,10 @@ export function TraineeMobileView({
                       ? 'המאמן הגביל את התאריכים הפתוחים להזנה, והיום הזה מחוץ להם.'
                       : 'ההזנה תיפתח כשההיסטוריה תיטען, כדי לא לדרוס ארוחות שכבר שמורות ביום הזה.'}
                   </div>
-                  {isDayDataPending && !loadingOlderLogs && onLoadOlderLogs && (
+                  {isDayDataPending && !loadingOlderLogs && loadingOldDay !== selectedDate && (onLoadSpecificDate || onLoadOlderLogs) && (
                     <button
                       type="button"
-                      onClick={() => void onLoadOlderLogs()}
+                      onClick={() => void loadOldDay(selectedDate)}
                       style={{
                         marginTop: 6,
                         height: 30,

@@ -3908,9 +3908,10 @@ export default function HomePage() {
   );
 
   const handleLoadSpecificDate = useCallback(
-    async (dateIso: string) => {
-      if (!dateIso || !/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return;
+    async (dateIso: string): Promise<boolean> => {
+      if (!dateIso || !/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return false;
       await fetchAuthorizedData({ includeDate: dateIso });
+      return lastDataFetchDiagRef.current.ok;
     },
     [fetchAuthorizedData]
   );
