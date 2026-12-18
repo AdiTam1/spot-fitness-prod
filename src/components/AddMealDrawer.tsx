@@ -2,7 +2,7 @@
 
 import { ResilientImage } from './ui/ResilientImage';
 import { notifyAiCompleteness, type AiCompletenessData } from '@/lib/aiCompleteness';
-import { listMealAiExplanations, markAiExplanationsSeen, readSeenAiExplanations } from '@/lib/aiExplanation';
+import { buildAiScanExplanation, listMealAiExplanations, type MealAiExplanationEntry } from '@/lib/aiExplanation';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL, MAX_ITEM_MACRO_GRAMS, MAX_ITEM_QUANTITY, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import {
@@ -898,37 +898,70 @@ export function AddMealDrawer({
   const [correctionPhotoUrls, setCorrectionPhotoUrls] = useState<string[]>([]);
   const [correctionPhotoPickerOpen, setCorrectionPhotoPickerOpen] = useState(false);
   /**
-   * The AI's explanation of each scan of this meal (stored on its history entry), oldest first. The panel opens by
-   * itself once per scan (per device) on the meal page, and whenever the meal is opened from an AI notification.
+   * The AI's explanation of each scan of this meal (stored on its history entry), oldest first, plus the result of
+   * an analysis that just finished in this drawer while its history entry has not arrived yet. The panel opens by
+   * itself only when the user asked to see an AI result: from an AI notification, from "צפה" in the AI-finished
+   * banner, or from "צפה וערוך" after an analysis here. Otherwise it opens from the (i) next to "הערכת AI".
    */
-  const aiExplanations = useMemo(() => listMealAiExplanations(existingEntry?.history), [existingEntry?.history]);
+  const [localAiExplanation, setLocalAiExplanation] = useState<MealAiExplanationEntry | null>(null);
+  const aiExplanations = useMemo(() => {
+    const stored = listMealAiExplanations(existingEntry?.history);
+    // The stored entry of the same scan replaces the local copy as soon as it is loaded.
+    const hasStoredCopy = localAiExplanation && stored.some((e) => e.timestamp >= localAiExplanation.timestamp);
+    return localAiExplanation && !hasStoredCopy ? [...stored, localAiExplanation] : stored;
+  }, [existingEntry?.history, localAiExplanation]);
   const [aiExplIdx, setAiExplIdx] = useState<number | null>(null);
+  const lastAiScanStartedRef = useRef<string | null>(null);
+  /** A pending "show the explanation" request: a job's scan, the newest scan since a time, or just the newest. */
+  const [aiExplRequest, setAiExplRequest] = useState<{ jobId?: string; since?: string; nonce: number } | null>(null);
   const handledAiExplFocusRef = useRef<number | null>(null);
-  const newestAiExplId = aiExplanations.length > 0 ? aiExplanations[aiExplanations.length - 1].entryId : '';
+  useEffect(() => {
+    if (focusAiExplanation && handledAiExplFocusRef.current !== focusAiExplanation.nonce) {
+      handledAiExplFocusRef.current = focusAiExplanation.nonce;
+      setAiExplRequest({ jobId: focusAiExplanation.jobId, nonce: focusAiExplanation.nonce });
+    }
+  }, [focusAiExplanation]);
   useEffect(() => {
     if (!opened) {
       setAiExplIdx(null);
+      setAiExplRequest(null);
+      setLocalAiExplanation(null);
       return;
     }
-    if (aiExplanations.length === 0) return;
-    // Opened from an AI notification: that job's scan (once its history entry has arrived), else the newest.
-    if (focusAiExplanation && handledAiExplFocusRef.current !== focusAiExplanation.nonce) {
-      const byJob = focusAiExplanation.jobId
-        ? aiExplanations.findIndex((e) => e.jobId === focusAiExplanation.jobId)
-        : -1;
-      setAiExplIdx(byJob >= 0 ? byJob : aiExplanations.length - 1);
-      markAiExplanationsSeen(aiExplanations.map((e) => e.entryId));
-      // A job whose entry is not loaded yet: keep waiting for it (the list refreshes after the data reload).
-      if (!focusAiExplanation.jobId || byJob >= 0) handledAiExplFocusRef.current = focusAiExplanation.nonce;
-      return;
+    if (!aiExplRequest || aiExplanations.length === 0) return;
+    let target = -1;
+    if (aiExplRequest.jobId) target = aiExplanations.findIndex((e) => e.jobId === aiExplRequest.jobId);
+    if (target < 0 && aiExplRequest.since) {
+      for (let i = aiExplanations.length - 1; i >= 0; i--) {
+        if (aiExplanations[i].timestamp >= aiExplRequest.since) {
+          target = i;
+          break;
+        }
+      }
     }
-    const seen = readSeenAiExplanations();
-    const unseen = aiExplanations.filter((e) => !seen.has(e.entryId));
-    if (unseen.length === 0) return;
-    setAiExplIdx(aiExplanations.length - 1);
-    markAiExplanationsSeen(unseen.map((e) => e.entryId));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opened, newestAiExplId, aiExplanations.length, focusAiExplanation?.nonce]);
+    if (target < 0) {
+      // That scan is not loaded yet (data refresh in progress): show the newest now, move to it when it arrives.
+      target = aiExplanations.length - 1;
+      if (aiExplRequest.jobId || aiExplRequest.since) {
+        setAiExplIdx(target);
+        return;
+      }
+    }
+    setAiExplIdx(target);
+    setAiExplRequest(null);
+  }, [opened, aiExplRequest, aiExplanations]);
+  /** (i) next to "הערכת AI": the newest scan that explains this item, else the newest scan. */
+  const openAiExplanationForItem = (itemName: string) => {
+    const name = itemName.trim();
+    let target = aiExplanations.length - 1;
+    for (let i = aiExplanations.length - 1; i >= 0; i--) {
+      if ((aiExplanations[i].explanation.reasons || []).some((r) => r.name === name || r.name.endsWith(` · ${name}`))) {
+        target = i;
+        break;
+      }
+    }
+    if (target >= 0) setAiExplIdx(target);
+  };
   const [suggestedExtras, setSuggestedExtras] = useState<LoggedFoodItem[]>([]);
   const [preCorrectionItems, setPreCorrectionItems] = useState<LoggedFoodItem[] | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
@@ -3168,6 +3201,8 @@ export function AddMealDrawer({
     optionIndex?: number
   ) => {
     if (aiLockRef.current) return;
+    // Before the request: the server's history entry of this scan is written later, so it sorts at/after this time.
+    const scanStartedIso = new Date().toISOString();
     const rawPrompt = customTextOverride ?? (mode === 'photo' ? photoNote : freeTextPrompt);
     const activeImages = photoItems.length > 0 ? photoItems : [];
 
@@ -3352,6 +3387,19 @@ export function AddMealDrawer({
           setCoachOptionCacheTick((n) => n + 1);
         }
         appendItemsSmart(data.items);
+        const fgExplanation = isFallback ? undefined : buildAiScanExplanation(data.summary, data.items);
+        lastAiScanStartedRef.current = scanStartedIso;
+        setLocalAiExplanation(
+          fgExplanation
+            ? {
+                entryId: `local-${scanStartedIso}`,
+                timestamp: scanStartedIso,
+                timeLabel: new Date().toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Jerusalem' }),
+                mode,
+                explanation: fgExplanation,
+              }
+            : null
+        );
         if (Array.isArray(data.suggestedExtras) && data.suggestedExtras.length > 0) {
           setSuggestedExtras((prev) =>
             filterUnacceptedSuggestedExtras(
@@ -4551,7 +4599,10 @@ export function AddMealDrawer({
           <button
             type="button"
             aria-label="סגור את הסבר ה-AI"
-            onClick={() => setAiExplIdx(null)}
+            onClick={() => {
+              setAiExplIdx(null);
+              setAiExplRequest(null);
+            }}
             className="hit-44"
             style={navBtn(false)}
           >
@@ -7869,7 +7920,13 @@ export function AddMealDrawer({
                 {items.length > 0 && photoItems.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => navigateTab('meal-items')}
+                    onClick={() => {
+                      navigateTab('meal-items');
+                      // "View" after an AI analysis here: show its explanation (the local copy, or the stored entry).
+                      if (lastAiScanStartedRef.current) {
+                        setAiExplRequest({ since: lastAiScanStartedRef.current, nonce: Date.now() });
+                      }
+                    }}
                     className="glass"
                     style={{
                       minHeight: 48,
@@ -9351,6 +9408,7 @@ export function AddMealDrawer({
                           })
                         }
                         highlightedItemId={highlightedMealItemId}
+                        onShowAiExplanation={aiExplanations.length > 0 ? openAiExplanationForItem : undefined}
                         onQuoteToChat={handleQuoteItemToChat}
                         onRequestEditWithAi={(targetId) => {
                           setSelectionMode(true);

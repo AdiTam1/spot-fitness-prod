@@ -72,6 +72,56 @@ interface CompositeDishRowProps {
   onQuoteToChat?: (target: MealChatQuotedTarget) => void;
   onRequestEditWithAi?: (targetId: string) => void;
   onSaveAsSavedMeal?: (targetId: string) => void;
+  /** Present when the meal has an AI explanation: an (i) next to "הערכת AI" opens it for this item. */
+  onShowAiExplanation?: (itemName: string) => void;
+}
+
+/**
+ * (i) inside the "הערכת AI" badge. The badge sits inside the row's expand button, so this is a span with
+ * button semantics that stops the click from also expanding / collapsing the row, stacked above the button's
+ * enlarged tap layer.
+ */
+function AiExplanationInfo({ name, onShow }: { name: string; onShow: (name: string) => void }) {
+  const open = (e: React.SyntheticEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    onShow(name);
+  };
+  return (
+    <span
+      role="button"
+      tabIndex={0}
+      aria-label={`הסבר ה-AI על ${name}`}
+      data-no-swipe="true"
+      onClick={open}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') open(e);
+      }}
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        width: 16,
+        height: 16,
+        marginInlineStart: 4,
+        borderRadius: 999,
+        border: '1.4px solid currentColor',
+        fontSize: 10,
+        fontWeight: 800,
+        fontStyle: 'italic',
+        fontFamily: 'Georgia, serif',
+        lineHeight: 1,
+        cursor: 'pointer',
+        position: 'relative',
+        // Above the row button's enlarged tap layer (.hit-44-auto::after), which is painted over its children.
+        zIndex: 1,
+      }}
+    >
+      i
+      {/* Larger hit area than the 16px circle. */}
+      <span aria-hidden style={{ position: 'absolute', inset: -12 }} />
+    </span>
+  );
 }
 
 /** Shows the serving state the AI chose and swaps to the other one (e.g. מבושל <-> יבש) with one tap. */
@@ -170,6 +220,7 @@ export function CompositeDishRow({
   onQuoteToChat,
   onRequestEditWithAi,
   onSaveAsSavedMeal,
+  onShowAiExplanation,
 }: CompositeDishRowProps) {
   const hideMenuDots = useIsNativeOrHomeScreenApp();
   const isComposite = hasCompositeComponents(item);
@@ -690,9 +741,12 @@ export function CompositeDishRow({
                   borderRadius: 999,
                   background: 'rgba(245, 158, 11, 0.14)',
                   color: 'var(--warn-text)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
                 }}
               >
                 הערכת AI
+                {onShowAiExplanation && <AiExplanationInfo name={item.name} onShow={onShowAiExplanation} />}
               </span>
             )}
           </button>
@@ -1017,9 +1071,12 @@ export function CompositeDishRow({
                                 borderRadius: 999,
                                 background: 'rgba(245, 158, 11, 0.12)',
                                 color: 'var(--warn-text)',
+                                display: 'inline-flex',
+                                alignItems: 'center',
                               }}
                             >
                               הערכת AI
+                              {onShowAiExplanation && <AiExplanationInfo name={comp.name} onShow={onShowAiExplanation} />}
                             </span>
                           )}
                           <PrepStateToggle

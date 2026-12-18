@@ -77,27 +77,3 @@ export function listMealAiExplanations(history: MealHistoryEntry[] | undefined):
   }
   return out.sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
 }
-
-const SEEN_KEY = 'spot.aiExplanationSeen.v1';
-const MAX_SEEN = 300;
-
-/** Per-device memory of which scans' explanations were already shown automatically. Never throws. */
-export function readSeenAiExplanations(): Set<string> {
-  try {
-    const raw = window.localStorage.getItem(SEEN_KEY);
-    const arr = raw ? (JSON.parse(raw) as unknown) : [];
-    return new Set(Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string') : []);
-  } catch {
-    return new Set();
-  }
-}
-
-export function markAiExplanationsSeen(ids: string[]): void {
-  try {
-    const seen = readSeenAiExplanations();
-    for (const id of ids) seen.add(id);
-    window.localStorage.setItem(SEEN_KEY, JSON.stringify(Array.from(seen).slice(-MAX_SEEN)));
-  } catch {
-    // private mode / blocked storage: the panel may show again next time, nothing else breaks
-  }
-}
