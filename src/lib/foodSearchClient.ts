@@ -1,4 +1,5 @@
 import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
+import { matchesByStem } from '@/lib/hebrewMatch';
 import { FoodCatalogItem, UserFoodHistoryItem } from '@/types/nutrition';
 import { matchesBrandSelection } from '@/lib/foodBrands';
 import {
@@ -283,6 +284,10 @@ function scoreLocalCandidate(
 
   if (textScore <= 0 && semanticEnabled) {
     textScore = scoreSynonymTextMatch(qNorm, `${item.name} ${item.brand || ''} ${item.category || ''}`);
+  }
+  // Personal history only (catalog ranking unchanged): Hebrew stem match, so "ביצים" finds the "ביצה" eaten before.
+  if (textScore <= 0 && isHist && matchesByStem(qNorm, item.name)) {
+    textScore = 68;
   }
 
   if (textScore <= 0) return 0;

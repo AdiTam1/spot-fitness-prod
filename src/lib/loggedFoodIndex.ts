@@ -4,7 +4,7 @@
  *
  * Where the work happens (Vercel FOT / memory): the diary is one big JSON per trainee (`trainees.logs`, also holding
  * chats and meal-history snapshots). It is NEVER loaded into a Vercel function for this: Postgres flattens and groups
- * it (`get_trainee_logged_food_rows`, migration 20261218) and only the grouped rows leave the database. This module is
+ * it (`get_trainee_logged_foods`, migration 20261218) and only the grouped rows leave the database. This module is
  * the one place for the rules applied on top of those rows, used by the API route, the app (optimistic adds) and MCP,
  * and it also holds the TypeScript flattening used in local-file mode and in tests, kept equal to the SQL one.
  *
@@ -167,7 +167,7 @@ function groupOccurrences(occ: Occurrence[]): LoggedFoodRow[] {
 }
 
 /**
- * The TypeScript twin of `get_trainee_logged_food_rows` (local-file mode, tests). Reads only dated days and only
+ * The TypeScript twin of `get_trainee_logged_foods` (local-file mode, tests). Reads only dated days and only
  * `meals.*.items` (+ components): never history snapshots, suggestions or coach-removed items.
  */
 export function loggedFoodRowsFromLogs(logs: unknown): LoggedFoodRow[] {

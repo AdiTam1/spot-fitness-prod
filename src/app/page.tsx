@@ -1,5 +1,6 @@
 'use client';
 
+import { clearLoggedFoodsCache } from '@/lib/loggedFoodsClient';
 import { clearStepsHistoryCache } from '@/lib/stepsHistoryClient';
 import { applyWeighIn } from '@/lib/weightHistory';
 import { conflictBasesForSave } from '@/lib/mealHistoryMerge';
@@ -2544,6 +2545,7 @@ export default function HomePage() {
     setDeadLetterOutboxCount(0);
     void clearOfflineOutbox();
     clearStepsHistoryCache();
+    clearLoggedFoodsCache();
     try {
       await Promise.all([
         configureBackgroundStepsSync({
