@@ -324,6 +324,8 @@ interface TraineeMobileViewProps {
     focusChat?: boolean;
     focusCoachEdits?: boolean;
     highlightMessageId?: string;
+    focusAiExplanation?: boolean;
+    aiJobId?: string;
     nonce: number;
   } | null;
   externalSectionRequest?: {
@@ -491,6 +493,7 @@ export function TraineeMobileView({
     }
   }, [externalOpenNotificationsNonce]);
   const [drawerFocusChat, setDrawerFocusChat] = useState(false);
+  const [drawerAiExplanationFocus, setDrawerAiExplanationFocus] = useState<{ jobId?: string; nonce: number } | null>(null);
   const [drawerFocusCoachEdits, setDrawerFocusCoachEdits] = useState(false);
   const [drawerHighlightMsgId, setDrawerHighlightMsgId] = useState<string | null>(null);
   const [externalSavedPresetId, setExternalSavedPresetId] = useState<string | null>(null);
@@ -654,6 +657,11 @@ export function TraineeMobileView({
     setExternalSavedPresetId(null);
     setExternalFocusSavedPresetChat(false);
     setDrawerFocusChat(Boolean(externalOpenMealRequest.focusChat));
+    setDrawerAiExplanationFocus(
+      externalOpenMealRequest.focusAiExplanation
+        ? { jobId: externalOpenMealRequest.aiJobId, nonce: externalOpenMealRequest.nonce }
+        : null
+    );
     setDrawerFocusCoachEdits(Boolean(externalOpenMealRequest.focusCoachEdits));
     setDrawerHighlightMsgId(externalOpenMealRequest.highlightMessageId || null);
     setActiveMealSlot(targetSlot);
@@ -952,6 +960,7 @@ export function TraineeMobileView({
     if (isBlockedDay && !opts?.focusChat && !opts?.focusCoachEdits) return;
     setDrawerReturnTarget(null);
     setDrawerFocusChat(Boolean(opts?.focusChat));
+    setDrawerAiExplanationFocus(null);
     setDrawerFocusCoachEdits(Boolean(opts?.focusCoachEdits));
     setDrawerHighlightMsgId(opts?.highlightMessageId || null);
     setExternalSavedPresetId(opts?.savedPresetId ?? null);
@@ -4093,6 +4102,7 @@ export function TraineeMobileView({
         onCancelAiJob={onCancelAiJob}
         currentUserId={currentUserId || trainee.id}
         focusChat={drawerFocusChat}
+        focusAiExplanation={drawerAiExplanationFocus}
         focusCoachEdits={drawerFocusCoachEdits}
         highlightMessageId={drawerHighlightMsgId}
         externalSavedPresetId={externalSavedPresetId}

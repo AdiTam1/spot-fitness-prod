@@ -2,6 +2,7 @@
 
 import { ResilientImage } from './ui/ResilientImage';
 import { notifyAiCompleteness, type AiCompletenessData } from '@/lib/aiCompleteness';
+import { listMealAiExplanations, markAiExplanationsSeen, readSeenAiExplanations } from '@/lib/aiExplanation';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL, MAX_ITEM_MACRO_GRAMS, MAX_ITEM_QUANTITY, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import {
@@ -469,6 +470,8 @@ interface AddMealDrawerProps {
   onCancelAiJob?: (jobId: string, traineeId?: string) => void | Promise<void>;
   currentUserId?: string;
   focusChat?: boolean;
+  /** Opened from an AI notification: show the AI explanation panel (of that job's scan when found). */
+  focusAiExplanation?: { jobId?: string; nonce: number } | null;
   focusCoachEdits?: boolean;
   highlightMessageId?: string | null;
   externalSavedPresetId?: string | null;
@@ -575,6 +578,7 @@ export function AddMealDrawer({
   onCancelAiJob,
   currentUserId = traineeId || '',
   focusChat = false,
+  focusAiExplanation = null,
   focusCoachEdits = false,
   highlightMessageId = null,
   externalSavedPresetId = null,
@@ -893,6 +897,38 @@ export function AddMealDrawer({
   /** Photos the user added from inside the correction dialog (they join the meal like any added photo). */
   const [correctionPhotoUrls, setCorrectionPhotoUrls] = useState<string[]>([]);
   const [correctionPhotoPickerOpen, setCorrectionPhotoPickerOpen] = useState(false);
+  /**
+   * The AI's explanation of each scan of this meal (stored on its history entry), oldest first. The panel opens by
+   * itself once per scan (per device) on the meal page, and whenever the meal is opened from an AI notification.
+   */
+  const aiExplanations = useMemo(() => listMealAiExplanations(existingEntry?.history), [existingEntry?.history]);
+  const [aiExplIdx, setAiExplIdx] = useState<number | null>(null);
+  const handledAiExplFocusRef = useRef<number | null>(null);
+  const newestAiExplId = aiExplanations.length > 0 ? aiExplanations[aiExplanations.length - 1].entryId : '';
+  useEffect(() => {
+    if (!opened) {
+      setAiExplIdx(null);
+      return;
+    }
+    if (aiExplanations.length === 0) return;
+    // Opened from an AI notification: that job's scan (once its history entry has arrived), else the newest.
+    if (focusAiExplanation && handledAiExplFocusRef.current !== focusAiExplanation.nonce) {
+      const byJob = focusAiExplanation.jobId
+        ? aiExplanations.findIndex((e) => e.jobId === focusAiExplanation.jobId)
+        : -1;
+      setAiExplIdx(byJob >= 0 ? byJob : aiExplanations.length - 1);
+      markAiExplanationsSeen(aiExplanations.map((e) => e.entryId));
+      // A job whose entry is not loaded yet: keep waiting for it (the list refreshes after the data reload).
+      if (!focusAiExplanation.jobId || byJob >= 0) handledAiExplFocusRef.current = focusAiExplanation.nonce;
+      return;
+    }
+    const seen = readSeenAiExplanations();
+    const unseen = aiExplanations.filter((e) => !seen.has(e.entryId));
+    if (unseen.length === 0) return;
+    setAiExplIdx(aiExplanations.length - 1);
+    markAiExplanationsSeen(unseen.map((e) => e.entryId));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [opened, newestAiExplId, aiExplanations.length, focusAiExplanation?.nonce]);
   const [suggestedExtras, setSuggestedExtras] = useState<LoggedFoodItem[]>([]);
   const [preCorrectionItems, setPreCorrectionItems] = useState<LoggedFoodItem[] | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
@@ -4411,6 +4447,133 @@ export function AddMealDrawer({
     }
 
     return null;
+  };
+
+  /**
+   * The AI's explanation of a scan, in the same glass card as the AI status banner, pinned right above the meal
+   * page's bottom bar (it takes room instead of covering the buttons). Several scans: previous / next and "x of N".
+   */
+  const renderAiExplanationPanel = () => {
+    if (aiExplIdx === null || aiExplanations.length === 0) return null;
+    const idx = Math.min(Math.max(0, aiExplIdx), aiExplanations.length - 1);
+    const entry = aiExplanations[idx];
+    const total = aiExplanations.length;
+    const modeLabel =
+      entry.mode === 'adjust'
+        ? 'תיקון AI'
+        : entry.mode === 'photo'
+        ? 'ניתוח תמונה'
+        : entry.mode === 'clarify'
+        ? 'הבהרת תווית'
+        : 'ניתוח טקסט';
+    const navBtn = (disabled: boolean): React.CSSProperties => ({
+      width: 30,
+      height: 30,
+      border: 0,
+      borderRadius: 999,
+      background: 'var(--surface-2)',
+      color: disabled ? 'var(--text-3, var(--text-2))' : 'var(--text)',
+      opacity: disabled ? 0.45 : 1,
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      flexShrink: 0,
+      cursor: disabled ? 'default' : 'pointer',
+    });
+    return (
+      <div
+        className="glass"
+        role="region"
+        aria-label="הסבר ה-AI לניתוח הארוחה"
+        data-testid="ai-explanation-panel"
+        style={{
+          flexShrink: 0,
+          margin: '8px 12px 8px',
+          borderRadius: 22,
+          padding: '11px 13px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 8,
+          maxHeight: '38dvh',
+          borderColor: 'var(--line-2)',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span
+            aria-hidden
+            style={{
+              width: 34,
+              height: 34,
+              borderRadius: '50%',
+              background: 'rgba(16, 185, 129, 0.16)',
+              color: 'var(--accent-volt, var(--accent))',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <Sparkles size={16} />
+          </span>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--text)', lineHeight: 1.3 }}>הסבר ה-AI</div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+              {modeLabel} · <bdi className="ltr-num">{entry.timeLabel}</bdi>
+            </div>
+          </div>
+          {total > 1 && (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                aria-label="ההסבר הקודם"
+                disabled={idx === 0}
+                onClick={() => setAiExplIdx(Math.max(0, idx - 1))}
+                className="hit-44"
+                style={navBtn(idx === 0)}
+              >
+                <ChevronRight size={15} />
+              </button>
+              <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-2)', whiteSpace: 'nowrap' }}>
+                <bdi className="ltr-num">{idx + 1}</bdi> מתוך <bdi className="ltr-num">{total}</bdi>
+              </span>
+              <button
+                type="button"
+                aria-label="ההסבר הבא"
+                disabled={idx === total - 1}
+                onClick={() => setAiExplIdx(Math.min(total - 1, idx + 1))}
+                className="hit-44"
+                style={navBtn(idx === total - 1)}
+              >
+                <ChevronLeft size={15} />
+              </button>
+            </div>
+          )}
+          <button
+            type="button"
+            aria-label="סגור את הסבר ה-AI"
+            onClick={() => setAiExplIdx(null)}
+            className="hit-44"
+            style={navBtn(false)}
+          >
+            <X size={14} />
+          </button>
+        </div>
+        <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, paddingInlineStart: 2 }}>
+          {entry.explanation.summary && (
+            <div style={{ fontSize: 13, color: 'var(--text)', lineHeight: 1.5 }}>{entry.explanation.summary}</div>
+          )}
+          {(entry.explanation.reasons || []).length > 0 && (
+            <ul style={{ margin: 0, paddingInlineStart: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {(entry.explanation.reasons || []).map((r, i) => (
+                <li key={`${entry.entryId}-${i}`} style={{ fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.45 }}>
+                  <span style={{ fontWeight: 700, color: 'var(--text)' }}>{r.name}:</span> {r.text}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </div>
+    );
   };
 
   /**
@@ -9562,6 +9725,7 @@ export function AddMealDrawer({
           </div>
         )}
 
+        {activeTab === 'meal-items' && renderAiExplanationPanel()}
         {activeTab === 'meal-items' && (
           <div
             style={{

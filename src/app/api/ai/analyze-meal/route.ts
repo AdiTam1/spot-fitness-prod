@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { readJsonBounded } from '@/lib/boundedBody';
 import { MAX_AI_COMPONENTS, MAX_ITEM_GRAMS, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
+import { buildAiScanExplanation } from '@/lib/aiExplanation';
 import { createChargedCaller } from '@/lib/chargedCall';
 import { parsePrepFields } from '@/lib/prepState';
 import { waitUntil } from '@vercel/functions';
@@ -1466,6 +1467,8 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       errorMsg?: string;
       errorStage?: 'client' | 'validation' | 'vision_api' | 'parser' | 'db_save';
       replaceItems?: boolean;
+      /** The AI's own summary of this scan; with the items' reasons it becomes the meal page explanation. */
+      summary?: unknown;
     }): Promise<PendingAiMealJob | undefined> => {
       const targetJobId = params.overrideJobId || authorizedBgJob?.id;
       const targetTid = authorizedBgJob?.targetTraineeId || telemetryTargetTraineeId;
@@ -1648,6 +1651,11 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
             : undefined,
           engine: params.engine,
           isFallback: params.isAiFallback,
+          ...(() => {
+            if (!succeeded || params.isAiFallback) return {};
+            const explanation = buildAiScanExplanation(params.summary, params.items);
+            return explanation ? { explanation } : {};
+          })(),
           errorMsg: params.errorMsg,
           errorStage: params.errorStage,
           retryDraftPayload:
@@ -2537,6 +2545,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
               engine: res.modelName,
               isAiFallback: false,
               replaceItems: true,
+              summary: res.parsed.summary,
             });
             const adjSummary =
               sanitizeText(res.parsed.summary, 240) ||
@@ -3049,6 +3058,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
             clarificationQuestions.length > 0 ? clarificationQuestions : undefined,
           engine: res.modelName,
           isAiFallback: false,
+          summary: res.parsed.summary,
         });
         const finalSummary =
           sanitizeText(res.parsed.summary, 240) ||

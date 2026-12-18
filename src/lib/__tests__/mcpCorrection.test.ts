@@ -718,3 +718,42 @@ describe('MCP proposals keep the spice/sauce group details, component roles and 
     assert.equal(stored.find((x) => x.name === 'עוף מוקפץ')?.prepState, 'מטוגן');
   });
 });
+
+describe('AI explanation: stored per scan for the meal page panel', () => {
+  it('helpers: built from the summary and reasons, sanitized, listed oldest first', async () => {
+    const ex = await import('../aiExplanation');
+    const built = ex.buildAiScanExplanation(' זוהתה צלחת <b>פסטה</b> ', [
+      { id: 'a', name: 'פסטה', unitLabel: 'גרם', quantity: 1, grams: 200, source: 'ai-photo', macros: { calories: 1, protein: 0, carbs: 0, fat: 0 },
+        components: [{ id: 'b', name: 'רוטב', unitLabel: 'גרם', quantity: 1, grams: 50, source: 'ai-photo', visualReason: 'שכבה אדומה', macros: { calories: 1, protein: 0, carbs: 0, fat: 0 } }] },
+    ]);
+    assert.deepEqual(built, { summary: 'זוהתה צלחת b פסטה /b', reasons: [{ name: 'פסטה · רוטב', text: 'שכבה אדומה' }] });
+    assert.equal(ex.buildAiScanExplanation('', []), undefined);
+    const list = ex.listMealAiExplanations([
+      { id: 'n', timestamp: '2026-12-18T10:00:00Z', timeLabel: '12:00', kind: 'ai_adjust', actorId: 'x', actorName: 'x', actorRole: 'trainee', summary: '', aiDetail: { mode: 'adjust', explanation: { summary: 'new' } } },
+      { id: 'o', timestamp: '2026-12-18T08:00:00Z', timeLabel: '10:00', kind: 'ai_analyze', actorId: 'x', actorName: 'x', actorRole: 'trainee', summary: '', aiDetail: { mode: 'photo', explanation: { summary: 'old' } } },
+      { id: 'z', timestamp: '2026-12-18T09:00:00Z', timeLabel: '11:00', kind: 'manual_add', actorId: 'x', actorName: 'x', actorRole: 'trainee', summary: '' },
+    ]);
+    assert.deepEqual(list.map((e) => e.entryId), ['o', 'n']);
+  });
+
+  it('the app route stores the explanation on the scan history entry', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'שקשוקה', grams: 250, calories: 280, raw: { visualReason: 'מחבת עם שתי ביצים ברוטב' } }];
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: 'שקשוקה', traineeId: user.id, date: today(), mealSlotId: slotId }));
+    assert.equal(res.status, 200);
+    const ev = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId].history![0];
+    assert.equal(ev.aiDetail?.explanation?.summary, 'stub');
+    assert.deepEqual(ev.aiDetail?.explanation?.reasons, [{ name: 'שקשוקה', text: 'מחבת עם שתי ביצים ברוטב' }]);
+  });
+
+  it('an agent commit stores the item reasons and the explanation too', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'טוסט', grams: 120, calories: 300, raw: { visualReason: 'שתי פרוסות קלויות עם גבינה' } }];
+    const an = await call(user.token, 'analyze_meal', { text: 'טוסט' });
+    assert.equal((an.data!.items as Array<{ ai_reason?: string }>)[0].ai_reason, 'שתי פרוסות קלויות עם גבינה');
+    await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const meal = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId];
+    assert.equal(meal.items[0].visualReason, 'שתי פרוסות קלויות עם גבינה');
+    assert.deepEqual(meal.history![0].aiDetail?.explanation, { summary: 'stub', reasons: [{ name: 'טוסט', text: 'שתי פרוסות קלויות עם גבינה' }] });
+  });
+});

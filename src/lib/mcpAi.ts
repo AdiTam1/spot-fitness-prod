@@ -32,6 +32,7 @@ import { consumeRoleRateLimit, refundRoleRateLimit } from '@/lib/roleRateLimit';
 import { cleanGeminiKey, callGeminiJson, GEMINI_VISION_MODELS } from '@/lib/geminiClient';
 import { normalizeBarcodeInput } from '@/lib/barcode';
 import { parsePrepFields } from '@/lib/prepState';
+import { buildAiScanExplanation, MAX_EXPLANATION_REASON, MAX_EXPLANATION_SUMMARY } from '@/lib/aiExplanation';
 
 const MAX_IMAGES = 4;
 const MAX_TEXT = 600;
@@ -83,6 +84,8 @@ interface CompactItem {
   n: string; g: number; m: MacroTargets; p?: MacroTargets; c?: string; q?: number; u?: string;
   ic?: 'r' | 'v' | 'c'; ut?: 1;
   cr?: 'i' | 'o' | 's' | 'a'; sd?: string[]; ps?: string; pa?: { l: string; p: MacroTargets; x: number };
+  /** The AI's free-text reason for this item (visualReason), shown on the meal page. */
+  vr?: string;
   k?: CompactItem[];
 }
 const IC_SHORT: Record<string, CompactItem['ic']> = { reported: 'r', 'visual-estimate': 'v', catalog: 'c' };
@@ -104,6 +107,8 @@ interface Proposal {
   /** For the meal history entry, like the app records it: what the user asked (max 200 chars) and the AI engine. */
   pr?: string;
   e?: string;
+  /** The AI's summary of the scan (with the items' reasons it is the meal page explanation). */
+  sm?: string;
 }
 
 function macros(m: Partial<MacroTargets> | undefined): MacroTargets {
@@ -128,13 +133,15 @@ export function proposalRoundTripForTests(it: LoggedFoodItem, photo = false): Lo
 }
 
 /** Role, the spice/sauce group's items with their amounts, prep state and alternative: validated, small. */
-function compactExtras(it: LoggedFoodItem): Pick<CompactItem, 'cr' | 'sd' | 'ps' | 'pa'> {
+function compactExtras(it: LoggedFoodItem): Pick<CompactItem, 'cr' | 'sd' | 'ps' | 'pa' | 'vr'> {
+  const vr = safeText(it.visualReason, MAX_EXPLANATION_REASON);
   const cr = CR_SHORT[String(it.componentRole)];
   const sd = Array.isArray(it.spiceDetails)
     ? it.spiceDetails.map((x) => safeText(x, 36)).filter(Boolean).slice(0, 15)
     : [];
   const prep = parsePrepFields(it as unknown as Record<string, unknown>, PREP_DEPS);
   return {
+    ...(vr ? { vr } : {}),
     ...(cr ? { cr } : {}),
     ...(sd.length ? { sd } : {}),
     ...(prep.prepState ? { ps: prep.prepState } : {}),
@@ -194,6 +201,7 @@ function expand(c: CompactItem, photo: boolean, seed: string, depth = 0): Logged
     ...(c.sd?.length ? { spiceDetails: c.sd } : {}),
     ...(c.ps ? { prepState: c.ps } : {}),
     ...(c.ps && c.pa ? { prepAlternative: { stateLabel: c.pa.l, per100g: c.pa.p, gramsRatio: c.pa.x } } : {}),
+    ...(c.vr ? { visualReason: c.vr } : {}),
     ...(depth < 2 && c.k?.length ? { components: c.k.map((x) => expand(x, photo, `${seed}|${id}`, depth + 1)) } : {}),
   };
 }
@@ -209,6 +217,7 @@ function view(c: CompactItem, i: number) {
     fat: c.m.fat,
     ...(c.ps ? { prep_state: c.ps } : {}),
     ...(c.sd?.length ? { includes: c.sd } : {}),
+    ...(c.vr ? { ai_reason: c.vr } : {}),
     ...(c.k?.length
       ? {
           components: c.k.map((x) => ({
@@ -331,6 +340,7 @@ export async function analyzeMealForAgent(
         {
           tid: t.id, photo, items, at: now.getTime(), ...(paths.length ? { im: paths } : {}),
           ...(text ? { pr: text.slice(0, 200) } : {}), ...(json.engine ? { e: safeText(json.engine, 40) } : {}),
+          ...(json.summary ? { sm: safeText(json.summary, MAX_EXPLANATION_SUMMARY) } : {}),
         } satisfies Proposal,
         PROPOSAL_TTL_S
       )
@@ -501,6 +511,7 @@ export async function correctMealAnalysisForAgent(
       h: nextHistory,
       ...(replaceRef ? { r: replaceRef } : {}),
       ...(json.engine ? { e: safeText(json.engine, 40) } : {}),
+      ...(json.summary ? { sm: safeText(json.summary, MAX_EXPLANATION_SUMMARY) } : {}),
     } satisfies Proposal,
     PROPOSAL_TTL_S
   );
@@ -687,6 +698,10 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
         }
 
         const lastCorrection = proposal.h?.[proposal.h.length - 1]?.p || '';
+        // Recommendations are not a scan of what the user ate: no explanation panel for them.
+        const explanation = proposal.sm || proposal.items.some((c) => c.vr || c.k?.some((k) => k.vr))
+          ? buildAiScanExplanation(proposal.sm, replace ? nextItems : fresh)
+          : undefined;
         const { history } = appendMealHistoryEntry(existing, nextItems, replace
           ? {
               kind: 'ai_adjust', actorId: t.id, actorName: t.name, actorRole: 'trainee',
@@ -696,6 +711,7 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
                 mode: 'adjust' as const,
                 ...(lastCorrection ? { adjustmentPrompt: lastCorrection.slice(0, 200) } : {}),
                 ...(proposal.e ? { engine: proposal.e } : {}),
+                ...(explanation ? { explanation } : {}),
                 ...(photoMetasForHistory.length ? { photos: photoMetasForHistory } : {}),
               },
             }
@@ -706,6 +722,7 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
                 mode: proposal.photo ? ('photo' as const) : ('text' as const),
                 ...(proposal.pr ? { prompt: proposal.pr.slice(0, 200) } : {}),
                 ...(proposal.e ? { engine: proposal.e } : {}),
+                ...(explanation ? { explanation } : {}),
                 ...(photoMetasForHistory.length ? { photos: photoMetasForHistory } : {}),
               },
             });

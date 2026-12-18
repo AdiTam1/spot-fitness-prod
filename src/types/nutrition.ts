@@ -418,8 +418,16 @@ export interface MealHistoryItemChange {
   removedItem?: LoggedFoodItem;
 }
 
+/** The AI's own free-text explanation of one scan: its summary and why it chose each item (visualReason). */
+export interface AiScanExplanation {
+  summary?: string;
+  reasons?: { name: string; text: string }[];
+}
+
 export interface MealHistoryAiDetail {
   jobId?: string;
+  /** Shown on the meal page in a closable panel (once automatically after the scan, and from the AI notification). */
+  explanation?: AiScanExplanation;
   mode: 'photo' | 'text' | 'adjust' | 'clarify';
   prompt?: string;
   chips?: string[];
