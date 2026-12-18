@@ -950,12 +950,37 @@ export function AddMealDrawer({
     setAiExplIdx(target);
     setAiExplRequest(null);
   }, [opened, aiExplRequest, aiExplanations]);
+  /**
+   * An item has an explanation when a scan names it, or when it came from the AI at all (a text analysis may have
+   * only a summary, no per-item reasons): then its (i) opens the newest scan.
+   */
+  const aiExplainedNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const e of aiExplanations) {
+      for (const r of e.explanation.reasons || []) {
+        names.add(r.name);
+        const tail = r.name.split(' · ').pop();
+        if (tail) names.add(tail);
+      }
+    }
+    return names;
+  }, [aiExplanations]);
+  const itemHasAiExplanation = (it: LoggedFoodItem): boolean =>
+    aiExplanations.length > 0 &&
+    (aiExplainedNames.has(it.name.trim()) ||
+      it.source === 'ai-photo' ||
+      it.source === 'ai-text' ||
+      Boolean(it.components?.some((c) => aiExplainedNames.has(c.name.trim()))));
   /** (i) next to "הערכת AI": the newest scan that explains this item, else the newest scan. */
   const openAiExplanationForItem = (itemName: string) => {
     const name = itemName.trim();
     let target = aiExplanations.length - 1;
     for (let i = aiExplanations.length - 1; i >= 0; i--) {
-      if ((aiExplanations[i].explanation.reasons || []).some((r) => r.name === name || r.name.endsWith(` · ${name}`))) {
+      if (
+        (aiExplanations[i].explanation.reasons || []).some(
+          (r) => r.name === name || r.name.endsWith(` · ${name}`) || r.name.startsWith(`${name} · `)
+        )
+      ) {
         target = i;
         break;
       }
@@ -9409,6 +9434,7 @@ export function AddMealDrawer({
                         }
                         highlightedItemId={highlightedMealItemId}
                         onShowAiExplanation={aiExplanations.length > 0 ? openAiExplanationForItem : undefined}
+                        hasAiExplanation={itemHasAiExplanation}
                         onQuoteToChat={handleQuoteItemToChat}
                         onRequestEditWithAi={(targetId) => {
                           setSelectionMode(true);

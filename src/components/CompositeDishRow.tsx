@@ -75,6 +75,11 @@ interface CompositeDishRowProps {
   onSaveAsSavedMeal?: (targetId: string) => void;
   /** Present when the meal has an AI explanation: an (i) next to "הערכת AI" opens it for this item. */
   onShowAiExplanation?: (itemName: string) => void;
+  /**
+   * Whether this item / component has an AI explanation. Items without the "הערכת AI" badge (reported in text,
+   * composite dishes) then get a standalone (i) next to their name.
+   */
+  hasAiExplanation?: (item: LoggedFoodItem) => boolean;
 }
 
 /**
@@ -82,7 +87,7 @@ interface CompositeDishRowProps {
  * button semantics that stops the click from also expanding / collapsing the row, stacked above the button's
  * enlarged tap layer.
  */
-function AiExplanationInfo({ name, onShow }: { name: string; onShow: (name: string) => void }) {
+function AiExplanationInfo({ name, onShow, standalone = false }: { name: string; onShow: (name: string) => void; standalone?: boolean }) {
   const open = (e: React.SyntheticEvent) => {
     e.stopPropagation();
     e.preventDefault();
@@ -106,6 +111,8 @@ function AiExplanationInfo({ name, onShow }: { name: string; onShow: (name: stri
         lineHeight: 0,
         cursor: 'pointer',
         position: 'relative',
+        // Without a badge around it: the neutral text colour, like the other row details.
+        ...(standalone ? { color: 'var(--text-2)' } : {}),
         // Above the row button's enlarged tap layer (.hit-44-auto::after), which is painted over its children.
         zIndex: 1,
       }}
@@ -215,6 +222,7 @@ export function CompositeDishRow({
   onRequestEditWithAi,
   onSaveAsSavedMeal,
   onShowAiExplanation,
+  hasAiExplanation,
 }: CompositeDishRowProps) {
   const hideMenuDots = useIsNativeOrHomeScreenApp();
   const isComposite = hasCompositeComponents(item);
@@ -667,6 +675,9 @@ export function CompositeDishRow({
             }}
           >
             <span style={{ fontSize: 16, fontWeight: 700 }}>{item.name}</span>
+            {onShowAiExplanation &&
+              (isComposite || confidenceBadge !== 'הערכת AI') &&
+              hasAiExplanation?.(item) && <AiExplanationInfo name={item.name} onShow={onShowAiExplanation} standalone />}
             {isComposite && (
               <span
                 style={{
@@ -1029,6 +1040,11 @@ export function CompositeDishRow({
                           <span style={{ fontSize: 13.5, fontWeight: 700 }}>
                             {comp.name}
                           </span>
+                          {onShowAiExplanation &&
+                            !(cConf === 'הערכת AI' && comp.componentRole !== 'cooking-oil') &&
+                            hasAiExplanation?.(comp) && (
+                              <AiExplanationInfo name={comp.name} onShow={onShowAiExplanation} standalone />
+                            )}
                           {comp.componentRole === 'cooking-oil' && (
                             <span
                               style={{
