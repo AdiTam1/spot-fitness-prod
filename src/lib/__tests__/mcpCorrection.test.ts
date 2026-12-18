@@ -530,7 +530,8 @@ describe('itemization: every component with its own amount, nothing merged or lo
     const p1 = textOf(lastRequest());
     assert.match(p1, /פירוט מלא — לעולם לא סיכום/);
     assert.match(p1, /אל תחבר שני פריטים או מרכיבים לשורה אחת/);
-    assert.match(p1, /כתב במפורש עם כמות/);
+    assert.match(p1, /כל אחד מהם מתחת ל-10 קק״ל/);
+    assert.match(p1, /כל פריט של \*\*10 קק״ל ומעלה\*\*[^\n]*תמיד שורה משלו/);
     await call(user.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'המלפפון 60 גרם' });
     const p2 = textOf(lastRequest());
     assert.match(p2, /8א\. \*\*פירוט מלא/);
