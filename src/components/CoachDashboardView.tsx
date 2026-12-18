@@ -139,7 +139,7 @@ import { AdminApkUploadPanel } from './AdminApkUploadPanel';
 import { AdminAppVersionsAndPushPanel } from './AdminAppVersionsAndPushPanel';
 import { AdminMonitoringPanel } from './AdminMonitoringPanel';
 import { buildTraineeAiContextLines } from '@/lib/aiTraineeContext';
-import { hasCompositeComponents } from '@/lib/compositeDishes';
+import { hasCompositeComponents, isAiInvolvedItem } from '@/lib/compositeDishes';
 import {
   collectDayConsumedItems,
   computeNutritionTemplateConflictHash,
@@ -7888,6 +7888,11 @@ export function CoachDashboardView({
                               <span style={{ color: 'var(--text-muted)' }}>
                                 ({it.unitLabel})
                               </span>
+                              {isAiInvolvedItem(it) && (
+                                <span style={{ color: 'var(--warn-text)', fontSize: 11.5, fontWeight: 700, marginInlineStart: 4 }}>
+                                  · הערכת AI
+                                </span>
+                              )}
                               {isComposite && (
                                 <button
                                   type="button"
@@ -7968,7 +7973,7 @@ export function CoachDashboardView({
                                 <div key={comp.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                                   <span>
                                     {comp.name} ({comp.grams % 1 === 0 ? Math.round(comp.grams) : comp.grams}g)
-                                    {comp.inputConfidence === 'visual-estimate' ? ' · הערכת AI' : ''}
+                                    {isAiInvolvedItem(comp) && !isAiInvolvedItem(it) ? ' · הערכת AI' : ''}
                                     {comp.spiceDetails && comp.spiceDetails.length > 0 ? ` · ${comp.spiceDetails.join(', ')}` : ''}
                                   </span>
                                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>

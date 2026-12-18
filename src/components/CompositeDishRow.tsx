@@ -27,7 +27,7 @@ import {
   clampGrams,
   hasCompositeComponents,
   recalculateParentDish,
-  resolveConfidenceLabelHe,
+  isAiInvolvedItem,
   applyManualMacroEdit,
   scaleCompositeDishByFactor,
   scaleLoggedItemToGrams,
@@ -510,7 +510,8 @@ export function CompositeDishRow({
   const isParentIndeterminate =
     isComposite && !isParentFullySelected && selectedChildrenCount > 0;
 
-  const confidenceBadge = resolveConfidenceLabelHe(item.inputConfidence);
+  /** "הערכת AI" = the AI was involved in this entry (dish or single item), not where the grams came from. */
+  const showAiBadge = isAiInvolvedItem(item);
 
   const applyTopItemScale = (factor: number) => {
     onDraftChange?.(item.id, null);
@@ -676,7 +677,7 @@ export function CompositeDishRow({
           >
             <span style={{ fontSize: 16, fontWeight: 700 }}>{item.name}</span>
             {onShowAiExplanation &&
-              (isComposite || confidenceBadge !== 'הערכת AI') &&
+              !showAiBadge &&
               hasAiExplanation?.(item) && <AiExplanationInfo name={item.name} onShow={onShowAiExplanation} standalone />}
             {isComposite && (
               <span
@@ -737,7 +738,7 @@ export function CompositeDishRow({
                 {item.coachBadge === 'new' ? 'חדש מהמאמן' : 'נערך ע״י המאמן'}
               </span>
             )}
-            {!isComposite && confidenceBadge === 'הערכת AI' && (
+            {showAiBadge && (
               <span
                 style={{
                   fontSize: 11,
@@ -961,7 +962,9 @@ export function CompositeDishRow({
                   isParentDirectSelected || selectedIds.has(comp.id);
                 const isCompEditing = compEditingId === comp.id;
                 const cDraft = compDrafts[comp.id];
-                const cConf = resolveConfidenceLabelHe(comp.inputConfidence);
+                // Inside an AI dish every component is AI: the dish's badge says it once. A component gets its own
+                // badge only in a dish the AI did not make (e.g. an AI item added to a hand-built dish).
+                const compAiBadge = !showAiBadge && isAiInvolvedItem(comp);
                 const compSwipeOffset = swipeOffsets[comp.id] || 0;
                 const isCompHighlighted = highlightedItemId === comp.id;
 
@@ -1041,7 +1044,7 @@ export function CompositeDishRow({
                             {comp.name}
                           </span>
                           {onShowAiExplanation &&
-                            !(cConf === 'הערכת AI' && comp.componentRole !== 'cooking-oil') &&
+                            !compAiBadge &&
                             hasAiExplanation?.(comp) && (
                               <AiExplanationInfo name={comp.name} onShow={onShowAiExplanation} standalone />
                             )}
@@ -1073,7 +1076,7 @@ export function CompositeDishRow({
                               תבלינים מאוחדים
                             </span>
                           )}
-                          {cConf === 'הערכת AI' && comp.componentRole !== 'cooking-oil' && (
+                          {compAiBadge && (
                             <span
                               style={{
                                 fontSize: 10.5,

@@ -759,3 +759,15 @@ describe('AI explanation: stored per scan for the meal page panel', () => {
     assert.deepEqual(hist.data!.events[0].ai_explanation, { summary: 'stub', reasons: [{ name: 'טוסט', text: 'שתי פרוסות קלויות עם גבינה' }] });
   });
 });
+
+describe('"הערכת AI" badge = the AI was involved, not where the grams came from', () => {
+  it('isAiInvolvedItem', async () => {
+    const { isAiInvolvedItem } = await import('../compositeDishes');
+    assert.equal(isAiInvolvedItem({ source: 'ai-text' }), true, 'text analysis with reported grams is still AI');
+    assert.equal(isAiInvolvedItem({ source: 'ai-photo' }), true);
+    assert.equal(isAiInvolvedItem({ source: 'catalog', aiEngine: 'gemini-3.8-flash' }), true);
+    assert.equal(isAiInvolvedItem({ source: 'catalog' }), false);
+    assert.equal(isAiInvolvedItem({ source: 'manual' }), false);
+    assert.equal(isAiInvolvedItem(null), false);
+  });
+});
