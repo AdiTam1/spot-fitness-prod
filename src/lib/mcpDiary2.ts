@@ -3,6 +3,7 @@
  * cardio, steps (read only), body metrics (weight history / measurements / weekly check-in), goals, meal export.
  * Same frame as mcpDiary.ts: live guard on every call, CAS writes, idempotency, locked dates, bounded values.
  */
+import { sanitizeAiScanExplanation } from '@/lib/aiExplanation';
 import crypto from 'node:crypto';
 import type { AgentCallContext } from '@/lib/mcpGuard';
 import {
@@ -320,6 +321,10 @@ export async function getMealHistoryForAgent(
       total_calories_after: h.totalCaloriesAfter ?? null,
       restorable: Array.isArray(h.itemsSnapshot),
       items_in_snapshot: Array.isArray(h.itemsSnapshot) ? h.itemsSnapshot.length : null,
+      ...(() => {
+        const ex = sanitizeAiScanExplanation(h.aiDetail?.explanation);
+        return ex ? { ai_explanation: { ...(ex.summary ? { summary: ex.summary } : {}), ...(ex.reasons ? { reasons: ex.reasons } : {}) } } : {};
+      })(),
     })),
   };
 }

@@ -755,5 +755,7 @@ describe('AI explanation: stored per scan for the meal page panel', () => {
     const meal = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId];
     assert.equal(meal.items[0].visualReason, 'שתי פרוסות קלויות עם גבינה');
     assert.deepEqual(meal.history![0].aiDetail?.explanation, { summary: 'stub', reasons: [{ name: 'טוסט', text: 'שתי פרוסות קלויות עם גבינה' }] });
+    const hist = await call(user.token, 'get_meal_history', { meal_slot_id: slotId });
+    assert.deepEqual(hist.data!.events[0].ai_explanation, { summary: 'stub', reasons: [{ name: 'טוסט', text: 'שתי פרוסות קלויות עם גבינה' }] });
   });
 });

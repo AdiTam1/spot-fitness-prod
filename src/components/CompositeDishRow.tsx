@@ -19,6 +19,7 @@ import {
   RefreshCw,
   Trash2,
   Wand2,
+  Info,
 } from 'lucide-react';
 import { ItemTimePill } from './ui/ItemTimePill';
 import { LoggedFoodItem, MealChatQuotedTarget } from '@/types/nutrition';
@@ -101,24 +102,17 @@ function AiExplanationInfo({ name, onShow }: { name: string; onShow: (name: stri
         display: 'inline-flex',
         alignItems: 'center',
         justifyContent: 'center',
-        width: 16,
-        height: 16,
         marginInlineStart: 4,
-        borderRadius: 999,
-        border: '1.4px solid currentColor',
-        fontSize: 10,
-        fontWeight: 800,
-        fontStyle: 'italic',
-        fontFamily: 'Georgia, serif',
-        lineHeight: 1,
+        lineHeight: 0,
         cursor: 'pointer',
         position: 'relative',
         // Above the row button's enlarged tap layer (.hit-44-auto::after), which is painted over its children.
         zIndex: 1,
       }}
     >
-      i
-      {/* Larger hit area than the 16px circle. */}
+      {/* A drawn icon: a text "i" sits on the font's baseline and never centres in the circle. */}
+      <Info size={14} strokeWidth={2.4} aria-hidden />
+      {/* Larger hit area than the 14px circle. */}
       <span aria-hidden style={{ position: 'absolute', inset: -12 }} />
     </span>
   );

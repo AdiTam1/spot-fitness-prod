@@ -22,6 +22,7 @@ import type {
   PhotoAngleKind,
 } from '@/types/nutrition';
 import { doesMealMatchHistorySnapshot, pickHistoryPhotoUrl } from '@/lib/mealHistory';
+import { sanitizeAiScanExplanation } from '@/lib/aiExplanation';
 
 interface MealHistoryPanelProps {
   meal?: LoggedMealEntry;
@@ -352,6 +353,44 @@ export function MealHistoryPanel({
                     .join(', ')}
                 </div>
               )}
+
+            {/* The AI's own explanation of this scan, right after what was sent to it. */}
+            {(() => {
+              const expl = sanitizeAiScanExplanation(ev.aiDetail?.explanation);
+              if (!expl) return null;
+              return (
+                <div
+                  data-testid="history-ai-explanation"
+                  style={{
+                    fontSize: 12.5,
+                    color: 'var(--text-2)',
+                    background: 'var(--fill-1)',
+                    border: '1px solid var(--line)',
+                    padding: '8px 11px',
+                    borderRadius: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 4,
+                    lineHeight: 1.45,
+                  }}
+                >
+                  <div>
+                    <strong style={{ color: 'var(--text)' }}>הסבר ה-AI:</strong>{' '}
+                    {expl.summary ? cleanDisplayText(expl.summary) : null}
+                  </div>
+                  {(expl.reasons || []).length > 0 && (
+                    <ul style={{ margin: 0, paddingInlineStart: 18, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      {(expl.reasons || []).map((r, i) => (
+                        <li key={`${ev.id}-r-${i}`}>
+                          <span style={{ fontWeight: 700, color: 'var(--text)' }}>{cleanDisplayText(r.name)}:</span>{' '}
+                          {cleanDisplayText(r.text)}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* גלריית תמונות לחיצה למסך מלא */}
             {photos.length > 0 && (
