@@ -395,6 +395,9 @@ function CompactMiniRing({
   );
 }
 
+/** How long the trainee must stay on a day before the screen fetches it from before the 14-day window. */
+const OLD_DAY_LOAD_DELAY_MS = 700;
+
 export function TraineeMobileView({
   trainee,
   isCoachPreview = false,
@@ -491,7 +494,9 @@ export function TraineeMobileView({
       !trainee.logs[selectedDate] &&
       !attemptedOldDatesRef.current.has(selectedDate)
     ) {
-      void loadOldDay(selectedDate);
+      // wait until the trainee stops on the day: stepping back with the arrows must not fetch every day passed
+      const timer = setTimeout(() => void loadOldDay(selectedDate), OLD_DAY_LOAD_DELAY_MS);
+      return () => clearTimeout(timer);
     }
   }, [
     isCoachPreview,

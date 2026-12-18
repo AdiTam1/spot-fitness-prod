@@ -689,7 +689,10 @@ export default function HomePage() {
     };
   }, [refreshOutboxCount, flushPendingOutboxNow]);
 
-  const fetchAuthorizedData = useCallback(async (opts?: { force?: boolean; includeDate?: string }): Promise<void> => {
+  // `fullHistory`: one fetch of the trainee's whole log (the "load older" action). Polling always stays on the 14-day
+  // window; the older days this client already holds are kept by the merge below (Vercel FOT: a full-history poll
+  // re-sent every day ever logged on each change).
+  const fetchAuthorizedData = useCallback(async (opts?: { force?: boolean; includeDate?: string; fullHistory?: boolean }): Promise<void> => {
     const includeDateParam =
       opts?.includeDate && /^\d{4}-\d{2}-\d{2}$/.test(opts.includeDate)
         ? opts.includeDate
@@ -729,7 +732,7 @@ export default function HomePage() {
       try {
         const activePreviewId = coachPreviewTraineeIdRef.current;
         const isTraineeRole = currentUserRef.current?.role === 'trainee';
-        const useWindowed = isTraineeRole && !traineeFullHistoryLoadedRef.current;
+        const useWindowed = isTraineeRole && !opts?.fullHistory;
         const previewQuery =
           activePreviewId && !isTraineeRole
             ? `&previewTraineeId=${encodeURIComponent(activePreviewId)}`
@@ -874,17 +877,28 @@ export default function HomePage() {
                 remoteData.trainees,
                 prev
               );
-              if (isTraineeRole && loadedIncludeDatesRef.current.size > 0) {
+              // A windowed answer leaves out days before its cutoff: keep the ones this client already holds (loaded
+              // one by one, or once through the "load older" action). Days inside the window always come from the server.
+              const windowCutoff =
+                remoteData.olderLogsInfo && typeof remoteData.olderLogsInfo === 'object'
+                  ? String((remoteData.olderLogsInfo as { cutoffDateIso?: string }).cutoffDateIso || '')
+                  : '';
+              const keepOlderDays = traineeFullHistoryLoadedRef.current && Boolean(windowCutoff);
+              if (isTraineeRole && (loadedIncludeDatesRef.current.size > 0 || keepOlderDays)) {
                 const prevById = new Map(prev.map((p) => [p.id, p]));
                 mergedRoster = mergedRoster.map((rt) => {
                   const pt = prevById.get(rt.id);
                   if (!pt) return rt;
                   let augmentedLogs: Record<string, typeof rt.logs[string]> | undefined;
-                  for (const d of loadedIncludeDatesRef.current) {
+                  const keep = (d: string) => {
                     if (!rt.logs?.[d] && pt.logs?.[d]) {
                       if (!augmentedLogs) augmentedLogs = { ...(rt.logs || {}) };
                       augmentedLogs[d] = pt.logs[d];
                     }
+                  };
+                  for (const d of loadedIncludeDatesRef.current) keep(d);
+                  if (keepOlderDays) {
+                    for (const d of Object.keys(pt.logs || {})) if (d < windowCutoff) keep(d);
                   }
                   return augmentedLogs ? { ...rt, logs: augmentedLogs } : rt;
                 });
@@ -950,10 +964,15 @@ export default function HomePage() {
             setSyncError(remoteData.dbError);
           }
           if (isTraineeRole) {
-            setOlderLogsInfo(
+            const info =
               remoteData.olderLogsInfo && typeof remoteData.olderLogsInfo === 'object'
                 ? remoteData.olderLogsInfo
-                : { hasOlderLogs: false, olderLogsCount: 0, cutoffDateIso: '' }
+                : { hasOlderLogs: false, olderLogsCount: 0, cutoffDateIso: '' };
+            // older days already loaded once (and kept by the merge): nothing more to load
+            setOlderLogsInfo(
+              traineeFullHistoryLoadedRef.current
+                ? { ...info, hasOlderLogs: false, olderLogsCount: 0 }
+                : info
             );
             if (Array.isArray(remoteData.olderUnreadChatAlerts)) {
               setOlderUnreadChatAlerts(remoteData.olderUnreadChatAlerts);
@@ -1022,7 +1041,7 @@ export default function HomePage() {
     lastSyncVersionRef.current = null;
     lastSyncUserKeyRef.current = null;
     try {
-      await fetchAuthorizedData({ force: true });
+      await fetchAuthorizedData({ force: true, fullHistory: true });
       if (!lastDataFetchDiagRef.current.ok) {
         traineeFullHistoryLoadedRef.current = false;
       }
