@@ -970,6 +970,16 @@ export function TraineeMobileView({
         !checkedOldDates.has(selectedDate)
     );
   const isBlockedDay = isCoachBlockedDay || isOutsideWindowDay || isDayDataPending;
+  // The drawer still opens on such a day for the chat or the coach's edits (openMealDrawer): it is read-only then.
+  const drawerReadOnlyReason = isCoachPreview
+    ? null
+    : isCoachBlockedDay
+    ? 'היום נעול להזנה על ידי המאמן'
+    : isOutsideWindowDay
+    ? 'היום הזה סגור להזנה'
+    : isDayDataPending
+    ? 'נתוני היום עוד נטענים'
+    : null;
   const obsLockedToObservation = isTodayObservationRestricted(trainee, todayIso);
   const isWeightScheduled = isMetricScheduledForDate(trainee, 'weight', selectedDate);
   const isMeasurementsScheduled = isMetricScheduledForDate(
@@ -4096,6 +4106,7 @@ export function TraineeMobileView({
             base.push(activeMealSlot);
           }
           const dayTypeConflictPrompt =
+            !drawerReadOnlyReason &&
             trainee.enableWorkoutRestSplit &&
             drawerTargetDayType &&
             hasLoggedMealsInDay &&
@@ -4127,6 +4138,7 @@ export function TraineeMobileView({
           };
         })()}
         onChangeMealSlot={(slot) => setActiveMealSlot(slot)}
+        readOnlyReason={drawerReadOnlyReason}
         existingEntry={
           activeMealSlot ? dailyLog.meals[activeMealSlot.id] : undefined
         }

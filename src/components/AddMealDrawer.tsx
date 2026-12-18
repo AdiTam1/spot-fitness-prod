@@ -53,6 +53,7 @@ import {
   Maximize2,
   MessageSquare,
   ZoomIn,
+  Lock,
 } from 'lucide-react';
 import {
   AiContextParams,
@@ -469,6 +470,11 @@ interface AddMealDrawerProps {
   currentUserId?: string;
   focusChat?: boolean;
   focusCoachEdits?: boolean;
+  /**
+   * The day may not be edited (coach-blocked, outside the coach's window, or its data still loading): the drawer shows
+   * the meal and its chat only. The items, the meal time and saving are off; the chat with the coach stays usable.
+   */
+  readOnlyReason?: string | null;
   highlightMessageId?: string | null;
   externalSavedPresetId?: string | null;
   externalFocusSavedPresetChat?: boolean;
@@ -575,6 +581,7 @@ export function AddMealDrawer({
   currentUserId = traineeId || '',
   focusChat = false,
   focusCoachEdits = false,
+  readOnlyReason = null,
   highlightMessageId = null,
   externalSavedPresetId = null,
   externalFocusSavedPresetChat = false,
@@ -829,6 +836,12 @@ export function AddMealDrawer({
     effectiveChatMessages,
     items,
   ]);
+
+  const readOnly = Boolean(readOnlyReason);
+  // A read-only day shows the meal only: no entry tabs (photo, text, search...) where nothing could be saved.
+  useEffect(() => {
+    if (opened && readOnly && activeTab !== 'meal-items') setActiveTab('meal-items');
+  }, [opened, readOnly, activeTab]);
 
   const handleQuoteItemToChat = (qt: MealChatQuotedTarget) => {
     lastChatActivityRef.current = Date.now();
@@ -3925,7 +3938,7 @@ export function AddMealDrawer({
     });
 
   const handleSaveMealAndClose = async () => {
-    if (saveLockRef.current || !hasMealChanges) return;
+    if (readOnly || saveLockRef.current || !hasMealChanges) return;
     const invalidItem = items.find((it) => {
       const gDraft = itemFieldDrafts[it.id]?.grams;
       if (gDraft === undefined) return false;
@@ -5319,6 +5332,7 @@ export function AddMealDrawer({
                       type="time"
                       aria-label="שעת הארוחה"
                       value={mealTime || mealSlot.timeHint || '12:00'}
+                      disabled={readOnly}
                       onChange={(e) => setMealTime(e.target.value)}
                       dir="ltr"
                       style={{
@@ -8585,6 +8599,8 @@ export function AddMealDrawer({
             {/* פאנל נפרד לניהול ועריכת המרכיבים שכבר בארוחה (נפתח מלחיצה על הכרטיסייה התחתונה) */}
             {activeTab === 'meal-items' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                {/* Read-only day: everything above the chat is inert (no edit, delete, add, time, extras). */}
+                <div {...(readOnly ? { inert: true } : {})} style={{ display: 'contents' }}>
                 {/* Result header (design: PhotoResult) — swipeable hero photos carousel */}
                 {allMealPhotos.length > 0 && (
                   <div
@@ -9212,6 +9228,7 @@ export function AddMealDrawer({
                     ))}
                   </div>
                 )}
+                </div>
 
                 {traineeId && selectedDate && (onSendChatMessage || effectiveChatMessages.length > 0) && (() => {
                   const activeMealChatMsgs = effectiveChatMessages.filter((m) => !m.deleted);
@@ -9555,7 +9572,28 @@ export function AddMealDrawer({
           </div>
         )}
 
-        {activeTab === 'meal-items' && (
+        {activeTab === 'meal-items' && readOnly && (
+          <div
+            role="status"
+            style={{
+              flexShrink: 0,
+              background: heroScreen ? 'var(--card)' : 'var(--bg)',
+              borderTop: '1px solid var(--line)',
+              padding: vvRect ? '12px 16px' : '12px 16px calc(var(--sa-bottom) + 14px)',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              fontSize: 13.5,
+              color: 'var(--text-2)',
+            }}
+          >
+            <Lock size={15} style={{ flexShrink: 0 }} />
+            <span>
+              {readOnlyReason}. אפשר לקרוא את הארוחה ולכתוב למאמן בצ׳אט.
+            </span>
+          </div>
+        )}
+        {activeTab === 'meal-items' && !readOnly && (
           <div
             style={{
               flexShrink: 0,
