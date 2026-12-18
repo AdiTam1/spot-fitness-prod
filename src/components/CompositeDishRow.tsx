@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import InlineGramsInput from './ui/InlineGramsInput';
 import StepButton from './ui/StepButton';
 import { Collapse, NumberInput, TextInput } from '@mantine/core';
@@ -593,6 +593,49 @@ export function CompositeDishRow({
     </div>
   );
 
+  const showMenuDots = !hideMenuDots && Boolean(onQuoteToChat || onRequestEditWithAi) && !selectionMode;
+  const infoCol = selectionMode ? 2 : 1;
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const titleRef = useRef<HTMLButtonElement | null>(null);
+  const detailsRef = useRef<HTMLDivElement | null>(null);
+  const stepperRef = useRef<HTMLSpanElement | null>(null);
+  const [rowWidth, setRowWidth] = useState(0);
+  const [stackedTitle, setStackedTitle] = useState(false);
+  /** Everything that changes how many lines the row takes; a change means measure again in the normal layout. */
+  const layoutSignature = [
+    rowWidth, item.name, showAiBadge, item.macros.calories, item.macros.protein, item.macros.carbs, item.macros.fat,
+    item.itemTime, item.coachBadge, item.coachPrevSummary, item.recipeYieldGrams, isComposite, selectionMode, item.isAiFallback,
+  ].join('|');
+  const measuredSignatureRef = useRef('');
+  useLayoutEffect(() => {
+    const el = rowRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(([entry]) => setRowWidth(Math.round(entry.contentRect.width)));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  useLayoutEffect(() => {
+    // Measured only in the normal layout (stacked gives the title more room, which would undo the decision).
+    // Runs before paint, so switching never flashes.
+    if (measuredSignatureRef.current === layoutSignature) return;
+    if (stackedTitle) {
+      setStackedTitle(false);
+      return;
+    }
+    measuredSignatureRef.current = layoutSignature;
+    const title = titleRef.current;
+    const details = detailsRef.current;
+    if (!title || !details || rowWidth === 0) return;
+    const lineH = parseFloat(getComputedStyle(title).lineHeight) || 23;
+    const titleLines = Math.max(1, Math.round(title.getBoundingClientRect().height / lineH));
+    // Rows of the details line: element tops more than 8px apart (a chip sits a pixel or two off the text).
+    const tops = Array.from(details.children)
+      .map((c) => (c as HTMLElement).getBoundingClientRect().top)
+      .sort((a, b) => a - b);
+    let detailRows = 1;
+    for (let i = 1; i < tops.length; i++) if (tops[i] - tops[i - 1] > 8) detailRows++;
+    if (titleLines + detailRows >= 4) setStackedTitle(true);
+  }, [layoutSignature, stackedTitle, rowWidth]);
   const topSwipeOffset = swipeOffsets[item.id] || 0;
   const isTopHighlighted = highlightedItemId === item.id;
 
@@ -627,12 +670,16 @@ export function CompositeDishRow({
       )}
       {/* שורה ראשית: כותרת מנה/פריט + סכום מאקרו + פס ג׳ */}
       <div
+        ref={rowRef}
         {...makeRowGestureProps(item.id, item)}
         style={{
-          display: 'flex',
-          justifyContent: 'space-between',
+          // Grid, so the title can either sit next to the stepper (normal) or span the whole row above it
+          // (stackedTitle: when the row would take 4+ lines, the stepper is centred on the two lines below).
+          display: 'grid',
+          gridTemplateColumns: `${selectionMode ? 'auto ' : ''}minmax(0, 1fr) auto${showMenuDots ? ' auto' : ''}`,
+          columnGap: 8,
+          rowGap: 4,
           alignItems: 'center',
-          gap: 8,
           transform: topSwipeOffset !== 0 ? `translateX(${topSwipeOffset}px)` : undefined,
           transition: topSwipeOffset !== 0 ? 'none' : 'transform 160ms ease',
           touchAction: 'pan-y',
@@ -641,19 +688,21 @@ export function CompositeDishRow({
         }}
       >
         {selectionMode && (
-          <CheckboxPill
-            checked={isParentFullySelected}
-            indeterminate={isParentIndeterminate}
-            ariaLabel={`בחר ${item.name}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleSelectTop(item);
-            }}
-          />
+          <span style={{ gridColumn: 1, gridRow: '1 / span 2', display: 'flex', alignItems: 'center' }}>
+            <CheckboxPill
+              checked={isParentFullySelected}
+              indeterminate={isParentIndeterminate}
+              ariaLabel={`בחר ${item.name}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleSelectTop(item);
+              }}
+            />
+          </span>
         )}
 
-        <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 4 }}>
           <button
+            ref={titleRef}
             type="button"
             aria-label={isExpanded ? `סגור ${item.name}` : `פתח ${item.name}`}
             aria-expanded={isExpanded}
@@ -674,6 +723,9 @@ export function CompositeDishRow({
               // dropping to a line of its own under the whole name.
               display: 'block',
               lineHeight: 1.45,
+              gridColumn: stackedTitle ? `${infoCol} / -1` : infoCol,
+              gridRow: 1,
+              alignSelf: 'end',
             }}
           >
             {(() => {
@@ -761,7 +813,9 @@ export function CompositeDishRow({
             )}
           </button>
 
+          <div style={{ gridColumn: infoCol, gridRow: 2, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4, alignSelf: 'start' }}>
           <div
+            ref={detailsRef}
             onClick={() => {
               if (Date.now() < suppressNextTapUntilRef.current) return;
               onToggleExpand();
@@ -820,11 +874,16 @@ export function CompositeDishRow({
               />
             </div>
           )}
-        </div>
+          </div>
 
         {/* סטפר מהיר (- / +) שעובד גם על מנה שלמה בפרופורציה! */}
         <span
+          ref={stepperRef}
           style={{
+            gridColumn: infoCol + 1,
+            gridRow: stackedTitle ? 2 : '1 / span 2',
+            alignSelf: 'center',
+            justifySelf: 'end',
             display: 'inline-flex',
             alignItems: 'center',
             gap: 2,
@@ -868,7 +927,7 @@ export function CompositeDishRow({
             <Plus size={15} strokeWidth={2.2} />
           </StepButton>
         </span>
-        {!hideMenuDots && (onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
+        {showMenuDots && (
           <button
             type="button"
             data-no-swipe="true"
@@ -878,6 +937,9 @@ export function CompositeDishRow({
               setContextTarget({ target: item, anchor: anchorFromPointerEvent(e) });
             }}
             style={{
+              gridColumn: infoCol + 2,
+              gridRow: stackedTitle ? 2 : '1 / span 2',
+              alignSelf: 'center',
               width: 30,
               height: 36,
               border: 0,
