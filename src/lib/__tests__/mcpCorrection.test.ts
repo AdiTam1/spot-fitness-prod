@@ -52,6 +52,8 @@ let geminiRawText: string | null = null;
 const geminiRawQueue: Array<string | null> = [];
 /** generationConfig of the last Gemini request. */
 let lastGenerationConfig: Record<string, unknown> | undefined;
+/** When true, a request that sets maxOutputTokens is refused like a model that does not accept the value. */
+let refuseOutputCeiling = false;
 let geminiItems: StubItem[] = [{ name: 'פסטה ברוטב עגבניות', grams: 200, calories: 300 }];
 
 function geminiAnswer() {
@@ -128,6 +130,12 @@ before(async () => {
       const body = JSON.parse(String(init?.body ?? (input instanceof Request ? await input.text() : '{}')));
       geminiRequests.push((body.contents?.[0]?.parts ?? []) as Part[]);
       lastGenerationConfig = body.generationConfig;
+      if (refuseOutputCeiling && body.generationConfig?.maxOutputTokens) {
+        return new Response(JSON.stringify({ error: { code: 400, message: 'max_output_tokens is out of range', status: 'INVALID_ARGUMENT' } }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
       const raw = geminiRawQueue.length > 0 ? geminiRawQueue.shift()! : geminiRawText;
       return new Response(
         JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: raw ?? JSON.stringify(geminiAnswer()) }] }, finishReason: raw ? 'MAX_TOKENS' : 'STOP' }] }),
@@ -599,7 +607,7 @@ describe('itemization: every component with its own amount, nothing merged or lo
     assert.equal(geminiRequests.length, before + 2, 'one continuation call');
     assert.equal(j.truncated, undefined);
     assert.deepEqual((j.items as Array<{ name: string }>).map((i) => i.name).sort(), ['חומוס', 'לחם'].sort());
-    assert.equal(lastGenerationConfig?.maxOutputTokens, 32768);
+    assert.equal(lastGenerationConfig?.maxOutputTokens, 65535);
   });
 
   it('notice wording: how many items arrived, which dish lost components, which items had no grams', async () => {
@@ -620,5 +628,50 @@ describe('itemization: every component with its own amount, nothing merged or lo
     assert.equal(r.data!.routing_hint?.code, 'SPLIT_FOODS');
     const ok = await call(user.token, 'add_food_item', { idempotency_key: key(), meal_slot_id: slotId, grams: 150, name: 'חזה עוף', per_100g: { calories: 165, protein: 31, carbs: 0, fat: 3.6 } });
     assert.equal(ok.data!.routing_hint, undefined);
+  });
+});
+
+describe('output size: ceiling fallback, compact JSON, one meal per call', () => {
+  it('a model that refuses the output ceiling keeps JSON mode (never drops to plain text)', async () => {
+    const user = await makeUser();
+    refuseOutputCeiling = true;
+    geminiItems = [{ name: 'בננה', grams: 120, calories: 105 }];
+    try {
+      const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: 'בננה' }));
+      const j = await res.json();
+      assert.equal(res.status, 200, JSON.stringify(j).slice(0, 200));
+      assert.equal((j.items as unknown[]).length, 1);
+      assert.equal(j.isAiFallback, false, 'the AI answered; not the built-in fallback parser');
+      assert.equal(lastGenerationConfig?.responseMimeType, 'application/json');
+      assert.equal(lastGenerationConfig?.maxOutputTokens, undefined);
+    } finally {
+      refuseOutputCeiling = false;
+    }
+  });
+
+  it('the analysis and correction prompts ask for compact one-line JSON', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'בננה', grams: 120, calories: 105 }];
+    const an = await call(user.token, 'analyze_meal', { text: 'בננה' });
+    assert.match(textOf(lastRequest()), /JSON דחוס בשורה אחת/);
+    await call(user.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'בננה קטנה' });
+    assert.match(textOf(lastRequest()), /JSON דחוס בשורה אחת/);
+  });
+
+  it('hitting the per-minute AI limit tells the agent how long to wait', async () => {
+    const rl = await import('../roleRateLimit');
+    const saved = rl.ROLE_RATE_LIMIT_POLICIES.ai_analyze.byRole.trainee;
+    rl.ROLE_RATE_LIMIT_POLICIES.ai_analyze.byRole.trainee = { perMinute: 1, perHour: 1000, perDay: 1000 };
+    try {
+      const user = await makeUser();
+      geminiItems = [{ name: 'בננה', grams: 120, calories: 105 }];
+      assert.equal((await call(user.token, 'analyze_meal', { text: 'בננה' })).isError, false);
+      const r = await call(user.token, 'analyze_meal', { text: 'תפוח' });
+      assert.match(r.text, /^UNAVAILABLE: Per-minute AI limit reached\. Nothing was lost: wait \d+ seconds/);
+      assert.equal(r.data!.rate_limit?.window, 'minute');
+      assert.ok(Number(r.data!.rate_limit?.retry_after_seconds) >= 1);
+    } finally {
+      rl.ROLE_RATE_LIMIT_POLICIES.ai_analyze.byRole.trainee = saved;
+    }
   });
 });

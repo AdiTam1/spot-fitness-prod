@@ -220,6 +220,21 @@ function itemValueWarning(c: CompactItem): { value_warning?: string } {
 }
 
 
+/**
+ * The app's AI quota answered 429. The per-minute window (3 a minute for a trainee) is hit by an agent that sends a
+ * whole day meal by meal: say exactly how long to wait, so it waits and goes on instead of giving up.
+ */
+function quotaFail(json: Record<string, unknown>, otherwise: string) {
+  const rl = json.rateLimit && typeof json.rateLimit === 'object' ? (json.rateLimit as Record<string, unknown>) : {};
+  const win = typeof rl.window === 'string' ? rl.window : '';
+  const wait = Math.max(1, Math.min(3600, Math.round(Number(rl.retryAfterSec) || 60)));
+  const details = { rate_limit: { window: win || 'unknown', retry_after_seconds: wait } };
+  if (win === 'minute') {
+    return fail('UNAVAILABLE', `Per-minute AI limit reached. Nothing was lost: wait ${wait} seconds, then send this meal again.`, details);
+  }
+  return fail('UNAVAILABLE', `${safeText(json.error, 200) || 'AI quota reached for now.'} ${otherwise}`.trim(), details);
+}
+
 export interface AnalyzeInput { text?: string; image_ids?: string[]; date?: string; meal_slot_id?: string }
 
 export async function analyzeMealForAgent(
@@ -257,7 +272,7 @@ export async function analyzeMealForAgent(
     ...(slotId ? { traineeId: t.id, date: mealDate, mealSlotId: slotId, proposeOnly: true } : {}),
   });
   const json = res.json;
-  if (res.status === 429) return fail('UNAVAILABLE', safeText(json.error, 200) || 'AI quota reached for now. Try again later or add the foods with search_food.');
+  if (res.status === 429) return quotaFail(json, 'Try again later or add the foods with search_food.');
   if (res.status >= 400) {
     const msg = safeText(json.error, 240) || 'The analysis failed';
     return fail(res.status < 500 ? 'INVALID_INPUT' : 'UNAVAILABLE', msg);
@@ -420,7 +435,7 @@ export async function correctMealAnalysisForAgent(
     ...(replaceRef ? { traineeId: t.id, date: replaceRef.d, mealSlotId: replaceRef.s, proposeOnly: true } : {}),
   });
   const json = res.json;
-  if (res.status === 429) return fail('UNAVAILABLE', safeText(json.error, 200) || 'AI quota reached for now. Fix the items with update_food_item instead.');
+  if (res.status === 429) return quotaFail(json, 'Fix the items with update_food_item instead.');
   if (res.status >= 400) {
     const msg = safeText(json.error, 240) || 'The correction failed';
     return fail(res.status < 500 ? 'INVALID_INPUT' : 'UNAVAILABLE', msg);

@@ -174,6 +174,8 @@ export function classifyGeminiError(
     low.includes('responsemimetype') ||
     low.includes('thinkingconfig') ||
     low.includes('generationconfig') ||
+    low.includes('max_output_tokens') ||
+    low.includes('maxoutputtokens') ||
     low.includes('invalid_argument');
 
   if (status !== undefined) {
@@ -396,9 +398,15 @@ export async function callGeminiJson(
             ...outCap,
           },
           { responseMimeType: 'application/json', ...outCap },
+          // A model that refuses the output ceiling keeps JSON mode instead of dropping to plain text.
+          ...(options?.maxOutputTokens ? [{ responseMimeType: 'application/json' }] : []),
           undefined,
         ]
-      : [{ responseMimeType: 'application/json', ...outCap }, undefined];
+      : [
+          { responseMimeType: 'application/json', ...outCap },
+          ...(options?.maxOutputTokens ? [{ responseMimeType: 'application/json' }] : []),
+          undefined,
+        ];
 
     let transientRetriesUsed = 0;
     const maxTransientRetries =

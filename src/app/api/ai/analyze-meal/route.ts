@@ -259,9 +259,16 @@ async function resolveValidatedImages(
 /**
  * Output budget for a meal analysis / correction. Without it the model's default decides, and a big meal with many
  * components (JSON with per100g + macros per component) can be cut. Billing is per token actually produced, so a
- * high ceiling costs nothing on normal meals. Thinking tokens count toward it on models that think.
+ * high ceiling costs nothing on normal meals. Thinking tokens count toward it (gemini-2.5-flash thinks dynamically,
+ * up to ~24k), which is why it is the models' maximum and not lower. 65,535: Vertex lists 2.5 Flash at 65,535, the
+ * Gemini API at 65,536 (as for 3 Flash); one below the larger value is valid for both. A model that still refuses it
+ * falls back to JSON mode without a ceiling (geminiClient), never to plain text.
  */
-const AI_MEAL_MAX_OUTPUT_TOKENS = 32_768;
+const AI_MEAL_MAX_OUTPUT_TOKENS = 65_535;
+
+/** Appended to the meal prompts: indentation and line breaks are output tokens and time, with no value to us. */
+const COMPACT_JSON_RULE =
+  'פורמט הפלט: JSON דחוס בשורה אחת — בלי הזחה, בלי ירידות שורה ובלי רווחים מיותרים בין שדות. אל תוסיף טקסט, הסבר או ``` מסביב ל-JSON.';
 
 /** Request body cap (images arrive mostly as media URLs; inline base64 is bounded by this). */
 const MAX_ANALYZE_BODY_BYTES = 12 * 1024 * 1024;
@@ -2427,7 +2434,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
     }
   ]
 }`;
-        const parts: GeminiPart[] = [{ text: adjustInstruction }];
+        const parts: GeminiPart[] = [{ text: adjustInstruction }, { text: COMPACT_JSON_RULE }];
         validatedImages.forEach((img, idx) => {
           const label = !marksNewPhotos
             ? 'תמונה מהארוחה'
@@ -2831,7 +2838,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
    - במשקאות אלכוהוליים (יין ~83-85 קק"ל/100g, בירה ~43 קק"ל/100g), שמור את הקלוריות הכוללות גם של האלכוהול (~7 קק"ל/גרם אלכוהול).
    - **משקאות מים/תה/קפה נקי:** מים, מים חמים, סודה = 0 קק"ל ו-0 שומן/חלבון/פחמימה; תה/חליטה ללא סוכר ואמריקנו/אספרסו נקי = 0 עד 2 קק"ל ל-100g ואפס שומן. בפירוק "קפה עם חלב" או "תה" אל תייחס למים חמים שום ערכים קלוריים!`;
 
-      const parts: GeminiPart[] = [{ text: systemInstruction }];
+      const parts: GeminiPart[] = [{ text: systemInstruction }, { text: COMPACT_JSON_RULE }];
 
       if (textPrompt && textPrompt.trim()) {
         parts.push({
