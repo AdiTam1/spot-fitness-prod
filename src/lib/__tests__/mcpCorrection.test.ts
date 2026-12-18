@@ -46,6 +46,8 @@ const realFetch = globalThis.fetch;
 /** Every Gemini request (its parts) and the answer the next ones get. */
 const geminiRequests: Part[][] = [];
 type StubItem = { name: string; grams: number; calories: number; protein?: number; carbs?: number; fat?: number; raw?: Record<string, unknown> };
+/** When set, Gemini answers with this exact text (e.g. a JSON cut in the middle). */
+let geminiRawText: string | null = null;
 let geminiItems: StubItem[] = [{ name: 'פסטה ברוטב עגבניות', grams: 200, calories: 300 }];
 
 function geminiAnswer() {
@@ -122,7 +124,7 @@ before(async () => {
       const body = JSON.parse(String(init?.body ?? (input instanceof Request ? await input.text() : '{}')));
       geminiRequests.push((body.contents?.[0]?.parts ?? []) as Part[]);
       return new Response(
-        JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: JSON.stringify(geminiAnswer()) }] }, finishReason: 'STOP' }] }),
+        JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: geminiRawText ?? JSON.stringify(geminiAnswer()) }] }, finishReason: geminiRawText ? 'MAX_TOKENS' : 'STOP' }] }),
         { status: 200, headers: { 'content-type': 'application/json' } }
       );
     }
@@ -516,5 +518,69 @@ describe('proposal lifetime: 6 hours, with reminder times for the agent', () => 
     assert.ok(cor.data!.expiry_note);
     const c = await call(user.token, 'commit_ai_analysis', { analysis_id: cor.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
     assert.equal(c.isError, false, c.raw);
+  });
+});
+
+describe('itemization: every component with its own amount, nothing merged or lost silently', () => {
+  it('the analysis and correction prompts forbid merging and summing', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'סלט', grams: 190, calories: 120 }];
+    const an = await call(user.token, 'analyze_meal', { text: 'סלט: 100 גרם עגבנייה, 80 גרם מלפפון, 10 גרם שמן זית' });
+    assert.equal(an.isError, false, an.raw);
+    const p1 = textOf(lastRequest());
+    assert.match(p1, /פירוט מלא — לעולם לא סיכום/);
+    assert.match(p1, /אל תחבר שני פריטים או מרכיבים לשורה אחת/);
+    assert.match(p1, /כתב במפורש עם כמות/);
+    await call(user.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'המלפפון 60 גרם' });
+    const p2 = textOf(lastRequest());
+    assert.match(p2, /8א\. \*\*פירוט מלא/);
+    assert.doesNotMatch(p2, /ומאוחדים/);
+  });
+
+  it('decimal grams survive the proposal and the commit', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'שמן זית', grams: 7.5, calories: 66, protein: 0, carbs: 0, fat: 7.5 }];
+    const an = await call(user.token, 'analyze_meal', { text: '7.5 גרם שמן זית' });
+    assert.equal((an.data!.items as Array<{ grams: number }>)[0].grams, 7.5);
+    await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const item = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId].items[0];
+    assert.equal(item.grams, 7.5);
+  });
+
+  it('an item without grams from the AI is flagged instead of silently becoming 100 g', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'טחינה', grams: 30, calories: 180, raw: { grams: 0, macros: { calories: 0, protein: 0, carbs: 0, fat: 0 } } }];
+    const an = await call(user.token, 'analyze_meal', { text: 'טחינה' });
+    assert.deepEqual(an.data!.grams_warning?.items, ['טחינה']);
+    assert.match(String(an.data!.grams_warning?.message), /placeholder/);
+  });
+
+  it('a cut AI answer reaches the app (truncated) and the agent (incomplete_warning)', async () => {
+    const user = await makeUser();
+    // More components than the route keeps.
+    const comps = Array.from({ length: 24 }, (_, i) => ({ name: `רכיב ${i + 1}`, unitLabel: 'גרם', quantity: 5, grams: 5, per100g: { calories: 100, protein: 1, carbs: 1, fat: 1 }, macros: { calories: 5, protein: 0.1, carbs: 0.1, fat: 0.1 } }));
+    geminiItems = [{ name: 'סלט גדול', grams: 120, calories: 120, raw: { components: comps } }];
+    const an = await call(user.token, 'analyze_meal', { text: 'סלט גדול' });
+    assert.match(String(an.data!.incomplete_warning), /MISSING/);
+
+    // A JSON answer cut in the middle: the complete items are kept and the cut is reported.
+    geminiItems = [];
+    geminiRawText =
+      '{"summary":"x","items":[{"name":"לחם","unitLabel":"גרם","quantity":60,"grams":60,"per100g":{"calories":250,"protein":9,"carbs":48,"fat":3},"macros":{"calories":150,"protein":5.4,"carbs":28.8,"fat":1.8}},{"name":"חומ';
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: 'לחם וחומוס' }));
+    const j = await res.json();
+    geminiRawText = null;
+    assert.equal(res.status, 200, JSON.stringify(j).slice(0, 200));
+    assert.equal(j.truncated, true);
+    assert.equal((j.items as Array<{ name: string }>).length, 1);
+  });
+
+  it('add_food_item with several foods in one free-text name gets a SPLIT_FOODS hint', async () => {
+    const user = await makeUser();
+    const r = await call(user.token, 'add_food_item', { idempotency_key: key(), meal_slot_id: slotId, grams: 300, name: 'חזה עוף ואורז', per_100g: { calories: 150, protein: 15, carbs: 15, fat: 3 } });
+    assert.equal(r.isError, false, r.raw);
+    assert.equal(r.data!.routing_hint?.code, 'SPLIT_FOODS');
+    const ok = await call(user.token, 'add_food_item', { idempotency_key: key(), meal_slot_id: slotId, grams: 150, name: 'חזה עוף', per_100g: { calories: 165, protein: 31, carbs: 0, fat: 3.6 } });
+    assert.equal(ok.data!.routing_hint, undefined);
   });
 });

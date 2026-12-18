@@ -499,6 +499,18 @@ function mapSingleRawGeminiItem(
     : baseItem;
 }
 
+/** Names (parent > component) of items the model gave no grams for: they were set to 100 g and must be checked. */
+function collectGramsMissing(items: LoggedFoodItem[]): string[] {
+  const out: string[] = [];
+  for (const it of items) {
+    if (it.aiQualityFlags?.includes('grams_defaulted') && !it.components?.length) out.push(it.name);
+    for (const c of it.components || []) {
+      if (c.aiQualityFlags?.includes('grams_defaulted')) out.push(`${it.name} > ${c.name}`);
+    }
+  }
+  return out.slice(0, 20);
+}
+
 function mapRawGeminiItems(
   rawItems: Record<string, unknown>[],
   sourceType: 'ai-photo' | 'ai-text',
@@ -814,6 +826,8 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
         'info'
       );
     };
+    /** The model's answer was cut at the token limit: only complete items were kept, so some may be missing. */
+    let geminiOutputTruncated = false;
     const recordGeminiCallOutcome = (res: {
       parsed: Record<string, unknown> | null;
       modelName?: string;
@@ -831,7 +845,16 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       if (res.rawText !== undefined) traceForensics.rawGeminiResponseText = res.rawText;
       if (res.parsed !== undefined) traceForensics.rawGeminiParsedJson = res.parsed;
       if (res.finishReason) traceForensics.finishReason = res.finishReason;
+      const rawList = (key: string) => {
+        const v = (res.parsed as Record<string, unknown> | null)?.[key];
+        return Array.isArray(v) ? (v as Array<{ components?: unknown }>) : [];
+      };
+      if ([...rawList('items'), ...rawList('suggestedExtras')].some((it) => Array.isArray(it?.components) && it.components.length > MAX_AI_COMPONENTS)) {
+        geminiOutputTruncated = true;
+        pushTraceStep('components_cut', `מנה עם יותר מ-${MAX_AI_COMPONENTS} מרכיבים — נשמרו ${MAX_AI_COMPONENTS} הראשונים בלבד`, 'warn');
+      }
       if (res.parsed && (res.parsed as { truncated?: unknown }).truncated === true) {
+        geminiOutputTruncated = true;
         pushTraceStep(
           'gemini_truncated',
           'התשובה נקטעה במגבלת הטוקנים — נשמרו הפריטים השלמים בלבד (ייתכן שחסרים פריטים)',
@@ -2268,9 +2291,10 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
 2. **החלפה ("הסלק הוא בעצם כבד", "במקום X זה Y", "לא X אלא Y", "שנה שניצל מטוגן לאפוי"):** מחק לחלוטין את הפריט/מרכיב הישן (X) והחזר במקומו רק את המתוקן (Y).
 3. **הסרה ("בלי X", "תוריד X", "הסר X", "לא אכלתי X"):** מחק את X לחלוטין.
 4. **עדכון כמות ("האורז הוא 120 גרם", "רק חצי שניצל", "פחות שמן"):** עדכן רק את הגרמים, היחידה והמאקרו של הפריט הקיים — אל תיצור שורה חדשה נוספת!
-5. **שמירה על מבנה מנה ומרכיבים (\`components\`):** אם הפריט הוא מנה מורכבת ואיננו במצב בחירה חלקית, השב את המנה כולה עם \`components\` מעודכנים ומאוחדים; עדכן שמן/תבלינים בצורה מפורשת (\`componentRole\`: \`"cooking-oil"\` / \`"spice-group"\` עם \`spiceDetails\`).
+5. **שמירה על מבנה מנה ומרכיבים (\`components\`):** אם הפריט הוא מנה מורכבת ואיננו במצב בחירה חלקית, השב את המנה כולה עם \`components\` מעודכנים — כל מרכיב בשורה משלו (לעולם אל תאחד מרכיבים לשורה אחת ואל תחליף את הפירוט בסה״כ); עדכן שמן/תבלינים בצורה מפורשת (\`componentRole\`: \`"cooking-oil"\` / \`"spice-group"\` עם \`spiceDetails\`).
 6. אם המתאמן ציין שם מאכל מתוקן, שיטת הכנה (אפוי/מבושל/מטוגן) או משקל מפורש בגרמים — אלה נתוני אמת נעולים ו-\`inputConfidence: "reported"\`.
 7. לכל פריט/מרכיב חדש או מעודכן, ספק "per100g" לפי מצב ההכנה המוכן והמדויק בישראל (כגון אורז מבושל ~130 קק"ל, כבד עוף אפוי ~172 קק"ל, שניצל אפוי ~165 קק"ל), וחשב את "macros" לפי grams * per100g / 100. **מים, מים חמים/קרים, סודה, תה/חליטה ללא סוכר ואמריקנו/אספרסו נקי = 0 עד 2 קק"ל ל-100g ואפס שומן (בפירוק קפה/תה לעולם אל תיתן למים חמים ערכים קלוריים!).**
+8א. **פירוט מלא:** כל פריט ומרכיב שלא נוגעים בהם בתיקון — החזר אותם בדיוק כמו שהם (שם, גרמים עד הנקודה העשרונית, ערכים). פריט חדש שהמתאמן הוסיף עם כמות — שורה משלו בכמות שכתב. לעולם אל תאחד פריטים או מרכיבים שונים לשורה אחת ואל תחזיר סה״כ במקום פירוט.
 8. אם המשתמש ציין העדפה עקרונית שחוזרת על עצמה ("אני תמיד אופה שניצל בלי שמן", "הקפה שלי תמיד עם חלב סויה"), ציין אותה בקצרה בשדה האופציונלי "learnedRuleHint" (עד 70 תווים), אחרת null.
 
  החזר JSON תקני בלבד:
@@ -2326,6 +2350,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
               sourceType,
               res.modelName || GEMINI_VISION_MODELS[0]
             );
+            const adjGramsMissing = collectGramsMissing(rawMapped);
             const groundedAdj =
               rawMapped.length > 0
                 ? await runGroundingWithForensics(rawMapped, priorityCustomCatalog)
@@ -2414,6 +2439,8 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
               items,
               summary: adjSummary,
               ...(learnedRuleHint ? { learnedRuleHint } : {}),
+              ...(geminiOutputTruncated ? { truncated: true } : {}),
+              ...(adjGramsMissing.length ? { gramsMissing: adjGramsMissing } : {}),
               engine: res.modelName,
               isAiFallback: false,
               syncedJob,
@@ -2659,7 +2686,14 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
    - כאשר המנה בצלחת (בין אם ב-"items" ובין אם בהצעה ב-"suggestedExtras") היא **מנה מעורבת/מורכבת/מבושלת** (כגון מג׳דרה, שקשוקה, מוקפץ, פסטה ברוטב, שניצל מטוגן, סלט ירקות עם תוספות כמו תירס/אבוקדו/זיתים/גבינה/רוטב, כריך, קפה עם חלב) — **לעולם אל תאחד אותה לפריט שטוח בודד ללא פירוט**! החזר אותה כפריט אב אחד (למשל \`"מג׳דרה"\` או \`"סלט ירקות עם תוספות"\`) והכנס ל-\`"components"\` את המרכיבים השונים המרכיבים אותה (למשל אורז מבושל, עדשים ירוקות, בצל מטוגן, שמן בישול; או ירקות טריים, תירס, אבוקדו, זיתים, שמן/רוטב), כך שסכום המשקל והמאקרו של המרכיבים יהיה תואם לסך המנה.
    - פריט פשוט, שלם או ארוז (בננה, ביצה קשה, גביע קוטג׳, תפוח, פיתה ריקה) נשאר פריט שטוח **ללא \`components\`**. אסור לקנן \`components\` בתוך \`components\`.
    - **רוטב/נוזל משותף למנה** (רוטב עגבניות של קציצות, רוטב פסטה, מרק/ציר סביב העיקר, תבשיל ברוטב): הפרד תמיד למרכיבים נפרדים — העיקר (קציצות, עוף, ירק) עם גרמים ו-\`per100g\` משלו, והרוטב כמרכיב עם \`componentRole: "sauce"\`, גרמים ו-\`per100g\` של הרוטב עצמו (כולל השמן והסוכר שבו) — כדי שהמתאמן יוכל לשנות את היחס ביניהם. אם דווח משקל כולל למנה, חלק אותו ביניהם לפי הערכה חזותית (הסכום שווה למשקל שדווח) והסבר את החלוקה ב-\`visualReason\`; אם דווחו כמויות נפרדות — שמור אותן בדיוק.
+1א. **פירוט מלא — לעולם לא סיכום (חובה!):**
+   - כל פריט או מרכיב שהמתאמן הזכיר — שורה משלו (פריט ב-"items" או מרכיב ב-"components") עם הגרמים שלו בדיוק כפי שנכתבו. **אל תחבר שני פריטים או מרכיבים לשורה אחת, אל תחזיר שורה של "סה״כ" במקום הפירוט, ואל תעגל גרמים שדווחו** (7.5 גרם נשאר 7.5; 2 כפות נשארות 2 כפות עם המשקל שלהן).
+   - מתכון או מנה שהמתאמן פירט לרכיבים עם כמויות (למשל "סלט: 100 גרם עגבנייה, 80 גרם מלפפון, 10 גרם שמן זית") — פריט אב אחד, וב-\`components\` כל רכיב בנפרד בכמות שדווחה. לעולם אל תחזיר רק את המשקל או המאקרו המאוחדים של המנה.
+   - המאקרו והגרמים של פריט אב הם **סכום** המרכיבים שלו (השרת מחשב אותם מחדש מהמרכיבים) — לכן כל המידע חייב להיות במרכיבים עצמם, כל אחד עם \`grams\`, \`per100g\` ו-\`macros\` משלו.
+   - כמה יחידות מאותו מאכל בדיוק (3 ביצים) — שורה אחת עם הכמות; מאכלים שונים — תמיד שורות נפרדות.
+   - אל תשמיט פריט קטן (שמן, רוטב, סוכר בקפה, חלב, טחינה, תיבול שנכתב עם כמות) רק כי הוא קטן.
 2. **איחוד תבלינים ושקיפות שמן בישול vs רטבים:**
+   - תבלין, רוטב, שמן או ממרח שהמתאמן **כתב במפורש עם כמות** — תמיד שורה משלו בכמות שכתב, גם אם הוא מתחת ל-10 קק״ל (הכללים הבאים חלים רק על תיבול שלא דווח).
    - תבלינים זניחים (מלח, פלפל, מעט עשבי תיבול) שסכומם המצטבר מתחת ל־**10 קק״ל** במנה — **אל תוסיף שורה עבורם**.
    - אם סך התבלינים במנה הוא **10 קק״ל ומעלה** — אחד את כולם לשורת מרכיב **אחת בלבד** עם \`name: "תבלינים"\`, \`componentRole: "spice-group"\`, ורשימת השמות במערך \`"spiceDetails": ["פפריקה", "כמון", ...]\`.
    - **שמן בישול / טיגון נפרד מרטבים:** במנות שרואים בהן טיגון, השחמה או בישול משומן (בצל מטוגן במג׳דרה, שניצל מטוגן פריך, חביתה, מוקפץ), הצג במפורש מרכיב \`componentRole: "cooking-oil"\` ו-\`inputConfidence: "visual-estimate"\` (כדי שהמשתמש יראה וידייק את הגרמים או ימחק אם אפוי/ספריי) — אלא אם צוין מפורשות \`ללא שמן בכלל\` / \`אפוי בתנור\`.
@@ -2858,6 +2892,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
             )
           : [];
 
+        const gramsMissing = collectGramsMissing(rawItems);
         const existingNamesLower = rawItems.map((i) => i.name.toLowerCase());
         const rawExtras =
           !strictUserList &&
@@ -2935,6 +2970,8 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
           clarificationQuestions:
             clarificationQuestions.length > 0 ? clarificationQuestions : undefined,
           summary: finalSummary,
+          ...(geminiOutputTruncated ? { truncated: true } : {}),
+          ...(gramsMissing.length ? { gramsMissing } : {}),
           engine: res.modelName,
           isAiFallback: false,
           syncedJob,

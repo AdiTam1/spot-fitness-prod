@@ -1,5 +1,6 @@
 'use client';
 
+import { notifyAiCompleteness } from '@/lib/aiCompleteness';
 import { clearStepsHistoryCache } from '@/lib/stepsHistoryClient';
 import { applyWeighIn } from '@/lib/weightHistory';
 import { conflictBasesForSave } from '@/lib/mealHistoryMerge';
@@ -4198,6 +4199,11 @@ export default function HomePage() {
                   }
                 : j
             )
+          );
+          notifyAiCompleteness(
+            data,
+            (n) => notifications.show({ ...n, color: 'orange', autoClose: 9000 }),
+            payload.mealSlotName
           );
           await fetchAuthorizedData({ force: true });
         } else {

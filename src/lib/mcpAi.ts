@@ -107,8 +107,11 @@ function macros(m: Partial<MacroTargets> | undefined): MacroTargets {
   };
 }
 
+/** Grams keep one decimal (7.5 g stays 7.5 g: nothing the user reported is rounded away). */
 function clampGrams(v: unknown): number {
-  return Math.max(1, Math.min(MAX_ITEM_GRAMS, Math.round(Number(v) || 0)));
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return 1;
+  return Math.max(0.1, Math.min(MAX_ITEM_GRAMS, Math.round(n * 10) / 10));
 }
 
 /** Test seam: the proposal round trip (compact -> expand) without the AI. */
@@ -176,6 +179,18 @@ function view(c: CompactItem, i: number) {
     fat: c.m.fat,
     ...(c.k?.length ? { components: c.k.map((x) => ({ name: x.n, grams: x.g, calories: x.m.calories })) } : {}),
     ...itemValueWarning(c),
+  };
+}
+
+const GRAMS_WARNING = 'The AI gave no amount for this; 100 g is only a placeholder. Ask the user for the real amount and correct it before saving.';
+const TRUNCATED_WARNING =
+  'The AI answer was cut, so some items or components may be MISSING from this list. Tell the user, compare the list with everything they said, and add what is missing (correct_meal_analysis or add_food_item) before or after saving.';
+
+function incompleteWarning(json: Record<string, unknown>): { incomplete_warning?: string; grams_warning?: { items: string[]; message: string } } {
+  const missing = Array.isArray(json.gramsMissing) ? (json.gramsMissing as unknown[]).map((n) => safeText(n, 120)).filter(Boolean).slice(0, 20) : [];
+  return {
+    ...(json.truncated === true ? { incomplete_warning: TRUNCATED_WARNING } : {}),
+    ...(missing.length ? { grams_warning: { items: missing, message: GRAMS_WARNING } } : {}),
   };
 }
 
@@ -259,6 +274,7 @@ export async function analyzeMealForAgent(
     totals: totalsOf(items.map((c) => ({ macros: c.m }) as LoggedFoodItem)),
     ...(analysisId ? { analysis_id: analysisId, ...proposalExpiry(now) } : {}),
     ...(questions.length ? { clarification_questions: questions } : {}),
+    ...incompleteWarning(json),
     note: 'Nothing was saved. Show the user the items and totals; after they agree call commit_ai_analysis (it also attaches the analysed photos to the meal). If the user says something is wrong, call correct_meal_analysis with this analysis_id. If clarification_questions exist, ask the user and call analyze_meal again with the answers added to the text.',
   };
 }
@@ -267,7 +283,7 @@ export async function analyzeMealForAgent(
 
 /** Fingerprint of a logged meal's items: a correction proposal may only replace the exact version it was made from. */
 function mealItemsFingerprint(items: LoggedFoodItem[] | undefined): string {
-  return fingerprint((items || []).map((it) => [it.id, Math.round(Number(it.grams) || 0), Math.round(Number(it.macros?.calories) || 0), it.name]));
+  return fingerprint((items || []).map((it) => [it.id, Number(it.grams) || 0, Number(it.macros?.calories) || 0, it.name]));
 }
 
 export interface CorrectInput {
@@ -428,6 +444,7 @@ export async function correctMealAnalysisForAgent(
     analysis_id: analysisId,
     ...proposalExpiry(now),
     ...(replaces ? { replaces_meal: replaces } : {}),
+    ...incompleteWarning(json),
     note: replaces
       ? `Nothing was saved. Show the user the corrected meal (it is the WHOLE meal). After they agree call commit_ai_analysis with this analysis_id, meal_slot_id ${replaces.meal_slot_id} and date ${replaces.date}: it REPLACES that meal's items; the old version stays in the meal history.`
       : 'Nothing was saved. The previous analysis_id is superseded: show the user the corrected items and, after they agree, commit only this analysis_id. Correct again with this analysis_id if something is still wrong.',
@@ -480,7 +497,7 @@ function planPhotoAttach(
 function sameItem(a: LoggedFoodItem, c: CompactItem): boolean {
   return (
     safeText(a.name, 80) === c.n &&
-    Math.round(Number(a.grams) || 0) === c.g &&
+    clampGrams(a.grams) === c.g &&
     Math.round(Number(a.macros?.calories) || 0) === c.m.calories
   );
 }

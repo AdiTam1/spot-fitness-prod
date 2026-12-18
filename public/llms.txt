@@ -29,7 +29,10 @@
 - When you ask SPOT's AI (analyze_meal, or the app's text box), pass everything the user told you: every item,
   sub-item and component, grams, cooking method, oil and sauce, and for a recipe the ingredients with amounts,
   how many servings it makes and which part was eaten (terse list if the text limit is near; drop words, never
-  amounts), plus all relevant photos.
+  amounts), plus all relevant photos. Itemize, never sum: never compute a total yourself or merge several foods into
+  one item or one line; each food and component keeps its own exact amount (no rounding), and each food logged by hand
+  is its own `add_food_item`. Results may carry `incomplete_warning` (the AI answer was cut: compare with what the user
+  said and add what is missing) or `grams_warning` (no amount from the AI: ask the user).
 - If the coach locked a date (a "blocked date"), the controls for that day are disabled and the MCP tool answers
   DATE_BLOCKED, and days outside the window the coach opened for the trainee (default: today and yesterday) fail with
   DATE_NOT_ACTIVE. Do not try to work around either.

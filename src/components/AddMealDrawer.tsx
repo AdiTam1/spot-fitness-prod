@@ -1,6 +1,7 @@
 'use client';
 
 import { ResilientImage } from './ui/ResilientImage';
+import { notifyAiCompleteness } from '@/lib/aiCompleteness';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL, MAX_ITEM_MACRO_GRAMS, MAX_ITEM_QUANTITY, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import {
@@ -3298,6 +3299,7 @@ export function AddMealDrawer({
         });
         return;
       }
+      showAiCompletenessWarnings(data);
       if (fgDraft && traineeId && selectedDate && mealSlot) {
         void clearFailedAiDraft(traineeId, selectedDate, mealSlot.id, mode);
       }
@@ -4121,6 +4123,10 @@ export function AddMealDrawer({
     ...buildCorrectionPhotoContext(newPhotoUrls),
   });
 
+  /** The AI answer was cut, or gave no grams for some items (set to 100 g): say so instead of saving silently. */
+  const showAiCompletenessWarnings = (data: { truncated?: unknown; gramsMissing?: unknown } | null | undefined) =>
+    notifyAiCompleteness(data, (n) => notifications.show({ ...n, color: 'orange', autoClose: 9000 }));
+
   const handleRunAiCorrection = async () => {
     const cleanPrompt = correctionText.trim();
     const newCorrectionPhotos = activeCorrectionPhotoUrls;
@@ -4267,6 +4273,7 @@ export function AddMealDrawer({
       setSuggestedExtras((prev) =>
         prev.filter((ex) => !nextNames.has(ex.name.trim().toLowerCase()))
       );
+      showAiCompletenessWarnings(data);
       setAiSummary({
         msg: data.summary || 'הארוחה עודכנה בהצלחה באמצעות AI',
         engine: data.engine,
