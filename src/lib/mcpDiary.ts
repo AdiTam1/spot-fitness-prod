@@ -12,7 +12,8 @@
  */
 import { describeIssues, hasImpossibleValues, plausibilityWarning } from '@/lib/nutritionPlausibility';
 import crypto from 'node:crypto';
-import { getSemanticSearchEnabledFast, getSingleTraineeFromServer, getSingleTraineeWindowFromServer, updateTraineeAtomic } from '@/lib/serverStore';
+import { getSemanticSearchEnabledFast, getSingleTraineeFromServer, getSingleTraineeWindowFromServer, getTraineeLoggedFoods, updateTraineeAtomic } from '@/lib/serverStore';
+import { buildLoggedFoodIndex, searchLoggedFoods, type LoggedFoodEntry } from '@/lib/loggedFoodIndex';
 import { checkAgentCall, type AgentCallContext, type GuardFailure } from '@/lib/mcpGuard';
 import { israelDateKey, MCP_IDEMPOTENCY_KEY_RE } from '@/lib/mcpWater';
 import { notifyCoachesOfAgentWrite } from '@/lib/mcpCoachNotify';
@@ -340,6 +341,26 @@ function projectCatalogItem(it: FoodCatalogItem) {
   };
 }
 
+/** Foods from the user's own diary that match the query (any date, AI-recognised and dish components included). */
+const MAX_LOGGED_FOOD_RESULTS = 8;
+function projectLoggedFood(e: LoggedFoodEntry) {
+  const [calories, protein, carbs, fat] = e.m;
+  return {
+    name: safeText(e.n, 80),
+    times_logged: e.c,
+    last_date: e.d,
+    last_grams: Math.round(e.g),
+    per_100g: { calories, protein, carbs, fat },
+    ...(e.cid ? { catalog_id: e.cid } : {}),
+    ...(e.pn ? { part_of: safeText(e.pn, 80) } : {}),
+  };
+}
+async function loggedFoodsForAgent(traineeId: string, query: string, limit: number) {
+  const res = await getTraineeLoggedFoods(traineeId).catch(() => null);
+  if (!res || res.status !== 'ok') return [];
+  return searchLoggedFoods(buildLoggedFoodIndex(res.rows), query, Math.min(limit, MAX_LOGGED_FOOD_RESULTS)).map(projectLoggedFood);
+}
+
 export async function searchFoodForAgent(
   traineeId: string,
   input: { query?: string; barcode?: string; limit?: number },
@@ -410,9 +431,12 @@ export async function searchFoodForAgent(
         catalogItems = [...hybrid.items, ...lexItems].filter((i) => i?.per100g && !seen.has(i.id) && Boolean(seen.add(i.id)));
       }
     }
-    const [rankedCustoms, rankedPresets] = await Promise.all([
+    // What the user ate is diary data: only a token that may read the diary gets the logged foods.
+    const mayReadDiary = checkAgentCall(t, ctx, 'diary:read', now.getTime()) === null;
+    const [rankedCustoms, rankedPresets, loggedFoods] = await Promise.all([
       rankPersonal(sem, qv?.vec ?? null, customs, (c) => customFoodEmbedText(c.name), limit),
       rankPersonal(sem, qv?.vec ?? null, presets, (p) => savedMealEmbedText(p.title, p.items.map((i) => i.name)), Math.min(limit, 10)),
+      mayReadDiary ? loggedFoodsForAgent(traineeId, query, limit) : Promise.resolve([]),
     ]);
     const customOut = rankedCustoms.map((r) => ({ ...projectCatalogItem(r.entry as unknown as FoodCatalogItem), custom: true, match: r.match }));
     // No saved meal matches by name: list the other titles so the agent (itself a language model) can spot a related
@@ -430,6 +454,7 @@ export async function searchFoodForAgent(
       results: [...customOut, ...catalogItems.map(projectCatalogItem)].slice(0, limit),
       saved_meals: rankedPresets.map((r) => projectSavedMeal(r.entry, r.score, r.match)),
       ...(otherSaved.length > 0 ? { other_saved_meals: otherSaved } : {}),
+      ...(loggedFoods.length > 0 ? { logged_foods: loggedFoods } : {}),
       semantic,
     };
   } catch {

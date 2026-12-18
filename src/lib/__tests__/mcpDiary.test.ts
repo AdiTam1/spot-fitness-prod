@@ -191,6 +191,32 @@ describe('writes', () => {
     assert.equal(t2!.logs[day.data!.date].meals['slot-b'].history![0].kind, 'manual_remove');
   });
 
+  it('search_food lists foods from the diary (logged_foods), with the last portion and per-100g values', async () => {
+    // seeded through the store, not add_food_item: the shared write token has a per-minute call budget in these tests
+    const date = '2026-02-03';
+    await store.updateTraineeAtomic(traineeId, (t) => ({
+      ...t,
+      logs: {
+        ...t.logs,
+        [date]: { ...(t.logs[date] || { date, dayType: 'rest', waterCups: 0, waterGoal: 8 }), meals: { 'slot-l': { items: [{ id: 'lf1', name: 'פשטידת זוקיני של אמא', grams: 230, unitLabel: '230 גרם', quantity: 1, per100g: { calories: 140, protein: 7, carbs: 9, fat: 8 }, macros: { calories: 322, protein: 16.1, carbs: 20.7, fat: 18.4 }, source: 'ai-photo' }] } } },
+      } as unknown as typeof t.logs,
+    }));
+    const res = await call(R.token, 'search_food', { query: 'פשטידת זוקיני' });
+    assert.equal(res.isError, false, res.raw);
+    const hit = (res.data!.logged_foods || []).find((x: any) => x.name === 'פשטידת זוקיני של אמא');
+    assert.ok(hit, res.raw);
+    assert.equal(hit.last_grams, 230);
+    assert.deepEqual(hit.per_100g, { calories: 140, protein: 7, carbs: 9, fat: 8 });
+    assert.ok(hit.times_logged >= 1 && /^\d{4}-\d{2}-\d{2}$/.test(hit.last_date));
+    const none = await call(R.token, 'search_food', { query: 'ממש לא קיים בכלל' });
+    assert.equal(none.data!.logged_foods, undefined);
+    await store.updateTraineeAtomic(traineeId, (t) => {
+      const logs = { ...t.logs };
+      delete logs[date];
+      return { ...t, logs };
+    });
+  });
+
   it('free items need plausible per-100g values; unknown slots, huge grams and bad times are refused', async () => {
     const f = F;
     const base = { meal_slot_id: 'slot-l', grams: 100, idempotency_key: key() };
