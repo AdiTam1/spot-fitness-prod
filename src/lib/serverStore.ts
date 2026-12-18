@@ -72,6 +72,7 @@ import {
   loadSingleTraineeFromSupabase,
   loadSingleTraineeOutcomeFromSupabase,
   loadSingleTraineeWindowOutcomeFromSupabase,
+  loadTraineeAiContextOutcomeFromSupabase,
   loadSingleTraineeWithVersionFromSupabase,
   loadStateFromSupabase,
   loadTraineeAccessStateFromSupabase,
@@ -734,6 +735,23 @@ export async function getSingleTraineeWindowFromServer(
   }
   const full = await getSingleTraineeFromServer(traineeId);
   return full ? { ...full, logs: filterLogsToRange(full.logs, from, to) } : null;
+}
+
+/**
+ * The trainee as an AI meal analysis needs it: profile fields for the prompt and the access check, plus the diary
+ * days in [from, to]. READ ONLY: the row is incomplete (no password, templates, histories, saved meals...).
+ */
+export async function getTraineeAiContextFromServer(
+  traineeId: string,
+  from: string,
+  to: string
+): Promise<TraineeProfile | null> {
+  if (isSupabaseConfigured) {
+    const res = await loadTraineeAiContextOutcomeFromSupabase(traineeId, from, to);
+    if (res.dbUnavailable) throw new Error(res.dbError || 'DB unavailable');
+    return res.trainee;
+  }
+  return getSingleTraineeWindowFromServer(traineeId, from, to);
 }
 
 /** Texts of a trainee's saved meals for the semantic saved-meal search (see loadTraineeSavedMealTextsFromSupabase). */

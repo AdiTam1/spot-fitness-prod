@@ -66,7 +66,7 @@ import { normalizeHhMmTime } from '@/lib/numericInput';
 import {
   authorizeTraineeAiTargetOnServer,
   canCoachAccessTrainee,
-  getSingleTraineeWindowFromServer,
+  getTraineeAiContextFromServer,
   getTraineePendingAiJobsOnServer,
   updateTraineeAtomic,
 } from '@/lib/serverStore';
@@ -280,7 +280,8 @@ function israelTodayKey(now: Date = new Date()): string {
 /**
  * The trainee as an AI call needs it: profile (preferences, coach access, name) + only the diary days used —
  * the meal's own day (its history timeline) and, for a photo without text, the recent days the food references
- * come from. Never the whole diary (Vercel transfer: the full row can be megabytes for a long-time trainee).
+ * come from. Never the whole diary or the heavy profile parts (saved meals with photos, push data...): Vercel
+ * transfer, the full row can be megabytes for a long-time trainee. READ ONLY: the row is incomplete.
  */
 function loadTraineeForAi(
   traineeId: string,
@@ -296,7 +297,7 @@ function loadTraineeForAi(
   const win = dates.length
     ? { from: dates.reduce((a, b) => (a < b ? a : b)), to: dates.reduce((a, b) => (a > b ? a : b)) }
     : NO_DAYS_WINDOW;
-  return getSingleTraineeWindowFromServer(traineeId, win.from, win.to);
+  return getTraineeAiContextFromServer(traineeId, win.from, win.to);
 }
 
 /** Appended to the meal prompts: indentation and line breaks are output tokens and time, with no value to us. */

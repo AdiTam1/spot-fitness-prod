@@ -793,3 +793,30 @@ describe('AI routes load only the diary days they use', () => {
     assert.doesNotMatch(prompt, /חומוס ישן מאוד/, 'a day outside the 21-day window is not loaded');
   });
 });
+
+describe('slim AI context row (get_trainee_ai_context) maps to what the AI route needs', () => {
+  it('prompt context, coach access and the meal day survive; nothing else is invented', async () => {
+    const { mapRowToTrainee } = await import('../supabase');
+    const { buildCompactAnalyzeContext } = await import('../aiTraineeContext');
+    const { canCoachAccessTrainee } = await import('../serverStore');
+    // Exactly the shape the SQL function returns (see dbFunctions.test.ts).
+    const t = mapRowToTrainee({
+      id: 't1', name: 'AI Trainee', status: 'active', goal: 'cut', current_weight: 80, target_weight: 72,
+      onboarding: { dietaryPreferences: ['טבעוני'] }, coach_ai_notes: '', ai_learned_preferences: [],
+      primary_coach_id: 'coach-1', shared_coach_ids: [], group_id: null,
+      logs: {
+        '2026-12-18': { date: '2026-12-18', meals: { b: { mealSlotId: 'b', items: [{ id: 'x', name: 'ביצה' }], updatedAt: '' } } },
+        __profile_meta: { coachAiNotes: 'בלי חזיר', aiLearnedPreferences: ['חלב סויה'], sharedCoachIds: ['coach-2'] },
+      },
+    });
+    const ctx = buildCompactAnalyzeContext(t);
+    assert.match(ctx, /טבעוני/);
+    assert.match(ctx, /בלי חזיר/);
+    assert.match(ctx, /חלב סויה/);
+    assert.equal(canCoachAccessTrainee({ id: 'coach-2', role: 'coach' } as never, t), true);
+    assert.equal(canCoachAccessTrainee({ id: 'coach-9', role: 'coach' } as never, t), false);
+    assert.equal(t.logs['2026-12-18'].meals.b.items[0].name, 'ביצה');
+    assert.equal(t.password, '');
+    assert.deepEqual(t.savedMeals ?? [], []);
+  });
+});

@@ -44,6 +44,20 @@ FILES=(
   supabase/migrations/20261128_catalog_images_and_sync.sql
   supabase/migrations/20261128_hardening_and_cas.sql
   supabase/migrations/20261129_lock_down_rls.sql
+  supabase/migrations/20261201_ai_barcode_products.sql
+  supabase/migrations/20261201_ai_usage_events.sql
+  supabase/migrations/20261202_barcode_identities.sql
+  supabase/migrations/20261203_ai_product_review.sql
+  supabase/migrations/20261204_grounding_row_blocks.sql
+  supabase/migrations/20261205_rate_limit_refund.sql
+  supabase/migrations/20261203_food_catalog_details.sql
+  supabase/migrations/20261204_catalog_review_queue.sql
+  supabase/migrations/20261206_catalog_merge_log.sql
+  supabase/migrations/20261207_catalog_merge_log_search.sql
+  supabase/migrations/20261208_trainee_logs_window.sql
+  supabase/migrations/20261209_coach_alert_queue.sql
+  supabase/migrations/20261210_trainee_saved_meal_texts.sql
+  supabase/migrations/20261218_trainee_ai_context.sql
 )
 for f in "${FILES[@]}"; do
   out=$(PGOPTIONS="-c search_path=public,extensions" "${P[@]}" -d "$DB" -f "$ROOT/$f" 2>&1) \
