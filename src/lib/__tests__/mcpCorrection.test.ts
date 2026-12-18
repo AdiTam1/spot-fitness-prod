@@ -675,3 +675,46 @@ describe('output size: ceiling fallback, compact JSON, one meal per call', () =>
     }
   });
 });
+
+describe('MCP proposals keep the spice/sauce group details, component roles and prep state', () => {
+  it('round trip keeps role, group items with amounts, prep state and the prep alternative', async () => {
+    const { proposalRoundTripForTests } = await import('../mcpAi');
+    const out = proposalRoundTripForTests({
+      id: 'p', name: 'מוקפץ', unitLabel: 'מנה', quantity: 1, grams: 300, source: 'ai-text',
+      macros: { calories: 420, protein: 30, carbs: 40, fat: 15 },
+      components: [
+        { id: 'a', name: 'אורז לבן', unitLabel: 'גרם', quantity: 150, grams: 150, source: 'ai-text', componentRole: 'ingredient', prepState: 'מבושל',
+          prepAlternative: { stateLabel: 'יבש', gramsRatio: 0.4, per100g: { calories: 360, protein: 7, carbs: 79, fat: 0.6 } },
+          macros: { calories: 195, protein: 4, carbs: 42, fat: 0.5 } },
+        { id: 'b', name: 'שמן קנולה', unitLabel: 'גרם', quantity: 10, grams: 10, source: 'ai-text', componentRole: 'cooking-oil', macros: { calories: 88, protein: 0, carbs: 0, fat: 10 } },
+        { id: 'c', name: 'תבלינים ורטבים', unitLabel: 'גרם', quantity: 11, grams: 11, source: 'ai-text', componentRole: 'spice-group', spiceDetails: ['שום 3 גרם', 'רוטב סויה 5 גרם', 'פפריקה 3 גרם'], macros: { calories: 9, protein: 0.5, carbs: 1.5, fat: 0.1 } },
+      ],
+    });
+    const [rice, oil, group] = out.components!;
+    assert.equal(rice.componentRole, 'ingredient');
+    assert.equal(rice.prepState, 'מבושל');
+    assert.deepEqual(rice.prepAlternative, { stateLabel: 'יבש', per100g: { calories: 360, protein: 7, carbs: 79, fat: 0.6 }, gramsRatio: 0.4 });
+    assert.equal(oil.componentRole, 'cooking-oil');
+    assert.equal(group.componentRole, 'spice-group');
+    assert.deepEqual(group.spiceDetails, ['שום 3 גרם', 'רוטב סויה 5 גרם', 'פפריקה 3 גרם']);
+  });
+
+  it('analyze -> commit stores them in the diary and shows the group items to the agent', async () => {
+    const user = await makeUser();
+    const comps = [
+      { name: 'עוף מוקפץ', unitLabel: 'גרם', quantity: 150, grams: 150, componentRole: 'ingredient', prepState: 'מטוגן', per100g: { calories: 190, protein: 27, carbs: 0, fat: 9 }, macros: { calories: 285, protein: 40.5, carbs: 0, fat: 13.5 } },
+      { name: 'תבלינים ורטבים', unitLabel: 'גרם', quantity: 8, grams: 8, componentRole: 'spice-group', spiceDetails: ['שום 3 גרם', 'רוטב סויה 5 גרם'], per100g: { calories: 90, protein: 5, carbs: 15, fat: 1 }, macros: { calories: 7, protein: 0.4, carbs: 1.2, fat: 0.1 } },
+    ];
+    geminiItems = [{ name: 'מוקפץ עוף', grams: 158, calories: 292, raw: { components: comps } }];
+    const an = await call(user.token, 'analyze_meal', { text: 'מוקפץ עוף עם שום ורוטב סויה' });
+    assert.equal(an.isError, false, an.raw);
+    const viewComps = (an.data!.items as Array<{ components: Array<{ name: string; includes?: string[]; prep_state?: string }> }>)[0].components;
+    assert.deepEqual(viewComps.find((x) => x.name === 'תבלינים ורטבים')?.includes, ['שום 3 גרם', 'רוטב סויה 5 גרם']);
+    assert.equal(viewComps.find((x) => x.name === 'עוף מוקפץ')?.prep_state, 'מטוגן');
+    await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const stored = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId].items[0].components!;
+    const group = stored.find((x) => x.componentRole === 'spice-group')!;
+    assert.deepEqual(group.spiceDetails, ['שום 3 גרם', 'רוטב סויה 5 גרם']);
+    assert.equal(stored.find((x) => x.name === 'עוף מוקפץ')?.prepState, 'מטוגן');
+  });
+});

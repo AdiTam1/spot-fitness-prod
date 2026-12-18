@@ -11,7 +11,7 @@
 import { plausibilityWarning } from '@/lib/nutritionPlausibility';
 import crypto from 'node:crypto';
 import type { LoggedFoodItem, MacroTargets, LoggedMealEntry, DailyLog, TraineeProfile } from '@/types/nutrition';
-import { signScopedBlob, verifyScopedBlob } from '@/lib/serverAuth';
+import { sanitizeNumber, signScopedBlob, verifyScopedBlob } from '@/lib/serverAuth';
 import { AI_CALL_TIMEOUT_MS, callAppRoute } from '@/lib/mcpInternalCall';
 import { israelDateKey } from '@/lib/mcpWater';
 import type { AgentCallContext } from '@/lib/mcpGuard';
@@ -31,6 +31,7 @@ import { searchFoodForAgent } from '@/lib/mcpDiary';
 import { consumeRoleRateLimit, refundRoleRateLimit } from '@/lib/roleRateLimit';
 import { cleanGeminiKey, callGeminiJson, GEMINI_VISION_MODELS } from '@/lib/geminiClient';
 import { normalizeBarcodeInput } from '@/lib/barcode';
+import { parsePrepFields } from '@/lib/prepState';
 
 const MAX_IMAGES = 4;
 const MAX_TEXT = 600;
@@ -73,15 +74,22 @@ const PROPOSAL_SCOPE = 'mcp-ai-proposal';
 /**
  * One proposed item, in short keys: the signed proposal travels through the agent, so it stays small (no prep text,
  * no images). n name, g grams, m macros, p per 100 g, c catalog id, u unit label, q quantity (in that unit),
- * ic input confidence (r reported / v visual estimate / c catalog), ut 1 = from the user's own text, k components.
+ * ic input confidence (r reported / v visual estimate / c catalog), ut 1 = from the user's own text, k components,
+ * cr component role (i ingredient / o cooking oil / s spice-and-sauce group / a sauce), sd the group's items with their
+ * amounts ("שום 3 גרם"), ps prep state ("מבושל"), pa the same portion in the other state (l label, p per 100 g,
+ * x grams ratio) for the app's swap button.
  */
 interface CompactItem {
   n: string; g: number; m: MacroTargets; p?: MacroTargets; c?: string; q?: number; u?: string;
   ic?: 'r' | 'v' | 'c'; ut?: 1;
+  cr?: 'i' | 'o' | 's' | 'a'; sd?: string[]; ps?: string; pa?: { l: string; p: MacroTargets; x: number };
   k?: CompactItem[];
 }
 const IC_SHORT: Record<string, CompactItem['ic']> = { reported: 'r', 'visual-estimate': 'v', catalog: 'c' };
 const IC_LONG = { r: 'reported', v: 'visual-estimate', c: 'catalog' } as const;
+const CR_SHORT: Record<string, CompactItem['cr']> = { ingredient: 'i', 'cooking-oil': 'o', 'spice-group': 's', sauce: 'a' };
+const CR_LONG = { i: 'ingredient', o: 'cooking-oil', s: 'spice-group', a: 'sauce' } as const;
+const PREP_DEPS = { sanitizeText: (v: unknown, max: number) => safeText(v, max), sanitizeNumber };
 interface Proposal {
   tid: string;
   photo: boolean;
@@ -119,6 +127,23 @@ export function proposalRoundTripForTests(it: LoggedFoodItem, photo = false): Lo
   return expand(compact(it), photo, 'test');
 }
 
+/** Role, the spice/sauce group's items with their amounts, prep state and alternative: validated, small. */
+function compactExtras(it: LoggedFoodItem): Pick<CompactItem, 'cr' | 'sd' | 'ps' | 'pa'> {
+  const cr = CR_SHORT[String(it.componentRole)];
+  const sd = Array.isArray(it.spiceDetails)
+    ? it.spiceDetails.map((x) => safeText(x, 36)).filter(Boolean).slice(0, 15)
+    : [];
+  const prep = parsePrepFields(it as unknown as Record<string, unknown>, PREP_DEPS);
+  return {
+    ...(cr ? { cr } : {}),
+    ...(sd.length ? { sd } : {}),
+    ...(prep.prepState ? { ps: prep.prepState } : {}),
+    ...(prep.prepAlternative
+      ? { pa: { l: prep.prepAlternative.stateLabel, p: prep.prepAlternative.per100g, x: prep.prepAlternative.gramsRatio } }
+      : {}),
+  };
+}
+
 function compact(it: LoggedFoodItem, depth = 0): CompactItem {
   const unit = safeText(it.unitLabel, 40);
   const qty = Number(it.quantity);
@@ -133,6 +158,7 @@ function compact(it: LoggedFoodItem, depth = 0): CompactItem {
     ...(unit && unit !== 'גרם' && Number.isFinite(qty) && qty > 0 ? { u: unit, q: Math.min(MAX_ITEM_QUANTITY, Math.round(qty * 100) / 100) } : {}),
     ...(ic ? { ic } : {}),
     ...(it.fromUserText === true ? { ut: 1 as const } : {}),
+    ...compactExtras(it),
   };
   const comps = depth < 2 && Array.isArray(it.components) ? it.components : [];
   if (comps.length) {
@@ -164,6 +190,10 @@ function expand(c: CompactItem, photo: boolean, seed: string, depth = 0): Logged
     ...(c.c ? { matchedCatalogId: c.c } : {}),
     inputConfidence: c.ic && IC_LONG[c.ic] ? IC_LONG[c.ic] : photo ? 'visual-estimate' : 'reported',
     ...(c.ut === 1 ? { fromUserText: true } : {}),
+    ...(c.cr && CR_LONG[c.cr] ? { componentRole: CR_LONG[c.cr] } : {}),
+    ...(c.sd?.length ? { spiceDetails: c.sd } : {}),
+    ...(c.ps ? { prepState: c.ps } : {}),
+    ...(c.ps && c.pa ? { prepAlternative: { stateLabel: c.pa.l, per100g: c.pa.p, gramsRatio: c.pa.x } } : {}),
     ...(depth < 2 && c.k?.length ? { components: c.k.map((x) => expand(x, photo, `${seed}|${id}`, depth + 1)) } : {}),
   };
 }
@@ -177,7 +207,17 @@ function view(c: CompactItem, i: number) {
     protein: c.m.protein,
     carbs: c.m.carbs,
     fat: c.m.fat,
-    ...(c.k?.length ? { components: c.k.map((x) => ({ name: x.n, grams: x.g, calories: x.m.calories })) } : {}),
+    ...(c.ps ? { prep_state: c.ps } : {}),
+    ...(c.sd?.length ? { includes: c.sd } : {}),
+    ...(c.k?.length
+      ? {
+          components: c.k.map((x) => ({
+            name: x.n, grams: x.g, calories: x.m.calories,
+            ...(x.ps ? { prep_state: x.ps } : {}),
+            ...(x.sd?.length ? { includes: x.sd } : {}),
+          })),
+        }
+      : {}),
     ...itemValueWarning(c),
   };
 }
