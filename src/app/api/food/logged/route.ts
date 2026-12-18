@@ -12,8 +12,9 @@ export const fetchCache = 'force-no-store';
 /**
  * GET /api/food/logged?traineeId=<id>&since=<stamp>
  * Every distinct food the trainee ever logged, as a compact index the client caches and searches locally.
- * - The database builds the list (RPC); this route never reads the trainee row.
- * - since = the stamp the client holds: unchanged diary -> { stamp, unchanged: true } (a few bytes, no rebuild).
+ * - The database builds the list and keeps it per trainee (rebuilt at most every 10 minutes, only after a change);
+ *   this route never reads the trainee row.
+ * - since = the stamp the client holds: same list -> { stamp, unchanged: true } (a few bytes).
  * - A trainee reads only their own list; a coach/admin only a trainee they may access.
  * - RPC missing / DB failure -> { items: [], unavailable: true } with 200, so the drawer search keeps working.
  */

@@ -7,8 +7,13 @@
 -- What is read: logs.<YYYY-MM-DD>.meals.<slot>.items[] and their components[] (two levels). NOT meal-history
 -- snapshots, aiSuggestedExtras, pendingCoachDeletedItems or chat quotes, and no non-date key (__profile_meta...).
 --
--- Stamp: the row's xmin. Postgres gives every UPDATE of the row a new xmin, whichever code path wrote it, so a cached
--- list can be revalidated without trusting the app to bump updated_at. Read in the same snapshot as the rows.
+-- Cost does not depend on how often anyone searches (agents may search on every food they log): the flattened list is
+-- kept per trainee in trainee_logged_foods_cache and rebuilt only when the trainee row changed (xmin) AND the copy is
+-- older than p_min_age_seconds (default 10 minutes). So at most one walk of the diary per trainee per 10 minutes,
+-- whatever the number of calls; a call in between reads the cached copy (no walk). The price: a food logged in the
+-- last few minutes can be missing from the list until the next rebuild (the app adds the user's own saves locally).
+-- search_trainee_logged_foods filters the cached copy in the database, so an agent search moves only a few matching
+-- rows to Vercel, never the whole list.
 -- Idempotent. Without these functions the app's search keeps working without the logged-foods section.
 
 create or replace function public.spot_try_numeric(p text)
@@ -34,19 +39,27 @@ as $$
   end;
 $$;
 
-create or replace function public.get_trainee_logs_stamp(p_id text)
+drop function if exists public.get_trainee_logs_stamp(text);
+drop function if exists public.get_trainee_logged_foods(text, integer);
+
+-- normalizeMatchText (src/lib/hebrewMatch.ts) in SQL: lower case, no niqqud, final letters as regular ones,
+-- punctuation as spaces. No SET clause, so it is inlined.
+create or replace function public.spot_norm_match(p text)
 returns text
 language sql
-stable
-security invoker
-set search_path = public
+immutable
 as $$
-  select t.xmin::text from public.trainees t where t.id = p_id;
+  select btrim(regexp_replace(regexp_replace(regexp_replace(
+    translate(lower(coalesce(p, '')), 'ךםןףץ', 'כמנפצ'),
+    '[\u0591-\u05C7]', '', 'g'),
+    '[''"`׳״\-–—,.()/\\_:;!?+|]+', ' ', 'g'),
+    '\s+', ' ', 'g'));
 $$;
 
 -- Cost: names are cleaned (regexp) only after a first grouping by the raw name, so a two-year diary with tens of
 -- thousands of items runs the regular expressions a few hundred times, not once per item.
-create or replace function public.get_trainee_logged_foods(p_id text, p_max integer default 3000)
+-- The walk itself (internal: called only by spot_logged_foods_cached).
+create or replace function public.spot_build_trainee_logged_foods(p_id text, p_max integer default 3000)
 returns jsonb
 language sql
 stable
@@ -159,22 +172,130 @@ as $$
   where exists (select 1 from public.trainees t where t.id = p_id);
 $$;
 
-revoke all on function public.get_trainee_logs_stamp(text) from public;
-revoke all on function public.get_trainee_logged_foods(text, integer) from public;
-do $$
-declare r text;
+create table if not exists public.trainee_logged_foods_cache (
+  trainee_id text primary key references public.trainees(id) on delete cascade,
+  source_stamp text not null,
+  built_at timestamptz not null default now(),
+  rows jsonb not null default '[]'::jsonb
+);
+alter table public.trainee_logged_foods_cache enable row level security;
+
+-- The cached list, rebuilt when stale (see the header). No row = unknown trainee.
+create or replace function public.spot_logged_foods_cached(p_id text, p_min_age_seconds integer default 600)
+returns table (out_stamp text, out_rows jsonb)
+language plpgsql
+volatile
+security invoker
+set search_path = public
+set statement_timeout = '6s'
+as $$
+declare
+  cur text;
+  c_stamp text;
+  c_rows jsonb;
+  c_built timestamptz;
+  built jsonb;
 begin
-  foreach r in array array['anon', 'authenticated'] loop
-    if exists (select 1 from pg_roles where rolname = r) then
-      execute format('revoke all on function public.get_trainee_logs_stamp(text) from %I', r);
-      execute format('revoke all on function public.get_trainee_logged_foods(text, integer) from %I', r);
+  select t.xmin::text into cur from public.trainees t where t.id = p_id;
+  if cur is null then
+    return;
+  end if;
+  select c.source_stamp, c.rows, c.built_at into c_stamp, c_rows, c_built
+  from public.trainee_logged_foods_cache c where c.trainee_id = p_id;
+  if c_stamp is null
+     or (c_stamp <> cur and c_built < now() - make_interval(secs => greatest(0, coalesce(p_min_age_seconds, 600)))) then
+    built := public.spot_build_trainee_logged_foods(p_id, 3000);
+    if built is null then
+      return;
+    end if;
+    c_stamp := coalesce(built->>'stamp', cur);
+    c_rows := coalesce(built->'rows', '[]'::jsonb);
+    insert into public.trainee_logged_foods_cache as c (trainee_id, source_stamp, built_at, rows)
+    values (p_id, c_stamp, now(), c_rows)
+    on conflict (trainee_id) do update
+      set source_stamp = excluded.source_stamp, built_at = excluded.built_at, rows = excluded.rows;
+  end if;
+  out_stamp := c_stamp;
+  out_rows := c_rows;
+  return next;
+end;
+$$;
+
+-- The app: the whole list, or { unchanged } when the caller already holds this stamp. NULL = unknown trainee.
+create or replace function public.get_trainee_logged_foods(p_id text, p_since text default null, p_min_age_seconds integer default 600)
+returns jsonb
+language sql
+volatile
+security invoker
+set search_path = public
+as $$
+  select case
+    when p_since is not null and p_since = c.out_stamp then jsonb_build_object('stamp', c.out_stamp, 'unchanged', true)
+    else jsonb_build_object('stamp', c.out_stamp, 'rows', c.out_rows)
+  end
+  from public.spot_logged_foods_cached(p_id, p_min_age_seconds) c;
+$$;
+
+-- Agents (MCP search_food): only rows whose normalized name contains every term (the caller sends the Hebrew stems of
+-- the query words, a superset of what its own ranking accepts), exact and prefix matches first. NULL = unknown trainee.
+create or replace function public.search_trainee_logged_foods(
+  p_id text, p_query text, p_terms text[], p_limit integer default 60, p_min_age_seconds integer default 600
+)
+returns jsonb
+language sql
+volatile
+security invoker
+set search_path = public
+as $$
+  select jsonb_build_object(
+    'stamp', c.out_stamp,
+    'rows', coalesce((
+      select jsonb_agg(m.r order by m.exact desc, m.prefix desc, m.uses desc, m.last_date desc)
+      from (
+        select x.r,
+               x.n = q.qn as exact,
+               left(x.n, length(q.qn)) = q.qn as prefix,
+               coalesce(public.spot_jsonb_num(x.r->'uses'), 0) as uses,
+               coalesce(x.r->>'lastDate', '') as last_date
+        from (select r, public.spot_norm_match(r->>'name') as n from jsonb_array_elements(c.out_rows) r) x
+        cross join (select public.spot_norm_match(p_query) as qn) q
+        where coalesce((select bool_and(strpos(x.n, t) > 0) from unnest(p_terms) t where t <> ''), true)
+        order by x.n = q.qn desc, left(x.n, length(q.qn)) = q.qn desc,
+                 coalesce(public.spot_jsonb_num(x.r->'uses'), 0) desc, coalesce(x.r->>'lastDate', '') desc
+        limit greatest(1, least(coalesce(p_limit, 60), 200))
+      ) m
+    ), '[]'::jsonb)
+  )
+  from public.spot_logged_foods_cached(p_id, p_min_age_seconds) c;
+$$;
+
+do $$
+declare
+  r text;
+  f text;
+begin
+  foreach f in array array[
+    'public.spot_build_trainee_logged_foods(text, integer)',
+    'public.spot_logged_foods_cached(text, integer)',
+    'public.get_trainee_logged_foods(text, text, integer)',
+    'public.search_trainee_logged_foods(text, text, text[], integer, integer)'
+  ] loop
+    execute format('revoke all on function %s from public', f);
+    foreach r in array array['anon', 'authenticated'] loop
+      if exists (select 1 from pg_roles where rolname = r) then
+        execute format('revoke all on function %s from %I', f, r);
+      end if;
+    end loop;
+    if exists (select 1 from pg_roles where rolname = 'service_role') then
+      execute format('grant execute on function %s to service_role', f);
     end if;
   end loop;
-end $$;
-do $$
-begin
+  foreach r in array array['anon', 'authenticated'] loop
+    if exists (select 1 from pg_roles where rolname = r) then
+      execute format('revoke all on table public.trainee_logged_foods_cache from %I', r);
+    end if;
+  end loop;
   if exists (select 1 from pg_roles where rolname = 'service_role') then
-    grant execute on function public.get_trainee_logs_stamp(text) to service_role;
-    grant execute on function public.get_trainee_logged_foods(text, integer) to service_role;
+    grant select, insert, update, delete on table public.trainee_logged_foods_cache to service_role;
   end if;
 end $$;

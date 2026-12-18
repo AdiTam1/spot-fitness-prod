@@ -85,8 +85,18 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
     const sb = stripComments(readRepoFile('src/lib/supabase.ts'));
     const fn = sb.slice(sb.indexOf('export async function loadTraineeLoggedFoodsFromSupabase'));
     const body = fn.slice(0, fn.indexOf('\nexport '));
-    assert.ok(body.includes("rpc('get_trainee_logs_stamp'") && body.includes("rpc('get_trainee_logged_foods'"), 'logged foods must come from the two RPCs');
+    assert.ok(body.includes("rpc('get_trainee_logged_foods'"), 'logged foods must come from the cached RPC');
     assert.equal(/\.from\(\s*['"]trainees['"]/.test(body), false, 'loadTraineeLoggedFoodsFromSupabase must not select the trainees table');
+  });
+
+  it('agents search logged foods in the database (filtered RPC), never by loading the whole list per call', () => {
+    const code = stripComments(readRepoFile('src/lib/mcpDiary.ts'));
+    assert.equal(/\bgetTraineeLoggedFoods\s*\(/.test(code), false, 'search_food must not load the whole logged-food list per call');
+    assert.ok(code.includes('searchTraineeLoggedFoodRows('), 'expected searchTraineeLoggedFoodRows in mcpDiary');
+    const sb = stripComments(readRepoFile('src/lib/supabase.ts'));
+    assert.ok(sb.includes("rpc('search_trainee_logged_foods'"), 'expected the search_trainee_logged_foods RPC');
+    const sql = readRepoFile('supabase/migrations/20261218_trainee_logged_foods.sql');
+    assert.ok(/trainee_logged_foods_cache/.test(sql) && /p_min_age_seconds/.test(sql), 'the logged-food list must be cached per trainee with a minimum rebuild age');
   });
 
   it('coach-alerts only loads full db state inside save-preferences and never calls updateServerDbState()', () => {

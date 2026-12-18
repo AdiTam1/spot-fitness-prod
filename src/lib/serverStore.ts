@@ -105,10 +105,11 @@ import {
   loadTraineeSavedMealTextsFromSupabase,
   type SavedMealText,
   loadTraineeLoggedFoodsFromSupabase,
+  searchTraineeLoggedFoodsFromSupabase,
   type TraineeLoggedFoodsResult,
 } from '@/lib/supabase';
 import { createHash } from 'crypto';
-import { loggedFoodRowsFromLogs } from '@/lib/loggedFoodIndex';
+import { loggedFoodRowsFromLogs, loggedFoodSearchTerms } from '@/lib/loggedFoodIndex';
 export { parseRosterSyncVersion };
 export type { RosterSyncStampParts, RosterSyncViewer };
 
@@ -766,6 +767,18 @@ export async function getTraineeLoggedFoods(
   const stamp = createHash('sha1').update(JSON.stringify(t.logs ?? {})).digest('hex').slice(0, 16);
   if (since && since === stamp) return { status: 'unchanged', stamp };
   return { status: 'ok', stamp, rows: loggedFoodRowsFromLogs(t.logs) };
+}
+
+/**
+ * Logged foods that may match `query` (agents' search_food). Supabase: filtered in the database on the cached list
+ * (see searchTraineeLoggedFoodsFromSupabase); local file store: all rows (the caller ranks and cuts them).
+ */
+export async function searchTraineeLoggedFoodRows(traineeId: string, query: string): Promise<unknown[]> {
+  if (isSupabaseConfigured) {
+    return (await searchTraineeLoggedFoodsFromSupabase(traineeId, query, loggedFoodSearchTerms(query))) ?? [];
+  }
+  const t = await getSingleTraineeFromServer(traineeId);
+  return t ? loggedFoodRowsFromLogs(t.logs) : [];
 }
 
 export async function getSingleTraineeFromServer(

@@ -4,7 +4,7 @@
  *
  * Where the work happens (Vercel FOT / memory): the diary is one big JSON per trainee (`trainees.logs`, also holding
  * chats and meal-history snapshots). It is NEVER loaded into a Vercel function for this: Postgres flattens and groups
- * it (`get_trainee_logged_foods`, migration 20261218) and only the grouped rows leave the database. This module is
+ * it (`get_trainee_logged_foods` / `search_trainee_logged_foods`, migration 20261218, cached per trainee) and only the grouped rows leave the database. This module is
  * the one place for the rules applied on top of those rows, used by the API route, the app (optimistic adds) and MCP,
  * and it also holds the TypeScript flattening used in local-file mode and in tests, kept equal to the SQL one.
  *
@@ -13,7 +13,7 @@
  * (`aiSuggestedExtras`), items the coach removed (`pendingCoachDeletedItems`) or chat quotes.
  */
 import { MAX_ITEM_GRAMS } from '@/lib/itemLimits';
-import { matchesByStem, normalizeMatchText } from '@/lib/hebrewMatch';
+import { matchesByStem, normalizeMatchText, stemWord } from '@/lib/hebrewMatch';
 
 /** At most this many foods are kept per trainee (most recently eaten first). */
 export const LOGGED_FOODS_MAX = 1500;
@@ -287,6 +287,19 @@ export function parseLoggedFoodIndex(raw: unknown): LoggedFoodEntry[] {
     });
   }
   return out;
+}
+
+/**
+ * Terms for the database pre-filter (`search_trainee_logged_foods`): the stem of every query word of 2+ letters.
+ * Every entry searchLoggedFoods accepts contains each of them (a stem is the start of its word), so filtering by
+ * "contains all terms" in SQL never drops a real match; the final ranking stays in searchLoggedFoods.
+ */
+export function loggedFoodSearchTerms(query: string): string[] {
+  const out = new Set<string>();
+  for (const w of normalizeMatchText(query).split(' ')) {
+    if (w.length >= 2) out.add(stemWord(w));
+  }
+  return Array.from(out).slice(0, 8);
 }
 
 /**

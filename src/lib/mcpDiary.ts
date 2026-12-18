@@ -12,7 +12,7 @@
  */
 import { describeIssues, hasImpossibleValues, plausibilityWarning } from '@/lib/nutritionPlausibility';
 import crypto from 'node:crypto';
-import { getSemanticSearchEnabledFast, getSingleTraineeFromServer, getSingleTraineeWindowFromServer, getTraineeLoggedFoods, updateTraineeAtomic } from '@/lib/serverStore';
+import { getSemanticSearchEnabledFast, getSingleTraineeFromServer, getSingleTraineeWindowFromServer, searchTraineeLoggedFoodRows, updateTraineeAtomic } from '@/lib/serverStore';
 import { buildLoggedFoodIndex, searchLoggedFoods, type LoggedFoodEntry } from '@/lib/loggedFoodIndex';
 import { checkAgentCall, type AgentCallContext, type GuardFailure } from '@/lib/mcpGuard';
 import { israelDateKey, MCP_IDEMPOTENCY_KEY_RE } from '@/lib/mcpWater';
@@ -355,10 +355,12 @@ function projectLoggedFood(e: LoggedFoodEntry) {
     ...(e.pn ? { part_of: safeText(e.pn, 80) } : {}),
   };
 }
+// Agents may call search_food for every food they log: the database filters its cached list (never a diary walk per
+// call, never the whole list over the network); only the matching rows are ranked here.
 async function loggedFoodsForAgent(traineeId: string, query: string, limit: number) {
-  const res = await getTraineeLoggedFoods(traineeId).catch(() => null);
-  if (!res || res.status !== 'ok') return [];
-  return searchLoggedFoods(buildLoggedFoodIndex(res.rows), query, Math.min(limit, MAX_LOGGED_FOOD_RESULTS)).map(projectLoggedFood);
+  const rows = await searchTraineeLoggedFoodRows(traineeId, query).catch(() => [] as unknown[]);
+  if (rows.length === 0) return [];
+  return searchLoggedFoods(buildLoggedFoodIndex(rows), query, Math.min(limit, MAX_LOGGED_FOOD_RESULTS)).map(projectLoggedFood);
 }
 
 export async function searchFoodForAgent(

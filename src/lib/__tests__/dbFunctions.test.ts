@@ -285,7 +285,7 @@ describe('rollup_and_prune_telemetry', opts, () => {
   });
 });
 
-describe('get_trainee_logged_foods / get_trainee_logs_stamp (logged-food search)', opts, () => {
+describe('get_trainee_logged_foods / search_trainee_logged_foods (logged-food search, cached per trainee)', opts, () => {
   const id = `t-logged-${Date.now()}`;
   const tpl = JSON.stringify({ id: 'tpl', name: 't', meals: [] });
   before(async () => {
@@ -301,7 +301,9 @@ describe('get_trainee_logged_foods / get_trainee_logs_stamp (logged-food search)
   after(async () => {
     if (enabled) await q('delete from trainees where id = $1', [id]);
   });
-  const call = async (tid: string) => (await q('select get_trainee_logged_foods($1) as r', [tid])).rows[0].r;
+  const call = async (tid: string, since: string | null = null, minAge = 600) =>
+    (await q('select get_trainee_logged_foods($1, $2, $3) as r', [tid, since, minAge])).rows[0].r;
+  const builtAt = async () => (await q('select built_at from trainee_logged_foods_cache where trainee_id = $1', [id])).rows[0]?.built_at;
 
   it('returns the same grouped rows as the TypeScript twin (loggedFoodRowsFromLogs)', async () => {
     const { loggedFoodsFixtureLogs } = await import('./fixtures/loggedFoodsFixture');
@@ -313,31 +315,67 @@ describe('get_trainee_logged_foods / get_trainee_logs_stamp (logged-food search)
         .map((x): Record<string, unknown> => ({ ...x, grams: Number(x.grams), calories: Number(x.calories), protein: Number(x.protein), carbs: Number(x.carbs), fat: Number(x.fat), uses: Number(x.uses) }))
         .sort((a, b) => String(a.name).localeCompare(String(b.name)));
     assert.deepEqual(norm(r.rows), norm(loggedFoodRowsFromLogs(loggedFoodsFixtureLogs) as unknown as Array<Record<string, unknown>>));
-    // and the index built from either is identical
     assert.deepEqual(buildLoggedFoodIndex(r.rows), buildLoggedFoodIndex(loggedFoodRowsFromLogs(loggedFoodsFixtureLogs)));
   });
 
-  it('the stamp changes on any update of the row, whatever column changed', async () => {
-    const s1 = (await q('select get_trainee_logs_stamp($1) as s', [id])).rows[0].s;
-    assert.equal(s1, (await call(id)).stamp, 'same snapshot, same stamp');
+  it('repeated calls read the cached copy; a change is picked up only after the minimum age', async () => {
+    const first = await call(id);
+    const t1 = await builtAt();
+    assert.ok(t1, 'the list is cached');
+    assert.deepEqual(await call(id, first.stamp), { stamp: first.stamp, unchanged: true });
     await q("update trainees set name = name || ' ' where id = $1", [id]);
-    const s2 = (await q('select get_trainee_logs_stamp($1) as s', [id])).rows[0].s;
-    assert.notEqual(s2, s1);
+    // changed, but the copy is younger than 10 minutes: no rebuild, same stamp
+    assert.deepEqual(await call(id, first.stamp), { stamp: first.stamp, unchanged: true });
+    assert.equal(String(await builtAt()), String(t1));
+    // with no minimum age the change rebuilds the copy and the stamp moves
+    const fresh = await call(id, first.stamp, 0);
+    assert.notEqual(fresh.stamp, first.stamp);
+    assert.ok(Array.isArray(fresh.rows));
+    assert.deepEqual(await call(id, fresh.stamp, 0), { stamp: fresh.stamp, unchanged: true }, 'unchanged row: no rebuild even at age 0');
   });
 
-  it('unknown trainee: null, not an error; anon and authenticated cannot call it', async () => {
+  it('search filters the cached copy in the database with the stems; ranking stays in TypeScript', async () => {
+    const { loggedFoodSearchTerms, searchLoggedFoods, buildLoggedFoodIndex, loggedFoodRowsFromLogs } = await import('@/lib/loggedFoodIndex');
+    const { loggedFoodsFixtureLogs } = await import('./fixtures/loggedFoodsFixture');
+    const all = loggedFoodRowsFromLogs(loggedFoodsFixtureLogs);
+    for (const query of ['ביצים', 'ביצה קשה', 'שקשוקה', 'שמן', 'לחם', 'רוטב עגבניות', 'zz-none']) {
+      const terms = loggedFoodSearchTerms(query);
+      const r = (await q('select search_trainee_logged_foods($1, $2, $3, 60) as r', [id, query, terms])).rows[0].r;
+      assert.ok(r.rows.length <= all.length);
+      // the database pre-filter never drops a result the full TypeScript search would return
+      assert.deepEqual(
+        searchLoggedFoods(buildLoggedFoodIndex(r.rows), query, 10),
+        searchLoggedFoods(buildLoggedFoodIndex(all), query, 10),
+        query
+      );
+    }
+    const none = (await q('select search_trainee_logged_foods($1, $2, $3, 60) as r', [id, 'zz-none', ['zz']])).rows[0].r;
+    assert.deepEqual(none.rows, []);
+  });
+
+  it('unknown trainee: null; anon and authenticated cannot call the functions or read the cache', async () => {
     assert.equal(await call('no-such-trainee'), null);
-    assert.equal((await q('select get_trainee_logs_stamp($1) as s', ['no-such-trainee'])).rows[0].s, null);
+    assert.equal((await q('select search_trainee_logged_foods($1, $2, $3) as r', ['no-such-trainee', 'x', ['x']])).rows[0].r, null);
     for (const role of ['anon', 'authenticated']) {
       const c = await pool.connect();
       try {
         await c.query(`set role ${role}`);
         await assert.rejects(c.query('select get_trainee_logged_foods($1)', [id]), /permission denied/i, role);
-        await assert.rejects(c.query('select get_trainee_logs_stamp($1)', [id]), /permission denied/i, role);
+        await assert.rejects(c.query('select search_trainee_logged_foods($1, $2, $3)', [id, 'x', ['x']]), /permission denied/i, role);
+        await assert.rejects(c.query('select * from trainee_logged_foods_cache'), /permission denied/i, role);
       } finally {
         await c.query('reset role');
         c.release();
       }
     }
+  });
+
+  it('deleting the trainee deletes the cached list', async () => {
+    const tmp = `${id}-del`;
+    await q('insert into trainees (id, name, workout_template, rest_template, logs) values ($1, $2, $3::jsonb, $3::jsonb, $4::jsonb)', [tmp, 'x', tpl, '{}']);
+    await call(tmp);
+    assert.equal((await q('select count(*)::int n from trainee_logged_foods_cache where trainee_id = $1', [tmp])).rows[0].n, 1);
+    await q('delete from trainees where id = $1', [tmp]);
+    assert.equal((await q('select count(*)::int n from trainee_logged_foods_cache where trainee_id = $1', [tmp])).rows[0].n, 0);
   });
 });

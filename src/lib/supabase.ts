@@ -1457,44 +1457,64 @@ export type TraineeLoggedFoodsResult =
   | { status: 'not_found' }
   | { status: 'unavailable' };
 let loggedFoodsRpcMissingUntil = 0;
+const markLoggedFoodsRpcMissing = (code?: string) => {
+  // missing function (migration not run yet): do not retry on every call
+  if (code === 'PGRST202' || code === '42883') loggedFoodsRpcMissingUntil = Date.now() + 10 * 60 * 1000;
+};
 /**
  * Every distinct food a trainee ever logged (RPC `get_trainee_logged_foods`, migration 20261218). The database walks
- * the diary JSON and returns a compact list, so the route never reads the trainee row. `since` = the stamp the caller
- * already holds: when the row has not changed (xmin), only the cheap stamp RPC runs and nothing is rebuilt.
- * 'unavailable' = RPC missing or failed: callers treat it as "no logged foods", never as an error for the user.
+ * the diary JSON and keeps the result per trainee (rebuilt at most every 10 minutes, only after a change), so the
+ * route never reads the trainee row and frequent calls never repeat the walk. `since` = the stamp the caller holds:
+ * same copy -> 'unchanged' (a few bytes). 'unavailable' = RPC missing or failed: callers treat it as "no logged
+ * foods", never as an error for the user.
  */
 export async function loadTraineeLoggedFoodsFromSupabase(
   traineeId: string,
   since?: string | null
 ): Promise<TraineeLoggedFoodsResult> {
   if (!supabase || Date.now() < loggedFoodsRpcMissingUntil) return { status: 'unavailable' };
-  const markMissing = (code?: string) => {
-    if (code === 'PGRST202' || code === '42883') loggedFoodsRpcMissingUntil = Date.now() + 10 * 60 * 1000;
-  };
   try {
-    if (since) {
-      const { data, error } = await supabase.rpc('get_trainee_logs_stamp', { p_id: traineeId });
-      if (error) {
-        markMissing(error.code);
-        return { status: 'unavailable' };
-      }
-      if (data == null) return { status: 'not_found' };
-      if (String(data) === since) return { status: 'unchanged', stamp: since };
-    }
-    const { data, error } = await supabase.rpc('get_trainee_logged_foods', { p_id: traineeId });
+    const { data, error } = await supabase.rpc('get_trainee_logged_foods', { p_id: traineeId, p_since: since || null });
     if (error) {
-      markMissing(error.code);
+      markLoggedFoodsRpcMissing(error.code);
       return { status: 'unavailable' };
     }
     if (data == null) return { status: 'not_found' };
-    const payload = data as { stamp?: unknown; rows?: unknown };
-    return {
-      status: 'ok',
-      stamp: String(payload.stamp ?? ''),
-      rows: Array.isArray(payload.rows) ? payload.rows : [],
-    };
+    const payload = data as { stamp?: unknown; rows?: unknown; unchanged?: unknown };
+    const stamp = String(payload.stamp ?? '');
+    if (payload.unchanged === true) return { status: 'unchanged', stamp };
+    return { status: 'ok', stamp, rows: Array.isArray(payload.rows) ? payload.rows : [] };
   } catch {
     return { status: 'unavailable' };
+  }
+}
+
+/**
+ * Agents: only the logged foods whose name contains every term (RPC `search_trainee_logged_foods`, filtered on the
+ * cached copy in the database), so a search moves a few rows, not the whole list. null = unavailable / not found.
+ */
+export async function searchTraineeLoggedFoodsFromSupabase(
+  traineeId: string,
+  query: string,
+  terms: string[],
+  limit = 60
+): Promise<unknown[] | null> {
+  if (!supabase || Date.now() < loggedFoodsRpcMissingUntil) return null;
+  try {
+    const { data, error } = await supabase.rpc('search_trainee_logged_foods', {
+      p_id: traineeId,
+      p_query: query,
+      p_terms: terms,
+      p_limit: limit,
+    });
+    if (error) {
+      markLoggedFoodsRpcMissing(error.code);
+      return null;
+    }
+    const rows = (data as { rows?: unknown } | null)?.rows;
+    return Array.isArray(rows) ? rows : null;
+  } catch {
+    return null;
   }
 }
 
