@@ -48,6 +48,10 @@ const geminiRequests: Part[][] = [];
 type StubItem = { name: string; grams: number; calories: number; protein?: number; carbs?: number; fat?: number; raw?: Record<string, unknown> };
 /** When set, Gemini answers with this exact text (e.g. a JSON cut in the middle). */
 let geminiRawText: string | null = null;
+/** One-shot answers, used in order before geminiRawText (null = the normal stub answer). */
+const geminiRawQueue: Array<string | null> = [];
+/** generationConfig of the last Gemini request. */
+let lastGenerationConfig: Record<string, unknown> | undefined;
 let geminiItems: StubItem[] = [{ name: 'פסטה ברוטב עגבניות', grams: 200, calories: 300 }];
 
 function geminiAnswer() {
@@ -123,8 +127,10 @@ before(async () => {
     if (/generativelanguage|googleapis/.test(url)) {
       const body = JSON.parse(String(init?.body ?? (input instanceof Request ? await input.text() : '{}')));
       geminiRequests.push((body.contents?.[0]?.parts ?? []) as Part[]);
+      lastGenerationConfig = body.generationConfig;
+      const raw = geminiRawQueue.length > 0 ? geminiRawQueue.shift()! : geminiRawText;
       return new Response(
-        JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: geminiRawText ?? JSON.stringify(geminiAnswer()) }] }, finishReason: geminiRawText ? 'MAX_TOKENS' : 'STOP' }] }),
+        JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: raw ?? JSON.stringify(geminiAnswer()) }] }, finishReason: raw ? 'MAX_TOKENS' : 'STOP' }] }),
         { status: 200, headers: { 'content-type': 'application/json' } }
       );
     }
@@ -562,7 +568,7 @@ describe('itemization: every component with its own amount, nothing merged or lo
     const comps = Array.from({ length: 24 }, (_, i) => ({ name: `רכיב ${i + 1}`, unitLabel: 'גרם', quantity: 5, grams: 5, per100g: { calories: 100, protein: 1, carbs: 1, fat: 1 }, macros: { calories: 5, protein: 0.1, carbs: 0.1, fat: 0.1 } }));
     geminiItems = [{ name: 'סלט גדול', grams: 120, calories: 120, raw: { components: comps } }];
     const an = await call(user.token, 'analyze_meal', { text: 'סלט גדול' });
-    assert.match(String(an.data!.incomplete_warning), /MISSING/);
+    assert.match(String(an.data!.incomplete_warning), /"סלט גדול" had more than 20 components; only the first 20 were kept/);
 
     // A JSON answer cut in the middle: the complete items are kept and the cut is reported.
     geminiItems = [];
@@ -572,8 +578,39 @@ describe('itemization: every component with its own amount, nothing merged or lo
     const j = await res.json();
     geminiRawText = null;
     assert.equal(res.status, 200, JSON.stringify(j).slice(0, 200));
+    // The continuation was cut again (same stub answer): still incomplete, and the message says how many arrived.
     assert.equal(j.truncated, true);
+    assert.deepEqual(j.incomplete, { reason: 'cut', kept: 1 });
     assert.equal((j.items as Array<{ name: string }>).length, 1);
+    assert.match(textOf(lastRequest()), /המשך תשובה שנקטעה[\s\S]*לחם \(60 גרם\)/);
+  });
+
+  it('a cut answer is completed by one continuation call; the output ceiling is sent', async () => {
+    const user = await makeUser();
+    const cut =
+      '{"summary":"x","items":[{"name":"לחם","unitLabel":"גרם","quantity":60,"grams":60,"per100g":{"calories":250,"protein":9,"carbs":48,"fat":3},"macros":{"calories":150,"protein":5.4,"carbs":28.8,"fat":1.8}},{"name":"חומ';
+    geminiRawQueue.push(cut);
+    // The continuation answers with the missing item (and repeats the bread, which must not be duplicated).
+    geminiItems = [{ name: 'לחם', grams: 60, calories: 150 }, { name: 'חומוס', grams: 100, calories: 170 }];
+    const before = geminiRequests.length;
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: 'לחם וחומוס' }));
+    const j = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(j).slice(0, 200));
+    assert.equal(geminiRequests.length, before + 2, 'one continuation call');
+    assert.equal(j.truncated, undefined);
+    assert.deepEqual((j.items as Array<{ name: string }>).map((i) => i.name).sort(), ['חומוס', 'לחם'].sort());
+    assert.equal(lastGenerationConfig?.maxOutputTokens, 32768);
+  });
+
+  it('notice wording: how many items arrived, which dish lost components, which items had no grams', async () => {
+    const { aiCompletenessMessages } = await import('../aiCompleteness');
+    const m = aiCompletenessMessages({ truncated: true, incomplete: { reason: 'cut', kept: 7, componentsCutDish: 'סלט', componentsKept: 20 }, gramsMissing: ['טחינה'] }, 'ארוחת צהריים');
+    assert.equal(m.length, 3);
+    assert.match(m[0].message, /עבור ארוחת צהריים .*נשמרו 7 פריטים שלמים — ייתכן שהיו עוד אחריהם/);
+    assert.match(m[1].message, /במנה "סלט".*נשמרו רק 20 הראשונים/);
+    assert.match(m[2].message, /טחינה/);
+    assert.deepEqual(aiCompletenessMessages({}), []);
+    assert.match(aiCompletenessMessages({ truncated: true })[0].message, /נקטעה/, 'older server: generic wording');
   });
 
   it('add_food_item with several foods in one free-text name gets a SPLIT_FOODS hint', async () => {

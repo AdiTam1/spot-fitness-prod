@@ -114,6 +114,11 @@ export interface CallGeminiOptions {
   shouldCancel?: () => Promise<boolean> | boolean;
   /** Module name for the AI-cost dashboard; defaults to the route the call happens in. */
   usageModule?: string;
+  /**
+   * Output ceiling (generationConfig.maxOutputTokens). Omitted = the model's default. A model that refuses the value
+   * falls through to the plain config attempt, like any other unsupported config.
+   */
+  maxOutputTokens?: number;
 }
 
 export type GeminiErrorKind =
@@ -382,16 +387,18 @@ export async function callGeminiJson(
 
     // עבור דגמי 3.8 נגדיר thinkingLevel: 'low' כברירת מחדל (מקצר זמני תגובה מדקות לשניות)
     // Every Gemini 3.x model gets the low thinking level (latency); an unsupported config falls back (config_arg).
+    const outCap = options?.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {};
     const configAttempts: (Record<string, unknown> | undefined)[] = /gemini-3\./.test(modelName)
       ? [
           {
             responseMimeType: 'application/json',
             thinkingConfig: { thinkingLevel: 'low' },
+            ...outCap,
           },
-          { responseMimeType: 'application/json' },
+          { responseMimeType: 'application/json', ...outCap },
           undefined,
         ]
-      : [{ responseMimeType: 'application/json' }, undefined];
+      : [{ responseMimeType: 'application/json', ...outCap }, undefined];
 
     let transientRetriesUsed = 0;
     const maxTransientRetries =

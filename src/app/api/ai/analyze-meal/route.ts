@@ -256,6 +256,13 @@ async function resolveValidatedImages(
   return resolved.filter((x): x is ValidatedAiImage => Boolean(x));
 }
 
+/**
+ * Output budget for a meal analysis / correction. Without it the model's default decides, and a big meal with many
+ * components (JSON with per100g + macros per component) can be cut. Billing is per token actually produced, so a
+ * high ceiling costs nothing on normal meals. Thinking tokens count toward it on models that think.
+ */
+const AI_MEAL_MAX_OUTPUT_TOKENS = 32_768;
+
 /** Request body cap (images arrive mostly as media URLs; inline base64 is bounded by this). */
 const MAX_ANALYZE_BODY_BYTES = 12 * 1024 * 1024;
 
@@ -683,6 +690,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       clarificationAnswers: incomingClarificationAnswers,
       dryRun: bodyDryRun,
       proposeOnly: bodyProposeOnly,
+      clientBudgetMs: bodyClientBudgetMs,
       backgroundJob,
     } = body as {
       mode?:
@@ -713,6 +721,8 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       dryRun?: boolean;
       /** Analyse with the meal's context (date + slot) but write nothing: the caller saves after the user agreed (MCP). */
       proposeOnly?: boolean;
+      /** How long the caller waits for the answer (MCP: ~50 s): a continuation call runs only if it fits. */
+      clientBudgetMs?: number;
       backgroundJob?: {
         jobId: string;
         traineeId: string;
@@ -826,8 +836,11 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
         'info'
       );
     };
-    /** The model's answer was cut at the token limit: only complete items were kept, so some may be missing. */
-    let geminiOutputTruncated = false;
+    /**
+     * The result may be incomplete: the model's answer was cut at the token limit even after one continuation call
+     * (`cut`, with how many items were kept), or a dish had more components than are kept (`componentsCutDish`).
+     */
+    const incomplete: { cut: boolean; kept: number; componentsCutDish: string } = { cut: false, kept: 0, componentsCutDish: '' };
     const recordGeminiCallOutcome = (res: {
       parsed: Record<string, unknown> | null;
       modelName?: string;
@@ -845,16 +858,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       if (res.rawText !== undefined) traceForensics.rawGeminiResponseText = res.rawText;
       if (res.parsed !== undefined) traceForensics.rawGeminiParsedJson = res.parsed;
       if (res.finishReason) traceForensics.finishReason = res.finishReason;
-      const rawList = (key: string) => {
-        const v = (res.parsed as Record<string, unknown> | null)?.[key];
-        return Array.isArray(v) ? (v as Array<{ components?: unknown }>) : [];
-      };
-      if ([...rawList('items'), ...rawList('suggestedExtras')].some((it) => Array.isArray(it?.components) && it.components.length > MAX_AI_COMPONENTS)) {
-        geminiOutputTruncated = true;
-        pushTraceStep('components_cut', `מנה עם יותר מ-${MAX_AI_COMPONENTS} מרכיבים — נשמרו ${MAX_AI_COMPONENTS} הראשונים בלבד`, 'warn');
-      }
       if (res.parsed && (res.parsed as { truncated?: unknown }).truncated === true) {
-        geminiOutputTruncated = true;
         pushTraceStep(
           'gemini_truncated',
           'התשובה נקטעה במגבלת הטוקנים — נשמרו הפריטים השלמים בלבד (ייתכן שחסרים פריטים)',
@@ -870,6 +874,115 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       );
       pushTraceStep('gemini_call', attemptStep.summary, attemptStep.status, attemptStep.details);
     };
+    /**
+     * A cut answer (token limit) holds only the items that were complete before the cut. Ask the model ONCE for the
+     * rest: same prompt + the names it already returned, "return only what is missing". Same request, so no extra
+     * quota charge (the per-request charge already happened). Then record what is still incomplete.
+     */
+    const completeCutAnswer = async <R extends { parsed: Record<string, unknown> | null; cancelled?: boolean }>(
+      res: R,
+      parts: GeminiPart[]
+    ): Promise<R> => {
+      const finish = (parsed: Record<string, unknown> | null) => {
+        const list = (key: string) => {
+          const v = parsed?.[key];
+          return Array.isArray(v) ? (v as Array<{ name?: unknown; components?: unknown }>) : [];
+        };
+        const items = list('items');
+        incomplete.cut = parsed?.truncated === true;
+        incomplete.kept = items.length;
+        const big = [...items, ...list('suggestedExtras')].find(
+          (it) => Array.isArray(it?.components) && it.components.length > MAX_AI_COMPONENTS
+        );
+        if (big) {
+          incomplete.componentsCutDish = sanitizeText(big.name, 60) || 'מנה';
+          pushTraceStep('components_cut', `במנה "${incomplete.componentsCutDish}" יותר מ-${MAX_AI_COMPONENTS} מרכיבים — נשמרו ${MAX_AI_COMPONENTS} הראשונים`, 'warn');
+        }
+      };
+      if (!apiKey || !res.parsed || res.cancelled || res.parsed.truncated !== true) {
+        finish(res.parsed);
+        return res;
+      }
+      // Never let the continuation cost the caller the whole answer: it runs only within the caller's time budget.
+      const callerBudget = Number(bodyClientBudgetMs);
+      const remainingMs =
+        Number.isFinite(callerBudget) && callerBudget > 0
+          ? Math.min(callerBudget, 280_000) - (Date.now() - aiStartedAt) - 3_000
+          : 280_000 - (Date.now() - aiStartedAt);
+      if (remainingMs < 12_000) {
+        pushTraceStep('gemini_continuation_skipped', `אין זמן להשלמה (${Math.round(remainingMs / 1000)} שניות נותרו)`, 'warn');
+        finish(res.parsed);
+        return res;
+      }
+      const got = Array.isArray(res.parsed.items) ? (res.parsed.items as Record<string, unknown>[]) : [];
+      const gotList = got
+        .map((it) => `${sanitizeText(it?.name, 60)} (${Math.round(Number(it?.grams) * 10) / 10 || '?'} גרם)`)
+        .join(', ');
+      pushTraceStep('gemini_continuation', `התשובה נקטעה אחרי ${got.length} פריטים — מבקש מהמודל את ההמשך`, 'info');
+      const cont = await callGeminiCharged(
+        apiKey,
+        [
+          ...parts,
+          {
+            text: `המשך תשובה שנקטעה: התשובה הקודמת שלך נקטעה באמצע בגלל מגבלת אורך. כבר התקבלו ${got.length} פריטים שלמים: ${gotList || 'אין'}.
+החזר JSON באותו מבנה בדיוק, אבל ב-"items" רק את הפריטים והמנות שעדיין חסרים (כולל מנה שנקטעה באמצע — שלמה, עם כל המרכיבים שלה). אל תחזיר שוב אף פריט מהרשימה שכבר התקבלה. אם לא חסר כלום — "items": []. "summary" קצר מאוד.`,
+          },
+        ],
+        {
+          perAttemptTimeoutMs: Math.min(25_000, remainingMs),
+          fallbackAttemptTimeoutMs: Math.min(20_000, remainingMs),
+          totalBudgetMs: Math.min(45_000, remainingMs),
+          maxOutputTokens: AI_MEAL_MAX_OUTPUT_TOKENS,
+          shouldCancel: checkBgJobCancelled,
+        }
+      );
+      traceForensics.geminiAttempts = [...(traceForensics.geminiAttempts || []), ...(cont.attempts || [])];
+      if (cont.cancelled) return { ...res, cancelled: true };
+      if (!cont.parsed || !Array.isArray(cont.parsed.items)) {
+        pushTraceStep('gemini_continuation_failed', cont.errorMsg || 'ההמשך לא התקבל', 'warn');
+        finish(res.parsed);
+        return res;
+      }
+      const key = (it: Record<string, unknown>) =>
+        `${String(it?.name ?? '').trim().toLowerCase()}|${Math.round(Number(it?.grams) * 10) / 10}`;
+      const seen = new Set(got.map(key));
+      const added = (cont.parsed.items as Record<string, unknown>[]).filter((it) => {
+        const k = key(it);
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+      const pick = (k: string) =>
+        Array.isArray(res.parsed![k]) && (res.parsed![k] as unknown[]).length > 0 ? res.parsed![k] : cont.parsed![k];
+      const merged: Record<string, unknown> = {
+        ...res.parsed,
+        items: [...got, ...added],
+        ...(pick('suggestedExtras') !== undefined ? { suggestedExtras: pick('suggestedExtras') } : {}),
+        ...(pick('clarificationQuestions') !== undefined ? { clarificationQuestions: pick('clarificationQuestions') } : {}),
+        truncated: cont.parsed.truncated === true,
+      };
+      pushTraceStep(
+        'gemini_continuation_done',
+        `ההמשך הוסיף ${added.length} פריטים${merged.truncated ? ' — אבל גם הוא נקטע' : ''}`,
+        merged.truncated ? 'warn' : 'ok'
+      );
+      traceForensics.rawGeminiParsedJson = merged;
+      finish(merged);
+      return { ...res, parsed: merged };
+    };
+    /** Response fields that say the result may be incomplete (the app and MCP show a notice). */
+    const incompleteFields = () =>
+      incomplete.cut || incomplete.componentsCutDish
+        ? {
+            truncated: true,
+            incomplete: {
+              ...(incomplete.cut ? { reason: 'cut' as const, kept: incomplete.kept } : {}),
+              ...(incomplete.componentsCutDish
+                ? { componentsCutDish: incomplete.componentsCutDish, componentsKept: MAX_AI_COMPONENTS }
+                : {}),
+            },
+          }
+        : {};
     const runGroundingWithForensics = async (
       rawItems: LoggedFoodItem[],
       priorityCatalog: FoodCatalogItem[],
@@ -2326,10 +2439,11 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
         });
         recordSentPrompt(parts, imageTraceCtx);
 
-        const res = await callGeminiCharged(apiKey, parts, {
+        const firstRes = await callGeminiCharged(apiKey, parts, {
           perAttemptTimeoutMs: 28_000,
           fallbackAttemptTimeoutMs: 23_500,
           totalBudgetMs: 120_000,
+          maxOutputTokens: AI_MEAL_MAX_OUTPUT_TOKENS,
           shouldCancel: checkBgJobCancelled,
           onAttemptModel: (m, _idx, meta) =>
             updateBgJobStage(
@@ -2338,7 +2452,8 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
                 : `מתקן את הארוחה מול מודל ${m}...`
             ),
         });
-        recordGeminiCallOutcome(res);
+        recordGeminiCallOutcome(firstRes);
+        const res = await completeCutAnswer(firstRes, parts);
         if (res.cancelled) {
           return NextResponse.json({ cancelled: true, items: [] });
         }
@@ -2439,7 +2554,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
               items,
               summary: adjSummary,
               ...(learnedRuleHint ? { learnedRuleHint } : {}),
-              ...(geminiOutputTruncated ? { truncated: true } : {}),
+              ...incompleteFields(),
               ...(adjGramsMissing.length ? { gramsMissing: adjGramsMissing } : {}),
               engine: res.modelName,
               isAiFallback: false,
@@ -2812,10 +2927,11 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
       }
       recordSentPrompt(parts, prevImgCtx);
 
-      const res = await callGeminiCharged(apiKey, parts, {
+      const firstRes = await callGeminiCharged(apiKey, parts, {
         perAttemptTimeoutMs: 28_000,
         fallbackAttemptTimeoutMs: 23_500,
         totalBudgetMs: 120_000,
+        maxOutputTokens: AI_MEAL_MAX_OUTPUT_TOKENS,
         shouldCancel: checkBgJobCancelled,
         onAttemptModel: (m, _idx, meta) =>
           updateBgJobStage(
@@ -2824,7 +2940,8 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
               : `מפענח מרכיבים, תוויות וכמויות מול מודל ${m}...`
           ),
       });
-      recordGeminiCallOutcome(res);
+      recordGeminiCallOutcome(firstRes);
+      const res = await completeCutAnswer(firstRes, parts);
       if (res.cancelled) {
         return NextResponse.json({ cancelled: true, items: [] });
       }
@@ -2970,7 +3087,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
           clarificationQuestions:
             clarificationQuestions.length > 0 ? clarificationQuestions : undefined,
           summary: finalSummary,
-          ...(geminiOutputTruncated ? { truncated: true } : {}),
+          ...incompleteFields(),
           ...(gramsMissing.length ? { gramsMissing } : {}),
           engine: res.modelName,
           isAiFallback: false,

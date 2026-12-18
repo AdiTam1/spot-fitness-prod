@@ -1,7 +1,7 @@
 'use client';
 
 import { ResilientImage } from './ui/ResilientImage';
-import { notifyAiCompleteness } from '@/lib/aiCompleteness';
+import { notifyAiCompleteness, type AiCompletenessData } from '@/lib/aiCompleteness';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL, MAX_ITEM_MACRO_GRAMS, MAX_ITEM_QUANTITY, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import {
@@ -4124,7 +4124,7 @@ export function AddMealDrawer({
   });
 
   /** The AI answer was cut, or gave no grams for some items (set to 100 g): say so instead of saving silently. */
-  const showAiCompletenessWarnings = (data: { truncated?: unknown; gramsMissing?: unknown } | null | undefined) =>
+  const showAiCompletenessWarnings = (data: AiCompletenessData | null | undefined) =>
     notifyAiCompleteness(data, (n) => notifications.show({ ...n, color: 'orange', autoClose: 9000 }));
 
   const handleRunAiCorrection = async () => {

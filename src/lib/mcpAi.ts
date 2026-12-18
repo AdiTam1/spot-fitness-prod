@@ -12,7 +12,7 @@ import { plausibilityWarning } from '@/lib/nutritionPlausibility';
 import crypto from 'node:crypto';
 import type { LoggedFoodItem, MacroTargets, LoggedMealEntry, DailyLog, TraineeProfile } from '@/types/nutrition';
 import { signScopedBlob, verifyScopedBlob } from '@/lib/serverAuth';
-import { callAppRoute } from '@/lib/mcpInternalCall';
+import { AI_CALL_TIMEOUT_MS, callAppRoute } from '@/lib/mcpInternalCall';
 import { israelDateKey } from '@/lib/mcpWater';
 import type { AgentCallContext } from '@/lib/mcpGuard';
 import { appendMealHistoryEntry } from '@/lib/mealHistory';
@@ -183,13 +183,27 @@ function view(c: CompactItem, i: number) {
 }
 
 const GRAMS_WARNING = 'The AI gave no amount for this; 100 g is only a placeholder. Ask the user for the real amount and correct it before saving.';
-const TRUNCATED_WARNING =
-  'The AI answer was cut, so some items or components may be MISSING from this list. Tell the user, compare the list with everything they said, and add what is missing (correct_meal_analysis or add_food_item) before or after saving.';
-
-function incompleteWarning(json: Record<string, unknown>): { incomplete_warning?: string; grams_warning?: { items: string[]; message: string } } {
+function incompleteWarning(json: Record<string, unknown>): {
+  incomplete_warning?: string;
+  grams_warning?: { items: string[]; message: string };
+} {
+  const inc = json.incomplete && typeof json.incomplete === 'object' ? (json.incomplete as Record<string, unknown>) : null;
+  const parts: string[] = [];
+  if (inc?.reason === 'cut') {
+    const kept = Number(inc.kept);
+    parts.push(
+      `The AI answer was too long and was cut even after the server asked once for the rest: only ${Number.isFinite(kept) ? kept : 'the first'} complete items arrived, and there may have been more after them.`
+    );
+  }
+  if (typeof inc?.componentsCutDish === 'string' && inc.componentsCutDish) {
+    parts.push(`The dish "${safeText(inc.componentsCutDish, 60)}" had more than ${Number(inc.componentsKept) || 20} components; only the first ${Number(inc.componentsKept) || 20} were kept.`);
+  }
+  if (!inc && json.truncated === true) parts.push('The AI answer was cut; some items may be missing.');
   const missing = Array.isArray(json.gramsMissing) ? (json.gramsMissing as unknown[]).map((n) => safeText(n, 120)).filter(Boolean).slice(0, 20) : [];
   return {
-    ...(json.truncated === true ? { incomplete_warning: TRUNCATED_WARNING } : {}),
+    ...(parts.length
+      ? { incomplete_warning: `${parts.join(' ')} Tell the user, compare the list with everything they said, and add what is missing (correct_meal_analysis or add_food_item).` }
+      : {}),
     ...(missing.length ? { grams_warning: { items: missing, message: GRAMS_WARNING } } : {}),
   };
 }
@@ -239,6 +253,7 @@ export async function analyzeMealForAgent(
 
   const res = await callAppRoute(t, '/api/ai/analyze-meal', () => import('@/app/api/ai/analyze-meal/route'), {
     mode: 'analyze', ...(text ? { textPrompt: text } : {}), ...(urls.length ? { imageDataUrls: urls } : {}),
+    clientBudgetMs: AI_CALL_TIMEOUT_MS - 2_000,
     ...(slotId ? { traineeId: t.id, date: mealDate, mealSlotId: slotId, proposeOnly: true } : {}),
   });
   const json = res.json;
@@ -394,6 +409,7 @@ export async function correctMealAnalysisForAgent(
   const imageUrls = [...new Set([...newUrls, ...contextUrls])].slice(0, MAX_ROUTE_IMAGES);
   const res = await callAppRoute(t, '/api/ai/analyze-meal', () => import('@/app/api/ai/analyze-meal/route'), {
     mode: 'adjust-meal',
+    clientBudgetMs: AI_CALL_TIMEOUT_MS - 2_000,
     baseItems,
     ...(text ? { adjustmentPrompt: text } : {}),
     ...(selectedIds ? { selectedTargetIds: selectedIds } : {}),
