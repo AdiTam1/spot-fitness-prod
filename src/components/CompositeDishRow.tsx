@@ -679,24 +679,21 @@ export function CompositeDishRow({
             {onShowAiExplanation &&
               !showAiBadge &&
               hasAiExplanation?.(item) && <AiExplanationInfo name={item.name} onShow={onShowAiExplanation} standalone />}
-            {isComposite && (
+            {showAiBadge && (
               <span
                 style={{
-                  fontSize: 11.5,
+                  fontSize: 11,
                   fontWeight: 700,
-                  padding: '2px 7px',
+                  padding: '1px 6px',
                   borderRadius: 999,
-                  background: 'var(--surface-2)',
-                  border: '1px solid var(--line)',
-                  color: 'var(--text-2)',
+                  background: 'rgba(245, 158, 11, 0.14)',
+                  color: 'var(--warn-text)',
                   display: 'inline-flex',
                   alignItems: 'center',
-                  gap: 4,
                 }}
               >
-                <Layers size={11} />
-                <span>{item.components!.length} מרכיבים</span>
-                {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                הערכת AI
+                {onShowAiExplanation && <AiExplanationInfo name={item.name} onShow={onShowAiExplanation} />}
               </span>
             )}
             {item.recipeYieldGrams && item.recipeYieldGrams > 0 && (
@@ -738,23 +735,6 @@ export function CompositeDishRow({
                 {item.coachBadge === 'new' ? 'חדש מהמאמן' : 'נערך ע״י המאמן'}
               </span>
             )}
-            {showAiBadge && (
-              <span
-                style={{
-                  fontSize: 11,
-                  fontWeight: 700,
-                  padding: '1px 6px',
-                  borderRadius: 999,
-                  background: 'rgba(245, 158, 11, 0.14)',
-                  color: 'var(--warn-text)',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                }}
-              >
-                הערכת AI
-                {onShowAiExplanation && <AiExplanationInfo name={item.name} onShow={onShowAiExplanation} />}
-              </span>
-            )}
           </button>
 
           <div
@@ -778,8 +758,28 @@ export function CompositeDishRow({
               </bdi>{' '}
               קק״ל
             </span>
+            {isComposite && (
+              <span
+                style={{
+                  // Same size as the "הערכת AI" badge, so the dish row keeps the rhythm of the other rows.
+                  fontSize: 11,
+                  fontWeight: 700,
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  background: 'var(--surface-2)',
+                  color: 'var(--text-2)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 3,
+                }}
+              >
+                <Layers size={11} />
+                <span>{item.components!.length} מרכיבים</span>
+                {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+              </span>
+            )}
             <span>· ח׳ {item.macros.protein}g · פ׳ {item.macros.carbs}g · ש׳ {item.macros.fat}g</span>
-            {item.isAiFallback ? ' · לא AI' : item.aiEngine && !isComposite ? ' · AI' : ''}
+            {item.isAiFallback ? ' · לא AI' : ''}
             {item.itemTime ? ` · ${item.itemTime}` : ''}
             {item.coachBadge === 'edited' && item.coachPrevSummary
               ? ` · קודם: ${item.coachPrevSummary}`
