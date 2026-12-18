@@ -348,6 +348,16 @@ describe('Architecture guards: one definition of the default workout types', () 
       .filter((f) => /(grams|Grams|GRAMS|gramsNum|UNIT_MAX_G|unitGrams)[^\n;]{0,60}\b(3000|5000|50000|50_000)\b/.test(stripComments(readRepoFile(f))));
     assert.deepEqual(offenders, [], `Import MAX_ITEM_GRAMS / MAX_UNIT_GRAMS from src/lib/itemLimits.ts: ${offenders.join(', ')}`);
   });
+  it('AI meal routes never load the whole trainee (diary included): only the days they use', () => {
+    for (const rel of ['src/app/api/ai/analyze-meal/route.ts', 'src/lib/mcpAi.ts']) {
+      const code = stripComments(readRepoFile(rel));
+      assert.equal(
+        /\bgetSingleTraineeFromServer\s*\(/.test(code),
+        false,
+        `${rel}: use getSingleTraineeWindowFromServer (loadTraineeForAi / loadForRead with a day window)`
+      );
+    }
+  });
   it('keeps the default activity targets in src/lib/activityDefaults.ts only', () => {
     const offenders = walkTsFiles('src').filter((f) => f !== 'src/lib/activityDefaults.ts').filter((f) => /cardioTargetMinutes:\s*35/.test(stripComments(readRepoFile(f))));
     assert.deepEqual(offenders, [], `Use defaultActivityTargets(): ${offenders.join(', ')}`);

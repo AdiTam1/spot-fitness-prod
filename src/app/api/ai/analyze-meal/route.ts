@@ -39,6 +39,7 @@ import {
   ServingToolKind,
   SubmittedMealPhotoMeta,
   TraineeCustomUnit,
+  TraineeProfile,
 } from '@/types/nutrition';
 import {
   buildSelectiveScopedPayload,
@@ -65,7 +66,7 @@ import { normalizeHhMmTime } from '@/lib/numericInput';
 import {
   authorizeTraineeAiTargetOnServer,
   canCoachAccessTrainee,
-  getSingleTraineeFromServer,
+  getSingleTraineeWindowFromServer,
   getTraineePendingAiJobsOnServer,
   updateTraineeAtomic,
 } from '@/lib/serverStore';
@@ -266,6 +267,37 @@ async function resolveValidatedImages(
  * falls back to JSON mode without a ceiling (geminiClient), never to plain text.
  */
 const AI_MEAL_MAX_OUTPUT_TOKENS = 65_535;
+
+/** Days of diary the photo-only analysis looks back on for food references (selectHistoryReferences default). */
+const HISTORY_REFERENCE_DAYS = 21;
+/** A window that matches no diary day: profile only. */
+const NO_DAYS_WINDOW = { from: '9999-12-31', to: '9999-12-31' } as const;
+
+function israelTodayKey(now: Date = new Date()): string {
+  return now.toLocaleDateString('en-CA', { timeZone: 'Asia/Jerusalem' });
+}
+
+/**
+ * The trainee as an AI call needs it: profile (preferences, coach access, name) + only the diary days used —
+ * the meal's own day (its history timeline) and, for a photo without text, the recent days the food references
+ * come from. Never the whole diary (Vercel transfer: the full row can be megabytes for a long-time trainee).
+ */
+function loadTraineeForAi(
+  traineeId: string,
+  opts: { mealDate?: string; historyDays?: number }
+): Promise<TraineeProfile | null> {
+  const dates: string[] = [];
+  if (opts.mealDate && /^\d{4}-\d{2}-\d{2}$/.test(opts.mealDate)) dates.push(opts.mealDate);
+  if (opts.historyDays) {
+    const today = israelTodayKey();
+    const from = new Date(Date.now() - opts.historyDays * 86_400_000).toISOString().slice(0, 10);
+    dates.push(from, today);
+  }
+  const win = dates.length
+    ? { from: dates.reduce((a, b) => (a < b ? a : b)), to: dates.reduce((a, b) => (a > b ? a : b)) }
+    : NO_DAYS_WINDOW;
+  return getSingleTraineeWindowFromServer(traineeId, win.from, win.to);
+}
 
 /** Appended to the meal prompts: indentation and line breaks are output tokens and time, with no value to us. */
 const COMPACT_JSON_RULE =
@@ -2087,7 +2119,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       const [priorityCustomCatalog, targetTraineeClar] = await Promise.all([
         resolveVisibleCustomCatalogForActor(sessionUser, effTid),
         effTid
-          ? getSingleTraineeFromServer(effTid).catch(() => null)
+          ? loadTraineeForAi(effTid, { mealDate: resolvedDate }).catch(() => null)
           : Promise.resolve(null),
       ]);
       pushTraceStep(
@@ -2292,7 +2324,7 @@ ${nonSkippedPairs
       const [priorityCustomCatalog, targetTrainee] = await Promise.all([
         resolveVisibleCustomCatalogForActor(sessionUser, effectiveTraineeId),
         effectiveTraineeId
-          ? getSingleTraineeFromServer(effectiveTraineeId).catch(() => null)
+          ? loadTraineeForAi(effectiveTraineeId, { mealDate: resolvedDate }).catch(() => null)
           : Promise.resolve(null),
       ]);
       const traineeProfileContext =
@@ -2688,7 +2720,12 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
     const [priorityCustomCatalog, targetTraineeC] = await Promise.all([
       resolveVisibleCustomCatalogForActor(sessionUser, effectiveTraineeIdC),
       effectiveTraineeIdC
-        ? getSingleTraineeFromServer(effectiveTraineeIdC).catch(() => null)
+        ? loadTraineeForAi(effectiveTraineeIdC, {
+            mealDate: resolvedDate,
+            // Photo-only: the food references come from what this trainee logged lately (see below).
+            historyDays:
+              isPromptReferencesEnabled() && !(textPrompt && textPrompt.trim()) ? HISTORY_REFERENCE_DAYS : undefined,
+          }).catch(() => null)
         : Promise.resolve(null),
     ]);
     const traineeProfileContextC =
@@ -2863,7 +2900,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
         // what this trainee already logged from products / the catalog.
         const history =
           !hasTypedText && canReadTrainee && targetTraineeC
-            ? selectHistoryReferences(targetTraineeC.logs, { max: 6 })
+            ? selectHistoryReferences(targetTraineeC.logs, { max: 6, days: HISTORY_REFERENCE_DAYS })
             : [];
         if (hasTypedText || history.length > 0) {
           const refs = await buildCatalogReferenceBlock(textPrompt || '', {

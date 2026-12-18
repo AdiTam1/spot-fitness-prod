@@ -771,3 +771,25 @@ describe('"הערכת AI" badge = the AI was involved, not where the grams came 
     assert.equal(isAiInvolvedItem(null), false);
   });
 });
+
+describe('AI routes load only the diary days they use', () => {
+  it('photo-only analysis: recent history references are kept, older days are not loaded; the meal day is', async () => {
+    const user = await makeUser();
+    const day = (n: number) => new Date(Date.now() - n * 86_400_000).toLocaleDateString('en-CA', { timeZone: 'Asia/Jerusalem' });
+    const item = (id: string, name: string) => ({ id, name, unitLabel: 'גרם', quantity: 100, grams: 100, source: 'catalog' as const, per100g: { calories: 120, protein: 10, carbs: 10, fat: 4 }, macros: { calories: 120, protein: 10, carbs: 10, fat: 4 } });
+    await store.updateTraineeAtomic(user.id, (t) => ({
+      ...t,
+      logs: {
+        ...t.logs,
+        [day(5)]: { date: day(5), dayType: 'workout', waterCups: 0, waterGoal: 12, meals: { [slotId]: { mealSlotId: slotId, updatedAt: '', items: [item('r1', 'גבינת קוטג׳ טרייה')] } } } as any,
+        [day(40)]: { date: day(40), dayType: 'workout', waterCups: 0, waterGoal: 12, meals: { [slotId]: { mealSlotId: slotId, updatedAt: '', items: [item('o1', 'חומוס ישן מאוד')] } } } as any,
+      },
+    }));
+    geminiItems = [{ name: 'קוטג׳', grams: 100, calories: 95 }];
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', imageDataUrls: [`data:image/png;base64,${png}`] }));
+    assert.equal(res.status, 200);
+    const prompt = textOf(lastRequest());
+    assert.match(prompt, /גבינת קוטג׳ טרייה/, 'a food logged 5 days ago is offered as a reference');
+    assert.doesNotMatch(prompt, /חומוס ישן מאוד/, 'a day outside the 21-day window is not loaded');
+  });
+});
