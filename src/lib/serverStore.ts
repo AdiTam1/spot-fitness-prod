@@ -104,7 +104,11 @@ import {
   replacePasswordHashInSupabase,
   loadTraineeSavedMealTextsFromSupabase,
   type SavedMealText,
+  loadTraineeLoggedFoodsFromSupabase,
+  type TraineeLoggedFoodsResult,
 } from '@/lib/supabase';
+import { createHash } from 'crypto';
+import { loggedFoodRowsFromLogs } from '@/lib/loggedFoodIndex';
 export { parseRosterSyncVersion };
 export type { RosterSyncStampParts, RosterSyncViewer };
 
@@ -745,6 +749,23 @@ export async function getTraineeSavedMealTexts(traineeId: string): Promise<Saved
     .filter((p) => p && p.id)
     // cut like the RPC (title 90, names 60) so the embedding text matches savedMealEmbedText
     .map((p) => ({ id: p.id, title: String(p.title || '').slice(0, 90), itemNames: (p.items || []).slice(0, 12).map((i) => String(i.name || '').slice(0, 60)).join(', ') }));
+}
+
+/**
+ * Every distinct food a trainee ever logged, for the logged-food search (see loadTraineeLoggedFoodsFromSupabase).
+ * Supabase: the database builds the list; the trainee row never leaves Postgres. Local file store (dev/tests): the
+ * same rows from the TypeScript twin, stamped with a hash of the diary.
+ */
+export async function getTraineeLoggedFoods(
+  traineeId: string,
+  since?: string | null
+): Promise<TraineeLoggedFoodsResult> {
+  if (isSupabaseConfigured) return loadTraineeLoggedFoodsFromSupabase(traineeId, since);
+  const t = await getSingleTraineeFromServer(traineeId);
+  if (!t) return { status: 'not_found' };
+  const stamp = createHash('sha1').update(JSON.stringify(t.logs ?? {})).digest('hex').slice(0, 16);
+  if (since && since === stamp) return { status: 'unchanged', stamp };
+  return { status: 'ok', stamp, rows: loggedFoodRowsFromLogs(t.logs) };
 }
 
 export async function getSingleTraineeFromServer(

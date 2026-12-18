@@ -42,6 +42,7 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
     'src/app/api/auth/heartbeat/route.ts',
     'src/app/api/food/custom/route.ts',
     'src/app/api/food/search/route.ts',
+    'src/app/api/food/logged/route.ts',
     'src/app/api/profile/route.ts',
     'src/app/api/steps/sync/route.ts',
     'src/app/api/steps/history/route.ts',
@@ -74,6 +75,19 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
       );
     });
   }
+
+  it('/api/food/logged lets the database build the list and never reads a whole trainee row', () => {
+    const code = stripComments(readRepoFile('src/app/api/food/logged/route.ts'));
+    for (const banned of ['getSingleTraineeFromServer', 'getSingleTraineeOutcomeFromServer', 'getServerDbState', 'loggedFoodRowsFromLogs']) {
+      assert.equal(new RegExp(`\\b${banned}\\b`).test(code), false, `/api/food/logged must not use ${banned}`);
+    }
+    assert.ok(code.includes('getTraineeLoggedFoods('), 'expected getTraineeLoggedFoods (RPC) in /api/food/logged');
+    const sb = stripComments(readRepoFile('src/lib/supabase.ts'));
+    const fn = sb.slice(sb.indexOf('export async function loadTraineeLoggedFoodsFromSupabase'));
+    const body = fn.slice(0, fn.indexOf('\nexport '));
+    assert.ok(body.includes("rpc('get_trainee_logs_stamp'") && body.includes("rpc('get_trainee_logged_foods'"), 'logged foods must come from the two RPCs');
+    assert.equal(/\.from\(\s*['"]trainees['"]/.test(body), false, 'loadTraineeLoggedFoodsFromSupabase must not select the trainees table');
+  });
 
   it('coach-alerts only loads full db state inside save-preferences and never calls updateServerDbState()', () => {
     const code = stripComments(readRepoFile('src/app/api/push/coach-alerts/route.ts'));

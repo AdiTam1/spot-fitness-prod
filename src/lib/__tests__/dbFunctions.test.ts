@@ -284,3 +284,60 @@ describe('rollup_and_prune_telemetry', opts, () => {
     assert.deepEqual(again, { n: 2, t: 4 }, 're-running does not double-count');
   });
 });
+
+describe('get_trainee_logged_foods / get_trainee_logs_stamp (logged-food search)', opts, () => {
+  const id = `t-logged-${Date.now()}`;
+  const tpl = JSON.stringify({ id: 'tpl', name: 't', meals: [] });
+  before(async () => {
+    if (!enabled) return;
+    const { loggedFoodsFixtureLogs } = await import('./fixtures/loggedFoodsFixture');
+    await q('insert into trainees (id, name, workout_template, rest_template, logs) values ($1, $2, $3::jsonb, $3::jsonb, $4::jsonb)', [
+      id,
+      'בדיקה',
+      tpl,
+      JSON.stringify(loggedFoodsFixtureLogs),
+    ]);
+  });
+  after(async () => {
+    if (enabled) await q('delete from trainees where id = $1', [id]);
+  });
+  const call = async (tid: string) => (await q('select get_trainee_logged_foods($1) as r', [tid])).rows[0].r;
+
+  it('returns the same grouped rows as the TypeScript twin (loggedFoodRowsFromLogs)', async () => {
+    const { loggedFoodsFixtureLogs } = await import('./fixtures/loggedFoodsFixture');
+    const { loggedFoodRowsFromLogs, buildLoggedFoodIndex } = await import('@/lib/loggedFoodIndex');
+    const r = await call(id);
+    assert.match(String(r.stamp), /^\d+$/);
+    const norm = (rows: Array<Record<string, unknown>>) =>
+      rows
+        .map((x): Record<string, unknown> => ({ ...x, grams: Number(x.grams), calories: Number(x.calories), protein: Number(x.protein), carbs: Number(x.carbs), fat: Number(x.fat), uses: Number(x.uses) }))
+        .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    assert.deepEqual(norm(r.rows), norm(loggedFoodRowsFromLogs(loggedFoodsFixtureLogs) as unknown as Array<Record<string, unknown>>));
+    // and the index built from either is identical
+    assert.deepEqual(buildLoggedFoodIndex(r.rows), buildLoggedFoodIndex(loggedFoodRowsFromLogs(loggedFoodsFixtureLogs)));
+  });
+
+  it('the stamp changes on any update of the row, whatever column changed', async () => {
+    const s1 = (await q('select get_trainee_logs_stamp($1) as s', [id])).rows[0].s;
+    assert.equal(s1, (await call(id)).stamp, 'same snapshot, same stamp');
+    await q("update trainees set name = name || ' ' where id = $1", [id]);
+    const s2 = (await q('select get_trainee_logs_stamp($1) as s', [id])).rows[0].s;
+    assert.notEqual(s2, s1);
+  });
+
+  it('unknown trainee: null, not an error; anon and authenticated cannot call it', async () => {
+    assert.equal(await call('no-such-trainee'), null);
+    assert.equal((await q('select get_trainee_logs_stamp($1) as s', ['no-such-trainee'])).rows[0].s, null);
+    for (const role of ['anon', 'authenticated']) {
+      const c = await pool.connect();
+      try {
+        await c.query(`set role ${role}`);
+        await assert.rejects(c.query('select get_trainee_logged_foods($1)', [id]), /permission denied/i, role);
+        await assert.rejects(c.query('select get_trainee_logs_stamp($1)', [id]), /permission denied/i, role);
+      } finally {
+        await c.query('reset role');
+        c.release();
+      }
+    }
+  });
+});

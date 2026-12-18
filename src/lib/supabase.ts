@@ -1451,6 +1451,53 @@ export async function loadTraineeSavedMealTextsFromSupabase(traineeId: string): 
   }
 }
 
+export type TraineeLoggedFoodsResult =
+  | { status: 'unchanged'; stamp: string }
+  | { status: 'ok'; stamp: string; rows: unknown[] }
+  | { status: 'not_found' }
+  | { status: 'unavailable' };
+let loggedFoodsRpcMissingUntil = 0;
+/**
+ * Every distinct food a trainee ever logged (RPC `get_trainee_logged_foods`, migration 20261218). The database walks
+ * the diary JSON and returns a compact list, so the route never reads the trainee row. `since` = the stamp the caller
+ * already holds: when the row has not changed (xmin), only the cheap stamp RPC runs and nothing is rebuilt.
+ * 'unavailable' = RPC missing or failed: callers treat it as "no logged foods", never as an error for the user.
+ */
+export async function loadTraineeLoggedFoodsFromSupabase(
+  traineeId: string,
+  since?: string | null
+): Promise<TraineeLoggedFoodsResult> {
+  if (!supabase || Date.now() < loggedFoodsRpcMissingUntil) return { status: 'unavailable' };
+  const markMissing = (code?: string) => {
+    if (code === 'PGRST202' || code === '42883') loggedFoodsRpcMissingUntil = Date.now() + 10 * 60 * 1000;
+  };
+  try {
+    if (since) {
+      const { data, error } = await supabase.rpc('get_trainee_logs_stamp', { p_id: traineeId });
+      if (error) {
+        markMissing(error.code);
+        return { status: 'unavailable' };
+      }
+      if (data == null) return { status: 'not_found' };
+      if (String(data) === since) return { status: 'unchanged', stamp: since };
+    }
+    const { data, error } = await supabase.rpc('get_trainee_logged_foods', { p_id: traineeId });
+    if (error) {
+      markMissing(error.code);
+      return { status: 'unavailable' };
+    }
+    if (data == null) return { status: 'not_found' };
+    const payload = data as { stamp?: unknown; rows?: unknown };
+    return {
+      status: 'ok',
+      stamp: String(payload.stamp ?? ''),
+      rows: Array.isArray(payload.rows) ? payload.rows : [],
+    };
+  } catch {
+    return { status: 'unavailable' };
+  }
+}
+
 export async function loadTraineeAccessStateFromSupabase(
   traineeId: string
 ): Promise<TraineeAccessLookupResult> {
