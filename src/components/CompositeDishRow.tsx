@@ -108,6 +108,7 @@ function AiExplanationInfo({ name, onShow, standalone = false }: { name: string;
         alignItems: 'center',
         justifyContent: 'center',
         marginInlineStart: 4,
+        verticalAlign: 'middle',
         lineHeight: 0,
         cursor: 'pointer',
         position: 'relative',
@@ -669,37 +670,57 @@ export function CompositeDishRow({
               color: 'inherit',
               fontFamily: 'inherit',
               cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              flexWrap: 'wrap',
+              // Inline flow, not flex: a badge follows the LAST word of a long name (wrapping with it) instead of
+              // dropping to a line of its own under the whole name.
+              display: 'block',
+              lineHeight: 1.45,
             }}
           >
-            <span style={{ fontSize: 16, fontWeight: 700 }}>{item.name}</span>
-            {onShowAiExplanation &&
-              !showAiBadge &&
-              hasAiExplanation?.(item) && <AiExplanationInfo name={item.name} onShow={onShowAiExplanation} standalone />}
-            {showAiBadge && (
-              <span
-                style={{
-                  fontSize: 11,
-                  fontWeight: 700,
-                  padding: '1px 6px',
-                  borderRadius: 999,
-                  background: 'rgba(245, 158, 11, 0.14)',
-                  color: 'var(--warn-text)',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                }}
-              >
-                הערכת AI
-                {onShowAiExplanation && <AiExplanationInfo name={item.name} onShow={onShowAiExplanation} />}
-              </span>
-            )}
+            {(() => {
+              // The AI mark sticks to the LAST word of the name: a long name wraps as "פסטה ברוטב" /
+              // "עגבניות [הערכת AI]" instead of leaving the badge alone on a line of its own.
+              const words = item.name.trim().split(/\s+/);
+              const last = words.pop() || '';
+              const head = words.join(' ');
+              const aiMark = showAiBadge ? (
+                <span
+                  style={{
+                    verticalAlign: 'middle',
+                    marginInlineStart: 6,
+                    whiteSpace: 'nowrap',
+                    fontSize: 11,
+                    fontWeight: 700,
+                    padding: '1px 6px',
+                    borderRadius: 999,
+                    background: 'rgba(245, 158, 11, 0.14)',
+                    color: 'var(--warn-text)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                  }}
+                >
+                  הערכת AI
+                  {onShowAiExplanation && <AiExplanationInfo name={item.name} onShow={onShowAiExplanation} />}
+                </span>
+              ) : onShowAiExplanation && hasAiExplanation?.(item) ? (
+                <AiExplanationInfo name={item.name} onShow={onShowAiExplanation} standalone />
+              ) : null;
+              return (
+                <span style={{ fontSize: 16, fontWeight: 700 }}>
+                  {head ? `${head} ` : ''}
+                  <span style={{ whiteSpace: 'nowrap' }}>
+                    {last}
+                    {aiMark}
+                  </span>
+                </span>
+              );
+            })()}
             {item.recipeYieldGrams && item.recipeYieldGrams > 0 && (
               <span
                 className="num-mono"
                 style={{
+                  verticalAlign: 'middle',
+                  marginInlineStart: 6,
+                  whiteSpace: 'nowrap',
                   fontSize: 11,
                   fontWeight: 700,
                   padding: '2px 7px',
@@ -714,6 +735,9 @@ export function CompositeDishRow({
             {item.coachBadge && (
               <span
                 style={{
+                  verticalAlign: 'middle',
+                  marginInlineStart: 6,
+                  whiteSpace: 'nowrap',
                   fontSize: 11,
                   fontWeight: 800,
                   padding: '2px 7px',
