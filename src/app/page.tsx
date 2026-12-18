@@ -3929,8 +3929,39 @@ export default function HomePage() {
   const handleLoadSpecificDate = useCallback(
     async (dateIso: string): Promise<boolean> => {
       if (!dateIso || !/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return false;
-      await fetchAuthorizedData({ includeDate: dateIso });
-      return lastDataFetchDiagRef.current.ok;
+      const me = currentUserRef.current;
+      if (me?.role !== 'trainee') {
+        await fetchAuthorizedData({ includeDate: dateIso });
+        return lastDataFetchDiagRef.current.ok;
+      }
+      // A trainee asks for that ONE day only (not the 14-day window again); polls keep it (loadedIncludeDatesRef).
+      loadedIncludeDatesRef.current.add(dateIso);
+      try {
+        const res = await fetch(`/api/data?dayOnly=${encodeURIComponent(dateIso)}&t=${Date.now()}`, {
+          cache: 'no-store',
+          headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+        });
+        if (res.status === 401 || res.status === 403) {
+          // the normal sync path owns session / account rejections
+          await fetchAuthorizedData({ force: true });
+          return false;
+        }
+        if (!res.ok) return false;
+        const json = (await res.json()) as { date?: string; dayLog?: TraineeProfile['logs'][string] | null };
+        const dayLog = json.dayLog;
+        if (json.date === dateIso && dayLog) {
+          setTrainees((prev) =>
+            prev.map((t) =>
+              t.id === me.id && !t.logs?.[dateIso]
+                ? { ...t, logs: { ...(t.logs || {}), [dateIso]: dayLog } }
+                : t
+            )
+          );
+        }
+        return json.date === dateIso;
+      } catch {
+        return false;
+      }
     },
     [fetchAuthorizedData]
   );

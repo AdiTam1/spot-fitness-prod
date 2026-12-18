@@ -43,6 +43,7 @@ import {
   getServerMetaAndCoachesState,
   getSingleCoachFromServer,
   getSingleTraineeFromServer,
+  getSingleTraineeWindowFromServer,
   getSingleTraineeOutcomeFromServer,
   getTemplatesOnlyOnServer,
   getTraineeIdsForCoachOnServer,
@@ -987,6 +988,47 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
 
   // 1. מתאמן מחובר: מקבל אך ורק את הפרופיל של עצמו + צ'יפים קבוצתיים/כלליים לקונטקסט AI
   if (session.role === 'trainee') {
+    // `?dayOnly=YYYY-MM-DD`: ONE stored day, nothing else (the trainee opened a day before the 14-day window).
+    // Reads only that day's log and answers ~1 day of bytes instead of the whole window + profile (Vercel FOT).
+    const dayOnly = sanitizeText(searchParams.get('dayOnly') || '', 12);
+    if (searchParams.has('dayOnly')) {
+      ctx.setActionName('trainee_day_only');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dayOnly)) {
+        return NextResponse.json({ error: 'תאריך לא תקין' }, { status: 400 });
+      }
+      let dayProfile: TraineeProfile | null = null;
+      try {
+        dayProfile = await getSingleTraineeWindowFromServer(session.id, dayOnly, dayOnly);
+      } catch {
+        dayProfile = null;
+      }
+      if (!dayProfile) {
+        ctx.setErrorCode('PROFILE_LOAD_FAILED', 'טעינת היום מהשרת נכשלה זמנית');
+        return NextResponse.json(
+          { error: 'תקלה זמנית בטעינת היום — נסה שוב בעוד רגע', transient: true },
+          { status: 503, headers: { 'Cache-Control': 'no-store, max-age=0' } }
+        );
+      }
+      if (dayProfile.status !== 'active') {
+        ctx.setErrorCode('ACCOUNT_BLOCKED', 'החשבון אינו פעיל');
+        const res = NextResponse.json(
+          { error: 'החשבון אינו פעיל', code: 'ACCOUNT_BLOCKED' },
+          { status: 403, headers: { 'Cache-Control': 'no-store, max-age=0' } }
+        );
+        return clearSessionCookie(res);
+      }
+      const dayLog = sanitizeTraineeForClient(dayProfile).logs?.[dayOnly] ?? null;
+      const body = JSON.stringify({ date: dayOnly, dayLog });
+      const payloadKB = Math.round((Buffer.byteLength(body) / 1024) * 10) / 10;
+      ctx.setAiUsage({ diag: { authMs, payloadKB, windowScope: `day:${dayOnly}` } });
+      return new NextResponse(body, {
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store, max-age=0',
+          'x-spot-payload-kb': String(payloadKB),
+        },
+      });
+    }
     const hasWindowParam = searchParams.has('windowDays');
     const rawWindowDays = Number(searchParams.get('windowDays') || 0);
     const fullHistoryReq = searchParams.get('fullHistory') === '1';
