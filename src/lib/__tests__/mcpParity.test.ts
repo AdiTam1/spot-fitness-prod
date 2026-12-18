@@ -227,7 +227,7 @@ describe('isolation between trainees', () => {
 });
 
 describe('dates and locked days follow the app', () => {
-  it('writes refuse future days, days older than 14, and coach-locked days', async () => {
+  it('writes refuse future days and coach-locked days; days older than 14 ask for a date confirmation', async () => {
     const x = await makeUser();
     await addFood(x);
     const locked = dayOffset(-2);
@@ -242,7 +242,7 @@ describe('dates and locked days follow the app', () => {
       ['log_metrics', { weight_kg: 80 }],
     ];
     for (const [tool, extra] of cases) {
-      for (const [label, date, re] of [['future', dayOffset(2), /INVALID_INPUT/], ['too old', dayOffset(-20), /INVALID_INPUT/], ['locked', locked, /DATE_BLOCKED/]] as const) {
+      for (const [label, date, re] of [['future', dayOffset(2), /INVALID_INPUT/], ['too old', dayOffset(-20), /OLD_DATE_CONFIRM/], ['locked', locked, /DATE_BLOCKED/]] as const) {
         const r = await call(x.token, tool, { meal_slot_id: slotId, date, idempotency_key: key(), ...extra });
         assert.ok(r.isError && re.test(r.text), `${tool} ${label}: ${r.raw.slice(0, 200)}`);
       }

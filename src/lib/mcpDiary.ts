@@ -22,7 +22,7 @@ import { isMetricScheduledForDate } from '@/lib/dateUtils';
 import { getActiveTraineeTemplate, resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import { appendMealHistoryEntry, dismissCoachMealAlerts, resolveMealPhotos } from '@/lib/mealHistory';
 import { extractMediaPathFromUrl } from '@/lib/mediaServer';
-import { agentDateDenial, agentDateInputError } from '@/lib/mcpDateGuard';
+import { agentDateDenial, agentDateInputError, agentOldDateGate } from '@/lib/mcpDateGuard';
 import { getCardioSessions } from '@/lib/cardio';
 import { applyWeighIn, getWeightForDate } from '@/lib/weightHistory';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
@@ -66,6 +66,7 @@ export type DiaryErrorCode =
   | 'REVOKED'
   | 'DATE_BLOCKED'
   | 'DATE_NOT_ACTIVE'
+  | 'OLD_DATE_CONFIRM'
   | 'COACH_EDIT_UNSEEN'
   | 'UNKNOWN_SLOT'
   | 'NOT_OPEN'
@@ -457,6 +458,8 @@ export async function agentWrite<T extends object>(
     alsoScopes?: AgentScope[];
     /** Omit for writes that are not tied to a day (preferences, custom foods...). */
     date?: string;
+    /** false: a date older than 14 days needs no user confirmation (bookkeeping such as marking coach edits seen). */
+    confirmOldDate?: false;
     apply: (t: TraineeProfile) => { next: TraineeProfile; result: DiaryResult<T> } | DiaryFail;
     replay: (t: TraineeProfile) => DiaryResult<T>;
   }
@@ -484,6 +487,19 @@ export async function agentWrite<T extends object>(
       const dateDenied = agentDateDenial(t, p.date, israelDateKey(now));
       if (dateDenied) {
         outcome = fail(dateDenied.code, dateDenied.message);
+        return t;
+      }
+      // After the coach rules, so the user is never asked to confirm a date the coach closed.
+      const old = p.confirmOldDate === false ? null : agentOldDateGate({
+        traineeId,
+        agentTokenId: ctx.agentToken?.id,
+        date: p.date,
+        today: israelDateKey(now),
+        token: ctx.oldDateConfirmToken,
+        tool: /^mcp\.([a-z_]+)/.exec(p.action)?.[1] ?? 'the same tool',
+      });
+      if (old) {
+        outcome = fail(old.code, old.message, old.details);
         return t;
       }
     }

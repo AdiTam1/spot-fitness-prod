@@ -311,7 +311,7 @@ describe('writes', () => {
     // the coach widens the window
     await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, activeDateRange: { limitPast: true, pastDays: 7, futureDays: 0 } }));
     assert.equal((await sleepOn(back(3))).isError, false);
-    assert.match((await sleepOn(back(9))).text, /DATE_NOT_ACTIVE|Only the last/);
+    assert.match((await sleepOn(back(9))).text, /DATE_NOT_ACTIVE/);
     // a day that already has meals stays editable even outside the window (same as the app's day picker)
     await store.updateTraineeAtomic(traineeId, (t) => ({
       ...t,
@@ -337,6 +337,65 @@ describe('writes', () => {
     await reset();
     assert.equal((await call(f.token, 'log_metrics', { idempotency_key: key(), weight_kg: 70 })).isError, false);
     await mgmt.POST(mk('/api/agent-tokens', 'POST', { cookie }, { action: 'revoke', id: f.id })); // keep the per-trainee token cap free
+  });
+
+  it('writes more than 14 days back need a per-date confirmation token; the coach rules still win', async () => {
+    const f = await newToken('food_diary');
+    const today = water.israelDateKey();
+    const back = (n: number) => {
+      const d = new Date(`${today}T12:00:00Z`);
+      d.setUTCDate(d.getUTCDate() - n);
+      return d.toISOString().slice(0, 10);
+    };
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, activeDateRange: undefined, observationDates: [], restrictToObservationDaysWhenTodayIsObservation: false, metricsSchedule: undefined }));
+    const sleepOn = (token: string, date: string, extra: Record<string, unknown> = {}) =>
+      call(token, 'log_metrics', { idempotency_key: key(), date, sleep_hours: 6.5, ...extra });
+    const tokenOf = (text: string) => /old_date_confirm_token="([^"]+)"/.exec(text)?.[1] ?? '';
+    const sleepStored = async (date: string) => (await store.getSingleTraineeFromServer(traineeId))?.logs?.[date]?.sleepHours;
+
+    // 14 days back: no question asked
+    assert.equal((await sleepOn(f.token, back(14))).isError, false);
+
+    // 20 days back: refused, nothing saved, and the error explains what to ask
+    const first = await sleepOn(f.token, back(20));
+    assert.equal(first.isError, true);
+    assert.match(first.text, /OLD_DATE_CONFIRM/);
+    assert.match(first.text, /20 days ago/);
+    assert.equal(await sleepStored(back(20)), undefined);
+    const tok = tokenOf(first.text);
+    assert.ok(tok.length > 20, first.text.slice(0, 300));
+
+    // a forged or foreign token does not pass
+    assert.match((await sleepOn(f.token, back(20), { old_date_confirm_token: `${tok}x` })).text, /OLD_DATE_CONFIRM/);
+    assert.match((await sleepOn(F.token, back(20), { old_date_confirm_token: tok })).text, /OLD_DATE_CONFIRM/);
+    // nor on another date
+    assert.match((await sleepOn(f.token, back(21), { old_date_confirm_token: tok })).text, /OLD_DATE_CONFIRM/);
+
+    // confirmed: saved, and the same token serves further writes on that date (water too)
+    const ok = await sleepOn(f.token, back(20), { old_date_confirm_token: tok });
+    assert.equal(ok.isError, false, ok.raw.slice(0, 300));
+    assert.equal(await sleepStored(back(20)), 6.5);
+    const waterNo = await call(f.token, 'log_water', { idempotency_key: key(), amount_ml: 250, date: back(20) });
+    assert.equal(waterNo.isError, true);
+    assert.match(waterNo.text, /OLD_DATE_CONFIRM/);
+    const waterOk = await call(f.token, 'log_water', { idempotency_key: key(), amount_ml: 250, date: back(20), old_date_confirm_token: tok });
+    assert.equal(waterOk.isError, false, waterOk.raw.slice(0, 300));
+
+    // the coach limits the past: the coach's answer comes first, no confirmation is offered
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, activeDateRange: { limitPast: true, pastDays: 7, futureDays: 0 } }));
+    const limited = await sleepOn(f.token, back(25), { old_date_confirm_token: tok });
+    assert.match(limited.text, /DATE_NOT_ACTIVE/);
+    assert.doesNotMatch(limited.text, /old_date_confirm_token=/);
+    // a coach-locked old date
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, activeDateRange: undefined, blockedDates: [back(30)] }));
+    assert.match((await sleepOn(f.token, back(30))).text, /DATE_BLOCKED/);
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, blockedDates: [] }));
+
+    // future dates stay refused outright
+    const tomorrow = (() => { const d = new Date(`${today}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + 1); return d.toISOString().slice(0, 10); })();
+    assert.match((await sleepOn(f.token, tomorrow)).text, /Future dates/);
+
+    await mgmt.POST(mk('/api/agent-tokens', 'POST', { cookie }, { action: 'revoke', id: f.id }));
   });
 
   it('changes to items the coach edited are held back as a dilemma until the user decides', async () => {
@@ -896,7 +955,7 @@ describe('MCP / app parity round (docs/MCP_UI_PARITY_SPEC.md)', () => {
     assert.equal((await call(T.token, 'log_water', { idempotency_key: k1, date: back(1), amount_ml: 250 })).data!.totalMl, 1750);
     assert.equal((await call(T.token, 'log_water', { idempotency_key: k1, date: back(1), amount_ml: 250 })).data!.replayed, true, 'a retry does not add twice');
     assert.match((await call(T.token, 'log_water', { idempotency_key: key(), date: back(2), amount_ml: 250 })).text, /DATE_BLOCKED/);
-    assert.match((await call(T.token, 'log_water', { idempotency_key: key(), date: back(20), amount_ml: 250 })).text, /INVALID_INPUT/);
+    assert.match((await call(T.token, 'log_water', { idempotency_key: key(), date: back(20), amount_ml: 250 })).text, /OLD_DATE_CONFIRM/);
     assert.match((await call(T.token, 'log_water', { idempotency_key: key(), amount_ml: 20 })).text, /INVALID_INPUT/, 'add keeps its 50 ml minimum');
     // Observation-only trainee: today is not an observation day -> today is closed for agents, like the app.
     await reset({ restrictToObservationDaysWhenTodayIsObservation: true, observationDates: [today()] });
