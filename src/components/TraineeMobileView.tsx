@@ -639,6 +639,75 @@ export function TraineeMobileView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [trainee.id, lastWeeklyCheckInId]);
 
+  type ExternalMealRequest = NonNullable<typeof externalOpenMealRequest>;
+  // A notification, an AI job or the history can ask to open a meal of any day. The drawer has no lock of its own, so
+  // the request is held while an older day's data loads (a save before that would replace meals the screen does not
+  // show) and dropped on a blocked/closed day unless it only opens the chat or the coach's edits (same rule as
+  // openMealDrawer). The day itself is still selected, so its banner explains why.
+  const deferredExternalMealRef = useRef<{ req: ExternalMealRequest; reached: boolean } | null>(null);
+  // Same rule as isCoachBlockedDay / isOutsideWindowDay / isDayDataPending below, for any date (those exist only for
+  // selectedDate and are computed after the onboarding early return, where no hook may use them).
+  const externalDayLock = (date: string) => {
+    const t = latestTraineeRef.current;
+    const coachBlocked = isDayBlockedForTrainee(date, t);
+    const outside = !isCoachPreview && !coachBlocked && !isDateActiveForTrainee(date, t, todayIso);
+    const pending =
+      !isCoachPreview &&
+      Boolean(
+        olderLogsInfo?.hasOlderLogs &&
+          olderLogsInfo.cutoffDateIso &&
+          date < olderLogsInfo.cutoffDateIso &&
+          !t.logs?.[date] &&
+          !checkedOldDates.has(date)
+      );
+    return { closed: coachBlocked || outside, pending };
+  };
+  const openExternalMeal = (req: ExternalMealRequest) => {
+    const latestT = latestTraineeRef.current;
+    const existingLog = latestT.logs?.[req.date];
+    if (
+      latestT.enableWorkoutRestSplit &&
+      req.dayType &&
+      existingLog &&
+      countLoggedMealsInDay(existingLog) === 0 &&
+      (existingLog.dayType === 'rest' ? 'rest' : 'workout') !==
+        req.dayType
+    ) {
+      onUpdateDayType(
+        latestT.id,
+        req.date,
+        req.dayType
+      );
+    }
+    const { slot: targetSlot } = resolveTraineeMealSlotForEditing(
+      latestT,
+      req.mealSlotId,
+      {
+        date: req.date,
+        dayType: req.dayType,
+      }
+    );
+    setDrawerTargetDayType(req.dayType || null);
+    setExternalSavedPresetId(null);
+    setExternalFocusSavedPresetChat(false);
+    setDrawerFocusChat(Boolean(req.focusChat));
+    setDrawerFocusCoachEdits(Boolean(req.focusCoachEdits));
+    setDrawerHighlightMsgId(req.highlightMessageId || null);
+    setActiveMealSlot(targetSlot);
+    setDrawerTab(
+      req.initialTab === 'ai-clarify'
+        ? 'meal-items'
+        : req.initialTab || 'hub'
+    );
+    if (req.openAdjustWithDraft) {
+      setExternalOpenAdjustNonce(req.nonce);
+    }
+    if (req.openClarificationJobId) {
+      setExternalClarifyJobId(req.openClarificationJobId);
+    } else {
+      setExternalClarifyJobId(undefined);
+    }
+  };
   useEffect(() => {
     if (
       !externalOpenMealRequest ||
@@ -656,53 +725,36 @@ export function TraineeMobileView({
     if (Number.isFinite(cy) && Number.isFinite(cm)) {
       setCalendarCursor({ year: cy, month: cm - 1 });
     }
-    const latestT = latestTraineeRef.current;
-    const existingLog = latestT.logs?.[externalOpenMealRequest.date];
-    if (
-      latestT.enableWorkoutRestSplit &&
-      externalOpenMealRequest.dayType &&
-      existingLog &&
-      countLoggedMealsInDay(existingLog) === 0 &&
-      (existingLog.dayType === 'rest' ? 'rest' : 'workout') !==
-        externalOpenMealRequest.dayType
-    ) {
-      onUpdateDayType(
-        latestT.id,
-        externalOpenMealRequest.date,
-        externalOpenMealRequest.dayType
-      );
-    }
-    const { slot: targetSlot } = resolveTraineeMealSlotForEditing(
-      latestT,
-      externalOpenMealRequest.mealSlotId,
-      {
-        date: externalOpenMealRequest.date,
-        dayType: externalOpenMealRequest.dayType,
-      }
-    );
-    setDrawerTargetDayType(externalOpenMealRequest.dayType || null);
-    setExternalSavedPresetId(null);
-    setExternalFocusSavedPresetChat(false);
-    setDrawerFocusChat(Boolean(externalOpenMealRequest.focusChat));
-    setDrawerFocusCoachEdits(Boolean(externalOpenMealRequest.focusCoachEdits));
-    setDrawerHighlightMsgId(externalOpenMealRequest.highlightMessageId || null);
-    setActiveMealSlot(targetSlot);
-    setDrawerTab(
-      externalOpenMealRequest.initialTab === 'ai-clarify'
-        ? 'meal-items'
-        : externalOpenMealRequest.initialTab || 'hub'
-    );
-    if (externalOpenMealRequest.openAdjustWithDraft) {
-      setExternalOpenAdjustNonce(externalOpenMealRequest.nonce);
-    }
-    if (externalOpenMealRequest.openClarificationJobId) {
-      setExternalClarifyJobId(externalOpenMealRequest.openClarificationJobId);
-    } else {
-      setExternalClarifyJobId(undefined);
+    const req = externalOpenMealRequest;
+    const reqLock = externalDayLock(req.date);
+    deferredExternalMealRef.current = null;
+    if (reqLock.pending) {
+      deferredExternalMealRef.current = { req, reached: false };
+    } else if (!(reqLock.closed && !req.focusChat && !req.focusCoachEdits)) {
+      openExternalMeal(req);
     }
     onConsumeExternalOpenMealRequest?.(externalOpenMealRequest.nonce);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalOpenMealRequest, trainee.id, onConsumeExternalOpenMealRequest]);
+  // A meal request held while its day loaded (see openExternalMeal): open it once the data is there, or drop it if the
+  // trainee moved to another day or the loaded day turns out closed.
+  useEffect(() => {
+    const held = deferredExternalMealRef.current;
+    if (!held) return;
+    const req = held.req;
+    if (req.date !== selectedDate) {
+      // the request's own navigation may not have rendered yet; drop only once the day was shown and left
+      if (held.reached) deferredExternalMealRef.current = null;
+      return;
+    }
+    held.reached = true;
+    const lock = externalDayLock(req.date);
+    if (lock.pending) return;
+    deferredExternalMealRef.current = null;
+    if (lock.closed && !req.focusChat && !req.focusCoachEdits) return;
+    openExternalMeal(req);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedDate, trainee.logs, trainee.blockedDates, trainee.activeDateRange, olderLogsInfo, checkedOldDates]);
 
   useEffect(() => {
     if (
