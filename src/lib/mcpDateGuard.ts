@@ -18,7 +18,9 @@ export function agentDateDenial(t: TraineeProfile, date: string, today: string):
       code: 'DATE_NOT_ACTIVE',
       message: isTodayObservationRestricted(t, today)
         ? 'Today is an observation day and the coach limits this trainee to observation days; this date cannot be changed'
-        : `The coach lets this trainee change only ${r.minIso} to ${r.maxIso} (plus days that already have meals); this date cannot be changed`,
+        : r.minIso
+        ? `The coach lets this trainee change only ${r.minIso} to ${r.maxIso} (plus days that already have meals); this date cannot be changed`
+        : `The coach lets this trainee change dates up to ${r.maxIso} only; this date cannot be changed`,
     };
   }
   return null;

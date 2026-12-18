@@ -872,7 +872,21 @@ export function TraineeMobileView({
   const isObservationDay =
     (trainee.observationDates || []).includes(selectedDate) ||
     Boolean(dailyLog.isObservationDay);
-  const isBlockedDay = isDayBlockedForTrainee(selectedDate, trainee);
+  // Entry is locked when the coach blocked the day, when the day is outside the coach's window (reachable through a
+  // chart, a notification or a restored view; the server would refuse the save) or while an older day's stored data has
+  // not loaded yet: a save then would replace meals the screen does not show. The coach's preview is not locked here.
+  const isCoachBlockedDay = isDayBlockedForTrainee(selectedDate, trainee);
+  const isOutsideWindowDay =
+    !isCoachPreview && !isCoachBlockedDay && !isDateActiveForTrainee(selectedDate, trainee, todayIso);
+  const isDayDataPending =
+    !isCoachPreview &&
+    Boolean(
+      olderLogsInfo?.hasOlderLogs &&
+        olderLogsInfo.cutoffDateIso &&
+        selectedDate < olderLogsInfo.cutoffDateIso &&
+        !trainee.logs[selectedDate]
+    );
+  const isBlockedDay = isCoachBlockedDay || isOutsideWindowDay || isDayDataPending;
   const obsLockedToObservation = isTodayObservationRestricted(trainee, todayIso);
   const isWeightScheduled = isMetricScheduledForDate(trainee, 'weight', selectedDate);
   const isMeasurementsScheduled = isMetricScheduledForDate(
@@ -1626,11 +1640,42 @@ export function TraineeMobileView({
                 <Ban size={18} color="var(--danger-text)" style={{ flexShrink: 0 }} />
                 <div style={{ fontSize: 12 }}>
                   <div style={{ fontWeight: 800, color: 'var(--danger-text)' }}>
-                    יום חסום להזנה
+                    {isCoachBlockedDay
+                      ? 'יום חסום להזנה'
+                      : isOutsideWindowDay
+                      ? 'היום הזה סגור להזנה'
+                      : loadingOlderLogs
+                      ? 'טוען את נתוני היום...'
+                      : 'נתוני היום עוד לא נטענו'}
                   </div>
                   <div style={{ color: 'var(--text-2)' }}>
-                    היום הנבחר מוגדר כיום חסום — לא ניתן להזין או לערוך ארוחות, פעילות, מים או מדדים.
+                    {isCoachBlockedDay
+                      ? 'היום הנבחר מוגדר כיום חסום — לא ניתן להזין או לערוך ארוחות, פעילות, מים או מדדים.'
+                      : isOutsideWindowDay
+                      ? 'המאמן הגביל את התאריכים הפתוחים להזנה, והיום הזה מחוץ להם.'
+                      : 'ההזנה תיפתח כשההיסטוריה תיטען, כדי לא לדרוס ארוחות שכבר שמורות ביום הזה.'}
                   </div>
+                  {isDayDataPending && !loadingOlderLogs && onLoadOlderLogs && (
+                    <button
+                      type="button"
+                      onClick={() => void onLoadOlderLogs()}
+                      style={{
+                        marginTop: 6,
+                        height: 30,
+                        padding: '0 12px',
+                        borderRadius: 999,
+                        border: '1px solid var(--line-2)',
+                        background: 'var(--surface-2)',
+                        color: 'var(--text)',
+                        fontFamily: 'inherit',
+                        fontSize: 12,
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      נסה לטעון שוב
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -2172,9 +2217,10 @@ export function TraineeMobileView({
                       cacheKey={trainee.id}
                       traineeId={isCoachPreview ? trainee.id : undefined}
                       canSelectDate={(iso) =>
-                        !olderLogsInfo?.hasOlderLogs ||
-                        !olderLogsInfo.cutoffDateIso ||
-                        iso >= olderLogsInfo.cutoffDateIso
+                        isDateActiveForTrainee(iso, trainee, todayIso) &&
+                        (!olderLogsInfo?.hasOlderLogs ||
+                          !olderLogsInfo.cutoffDateIso ||
+                          iso >= olderLogsInfo.cutoffDateIso)
                       }
                       onSelectDate={(iso) => {
                         setSelectedDate(iso);
@@ -3047,6 +3093,7 @@ export function TraineeMobileView({
                       todayIso={todayIso}
                       selectedDate={selectedDate}
                       onSelectDate={setSelectedDate}
+                      canSelectDate={(iso) => isDateActiveForTrainee(iso, trainee, todayIso)}
                     />
                   </>
                 );

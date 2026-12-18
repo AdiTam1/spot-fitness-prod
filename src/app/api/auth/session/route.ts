@@ -228,6 +228,7 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
       let defaultCountObs = false;
       let defaultTolerance = 10;
       let defaultActivePastDays = 1;
+      let defaultLimitPast = false;
       let defaultActiveFutureDays = 0;
       let defaultRestrictNonObsOnObsDays = false;
       let defaultFavoriteFoodIds: string[] = [];
@@ -244,6 +245,7 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
             defaultTolerance = adminCoach.onboarding.defaultTolerancePercent ?? 10;
             defaultActivePastDays =
               adminCoach.onboarding.defaultActivePastDays ?? 1;
+            defaultLimitPast = adminCoach.onboarding.defaultLimitPast === true;
             defaultActiveFutureDays =
               adminCoach.onboarding.defaultActiveFutureDays ?? 0;
             defaultRestrictNonObsOnObsDays =
@@ -271,6 +273,7 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
               matchedCoach.onboarding?.defaultTolerancePercent ?? 10;
             defaultActivePastDays =
               matchedCoach.onboarding?.defaultActivePastDays ?? 1;
+            defaultLimitPast = matchedCoach.onboarding?.defaultLimitPast === true;
             defaultActiveFutureDays =
               matchedCoach.onboarding?.defaultActiveFutureDays ?? 0;
             defaultRestrictNonObsOnObsDays =
@@ -318,6 +321,7 @@ export const POST = withTelemetryHandler('/api/auth/session', async (request, ct
           defaultRestrictNonObsOnObsDays,
         countObservationInStats: defaultCountObs,
         activeDateRange: {
+          limitPast: defaultLimitPast,
           pastDays: Math.max(0, Math.min(365, Math.round(Number(defaultActivePastDays) || 0))),
           futureDays: Math.max(0, Math.min(180, Math.round(Number(defaultActiveFutureDays) || 0))),
         },

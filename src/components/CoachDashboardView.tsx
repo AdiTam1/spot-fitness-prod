@@ -1182,6 +1182,9 @@ export function CoachDashboardView({
   const [activeFutureDraft, setActiveFutureDraft] = useState<number | string>(
     selectedTrainee?.activeDateRange?.futureDays ?? 0
   );
+  const [activeLimitPastDraft, setActiveLimitPastDraft] = useState<boolean>(
+    selectedTrainee?.activeDateRange?.limitPast === true
+  );
   const [numericDrafts, setNumericDrafts] = useState<Record<string, string | number>>({});
   const draftCommitTimersRef = React.useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
@@ -1249,10 +1252,12 @@ export function CoachDashboardView({
   useEffect(() => {
     setActivePastDraft(selectedTrainee?.activeDateRange?.pastDays ?? 1);
     setActiveFutureDraft(selectedTrainee?.activeDateRange?.futureDays ?? 0);
+    setActiveLimitPastDraft(selectedTrainee?.activeDateRange?.limitPast === true);
   }, [
     selectedTrainee?.id,
     selectedTrainee?.activeDateRange?.pastDays,
     selectedTrainee?.activeDateRange?.futureDays,
+    selectedTrainee?.activeDateRange?.limitPast,
   ]);
 
   const [metricsIntervalDrafts, setMetricsIntervalDrafts] = useState<
@@ -5299,15 +5304,26 @@ export function CoachDashboardView({
                     <span>חלון תאריכים פעילים לניווט המתאמן</span>
                   </div>
                   <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                    קובע לאילו תאריכים המתאמן יכול לנווט בסרגל השבועי ובלוח השנה החודשי (ימי תשקיף וימים מתועדים זמינים תמיד).
+                    ברירת המחדל: המתאמן יכול להזין כל יום שעבר. הפעל הגבלה כדי לפתוח רק מספר ימים אחורה (ימי תשקיף וימים מתועדים זמינים תמיד).
                   </div>
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+                  <Switch
+                    size="xs"
+                    color="orange"
+                    checked={activeLimitPastDraft}
+                    onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                      setActiveLimitPastDraft(e.currentTarget.checked)
+                    }
+                    label="הגבל ימים אחורה"
+                    style={{ alignSelf: 'center' }}
+                  />
                   <NumberInput
                     size="xs"
                     label="ימים אחורה"
                     placeholder="0"
+                    disabled={!activeLimitPastDraft}
                     value={activePastDraft}
                     min={0}
                     max={365}
@@ -5349,6 +5365,7 @@ export function CoachDashboardView({
                         () =>
                           onManageObservationDays(selectedTrainee.id, {
                             activeDateRange: {
+                              limitPast: activeLimitPastDraft,
                               pastDays: safePast,
                               futureDays: safeFuture,
                             },

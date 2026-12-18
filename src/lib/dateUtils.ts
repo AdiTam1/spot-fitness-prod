@@ -215,11 +215,24 @@ export function getWeekDaysAroundDate(anchorIso: string, todayIso: string) {
   return result;
 }
 
+/**
+ * Whether the coach limited how far back the trainee may log. Off unless the coach turned it on explicitly
+ * (`limitPast: true`): a stored `pastDays` without the flag is the old system default, not a coach decision.
+ */
+export function isPastLimitedForTrainee(trainee: Pick<TraineeProfile, 'activeDateRange'>): boolean {
+  return trainee.activeDateRange?.limitPast === true;
+}
+
+/**
+ * The trainee's date window. The past is open (back to `startDate` when set) unless the coach limited it, in which
+ * case it is the last `pastDays` days. `minIso` is '' when the past has no lower bound.
+ */
 export function getResolvedTraineeDateRange(
   trainee: Pick<TraineeProfile, 'activeDateRange'>,
   todayIso: string
-): { minIso: string; maxIso: string; pastDays: number; futureDays: number } {
+): { minIso: string; maxIso: string; pastDays: number; futureDays: number; pastLimited: boolean } {
   const range: TraineeActiveDateRange = trainee.activeDateRange || {};
+  const pastLimited = isPastLimitedForTrainee(trainee);
   const pastDays = Math.max(
     0,
     Math.min(365, Math.round(Number(range.pastDays ?? 1) || 0))
@@ -231,7 +244,9 @@ export function getResolvedTraineeDateRange(
   const minIso =
     range.startDate && /^\d{4}-\d{2}-\d{2}$/.test(range.startDate)
       ? range.startDate
-      : addDaysIso(todayIso, -pastDays);
+      : pastLimited
+      ? addDaysIso(todayIso, -pastDays)
+      : '';
   const maxIso =
     range.endDate && /^\d{4}-\d{2}-\d{2}$/.test(range.endDate)
       ? range.endDate
@@ -242,6 +257,7 @@ export function getResolvedTraineeDateRange(
     maxIso: maxIso >= todayIso ? maxIso : todayIso,
     pastDays,
     futureDays,
+    pastLimited,
   };
 }
 

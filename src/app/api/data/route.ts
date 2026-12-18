@@ -717,7 +717,7 @@ function sanitizeActiveDateRange(raw: unknown): TraineeActiveDateRange | undefin
     typeof obj.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.endDate.trim())
       ? obj.endDate.trim()
       : undefined;
-  return { pastDays, futureDays, startDate, endDate };
+  return { limitPast: obj.limitPast === true, pastDays, futureDays, startDate, endDate };
 }
 
 function sanitizeQuickChips(
@@ -3715,6 +3715,7 @@ async function handleDataPost(
                 Math.round(Number(rawOnboarding.defaultActiveFutureDays ?? 0) || 0)
               )
             ),
+            defaultLimitPast: rawOnboarding.defaultLimitPast === true,
             defaultRestrictNonObsOnObsDays: Boolean(
               rawOnboarding.defaultRestrictNonObsOnObsDays
             ),
@@ -5038,6 +5039,7 @@ async function handleDataPost(
         countObservationInStats:
           coachDefaults?.defaultCountObservationInStats ?? false,
         activeDateRange: {
+          limitPast: coachDefaults?.defaultLimitPast === true,
           pastDays: coachDefaults?.defaultActivePastDays ?? 1,
           futureDays: coachDefaults?.defaultActiveFutureDays ?? 0,
         },

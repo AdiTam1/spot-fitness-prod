@@ -753,6 +753,8 @@ export interface CoachOnboardingData {
   defaultCountObservationInStats: boolean;
   defaultTolerancePercent: number;
   defaultWaterGoal: number;
+  /** New trainees start with the past limited to defaultActivePastDays days. Off = open past. */
+  defaultLimitPast?: boolean;
   defaultActivePastDays?: number;
   defaultActiveFutureDays?: number;
   defaultRestrictNonObsOnObsDays?: boolean;
@@ -922,7 +924,9 @@ export type MealCardShortcutId =
   | 'favorites';
 
 export interface TraineeActiveDateRange {
-  pastDays?: number; // כמה ימים אחורה מהיום (ברירת מחדל: 1)
+  /** The coach limited logging to the last `pastDays` days. Off (absent) = the past is open, back to `startDate` if set. */
+  limitPast?: boolean;
+  pastDays?: number; // number of days back, applied only when limitPast is true
   futureDays?: number; // כמה ימים קדימה מהיום (ברירת מחדל: 0)
   startDate?: string; // אופציונלי YYYY-MM-DD
   endDate?: string; // אופציונלי YYYY-MM-DD

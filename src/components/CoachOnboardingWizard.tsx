@@ -253,6 +253,9 @@ export function CoachOnboardingWizard({
   const [defaultActivePastDays, setDefaultActivePastDays] = useState<number | string>(
     existingOnboarding?.defaultActivePastDays ?? 1
   );
+  const [defaultLimitPast, setDefaultLimitPast] = useState<boolean>(
+    existingOnboarding?.defaultLimitPast === true
+  );
   const [defaultActiveFutureDays, setDefaultActiveFutureDays] =
     useState<number | string>(existingOnboarding?.defaultActiveFutureDays ?? 0);
   const [defaultRestrictNonObsOnObsDays, setDefaultRestrictNonObsOnObsDays] =
@@ -320,6 +323,7 @@ export function CoachOnboardingWizard({
       defaultTolerancePercent,
       defaultWaterGoal,
       defaultActivePastDays: safePastDays,
+      defaultLimitPast,
       defaultActiveFutureDays: safeFutureDays,
       defaultRestrictNonObsOnObsDays,
       defaultFavoriteFoodIds,
@@ -879,7 +883,18 @@ export function CoachOnboardingWizard({
                   marginBottom: 8,
                 }}
               >
-                קובע לכמה ימים אחורה/קדימה מהיום המתאמן יכול לנווט בסרגל השבועי ובלוח השנה החודשי.
+                ברירת המחדל: מתאמן חדש יכול להזין כל יום שעבר. הפעל הגבלה כדי לפתוח רק מספר ימים אחורה, ובחר כמה ימים קדימה נפתחים.
+              </div>
+              <div style={{ marginBottom: 8 }}>
+                <Switch
+                  size="xs"
+                  color="orange"
+                  checked={defaultLimitPast}
+                  onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                    setDefaultLimitPast(e.currentTarget.checked)
+                  }
+                  label="הגבל ימים אחורה למתאמנים חדשים"
+                />
               </div>
               <div
                 style={{
@@ -892,6 +907,7 @@ export function CoachOnboardingWizard({
                   size="xs"
                   label="ימים אחורה מהיום"
                   placeholder="0"
+                  disabled={!defaultLimitPast}
                   value={defaultActivePastDays}
                   min={0}
                   max={365}

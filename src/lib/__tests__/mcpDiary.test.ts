@@ -281,19 +281,22 @@ describe('writes', () => {
     const sleepOn = (date: string) => call(f.token, 'log_metrics', { idempotency_key: key(), date, sleep_hours: 7 });
     await reset();
 
-    // default coach window: today and yesterday only
+    // no coach limit: every past day is open (agents still have their own outer bound)
+    assert.equal((await sleepOn(back(3))).isError, false);
+    // a coach limit: today and yesterday only
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, activeDateRange: { limitPast: true, pastDays: 1, futureDays: 0 } }));
     assert.equal((await sleepOn(back(1))).isError, false);
     const tooOld = await sleepOn(back(3));
     assert.equal(tooOld.isError, true);
     assert.match(tooOld.text, /DATE_NOT_ACTIVE/);
     // the coach widens the window
-    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, activeDateRange: { pastDays: 7, futureDays: 0 } }));
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, activeDateRange: { limitPast: true, pastDays: 7, futureDays: 0 } }));
     assert.equal((await sleepOn(back(3))).isError, false);
     assert.match((await sleepOn(back(9))).text, /DATE_NOT_ACTIVE|Only the last/);
     // a day that already has meals stays editable even outside the window (same as the app's day picker)
     await store.updateTraineeAtomic(traineeId, (t) => ({
       ...t,
-      activeDateRange: { pastDays: 1, futureDays: 0 },
+      activeDateRange: { limitPast: true, pastDays: 1, futureDays: 0 },
       logs: { ...t.logs, [back(5)]: { date: back(5), dayType: 'workout', waterCups: 0, waterGoal: 12, meals: { 'slot-b': { mealSlotId: 'slot-b', items: [{ id: 'x1', name: 'x', grams: 10, macros: { calories: 10, protein: 1, carbs: 1, fat: 1 } }], updatedAt: '' } } } as never },
     }));
     assert.equal((await sleepOn(back(5))).isError, false);

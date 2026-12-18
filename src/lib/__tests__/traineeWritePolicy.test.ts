@@ -31,18 +31,33 @@ const day = (n: number) => {
 const base = (extra: Partial<TraineeProfile> = {}) => ({ logs: {}, ...extra }) as unknown as TraineeProfile;
 
 describe('traineeDateWriteError (pure)', () => {
-  it('default window is today and yesterday, plus the grace for offline replays', () => {
+  it('by default every past day is open (a forgotten day can be filled in) and the future is closed', () => {
     const t = base();
     assert.equal(traineeDateWriteError(t, TODAY, TODAY), null);
     assert.equal(traineeDateWriteError(t, day(-1), TODAY), null);
-    assert.equal(traineeDateWriteError(t, day(-1 - DATE_WINDOW_GRACE_DAYS), TODAY), null, 'grace');
-    assert.match(traineeDateWriteError(t, day(-2 - DATE_WINDOW_GRACE_DAYS), TODAY)!, /אינו פתוח/);
+    assert.equal(traineeDateWriteError(t, day(-45), TODAY), null, 'an empty day long ago');
     assert.match(traineeDateWriteError(t, day(1), TODAY)!, /אינו פתוח/, 'future is closed by default');
   });
-  it('the coach can widen it, and days that already hold meals stay open', () => {
-    assert.equal(traineeDateWriteError(base({ activeDateRange: { pastDays: 14, futureDays: 2 } }), day(-14), TODAY), null);
-    assert.equal(traineeDateWriteError(base({ activeDateRange: { pastDays: 14, futureDays: 2 } }), day(2), TODAY), null);
-    const withMeal = base({ logs: { [day(-30)]: { meals: { a: { items: [{ id: 'x' }] } } } } as never });
+  it('a stored pastDays without limitPast is the old system default, not a coach limit', () => {
+    const legacy = base({ activeDateRange: { pastDays: 1, futureDays: 0 } });
+    assert.equal(traineeDateWriteError(legacy, day(-30), TODAY), null);
+  });
+  it('a startDate bounds the open past', () => {
+    const t = base({ activeDateRange: { startDate: day(-10) } });
+    assert.equal(traineeDateWriteError(t, day(-10), TODAY), null);
+    assert.equal(traineeDateWriteError(t, day(-10 - DATE_WINDOW_GRACE_DAYS), TODAY), null, 'grace');
+    assert.match(traineeDateWriteError(t, day(-11 - DATE_WINDOW_GRACE_DAYS), TODAY)!, /אינו פתוח/);
+  });
+  it('a coach limit is the last pastDays days, plus the grace for offline replays', () => {
+    const t = base({ activeDateRange: { limitPast: true, pastDays: 1 } });
+    assert.equal(traineeDateWriteError(t, day(-1), TODAY), null);
+    assert.equal(traineeDateWriteError(t, day(-1 - DATE_WINDOW_GRACE_DAYS), TODAY), null, 'grace');
+    assert.match(traineeDateWriteError(t, day(-2 - DATE_WINDOW_GRACE_DAYS), TODAY)!, /אינו פתוח/);
+  });
+  it('the coach can set the window, and days that already hold meals stay open', () => {
+    assert.equal(traineeDateWriteError(base({ activeDateRange: { limitPast: true, pastDays: 14, futureDays: 2 } }), day(-14), TODAY), null);
+    assert.equal(traineeDateWriteError(base({ activeDateRange: { limitPast: true, pastDays: 14, futureDays: 2 } }), day(2), TODAY), null);
+    const withMeal = base({ activeDateRange: { limitPast: true, pastDays: 1 }, logs: { [day(-30)]: { meals: { a: { items: [{ id: 'x' }] } } } } as never });
     assert.equal(traineeDateWriteError(withMeal, day(-30), TODAY), null);
   });
   it('blocked days and the observation lock are exact (no grace)', () => {
@@ -71,6 +86,7 @@ describe('weight and workout rules (pure)', () => {
 describe('revertDisallowedTraineeLogChanges (full-save path)', () => {
   it('undoes closed days, closed weight and a foreign workout type; keeps the rest', () => {
     const existing = base({
+      activeDateRange: { limitPast: true, pastDays: 1 },
       metricsSchedule: { weight: { mode: 'hidden' } } as never,
       activityTargets: { workoutTypes: ['אימון פונקציונלי'] } as never,
       logs: { [day(0)]: { date: day(0), waterCups: 1 }, [day(-20)]: { date: day(-20), waterCups: 2 } } as never,
@@ -127,7 +143,9 @@ describe('/api/data enforces the same rules (no UI needed)', () => {
   };
 
   it('patch-day-metrics: window, weight schedule and workout types', async () => {
-    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, activeDateRange: undefined, metricsSchedule: undefined, activityTargets: { ...(t.activityTargets || ({} as never)), workoutTypes: ['אימון פונקציונלי'] } as never }));
+    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, activeDateRange: undefined }));
+    assert.equal((await post({ action: 'patch-day-metrics', date: back(20), patch: { waterCups: 1 } })).status, 200, 'no coach limit: a forgotten day is open');
+    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, activeDateRange: { limitPast: true, pastDays: 1 }, metricsSchedule: undefined, activityTargets: { ...(t.activityTargets || ({} as never)), workoutTypes: ['אימון פונקציונלי'] } as never }));
     assert.equal((await post({ action: 'patch-day-metrics', date: today(), patch: { waterCups: 2 } })).status, 200);
     const tooOld = await post({ action: 'patch-day-metrics', date: back(20), patch: { waterCups: 2 } });
     assert.equal(tooOld.status, 403);
@@ -151,6 +169,7 @@ describe('/api/data enforces the same rules (no UI needed)', () => {
   });
 
   it('upsert-meal-slot and rollback-meal-history refuse days outside the window', async () => {
+    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, activeDateRange: { limitPast: true, pastDays: 1 } }));
     const meal = { items: [{ id: 'i1', name: 'x', grams: 10, macros: { calories: 10, protein: 1, carbs: 1, fat: 1 } }], mealSlotId: 's' };
     const r = await post({ action: 'upsert-meal-slot', date: back(20), mealSlotId: 's', meal });
     assert.equal(r.status, 403);
