@@ -12,6 +12,7 @@
  */
 import { describeIssues, hasImpossibleValues, plausibilityWarning } from '@/lib/nutritionPlausibility';
 import crypto from 'node:crypto';
+import { consumeRoleRateLimit } from '@/lib/roleRateLimit';
 import { getSemanticSearchEnabledFast, getSingleTraineeFromServer, getSingleTraineeWindowFromServer, listTraineeLoggedFoods, searchTraineeLoggedFoodRows, updateTraineeAtomic } from '@/lib/serverStore';
 import { buildLoggedFoodIndex, searchLoggedFoods, type LoggedFoodEntry } from '@/lib/loggedFoodIndex';
 import { checkAgentCall, type AgentCallContext, type GuardFailure } from '@/lib/mcpGuard';
@@ -363,8 +364,8 @@ async function loggedFoodsForAgent(traineeId: string, query: string, limit: numb
   return searchLoggedFoods(buildLoggedFoodIndex(rows), query, Math.min(limit, MAX_LOGGED_FOOD_RESULTS)).map(projectLoggedFood);
 }
 
-export const LOGGED_FOODS_PAGE_DEFAULT = 150;
-export const LOGGED_FOODS_PAGE_MAX = 300;
+export const LOGGED_FOODS_PAGE_DEFAULT = 100;
+export const LOGGED_FOODS_PAGE_MAX = 200;
 
 /**
  * list_logged_foods: the names of every food the user ever logged, one page at a time (most used or most recent
@@ -388,6 +389,11 @@ export async function listLoggedFoodsForAgent(
   if (!t) return fail('NOT_FOUND', 'Trainee not found');
   const denied = checkAgentCall(t, ctx, 'diary:read', now.getTime());
   if (denied) return guardFail(denied);
+  // Per-trainee cap (DB-backed, hourly/daily): bounds the transfer a looping agent can cause.
+  const rl = await consumeRoleRateLimit({ id: traineeId, role: 'trainee' }, 'agent_logged_foods_list').catch(() => null);
+  if (!rl?.allowed) {
+    return fail('UNAVAILABLE', 'Too many pages of the logged-food list for now. Answer from the pages you already read, or search_food a likely name.');
+  }
   const page = await listTraineeLoggedFoods(traineeId, sort, offset, limit).catch(() => null);
   if (!page) return fail('UNAVAILABLE', 'The list of logged foods is temporarily unavailable');
   const next = offset + page.rows.length;
@@ -396,12 +402,9 @@ export async function listLoggedFoodsForAgent(
     sort,
     total: page.total,
     offset,
-    foods: page.rows.map((r) => ({
-      name: safeText(r.name, 80),
-      times_logged: r.uses,
-      last_date: r.lastDate,
-      ...(r.parentName ? { part_of: safeText(r.parentName, 80) } : {}),
-    })),
+    // rows as [name, times_logged, last_date, part_of|null]: a third smaller than objects with repeated keys
+    columns: ['name', 'times_logged', 'last_date', 'part_of'],
+    foods: page.rows.map((r) => [safeText(r.name, 80), r.uses, r.lastDate, r.parentName ? safeText(r.parentName, 80) : null]),
     ...(next < page.total && page.rows.length > 0 ? { next_offset: next } : {}),
   };
 }

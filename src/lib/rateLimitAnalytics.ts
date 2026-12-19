@@ -111,6 +111,7 @@ export const RATE_LIMIT_SCOPE_LABELS_HE: Record<string, string> = {
   food_search_db: 'חיפוש מזון במאגר',
   food_search_embed: 'חיפוש סמנטי (Embeddings)',
   food_search_live: 'חיפוש חי בסופרים',
+  agent_logged_foods_list: 'רשימת מזונות מהיומן (סוכן)',
   admin_backfill_embeddings: 'אינדוקס Embeddings',
   auth_session: 'ניסיונות התחברות',
   food_barcode: 'סריקת ברקוד',

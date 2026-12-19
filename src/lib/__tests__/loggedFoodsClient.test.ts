@@ -154,3 +154,13 @@ describe('drawer search with logged foods', () => {
     assert.equal(none.some((r) => r.id === hist.id), false);
   });
 });
+
+describe('list_logged_foods quota', () => {
+  it('caps pages per trainee (6 a minute), so a looping agent cannot move unbounded data', async () => {
+    const { consumeRoleRateLimit } = await import('../roleRateLimit');
+    const who = { id: `quota-${Date.now()}`, role: 'trainee' as const };
+    const results: boolean[] = [];
+    for (let i = 0; i < 7; i++) results.push((await consumeRoleRateLimit(who, 'agent_logged_foods_list')).allowed);
+    assert.deepEqual(results, [true, true, true, true, true, true, false]);
+  });
+});

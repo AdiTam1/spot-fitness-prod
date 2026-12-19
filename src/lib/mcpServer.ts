@@ -346,7 +346,7 @@ function registerDiaryTools(
       'list_logged_foods',
       {
         title: 'List every food the user ever logged',
-        description: `Names of every food the user ever logged (any date; AI-recognised items and parts of a dish, part_of, included), with times_logged and last_date, one page at a time. search_food matches these names by Hebrew word stems only; use this list when that found nothing (logged_foods_note) and the user means a food by another word or language ("eggs", "omelette" for "ביצה מקושקשת", a dish that contains it): judge the match yourself, then call search_food with the exact name to get its values. Page through with next_offset only as far as needed. Foods logged in the last ~10 minutes can be missing. ${DATA_NOTE}`,
+        description: `Names of every food the user ever logged (any date; AI-recognised items and parts of a dish, part_of, included), with times_logged and last_date, one page at a time: foods are rows [name, times_logged, last_date, part_of] (see columns). At most 60 pages a day per user. search_food matches these names by Hebrew word stems only; use this list when that found nothing (logged_foods_note) and the user means a food by another word or language ("eggs", "omelette" for "ביצה מקושקשת", a dish that contains it): judge the match yourself, then call search_food with the exact name to get its values. Page through with next_offset only as far as needed. Foods logged in the last ~10 minutes can be missing. ${DATA_NOTE}`,
         inputSchema: {
           sort: z.enum(['most_used', 'recent']).optional().describe('most_used (default) or recent'),
           offset: z.number().int().min(0).max(5000).optional().describe('From next_offset of the previous page'),

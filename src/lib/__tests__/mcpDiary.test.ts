@@ -215,9 +215,10 @@ describe('writes', () => {
     const list = await call(R.token, 'list_logged_foods', {});
     assert.equal(list.isError, false, list.raw);
     assert.ok(list.data!.total >= 1);
-    const entry = list.data!.foods.find((x: any) => x.name === 'פשטידת זוקיני של אמא');
-    assert.ok(entry && entry.times_logged >= 1 && /^\d{4}-\d{2}-\d{2}$/.test(entry.last_date), list.raw);
-    assert.equal(Object.keys(entry).some((k) => /per_100g|grams|macros/.test(k)), false, 'names, counts and dates only');
+    assert.deepEqual(list.data!.columns, ['name', 'times_logged', 'last_date', 'part_of']);
+    const entry = list.data!.foods.find((x: any) => x[0] === 'פשטידת זוקיני של אמא');
+    assert.ok(entry && entry.length === 4 && entry[1] >= 1 && /^\d{4}-\d{2}-\d{2}$/.test(entry[2]), list.raw);
+    assert.ok(!/per_100g|calories|grams/.test(list.raw), 'names, counts and dates only');
     const page = await call(R.token, 'list_logged_foods', { limit: 1, sort: 'recent' });
     assert.equal(page.data!.foods.length, 1);
     if (page.data!.total > 1) assert.equal(page.data!.next_offset, 1);
