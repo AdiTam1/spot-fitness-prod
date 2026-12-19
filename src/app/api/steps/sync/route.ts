@@ -15,15 +15,17 @@ import {
   getTraineeAuthStateFromServer,
   updateTraineeAtomic,
 } from '@/lib/serverStore';
-import { DailyLog, StepsSyncSource } from '@/types/nutrition';
+import { DailyLog, StepsOverride, StepsSyncSource } from '@/types/nutrition';
+import {
+  isDeviceStepsSource,
+  readDayStepsState,
+  shouldAcceptDeviceReading,
+  stepsFieldsEqual,
+  writeDayStepsState,
+  type DeviceStepsSource,
+} from '@/lib/stepsOverride';
 import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 
-const VALID_SOURCES = new Set<StepsSyncSource>([
-  'health-connect',
-  'play-services-local',
-  'device-sensor',
-  'manual',
-]);
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -144,16 +146,17 @@ export const POST = withTelemetryHandler('/api/steps/sync', async (request, ctx)
     const cleanedEntries = rawEntries
       .map((item) => {
         const date = typeof item?.date === 'string' ? item.date.trim() : '';
-        const source = item?.source as StepsSyncSource;
-        if (!ISO_DATE_RE.test(date) || !VALID_SOURCES.has(source)) {
+        // Device sources only: this endpoint is trainee-authenticated and trainees cannot enter manual steps.
+        const source = item?.source;
+        if (!ISO_DATE_RE.test(date) || !isDeviceStepsSource(source)) {
           return null;
         }
         const steps = Math.round(sanitizeNumber(item.steps, 0, 150000, 0));
         const syncedAt =
-          typeof item.syncedAt === 'string' && item.syncedAt
+          typeof item.syncedAt === 'string' && Number.isFinite(Date.parse(item.syncedAt.slice(0, 40)))
             ? item.syncedAt.slice(0, 40)
             : nowIso;
-        return { date, steps, source, syncedAt };
+        return { date, steps, source: source as DeviceStepsSource, syncedAt };
       })
       .filter((e): e is NonNullable<typeof e> => Boolean(e));
 
@@ -164,9 +167,18 @@ export const POST = withTelemetryHandler('/api/steps/sync', async (request, ctx)
       );
     }
 
+    // What the client should now show for each day: the EFFECTIVE steps (device reading combined with any coach override).
     const syncedResult: Record<
       string,
-      { steps: number; stepsSource: StepsSyncSource; stepsSyncedAt: string }
+      {
+        steps: number;
+        stepsSource: StepsSyncSource;
+        stepsSyncedAt: string;
+        deviceSteps?: number;
+        deviceStepsSource?: DeviceStepsSource;
+        deviceStepsSyncedAt?: string;
+        stepsOverride?: StepsOverride | null;
+      }
     > = {};
 
     const { next: updatedStepsTrainee } = await updateTraineeAtomic(
@@ -185,53 +197,35 @@ export const POST = withTelemetryHandler('/api/steps/sync', async (request, ctx)
             meals: {},
           };
 
-          const existingSteps = dayLog.steps ?? 0;
-
-          if (entry.source !== 'manual') {
-            // שמירה מפני דריסת הזנה ידנית גבוהה יותר או רגרסיה בעת נפילה ממקור שעון למקור טלפון בלבד
-            if (dayLog.stepsSource === 'manual' && entry.steps <= existingSteps) {
-              syncedResult[entry.date] = {
-                steps: existingSteps,
-                stepsSource: 'manual',
-                stepsSyncedAt: dayLog.stepsSyncedAt || nowIso,
-              };
-              continue;
-            }
-            if (entry.steps < existingSteps) {
-              syncedResult[entry.date] = {
-                steps: existingSteps,
-                stepsSource: dayLog.stepsSource || entry.source,
-                stepsSyncedAt: dayLog.stepsSyncedAt || nowIso,
-              };
-              continue;
-            }
+          // The reading always lands in deviceSteps* (never in the coach override); a lower reading than the stored
+          // device reading is refused (guards a fall back from watch to phone-only counting).
+          const state = readDayStepsState(dayLog);
+          const incoming = { steps: entry.steps, source: entry.source, syncedAt: entry.syncedAt };
+          // The same reading again (only a newer timestamp) is not rewritten, to spare DB writes.
+          const sameReading = Boolean(
+            state.device &&
+              state.device.steps === incoming.steps &&
+              state.device.source === incoming.source &&
+              state.device.syncedAt
+          );
+          let finalDay = dayLog;
+          if (!sameReading && shouldAcceptDeviceReading(state.device, incoming, 'lower')) {
+            const nextDay = writeDayStepsState(dayLog, { device: incoming, override: state.override });
+            if (!stepsFieldsEqual(dayLog, nextDay)) finalDay = nextDay;
           }
-
-          if (
-            dayLog.steps === entry.steps &&
-            dayLog.stepsSource === entry.source &&
-            dayLog.stepsSyncedAt
-          ) {
-            syncedResult[entry.date] = {
-              steps: entry.steps,
-              stepsSource: entry.source,
-              stepsSyncedAt: dayLog.stepsSyncedAt,
-            };
-            continue;
+          if (finalDay !== dayLog) {
+            nextLogs[entry.date] = finalDay;
+            changed = true;
           }
-
-          nextLogs[entry.date] = {
-            ...dayLog,
-            steps: entry.steps,
-            stepsSource: entry.source,
-            stepsSyncedAt: entry.syncedAt,
-          };
           syncedResult[entry.date] = {
-            steps: entry.steps,
-            stepsSource: entry.source,
-            stepsSyncedAt: entry.syncedAt,
+            steps: finalDay.steps ?? 0,
+            stepsSource: finalDay.stepsSource || entry.source,
+            stepsSyncedAt: finalDay.stepsSyncedAt || nowIso,
+            ...(typeof finalDay.deviceSteps === 'number' ? { deviceSteps: finalDay.deviceSteps } : {}),
+            ...(finalDay.deviceStepsSource ? { deviceStepsSource: finalDay.deviceStepsSource } : {}),
+            ...(finalDay.deviceStepsSyncedAt ? { deviceStepsSyncedAt: finalDay.deviceStepsSyncedAt } : {}),
+            stepsOverride: finalDay.stepsOverride ?? null,
           };
-          changed = true;
         }
 
         if (!changed) return existing;

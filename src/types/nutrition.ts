@@ -606,6 +606,21 @@ export type StepsSyncSource =
   | 'device-sensor'
   | 'manual';
 
+export type StepsOverrideMode = 'fixed' | 'atLeast' | 'add';
+
+/**
+ * A coach's adjustment of one day's step count (see src/lib/stepsOverride.ts).
+ * - fixed: the day shows `value`, device readings are stored but ignored for display
+ * - atLeast: max(value, device reading)
+ * - add: value + device reading
+ */
+export interface StepsOverride {
+  mode: StepsOverrideMode;
+  value: number;
+  setAt: string;
+  setBy?: string;
+}
+
 export interface TraineeActivityTargets {
   weeklyWorkoutsTarget: number; // מינימום אימונים בשבוע
   workoutTypes: string[]; // סוגי אימונים שהמאמן הגדיר למתאמן (תוויות; תמיד נגזר מהקטלוג כשיש קטלוג)
@@ -627,9 +642,17 @@ export interface DailyLog {
   waterGoal: number;
   weightKg?: number;
   sleepHours?: number;
+  /** EFFECTIVE steps for the day (device reading combined with a coach override). Every reader uses this. */
   steps?: number;
+  /** 'manual' while a coach override is active, otherwise the device source of `deviceSteps`. */
   stepsSource?: StepsSyncSource;
   stepsSyncedAt?: string;
+  /** Latest raw device reading for the day (never overwritten by a coach). */
+  deviceSteps?: number;
+  deviceStepsSource?: Exclude<StepsSyncSource, 'manual'>;
+  deviceStepsSyncedAt?: string;
+  /** Coach adjustment; only non-trainee roles can set or clear it (server-enforced). */
+  stepsOverride?: StepsOverride;
   workoutLog?: DailyWorkoutLog;
   cardioLog?: DailyCardioLog;
   meals: Record<string, LoggedMealEntry>;

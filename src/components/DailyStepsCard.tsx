@@ -1,17 +1,17 @@
 ﻿'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Footprints,
   RefreshCw,
   Settings,
   Watch,
-  Check,
   Edit3,
   AlertTriangle,
 } from 'lucide-react';
-import { StepsSyncSource } from '@/types/nutrition';
-import { sanitizeIntegerInput } from '@/lib/numericInput';
+import { StepsOverride, StepsSyncSource } from '@/types/nutrition';
+import { describeStepsOverrideForTrainee } from '@/lib/stepsOverride';
+import { StepsOverrideEditor } from './StepsOverrideEditor';
 import {
   getNativeStepsStatus,
   installOrOpenHealthConnect,
@@ -30,7 +30,16 @@ interface DailyStepsCardProps {
   dailyStepsTarget: number;
   isCoachPreview?: boolean;
   isBlockedDay?: boolean;
-  onSaveManualSteps: (steps: number) => Promise<void> | void;
+  /** Latest raw device reading for the day. */
+  deviceSteps?: number;
+  /** Stored coach override (drives the trainee-facing label). */
+  stepsOverride?: StepsOverride;
+  /** Override the coach editor opens with: the stored one, or a legacy manual day's implied 'fixed' value. */
+  coachEditorOverride?: Pick<StepsOverride, 'mode' | 'value'>;
+  /** Coach preview only: set (or clear with null) the day's step override. */
+  onSetStepsOverride?: (
+    override: Pick<StepsOverride, 'mode' | 'value'> | null
+  ) => Promise<{ error?: string } | void> | void;
   onSyncNativeStepsNow?: () => Promise<void>;
 }
 
@@ -94,7 +103,10 @@ export function DailyStepsCard({
   dailyStepsTarget,
   isCoachPreview = false,
   isBlockedDay = false,
-  onSaveManualSteps,
+  deviceSteps,
+  stepsOverride,
+  coachEditorOverride,
+  onSetStepsOverride,
   onSyncNativeStepsNow,
 }: DailyStepsCardProps) {
   const [nativeApp, setNativeApp] = useState(false);
@@ -103,19 +115,6 @@ export function DailyStepsCard({
   const [restrictedHint, setRestrictedHint] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
-  const [manualInput, setManualInput] = useState(String(steps || 0));
-  const isManualFocusedRef = useRef(false);
-  const prevStepsDateRef = useRef({ steps, selectedDate });
-
-  useEffect(() => {
-    const prev = prevStepsDateRef.current;
-    const dateChanged = prev.selectedDate !== selectedDate;
-    const stepsChanged = prev.steps !== steps;
-    prevStepsDateRef.current = { steps, selectedDate };
-    if (dateChanged || (stepsChanged && !isManualFocusedRef.current)) {
-      setManualInput(String(steps || 0));
-    }
-  }, [steps, selectedDate]);
 
   useEffect(() => {
     const isAndroid = isNativeAndroidApp();
@@ -130,7 +129,10 @@ export function DailyStepsCard({
     100,
     Math.round((Math.max(0, steps) / Math.max(1000, dailyStepsTarget)) * 100)
   );
-  const badge = getSourceBadge(stepsSource);
+  const badge = stepsOverride
+    ? { label: 'עודכן ע״י המאמן', color: '#f59e0b', bg: 'rgba(245, 158, 11, 0.14)' }
+    : getSourceBadge(stepsSource);
+  const overrideLabel = describeStepsOverrideForTrainee({ stepsOverride }) || '';
   const syncTimeLabel = formatSyncTime(stepsSyncedAt);
 
   const canAutoSyncDate =
@@ -167,17 +169,6 @@ export function DailyStepsCard({
       }
       const refreshed = await getNativeStepsStatus();
       if (refreshed) setNativeStatus(refreshed);
-    } finally {
-      setSyncing(false);
-    }
-  };
-
-  const handleManualSave = async () => {
-    const clean = Math.max(0, Math.min(150000, Math.round(Number(manualInput) || 0)));
-    setSyncing(true);
-    try {
-      await onSaveManualSteps(clean);
-      setManualOpen(false);
     } finally {
       setSyncing(false);
     }
@@ -269,6 +260,16 @@ export function DailyStepsCard({
             }}
           />
         </div>
+        {overrideLabel && (
+          <span style={{ fontSize: 13, color: 'var(--text-2)', fontWeight: 600 }}>
+            {overrideLabel}
+            {stepsOverride?.mode !== 'fixed' && typeof deviceSteps === 'number' ? (
+              <>
+                {' · '}טלפון/שעון: <bdi dir="ltr" className="ltr-num">{deviceSteps.toLocaleString()}</bdi>
+              </>
+            ) : null}
+          </span>
+        )}
         {syncTimeLabel && (
           <span style={{ fontSize: 13, color: 'var(--text-2)' }}>
             סנכרון אחרון: <bdi dir="ltr" className="ltr-num">{syncTimeLabel}</bdi>
@@ -301,7 +302,7 @@ export function DailyStepsCard({
           style={{ ...glassBtn, flex: '1 1 180px', height: 52 }}
         >
           <Edit3 size={16} />
-          <span>{steps > 0 ? 'עדכן צעדים ידנית' : 'הזן צעדים ידנית'}</span>
+          <span>{coachEditorOverride ? 'שנה עדכון מאמן' : 'עדכן צעדים (מאמן)'}</span>
         </button>
         ) : !nativeApp ? (
           <span style={{ fontSize: 13, color: 'var(--text-2)', lineHeight: 1.5 }}>
@@ -310,49 +311,21 @@ export function DailyStepsCard({
         ) : null}
       </div>
 
-      {isCoachPreview && manualOpen && !isBlockedDay && (
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <input
-            type="text"
-            inputMode="numeric"
-            aria-label="מספר צעדים"
-            value={manualInput}
-            onFocus={() => {
-              isManualFocusedRef.current = true;
-            }}
-            onBlur={() => {
-              isManualFocusedRef.current = false;
-            }}
-            onChange={(e) => setManualInput(sanitizeIntegerInput(e.target.value))}
-            placeholder="מספר צעדים"
-            dir="ltr"
-            className="num-mono"
-            style={{
-              flex: 1,
-              minWidth: 0,
-              height: 52,
-              borderRadius: 999,
-              border: '1px solid var(--line-2)',
-              background: 'transparent',
-              color: 'var(--text)',
-              fontSize: 18,
-              fontWeight: 600,
-              padding: '0 18px',
-              outline: 'none',
-              fontFamily: 'inherit',
-            }}
-          />
-          <button
-            type="button"
-            disabled={syncing}
-            onClick={handleManualSave}
-            className="btn-volt"
-            style={{ height: 52, padding: '0 22px', fontSize: 16, display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', flex: 'none' }}
-          >
-            <Check size={16} />
-            <span>שמור</span>
-          </button>
-        </div>
+      {isCoachPreview && manualOpen && !isBlockedDay && onSetStepsOverride && (
+        <StepsOverrideEditor
+          deviceSteps={deviceSteps}
+          override={coachEditorOverride}
+          onSave={async (o) => {
+            const out = await onSetStepsOverride(o);
+            if (!out || !out.error) setManualOpen(false);
+            return out;
+          }}
+          onClear={async () => {
+            const out = await onSetStepsOverride(null);
+            if (!out || !out.error) setManualOpen(false);
+            return out;
+          }}
+        />
       )}
 
       {/* Help: smartwatch / permissions (design: "משתמש בשעון חכם?") */}

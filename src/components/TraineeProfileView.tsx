@@ -690,7 +690,7 @@ export function TraineeProfileView({
           </div>
 
           {Object.values(trainee.logs || {}).some(
-            (l) => l?.stepsSource && l.stepsSource !== 'manual' && (l.steps ?? 0) > 0
+            (l) => ((l?.stepsSource && l.stepsSource !== 'manual') || typeof l?.deviceSteps === 'number') && (l.steps ?? 0) > 0
           ) && (
             <div
               style={{

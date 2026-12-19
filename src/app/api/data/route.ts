@@ -75,6 +75,7 @@ import {
 } from '@/lib/coachAlertEngine';
 import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
 import { DEFAULT_WORKOUT_TYPES, catalogFor, dedupeWorkoutTypes, mergeWorkoutCatalog, stampRenamedWorkoutLogs, stampWorkoutLog } from '@/lib/workoutTypes';
+import { applyStepsPatch, mergeDayStepsForFullSave, STEPS_FIELDS } from '@/lib/stepsOverride';
 import { guardMeasurementsHistory, guardWeeklyCheckIns, guardWeightHistory, revertDisallowedTraineeLogChanges, stampWorkoutTypeIds, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
 import {
   buildPlanMealChangeSummary,
@@ -567,7 +568,9 @@ function mergeLogsPreservingPendingAi(
     }
   }
 
-  // 1. הגנה מפני דריסת סנכרון צעדים אוטומטי מ-APK/WorkManager ברקע כאשר הדפדפן שומר ארוחה עם מצב ישן יותר
+  // 1. Steps (stale full-save copies vs. background device sync and coach overrides): the server's override always
+  //    survives, and a device reading only replaces the server's when it is at least as new and as high.
+  //    Days the client omitted (outside its window) keep the server copy as is.
   for (const [dateKey, serverDay] of Object.entries(existing.logs || {})) {
     if (!serverDay || dateKey === '__profile_meta') continue;
     const clientDay = merged[dateKey];
@@ -575,26 +578,14 @@ function mergeLogsPreservingPendingAi(
       merged[dateKey] = serverDay;
       continue;
     }
-    const serverSteps = serverDay.steps ?? 0;
-    const clientSteps = clientDay.steps ?? 0;
-    const serverTs = serverDay.stepsSyncedAt ? Date.parse(serverDay.stepsSyncedAt) : 0;
-    const clientTs = clientDay.stepsSyncedAt ? Date.parse(clientDay.stepsSyncedAt) : 0;
-    const shouldKeepServerSteps =
-      serverDay.steps !== undefined &&
-      (clientDay.steps === undefined ||
-        (serverTs > clientTs && clientDay.stepsSource !== 'manual') ||
-        (serverSteps > clientSteps &&
-          serverDay.stepsSource !== 'manual' &&
-          clientDay.stepsSource !== 'manual'));
-
-    if (shouldKeepServerSteps) {
-      merged[dateKey] = {
-        ...clientDay,
-        steps: serverDay.steps,
-        stepsSource: serverDay.stepsSource,
-        stepsSyncedAt: serverDay.stepsSyncedAt,
-      };
-    }
+    const mergedDay = mergeDayStepsForFullSave(serverDay, clientDay);
+    if (mergedDay !== clientDay) merged[dateKey] = mergedDay;
+  }
+  //    New days (no server copy): the client cannot bring an override or manual steps of its own.
+  for (const [dateKey, clientDay] of Object.entries(merged)) {
+    if (!clientDay || dateKey === '__profile_meta' || existing.logs?.[dateKey]) continue;
+    const mergedDay = mergeDayStepsForFullSave(undefined, clientDay);
+    if (mergedDay !== clientDay) merged[dateKey] = mergedDay;
   }
 
   // 2. שמירת ארוחות שפוענחו ע"י AI ברקע (הושלמו או ממתינות להבהרה) ואיחוד שדות היסטוריה/מדיה
@@ -2922,38 +2913,17 @@ async function handleDataPost(
               Math.round(sanitizeNumber(rawPatch.sleepHours, 0, 24, 0) * 10) / 10;
           }
         }
-        // Trainees cannot enter steps by hand: only device-sourced values are accepted from them.
-        const stepsAllowedForCaller =
-          session.role !== 'trainee' ||
-          rawPatch.stepsSource === 'health-connect' ||
-          rawPatch.stepsSource === 'play-services-local' ||
-          rawPatch.stepsSource === 'device-sensor';
-        if (stepsAllowedForCaller && 'steps' in rawPatch && typeof rawPatch.steps === 'number') {
-          const incomingSteps = Math.round(sanitizeNumber(rawPatch.steps, 0, 200_000, 0));
-          const curSynced = curDay.stepsSyncedAt || '';
-          const incSynced =
-            typeof rawPatch.stepsSyncedAt === 'string'
-              ? sanitizeText(rawPatch.stepsSyncedAt, 40)
-              : '';
-          if (
-            !(
-              typeof curDay.steps === 'number' &&
-              curDay.steps > incomingSteps &&
-              curSynced > incSynced
-            )
-          ) {
-            nextDay.steps = incomingSteps;
-            if (
-              rawPatch.stepsSource === 'health-connect' ||
-              rawPatch.stepsSource === 'play-services-local' ||
-              rawPatch.stepsSource === 'device-sensor' ||
-              rawPatch.stepsSource === 'manual'
-            ) {
-              nextDay.stepsSource = rawPatch.stepsSource;
-            }
-            if (incSynced) {
-              nextDay.stepsSyncedAt = incSynced;
-            }
+        // Steps: device readings go to deviceSteps*, the coach override (non-trainee roles only) to stepsOverride,
+        // and `steps` is recomputed from both. Trainees cannot enter manual steps or touch the override.
+        {
+          const stepsDay = applyStepsPatch(nextDay, rawPatch, {
+            role: session.role,
+            actorId: session.id,
+            nowIso: new Date().toISOString(),
+          });
+          if (stepsDay) {
+            for (const k of STEPS_FIELDS) delete (nextDay as Partial<DailyLog>)[k];
+            Object.assign(nextDay, stepsDay);
           }
         }
         if ('workoutLog' in rawPatch) {
