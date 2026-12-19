@@ -4,7 +4,10 @@ import type { NutritionTemplate, TraineeProfile } from '@/types/nutrition';
 import {
   applyTargetHistory,
   livePlanStartDate,
+  mergeKnownTargetVersions,
   normalizeTargetEffectiveFrom,
+  targetHistorySignature,
+  targetVersionForDate,
   sanitizeTargetHistory,
   traineePlanForDate,
   trimTargetHistoryFrom,
@@ -214,5 +217,33 @@ describe('helpers', () => {
       { until: '2026-12-15', tol: 10, w: [] },
     ];
     assert.deepEqual(trimTargetHistoryFrom(h, '2026-12-05')?.map((v) => v.until), ['2026-12-08', '2026-12-15']);
+  });
+});
+
+describe('old days keep their own targets on a trimmed client copy', () => {
+  const v = (until: string, kcal: number): TargetVersion => ({ until, tol: 10, w: [['m1', 'בוקר', kcal, 30, 40, 10]] });
+  const full = [v('2026-11-10', 500), v('2026-11-30', 400)];
+
+  it('the signature follows the stored history', () => {
+    assert.equal(targetHistorySignature(undefined), '');
+    assert.equal(targetHistorySignature(full), targetHistorySignature(JSON.parse(JSON.stringify(full))));
+    assert.notEqual(targetHistorySignature(full), targetHistorySignature([full[0]]));
+    assert.notEqual(targetHistorySignature(full), targetHistorySignature([full[0], v('2026-11-30', 401)]));
+  });
+
+  it('a trimmed copy plus the version sent with an old day resolves that day right, and a later trimmed copy keeps it', () => {
+    const trimmed = trimTargetHistoryFrom(full, '2026-11-25'); // what the 14-day sync sends
+    assert.deepEqual(trimmed?.map((x) => x.until), ['2026-11-30']);
+    // before the fix: 2026-11-05 resolved to the 400 version (the oldest one the client had)
+    assert.equal(targetVersionForDate({ targetHistory: trimmed }, '2026-11-05')?.w[0][2], 400);
+    const dayVersion = targetVersionForDate({ targetHistory: full }, '2026-11-05');
+    const held = mergeKnownTargetVersions([dayVersion!], trimmed, true);
+    assert.equal(targetVersionForDate({ targetHistory: held }, '2026-11-05')?.w[0][2], 500);
+    assert.equal(targetVersionForDate({ targetHistory: held }, '2026-11-20')?.w[0][2], 400);
+    // the next poll (same stored history) keeps the old version
+    const afterPoll = mergeKnownTargetVersions(trimmed, held, true);
+    assert.equal(targetVersionForDate({ targetHistory: afterPoll }, '2026-11-05')?.w[0][2], 500);
+    // a changed stored history: the server copy alone (the client then fetches the whole history)
+    assert.deepEqual(mergeKnownTargetVersions(trimmed, held, false), trimmed);
   });
 });

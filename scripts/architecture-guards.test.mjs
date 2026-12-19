@@ -99,6 +99,14 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
     assert.ok(/trainee_logged_foods_cache/.test(sql) && /p_min_age_seconds/.test(sql), 'the logged-food list must be cached per trainee with a minimum rebuild age');
   });
 
+  it('the app revalidates logged foods by content and gets deltas (FOT: a row write must not resend the list)', () => {
+    const sql = readRepoFile('supabase/migrations/20261219_logged_foods_delta.sql');
+    assert.ok(/spot_logged_rows_hash/.test(sql) && /out_stamp := c_content/.test(sql), 'the stamp must be a hash of the list content, not the row xmin');
+    assert.ok(/'upsert'/.test(sql) && /'removed'/.test(sql) && /prev_rows/.test(sql), 'a changed list must be sent as a delta to the previous version');
+    const client = stripComments(readRepoFile('src/lib/loggedFoodsClient.ts'));
+    assert.ok(client.includes("qs.set('delta', '1')"), 'the client must ask for deltas');
+  });
+
   it('coach-alerts only loads full db state inside save-preferences and never calls updateServerDbState()', () => {
     const code = stripComments(readRepoFile('src/app/api/push/coach-alerts/route.ts'));
     assert.equal(

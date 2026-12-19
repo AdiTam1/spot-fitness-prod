@@ -1,6 +1,7 @@
 import { beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  LOGGED_FOODS_FULL_REFRESH_MS,
   LOGGED_FOODS_TTL_MS,
   addLoggedItemsToCache,
   clearLoggedFoodsCache,
@@ -51,7 +52,7 @@ describe('loggedFoodsClient', () => {
 
     t += 2;
     const b = await loadLoggedFoods('u1', 'u1', { now, fetchImpl: f.impl });
-    assert.deepEqual(f.calls[1], '/api/food/logged?since=s1');
+    assert.deepEqual(f.calls[1], '/api/food/logged?since=s1&delta=1');
     assert.equal(b?.items[0].n, 'ביצה', 'unchanged keeps the cached items');
     assert.equal(b?.fetchedAt, t);
   });
@@ -65,6 +66,51 @@ describe('loggedFoodsClient', () => {
     const b = await loadLoggedFoods('u1', 'u1', { force: true, fetchImpl: f.impl });
     assert.deepEqual(b?.items.map((e) => e.n), ['לחם']);
     assert.equal(b?.stamp, 's2');
+  });
+
+  it('a delta replaces only the foods it names (FOT: a meal save moves a few rows, not the list)', async () => {
+    const f = fakeFetch([
+      { stamp: 's1', items: [entry('ביצה'), entry('לחם'), entry('גבינה')] },
+      { stamp: 's2', base: 's1', upsert: [entry('ביצה', { c: 5, d: '2026-12-18' }), entry('טונה')], remove: ['n:ביצה', 'n:גבינה'] },
+    ]);
+    await loadLoggedFoods('u1', 'u1', { fetchImpl: f.impl });
+    const b = await loadLoggedFoods('u1', 'u1', { force: true, fetchImpl: f.impl });
+    assert.match(f.calls[1], /since=s1&delta=1$/);
+    assert.equal(b?.stamp, 's2');
+    assert.deepEqual(b?.items.map((e) => e.n).sort(), ['ביצה', 'טונה', 'לחם'].sort());
+    assert.equal(b?.items.find((e) => e.n === 'ביצה')?.c, 5);
+    assert.equal(readLoggedFoodsCache('u1', 'u1')?.stamp, 's2');
+  });
+
+  it('a delta made from another version is not applied; the next request asks for the whole list', async () => {
+    const f = fakeFetch([
+      { stamp: 's1', items: [entry('ביצה')] },
+      { stamp: 's3', base: 's2', upsert: [entry('טונה')], remove: [] },
+      { stamp: 's3', items: [entry('טונה')] },
+    ]);
+    await loadLoggedFoods('u1', 'u1', { fetchImpl: f.impl });
+    const b = await loadLoggedFoods('u1', 'u1', { force: true, fetchImpl: f.impl });
+    assert.deepEqual(b?.items.map((e) => e.n), ['ביצה'], 'kept as it was');
+    const c = await loadLoggedFoods('u1', 'u1', { fetchImpl: f.impl });
+    assert.equal(f.calls[2], '/api/food/logged', 'no since, no delta');
+    assert.deepEqual(c?.items.map((e) => e.n), ['טונה']);
+  });
+
+  it('once the last whole list is a day old, no delta is asked for', async () => {
+    let t = 5_000_000;
+    const now = () => t;
+    const f = fakeFetch([
+      { stamp: 's1', items: [entry('ביצה')] },
+      { stamp: 's2', base: 's1', upsert: [], remove: [] },
+      { stamp: 's3', items: [entry('לחם')] },
+    ]);
+    await loadLoggedFoods('u1', 'u1', { now, fetchImpl: f.impl });
+    t += LOGGED_FOODS_TTL_MS + 1;
+    await loadLoggedFoods('u1', 'u1', { now, fetchImpl: f.impl });
+    t += LOGGED_FOODS_FULL_REFRESH_MS;
+    const c = await loadLoggedFoods('u1', 'u1', { now, fetchImpl: f.impl });
+    assert.equal(f.calls[2], '/api/food/logged?since=s2');
+    assert.deepEqual(c?.items.map((e) => e.n), ['לחם']);
   });
 
   it('a coach sends traineeId; the cache is per viewer and trainee', async () => {

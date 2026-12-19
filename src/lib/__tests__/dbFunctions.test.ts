@@ -301,15 +301,15 @@ describe('get_trainee_logged_foods / search_trainee_logged_foods (logged-food se
   after(async () => {
     if (enabled) await q('delete from trainees where id = $1', [id]);
   });
-  const call = async (tid: string, since: string | null = null, minAge = 600) =>
-    (await q('select get_trainee_logged_foods($1, $2, $3) as r', [tid, since, minAge])).rows[0].r;
-  const builtAt = async () => (await q('select built_at from trainee_logged_foods_cache where trainee_id = $1', [id])).rows[0]?.built_at;
+  const call = async (tid: string, since: string | null = null, minAge = 600, delta = false) =>
+    (await q('select get_trainee_logged_foods($1, $2, $3, $4) as r', [tid, since, minAge, delta])).rows[0].r;
+  const builtAt = async () => (await q('select built_at::text as b from trainee_logged_foods_cache where trainee_id = $1', [id])).rows[0]?.b;
 
   it('returns the same grouped rows as the TypeScript twin (loggedFoodRowsFromLogs)', async () => {
     const { loggedFoodsFixtureLogs } = await import('./fixtures/loggedFoodsFixture');
     const { loggedFoodRowsFromLogs, buildLoggedFoodIndex } = await import('@/lib/loggedFoodIndex');
     const r = await call(id);
-    assert.match(String(r.stamp), /^\d+$/);
+    assert.match(String(r.stamp), /^[0-9a-f]{32}$/, 'a hash of the list content');
     const norm = (rows: Array<Record<string, unknown>>) =>
       rows
         .map((x): Record<string, unknown> => ({ ...x, grams: Number(x.grams), calories: Number(x.calories), protein: Number(x.protein), carbs: Number(x.carbs), fat: Number(x.fat), uses: Number(x.uses) }))
@@ -327,11 +327,41 @@ describe('get_trainee_logged_foods / search_trainee_logged_foods (logged-food se
     // changed, but the copy is younger than 10 minutes: no rebuild, same stamp
     assert.deepEqual(await call(id, first.stamp), { stamp: first.stamp, unchanged: true });
     assert.equal(String(await builtAt()), String(t1));
-    // with no minimum age the change rebuilds the copy and the stamp moves
-    const fresh = await call(id, first.stamp, 0);
-    assert.notEqual(fresh.stamp, first.stamp);
-    assert.ok(Array.isArray(fresh.rows));
-    assert.deepEqual(await call(id, fresh.stamp, 0), { stamp: fresh.stamp, unchanged: true }, 'unchanged row: no rebuild even at age 0');
+    // with no minimum age the change rebuilds the copy, but the list did not change: the stamp stays (FOT)
+    assert.deepEqual(await call(id, first.stamp, 0), { stamp: first.stamp, unchanged: true });
+    assert.notEqual(String(await builtAt()), String(t1), 'rebuilt');
+    assert.deepEqual(await call(id, first.stamp, 0), { stamp: first.stamp, unchanged: true }, 'unchanged row: no rebuild even at age 0');
+  });
+
+  it('a changed list comes as a delta to the previous version; applied, it equals the whole list', async () => {
+    const { buildLoggedFoodIndex, loggedFoodDeltaFromRows, applyLoggedFoodDelta } = await import('@/lib/loggedFoodIndex');
+    const { item } = await import('./fixtures/loggedFoodsFixture');
+    const before = await call(id);
+    const beforeIndex = buildLoggedFoodIndex(before.rows);
+    // a new food, and one more use of a food already in the list (its count and last date change)
+    await q(
+      `update trainees set logs = jsonb_set(logs, '{2026-12-01}', $2::jsonb, true) where id = $1`,
+      [id, JSON.stringify({ meals: { dinner: { items: [item('טונה במים', 80, 110), item('לחם מלא', 30, 250)] } } })]
+    );
+    const d = await call(id, before.stamp, 0, true);
+    assert.equal(d.base, before.stamp);
+    assert.notEqual(d.stamp, before.stamp);
+    assert.ok(Array.isArray(d.upsert) && Array.isArray(d.removed));
+    assert.ok(d.upsert.length < before.rows.length, 'only the changed foods');
+    const names = d.upsert.map((r: { name: string }) => r.name);
+    assert.ok(names.includes('טונה במים') && names.includes('לחם מלא'), names.join(','));
+    const full = await call(id, null, 0);
+    const delta = loggedFoodDeltaFromRows(d.upsert, d.removed);
+    assert.deepEqual(applyLoggedFoodDelta(beforeIndex, delta), buildLoggedFoodIndex(full.rows));
+    // without p_delta, or from an older stamp: the whole list
+    assert.ok(Array.isArray((await call(id, before.stamp, 0)).rows));
+    assert.ok(Array.isArray((await call(id, 'not-a-stamp', 0, true)).rows));
+    // a removed food is reported in 'removed'
+    const mid = await call(id);
+    await q(`update trainees set logs = logs - '2026-12-01' where id = $1`, [id]);
+    const d2 = await call(id, mid.stamp, 0, true);
+    assert.ok(d2.removed.some((r: { name: string }) => r.name === 'טונה במים'));
+    assert.deepEqual(applyLoggedFoodDelta(buildLoggedFoodIndex(mid.rows), loggedFoodDeltaFromRows(d2.upsert, d2.removed)), buildLoggedFoodIndex((await call(id, null, 0)).rows));
   });
 
   it('search filters the cached copy in the database with the stems; ranking stays in TypeScript', async () => {

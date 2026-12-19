@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { authenticateActiveSession } from '@/lib/liveAuth';
 import { checkRateLimit, sanitizeText } from '@/lib/serverAuth';
 import { authorizeTraineeAiTargetOnServer, getTraineeLoggedFoods } from '@/lib/serverStore';
-import { buildLoggedFoodIndex } from '@/lib/loggedFoodIndex';
+import { buildLoggedFoodIndex, loggedFoodDeltaFromRows } from '@/lib/loggedFoodIndex';
 import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 
 export const runtime = 'nodejs';
@@ -10,11 +10,13 @@ export const dynamic = 'force-dynamic';
 export const fetchCache = 'force-no-store';
 
 /**
- * GET /api/food/logged?traineeId=<id>&since=<stamp>
+ * GET /api/food/logged?traineeId=<id>&since=<stamp>&delta=1
  * Every distinct food the trainee ever logged, as a compact index the client caches and searches locally.
  * - The database builds the list and keeps it per trainee (rebuilt at most every 10 minutes, only after a change);
  *   this route never reads the trainee row.
- * - since = the stamp the client holds: same list -> { stamp, unchanged: true } (a few bytes).
+ * - since = the stamp the client holds (a hash of the list's content): same list -> { stamp, unchanged: true }.
+ * - delta=1 and since = the previous version -> { stamp, base, upsert, remove }: only the foods that changed.
+ *   Anything else -> the whole list.
  * - A trainee reads only their own list; a coach/admin only a trainee they may access.
  * - RPC missing / DB failure -> { items: [], unavailable: true } with 200, so the drawer search keeps working.
  */
@@ -50,7 +52,7 @@ export const GET = withTelemetryHandler('/api/food/logged', async (request: Next
   }
 
   const since = sanitizeText(params.get('since') || '', 64) || null;
-  const result = await getTraineeLoggedFoods(traineeId, since);
+  const result = await getTraineeLoggedFoods(traineeId, since, params.get('delta') === '1');
   const noStore = { 'Cache-Control': 'private, no-store' };
   switch (result.status) {
     case 'unchanged':
@@ -60,6 +62,14 @@ export const GET = withTelemetryHandler('/api/food/logged', async (request: Next
         { stamp: result.stamp, items: buildLoggedFoodIndex(result.rows) },
         { headers: noStore }
       );
+    case 'delta': {
+      // only what changed since the caller's version (usually a few rows after a meal save)
+      const delta = loggedFoodDeltaFromRows(result.upsert, result.removed);
+      return NextResponse.json(
+        { stamp: result.stamp, base: result.base, upsert: delta.upsert, remove: delta.remove },
+        { headers: noStore }
+      );
+    }
     case 'not_found':
       return NextResponse.json({ error: 'המתאמן לא נמצא' }, { status: 404 });
     default:

@@ -3,14 +3,17 @@
  *
  * Cost model (Vercel FOT / function invocations / DB):
  * - The index is cached in localStorage per viewer + trainee, so opening the drawer or typing never hits the network.
- * - At most one revalidation every LOGGED_FOODS_TTL_MS per trainee, sent with `since=<stamp>`: an unchanged diary
- *   answers with a few bytes and the database does not rebuild anything.
+ * - At most one revalidation every LOGGED_FOODS_TTL_MS per trainee, sent with `since=<stamp>`. The stamp is a hash of
+ *   the list's content, so writes that do not touch it (steps, water, chat...) answer { unchanged } (a few bytes).
+ * - With `delta=1` (while the last whole list is under a day old) a changed list comes as a delta: only the foods that
+ *   changed, each rebuilt from all its rows. Once a day, and whenever the delta does not fit, the whole list replaces
+ *   the cached index (never merged), so a food removed from the diary leaves the search.
  * - In-flight requests are shared, so several drawers / remounts never send two requests.
- * - The server answer REPLACES the cached index (never merged): a food removed from the diary leaves the search.
  * - After a save the app adds the new items locally (addLoggedItemsToCache), so they are searchable at once, offline too.
  */
 import {
   addItemsToLoggedFoodIndex,
+  applyLoggedFoodDelta,
   parseLoggedFoodIndex,
   type LoggedFoodEntry,
 } from '@/lib/loggedFoodIndex';
@@ -19,9 +22,14 @@ import type { UserFoodHistoryItem } from '@/types/nutrition';
 export const LOGGED_FOODS_TTL_MS = 15 * 60 * 1000;
 const KEY_PREFIX = 'spot_logged_foods_v1:';
 
+/** A delta is asked for only while the last whole list is younger than this (bounds any drift, e.g. a local guess). */
+export const LOGGED_FOODS_FULL_REFRESH_MS = 24 * 60 * 60 * 1000;
+
 export interface LoggedFoodsCache {
   stamp: string;
   fetchedAt: number;
+  /** When the last whole list arrived (0 = unknown: the next answer must be a whole list). */
+  fullAt?: number;
   items: LoggedFoodEntry[];
 }
 
@@ -54,7 +62,12 @@ export function readLoggedFoodsCache(viewerId: string, traineeId: string): Logge
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<LoggedFoodsCache>;
     if (typeof parsed?.stamp !== 'string' || typeof parsed?.fetchedAt !== 'number') return null;
-    const value: LoggedFoodsCache = { stamp: parsed.stamp, fetchedAt: parsed.fetchedAt, items: parseLoggedFoodIndex(parsed.items) };
+    const value: LoggedFoodsCache = {
+      stamp: parsed.stamp,
+      fetchedAt: parsed.fetchedAt,
+      fullAt: typeof parsed.fullAt === 'number' ? parsed.fullAt : 0,
+      items: parseLoggedFoodIndex(parsed.items),
+    };
     memory.set(key, value);
     return value;
   } catch {
@@ -110,16 +123,27 @@ export function loadLoggedFoods(
   const doFetch: FetchLike = opts.fetchImpl ?? ((input, init) => fetch(input, init));
   const qs = new URLSearchParams();
   if (opts.asCoach) qs.set('traineeId', traineeId);
-  if (cached?.stamp) qs.set('since', cached.stamp);
+  if (cached?.stamp) {
+    qs.set('since', cached.stamp);
+    if ((cached.fullAt || 0) > 0 && now() - (cached.fullAt || 0) < LOGGED_FOODS_FULL_REFRESH_MS) qs.set('delta', '1');
+  }
   const url = `/api/food/logged${qs.toString() ? `?${qs}` : ''}`;
 
   const p = doFetch(url, { credentials: 'same-origin', cache: 'no-store' })
     .then(async (res) => {
       if (!res.ok) return cached;
-      const body = (await res.json()) as { stamp?: unknown; unchanged?: unknown; items?: unknown; unavailable?: unknown };
+      const body = (await res.json()) as {
+        stamp?: unknown;
+        unchanged?: unknown;
+        items?: unknown;
+        unavailable?: unknown;
+        base?: unknown;
+        upsert?: unknown;
+        remove?: unknown;
+      };
       // RPC not deployed / DB hiccup: keep what we have and try again after the TTL
       if (body?.unavailable) {
-        const kept: LoggedFoodsCache = cached ? { ...cached, fetchedAt: now() } : { stamp: '', fetchedAt: now(), items: [] };
+        const kept: LoggedFoodsCache = cached ? { ...cached, fetchedAt: now() } : { stamp: '', fetchedAt: now(), fullAt: 0, items: [] };
         memory.set(key, kept);
         return kept;
       }
@@ -129,7 +153,22 @@ export function loadLoggedFoods(
         writeCache(viewerId, traineeId, fresh);
         return fresh;
       }
-      const fresh: LoggedFoodsCache = { stamp, fetchedAt: now(), items: parseLoggedFoodIndex(body?.items) };
+      if (typeof body?.base === 'string') {
+        // a delta only applies on top of the version it was made from; otherwise ask for the whole list next time
+        if (!cached || body.base !== cached.stamp || !Array.isArray(body.remove)) {
+          const reset: LoggedFoodsCache = cached ? { ...cached, stamp: '', fullAt: 0, fetchedAt: 0 } : { stamp: '', fetchedAt: 0, fullAt: 0, items: [] };
+          writeCache(viewerId, traineeId, reset);
+          return reset;
+        }
+        const items = applyLoggedFoodDelta(cached.items, {
+          upsert: parseLoggedFoodIndex(body.upsert),
+          remove: body.remove.filter((k): k is string => typeof k === 'string'),
+        });
+        const next: LoggedFoodsCache = { ...cached, stamp, fetchedAt: now(), items };
+        writeCache(viewerId, traineeId, next);
+        return next;
+      }
+      const fresh: LoggedFoodsCache = { stamp, fetchedAt: now(), fullAt: now(), items: parseLoggedFoodIndex(body?.items) };
       writeCache(viewerId, traineeId, fresh);
       return fresh;
     })
@@ -142,8 +181,9 @@ export function loadLoggedFoods(
 }
 
 /**
- * Optimistic add after a meal is saved. The stamp is kept: the next revalidation sees a changed row and replaces the
- * whole index with the server's, so a local guess never outlives the TTL.
+ * Optimistic add after a meal is saved. The stamp is kept: the next revalidation brings the server's version of every
+ * food the save touched (a delta for those keys, or the whole list), so the guess is replaced; one the server never
+ * confirms lasts at most until the daily full refresh (LOGGED_FOODS_FULL_REFRESH_MS).
  */
 export function addLoggedItemsToCache(viewerId: string, traineeId: string, date: string, items: unknown): LoggedFoodsCache | null {
   const cached = readLoggedFoodsCache(viewerId, traineeId);

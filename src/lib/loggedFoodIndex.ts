@@ -248,7 +248,8 @@ export function buildLoggedFoodIndex(rows: unknown[], max = LOGGED_FOODS_MAX): L
 
 /**
  * Adds the items just saved to a cached index (the app calls this after a save, so a food is findable at once and
- * offline). The next server answer replaces the whole list, so a later delete is not kept alive by this.
+ * offline). A later server answer (the whole list, or a delta that touches this key) replaces the guess; a guess the
+ * server never confirms lives at most until the daily full refresh (loggedFoodsClient).
  */
 export function addItemsToLoggedFoodIndex(index: LoggedFoodEntry[], date: string, items: unknown): LoggedFoodEntry[] {
   if (!DATE_KEY_RE.test(date)) return index;
@@ -260,6 +261,41 @@ export function addItemsToLoggedFoodIndex(index: LoggedFoodEntry[], date: string
     byKey.set(a.k, prev ? { ...(a.d >= prev.d ? a : prev), c: prev.c + a.c } : a);
   }
   return Array.from(byKey.values())
+    .sort(compareEntries)
+    .slice(0, LOGGED_FOODS_MAX);
+}
+
+/** What changed since the client's version: entries to put in, keys to take out first (see applyLoggedFoodDelta). */
+export interface LoggedFoodDelta {
+  upsert: LoggedFoodEntry[];
+  remove: string[];
+}
+
+/**
+ * Turns the database's delta (get_trainee_logged_foods with p_delta) into index terms. The database sends, for every
+ * food key that changed, ALL its current rows (`upsertRows`) and all its previous ones (`removedRows`, name +
+ * catalogId), so each changed key is dropped and rebuilt from its rows: counts stay exact when rows share a key.
+ */
+export function loggedFoodDeltaFromRows(upsertRows: unknown[], removedRows: unknown[]): LoggedFoodDelta {
+  const upsert = buildLoggedFoodIndex(Array.isArray(upsertRows) ? upsertRows : []);
+  const remove = new Set(upsert.map((e) => e.k));
+  for (const raw of Array.isArray(removedRows) ? removedRows : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const r = raw as Record<string, unknown>;
+    const name = cleanLoggedFoodName(r.name);
+    const cid = typeof r.catalogId === 'string' && r.catalogId ? r.catalogId.slice(0, 120) : null;
+    if (!name && !cid) continue;
+    remove.add(loggedFoodKey(name, cid));
+  }
+  return { upsert, remove: Array.from(remove) };
+}
+
+export function applyLoggedFoodDelta(index: LoggedFoodEntry[], delta: LoggedFoodDelta): LoggedFoodEntry[] {
+  const drop = new Set(delta.remove);
+  for (const e of delta.upsert) drop.add(e.k);
+  return index
+    .filter((e) => !drop.has(e.k))
+    .concat(delta.upsert)
     .sort(compareEntries)
     .slice(0, LOGGED_FOODS_MAX);
 }

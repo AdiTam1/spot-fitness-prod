@@ -159,7 +159,13 @@ import {
   trackClientEvent,
 } from '@/lib/telemetry/clientTracker';
 import { normalizeHhMmTime } from '@/lib/numericInput';
-import { applyTargetHistory, israelTodayKey, type TargetEffectiveFrom } from '@/lib/targetHistory';
+import {
+  applyTargetHistory,
+  israelTodayKey,
+  mergeKnownTargetVersions,
+  type TargetEffectiveFrom,
+  type TargetVersion,
+} from '@/lib/targetHistory';
 import {
   PushDeepLinkTarget,
   getAndroidPushStatus,
@@ -694,6 +700,34 @@ export default function HomePage() {
   // `fullHistory`: one fetch of the trainee's whole log (the "load older" action). Polling always stays on the 14-day
   // window; the older days this client already holds are kept by the merge below (Vercel FOT: a full-history poll
   // re-sent every day ever logged on each change).
+  // Trainee only: the whole stored target history (a few KB). Asked when the stored history changed while this client
+  // holds days older than the window, so those days pick up the versions that now cover them.
+  const targetHistoryFetchRef = useRef(false);
+  const refreshTraineeTargetHistory = useCallback(async (traineeId: string): Promise<void> => {
+    if (targetHistoryFetchRef.current) return;
+    targetHistoryFetchRef.current = true;
+    try {
+      const res = await fetch(`/api/data?targetHistory=1&t=${Date.now()}`, {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+      });
+      if (!res.ok) return;
+      const json = (await res.json().catch(() => null)) as { targetHistory?: TargetVersion[]; targetHistorySig?: string } | null;
+      if (!json || !Array.isArray(json.targetHistory)) return;
+      setTrainees((prev) =>
+        prev.map((t) =>
+          t.id === traineeId
+            ? { ...t, targetHistory: json.targetHistory, targetHistorySig: json.targetHistorySig || undefined }
+            : t
+        )
+      );
+    } catch {
+      // the next poll tries again
+    } finally {
+      targetHistoryFetchRef.current = false;
+    }
+  }, []);
+
   const fetchAuthorizedData = useCallback(async (opts?: { force?: boolean; includeDate?: string; fullHistory?: boolean }): Promise<void> => {
     const includeDateParam =
       opts?.includeDate && /^\d{4}-\d{2}-\d{2}$/.test(opts.includeDate)
@@ -886,7 +920,17 @@ export default function HomePage() {
                   ? String((remoteData.olderLogsInfo as { cutoffDateIso?: string }).cutoffDateIso || '')
                   : '';
               const keepOlderDays = traineeFullHistoryLoadedRef.current && Boolean(windowCutoff);
-              if (isTraineeRole && (loadedIncludeDatesRef.current.size > 0 || keepOlderDays)) {
+              const holdsOlderDays = loadedIncludeDatesRef.current.size > 0 || keepOlderDays;
+              if (isTraineeRole && holdsOlderDays) {
+                // the answer's target history is trimmed to its own days; a changed stored history may also change
+                // the versions of the older days this client holds, so fetch it whole once
+                const prevSelf = traineesRef.current.find((p) => p.id === actorIdAtFetch);
+                const remoteSelf = (remoteData.trainees as TraineeProfile[]).find((p) => p && p.id === actorIdAtFetch);
+                if (prevSelf && remoteSelf && (prevSelf.targetHistorySig || '') !== (remoteSelf.targetHistorySig || '')) {
+                  void refreshTraineeTargetHistory(remoteSelf.id);
+                }
+              }
+              if (isTraineeRole && holdsOlderDays) {
                 const prevById = new Map(prev.map((p) => [p.id, p]));
                 mergedRoster = mergedRoster.map((rt) => {
                   const pt = prevById.get(rt.id);
@@ -902,7 +946,14 @@ export default function HomePage() {
                   if (keepOlderDays) {
                     for (const d of Object.keys(pt.logs || {})) if (d < windowCutoff) keep(d);
                   }
-                  return augmentedLogs ? { ...rt, logs: augmentedLogs } : rt;
+                  // keep the plan versions of those older days while the stored history is the same one
+                  const mergedHistory = mergeKnownTargetVersions(
+                    rt.targetHistory,
+                    pt.targetHistory,
+                    (rt.targetHistorySig || '') === (pt.targetHistorySig || '')
+                  );
+                  const withHistory = mergedHistory !== rt.targetHistory ? { targetHistory: mergedHistory } : {};
+                  return augmentedLogs || mergedHistory !== rt.targetHistory ? { ...rt, ...withHistory, ...(augmentedLogs ? { logs: augmentedLogs } : {}) } : rt;
                 });
               }
               return freshPending.length > 0 && actorIdAtFetch
@@ -1020,7 +1071,7 @@ export default function HomePage() {
         inFlightDataFetchRef.current = null;
       }
     }
-  }, [clearAllClientSessionState, flushPendingOutboxNow]);
+  }, [clearAllClientSessionState, flushPendingOutboxNow, refreshTraineeTargetHistory]);
 
   useEffect(() => {
     fetchAuthorizedDataRef.current = fetchAuthorizedData;
@@ -3950,23 +4001,36 @@ export default function HomePage() {
           return false;
         }
         if (!res.ok) return false;
-        const json = (await res.json()) as { date?: string; dayLog?: TraineeProfile['logs'][string] | null };
+        const json = (await res.json()) as {
+          date?: string;
+          dayLog?: TraineeProfile['logs'][string] | null;
+          targetVersion?: TargetVersion | null;
+          targetHistorySig?: string;
+        };
         const dayLog = json.dayLog;
-        if (json.date === dateIso && dayLog) {
+        const heldSig = traineesRef.current.find((t) => t.id === me.id)?.targetHistorySig || '';
+        const sameHistory = (json.targetHistorySig || '') === heldSig;
+        if (json.date === dateIso && (dayLog || (sameHistory && json.targetVersion))) {
           setTrainees((prev) =>
-            prev.map((t) =>
-              t.id === me.id && !t.logs?.[dateIso]
-                ? { ...t, logs: { ...(t.logs || {}), [dateIso]: dayLog } }
-                : t
-            )
+            prev.map((t) => {
+              if (t.id !== me.id) return t;
+              const withDay = dayLog && !t.logs?.[dateIso] ? { logs: { ...(t.logs || {}), [dateIso]: dayLog } } : {};
+              // the version in force that day, so the old day shows its own targets (null = the live plan)
+              const withVersion =
+                sameHistory && json.targetVersion
+                  ? { targetHistory: mergeKnownTargetVersions([json.targetVersion], t.targetHistory, true) }
+                  : {};
+              return { ...t, ...withDay, ...withVersion };
+            })
           );
         }
+        if (json.date === dateIso && !sameHistory) void refreshTraineeTargetHistory(me.id);
         return json.date === dateIso;
       } catch {
         return false;
       }
     },
-    [fetchAuthorizedData]
+    [fetchAuthorizedData, refreshTraineeTargetHistory]
   );
 
   // סנכרון משימות AI פתוחות ב-localStorage וניקוי אוטומטי כשמשימות הסתיימו בשרת

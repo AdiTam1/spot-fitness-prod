@@ -59,6 +59,7 @@ FILES=(
   supabase/migrations/20261209_coach_alert_queue.sql
   supabase/migrations/20261210_trainee_saved_meal_texts.sql
   supabase/migrations/20261218_trainee_logged_foods.sql
+  supabase/migrations/20261219_logged_foods_delta.sql
 )
 for f in "${FILES[@]}"; do
   out=$(PGOPTIONS="-c search_path=public,extensions" "${P[@]}" -d "$DB" -f "$ROOT/$f" 2>&1) \

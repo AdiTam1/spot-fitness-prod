@@ -349,3 +349,35 @@ export function trimTargetHistoryFrom(
   const out = history.filter((v) => v.until >= fromDate);
   return out;
 }
+
+/**
+ * A short signature of the whole stored history (FNV-1a over its JSON). The server sends it with every trimmed copy,
+ * so a client can tell whether versions it already holds for older days are still the stored ones.
+ */
+export function targetHistorySignature(history: TargetVersion[] | undefined): string {
+  if (!Array.isArray(history) || history.length === 0) return '';
+  const text = JSON.stringify(history);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `${history.length}-${h.toString(36)}`;
+}
+
+/**
+ * Merges the versions a client holds with a fresh (trimmed) copy from the server. Only when both come from the same
+ * stored history (`sameHistory`, by signature): then the union is still a true subset of it, and every held day keeps
+ * the version that covers it. Otherwise the server's copy alone.
+ */
+export function mergeKnownTargetVersions(
+  serverHistory: TargetVersion[] | undefined,
+  heldHistory: TargetVersion[] | undefined,
+  sameHistory: boolean
+): TargetVersion[] | undefined {
+  if (!sameHistory || !Array.isArray(heldHistory) || heldHistory.length === 0) return serverHistory;
+  const byUntil = new Map<string, TargetVersion>();
+  for (const v of heldHistory) if (v && isDateKey(v.until)) byUntil.set(v.until, v);
+  for (const v of Array.isArray(serverHistory) ? serverHistory : []) if (v && isDateKey(v.until)) byUntil.set(v.until, v);
+  return Array.from(byUntil.values()).sort((a, b) => (a.until < b.until ? -1 : a.until > b.until ? 1 : 0));
+}

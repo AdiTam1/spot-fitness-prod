@@ -31,11 +31,13 @@ import {
   redactWebPushSubscriptions,
   sanitizeTraineeForClient,
   sanitizeTraineeForRosterList,
+  trimTargetHistoryForLogs,
   trimTraineeLogsToWindow,
 } from '@/lib/traineeSanitize';
 export {
   sanitizeTraineeForClient,
   sanitizeTraineeForRosterList,
+  trimTargetHistoryForLogs,
   trimTraineeLogsToWindow,
 };
 export type { OlderLogsInfo };
@@ -761,9 +763,11 @@ export async function getTraineeSavedMealTexts(traineeId: string): Promise<Saved
  */
 export async function getTraineeLoggedFoods(
   traineeId: string,
-  since?: string | null
+  since?: string | null,
+  delta = false
 ): Promise<TraineeLoggedFoodsResult> {
-  if (isSupabaseConfigured) return loadTraineeLoggedFoodsFromSupabase(traineeId, since);
+  // local store: no previous version is kept, so a changed diary always gets the whole list
+  if (isSupabaseConfigured) return loadTraineeLoggedFoodsFromSupabase(traineeId, since, delta);
   const t = await getSingleTraineeFromServer(traineeId);
   if (!t) return { status: 'not_found' };
   const stamp = createHash('sha1').update(JSON.stringify(t.logs ?? {})).digest('hex').slice(0, 16);
@@ -1242,7 +1246,10 @@ function withTargetHistory(
   next: TraineeProfile,
   opts: UpdateTraineeAtomicOptions | undefined
 ): TraineeProfile {
-  return applyTargetHistory(prev, next, opts?.targetsEffectiveFrom, israelTodayKey());
+  // The history is server-owned: whatever the updater returned (e.g. a client's trimmed copy) is ignored, and only
+  // applyTargetHistory changes it. The signature is transport only and never stored.
+  const { targetHistorySig: _sig, ...rest } = next;
+  return applyTargetHistory(prev, { ...rest, targetHistory: prev.targetHistory }, opts?.targetsEffectiveFrom, israelTodayKey());
 }
 
 export async function updateTraineeAtomic(

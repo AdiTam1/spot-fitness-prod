@@ -1,4 +1,4 @@
-import { isDateKey, israelTodayKey, shiftDateKey, trimTargetHistoryFrom } from '@/lib/targetHistory';
+import { isDateKey, israelTodayKey, shiftDateKey, targetHistorySignature, trimTargetHistoryFrom } from '@/lib/targetHistory';
 import type {
   MealChatSummary,
   TraineeFcmTokenEntry,
@@ -47,6 +47,23 @@ export function redactWebPushSubscriptions(
   }));
 }
 
+/**
+ * Target history for a payload: only the versions that can cover the days in it and every day from the window start
+ * (default: the last 14 days). Older days the
+ * client holds keep their versions on the client (dayOnly sends each one; see mergeKnownTargetVersions).
+ */
+export function trimTargetHistoryForLogs(
+  history: TraineeProfile['targetHistory'],
+  logs: TraineeProfile['logs'] | undefined,
+  windowStartDate?: string
+): TraineeProfile['targetHistory'] {
+  const dateKeys = Object.keys(logs || {}).filter(isDateKey).sort();
+  // every day from the window start on (empty ones too) must find its version in the copy
+  const windowStart = windowStartDate && isDateKey(windowStartDate) ? windowStartDate : shiftDateKey(israelTodayKey(), -14);
+  const historyFrom = dateKeys.length > 0 && dateKeys[0] < windowStart ? dateKeys[0] : windowStart;
+  return trimTargetHistoryFrom(history, historyFrom);
+}
+
 export function sanitizeTraineeForClient(
   trainee: TraineeProfile
 ): TraineeProfile {
@@ -60,6 +77,11 @@ export function sanitizeTraineeForClient(
   } = trainee;
   return {
     ...publicFields,
+    // signature of the WHOLE stored history, so a client holding a trimmed copy can tell whether the versions it keeps
+    // for older days are still the stored ones (see mergeKnownTargetVersions)
+    ...(publicFields.targetHistory && publicFields.targetHistory.length > 0
+      ? { targetHistorySig: targetHistorySignature(publicFields.targetHistory) }
+      : {}),
     password: '',
     pendingAiJobs: normalizePendingAiJobs(publicFields.pendingAiJobs).jobs,
     fcmTokens: redactFcmTokens(publicFields.fcmTokens),
@@ -147,11 +169,7 @@ export function sanitizeTraineeForRosterList(
       })
     : base.pendingAiJobs;
 
-  // target history: only the versions that can cover the days in this payload (or the last 14 days)
-  const dateKeys = Object.keys(slimLogs).filter(isDateKey).sort();
-  const windowStart = shiftDateKey(israelTodayKey(), -14);
-  const historyFrom = dateKeys.length > 0 && dateKeys[0] < windowStart ? dateKeys[0] : windowStart;
-  const slimTargetHistory = trimTargetHistoryFrom(base.targetHistory, historyFrom);
+  const slimTargetHistory = trimTargetHistoryForLogs(base.targetHistory, slimLogs);
 
   return {
     ...base,

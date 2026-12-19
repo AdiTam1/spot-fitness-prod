@@ -1459,6 +1459,7 @@ export async function loadTraineeSavedMealTextsFromSupabase(traineeId: string): 
 export type TraineeLoggedFoodsResult =
   | { status: 'unchanged'; stamp: string }
   | { status: 'ok'; stamp: string; rows: unknown[] }
+  | { status: 'delta'; stamp: string; base: string; upsert: unknown[]; removed: unknown[] }
   | { status: 'not_found' }
   | { status: 'unavailable' };
 let loggedFoodsRpcMissingUntil = 0;
@@ -1475,19 +1476,33 @@ const markLoggedFoodsRpcMissing = (code?: string) => {
  */
 export async function loadTraineeLoggedFoodsFromSupabase(
   traineeId: string,
-  since?: string | null
+  since?: string | null,
+  delta = false
 ): Promise<TraineeLoggedFoodsResult> {
   if (!supabase || Date.now() < loggedFoodsRpcMissingUntil) return { status: 'unavailable' };
   try {
-    const { data, error } = await supabase.rpc('get_trainee_logged_foods', { p_id: traineeId, p_since: since || null });
+    const { data, error } = await supabase.rpc('get_trainee_logged_foods', {
+      p_id: traineeId,
+      p_since: since || null,
+      p_delta: Boolean(delta && since),
+    });
     if (error) {
       markLoggedFoodsRpcMissing(error.code);
       return { status: 'unavailable' };
     }
     if (data == null) return { status: 'not_found' };
-    const payload = data as { stamp?: unknown; rows?: unknown; unchanged?: unknown };
+    const payload = data as { stamp?: unknown; rows?: unknown; unchanged?: unknown; base?: unknown; upsert?: unknown; removed?: unknown };
     const stamp = String(payload.stamp ?? '');
     if (payload.unchanged === true) return { status: 'unchanged', stamp };
+    if (typeof payload.base === 'string' && Array.isArray(payload.upsert)) {
+      return {
+        status: 'delta',
+        stamp,
+        base: payload.base,
+        upsert: payload.upsert,
+        removed: Array.isArray(payload.removed) ? payload.removed : [],
+      };
+    }
     return { status: 'ok', stamp, rows: Array.isArray(payload.rows) ? payload.rows : [] };
   } catch {
     return { status: 'unavailable' };

@@ -181,7 +181,7 @@ describe('GET ?dayOnly= (one day before the window)', () => {
     assert.equal(res.status, 200);
     const text = await res.text();
     const json = JSON.parse(text);
-    assert.deepEqual(Object.keys(json).sort(), ['date', 'dayLog']);
+    assert.deepEqual(Object.keys(json).sort(), ['date', 'dayLog', 'targetHistorySig', 'targetVersion']);
     assert.equal(json.date, date);
     assert.equal(json.dayLog.meals.s1.items[0].name, 'יום ישן');
     assert.ok(!text.includes(A.email) && !text.includes('scrypt$'), 'no profile fields');
@@ -471,5 +471,51 @@ describe('walk / run sessions (cardioLog.sessions)', () => {
     assert.equal((await save('abc')).status, 200);
     t = (await (await getData(adminCookie, `?traineeId=${A.id}`)).json()).trainee;
     assert.equal(t.activityTargets.weeklyCardioMinutesTarget, undefined, 'junk falls back to the derived default');
+  });
+});
+
+describe('old days get the targets that were in force on them', () => {
+  const back = (k: number) => {
+    const d = new Date(`${new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(new Date())}T12:00:00Z`);
+    d.setUTCDate(d.getUTCDate() - k);
+    return d.toISOString().slice(0, 10);
+  };
+  const tpl = (kcal: number) => ({ id: 'tpl-old-days', name: 'בדיקה', meals: [{ id: 's1', name: 'בוקר', targets: { calories: kcal, protein: 30, carbs: 40, fat: 10 } }] });
+
+  it('dayOnly sends the version of that day; the whole history on request; a write cannot replace the stored history', async () => {
+    const store = await import('../serverStore');
+    const original = (await store.getSingleTraineeFromServer(A.id))!;
+    // a meal 45 days back (older than any sync window), so the plan before a dated change is kept as a version
+    const meal = { mealSlotId: 's1', items: [{ id: 'o1', name: 'ישן מאוד', grams: 100, macros: { calories: 100, protein: 5, carbs: 10, fat: 4 } }] };
+    assert.equal((await postData(A.cookie, { action: 'upsert-meal-slot', date: back(45), mealSlotId: 's1', meal })).status, 200);
+    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, workoutTemplate: tpl(500) as never }), 6, { targetsEffectiveFrom: back(100) });
+    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, workoutTemplate: tpl(400) as never }), 6, { targetsEffectiveFrom: back(42) });
+    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, workoutTemplate: tpl(300) as never }), 6, { targetsEffectiveFrom: back(5) });
+    const stored = (await store.getSingleTraineeFromServer(A.id))!;
+    assert.deepEqual(stored.targetHistory?.map((v) => [v.until, v.w[0][2]]), [[back(43), 500], [back(6), 400]]);
+
+    const synced = (await (await getData(A.cookie, '?windowDays=14')).json()).trainees[0];
+    assert.ok(!synced.logs[back(45)], 'the day is outside the sync window');
+    assert.deepEqual(synced.targetHistory.map((v: { until: string }) => v.until), [back(6)], 'the sync is trimmed to its own days');
+    assert.ok(synced.targetHistorySig);
+
+    const day = await (await getData(A.cookie, `?dayOnly=${back(45)}`)).json();
+    assert.equal(day.dayLog.meals.s1.items[0].name, 'ישן מאוד');
+    assert.equal(day.targetVersion.until, back(43));
+    assert.equal(day.targetVersion.w[0][2], 500);
+    assert.equal(day.targetHistorySig, synced.targetHistorySig);
+    assert.equal((await (await getData(A.cookie, `?dayOnly=${back(2)}`)).json()).targetVersion, null, 'live plan');
+
+    const whole = await (await getData(A.cookie, '?targetHistory=1')).json();
+    assert.equal(whole.targetHistory.length, 2);
+    assert.equal(whole.targetHistorySig, synced.targetHistorySig);
+
+    // a client's trimmed copy coming back through a save never replaces the stored history
+    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, targetHistory: synced.targetHistory, targetHistorySig: 'x', name: t.name }));
+    const after = (await store.getSingleTraineeFromServer(A.id))!;
+    assert.equal(after.targetHistory?.length, 2);
+    assert.equal((after as { targetHistorySig?: string }).targetHistorySig, undefined, 'the signature is never stored');
+
+    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, workoutTemplate: original.workoutTemplate }), 6, { targetsEffectiveFrom: 'all' });
   });
 });

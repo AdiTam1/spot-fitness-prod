@@ -58,11 +58,12 @@ import {
   sanitizeCoachPushSettingsForClient,
   sanitizeTraineeForClient,
   sanitizeTraineeForRosterList,
+  trimTargetHistoryForLogs,
   trimTraineeLogsToWindow,
   updateServerMetaState,
   updateTraineeAtomic,
 } from '@/lib/serverStore';
-import { israelTodayKey, normalizeTargetEffectiveFrom } from '@/lib/targetHistory';
+import { israelTodayKey, normalizeTargetEffectiveFrom, targetHistorySignature, targetVersionForDate } from '@/lib/targetHistory';
 import {
   applyPromotedOptionToTraineeTemplates,
   computeNutritionTemplateConflictHash,
@@ -969,6 +970,26 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
   if (session.role === 'trainee') {
     // `?dayOnly=YYYY-MM-DD`: ONE stored day, nothing else (the trainee opened a day before the 14-day window).
     // Reads only that day's log and answers ~1 day of bytes instead of the whole window + profile (Vercel FOT).
+    // `?targetHistory=1`: the whole stored target history (a few KB at most). Asked only when the history changed while
+    // the client holds days older than the window (their versions may have changed).
+    if (searchParams.has('targetHistory')) {
+      ctx.setActionName('trainee_target_history');
+      const today = getTodayIso();
+      let histProfile: TraineeProfile | null = null;
+      try {
+        histProfile = await getSingleTraineeWindowFromServer(session.id, today, today);
+      } catch {
+        histProfile = null;
+      }
+      if (!histProfile) {
+        return NextResponse.json({ error: 'תקלה זמנית — נסה שוב בעוד רגע', transient: true }, { status: 503, headers: { 'Cache-Control': 'no-store, max-age=0' } });
+      }
+      const history = histProfile.targetHistory || [];
+      return NextResponse.json(
+        { targetHistory: history, targetHistorySig: targetHistorySignature(history) },
+        { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+      );
+    }
     const dayOnly = sanitizeText(searchParams.get('dayOnly') || '', 12);
     if (searchParams.has('dayOnly')) {
       ctx.setActionName('trainee_day_only');
@@ -997,7 +1018,14 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
         return clearSessionCookie(res);
       }
       const dayLog = sanitizeTraineeForClient(dayProfile).logs?.[dayOnly] ?? null;
-      const body = JSON.stringify({ date: dayOnly, dayLog });
+      // the plan version in force that day (null = the live plan), so an old day shows its own targets; the client
+      // adds it to the versions it holds while the signature matches
+      const body = JSON.stringify({
+        date: dayOnly,
+        dayLog,
+        targetVersion: targetVersionForDate(dayProfile, dayOnly),
+        targetHistorySig: targetHistorySignature(dayProfile.targetHistory),
+      });
       const payloadKB = Math.round((Buffer.byteLength(body) / 1024) * 10) / 10;
       ctx.setAiUsage({ diag: { authMs, payloadKB, windowScope: `day:${dayOnly}` } });
       return new NextResponse(body, {
@@ -1143,7 +1171,10 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
         cutoffDateIso,
         preserveDates
       );
-      clientProfile = trimmed.trainee;
+      clientProfile = trimmed.trainee.targetHistory
+        ? // the history was cut for the whole diary above; cut it again for the days actually sent (FOT)
+          { ...trimmed.trainee, targetHistory: trimTargetHistoryForLogs(myProfile.targetHistory, trimmed.trainee.logs, cutoffDateIso) }
+        : trimmed.trainee;
       olderLogsInfo = trimmed.olderLogsInfo;
     }
 
