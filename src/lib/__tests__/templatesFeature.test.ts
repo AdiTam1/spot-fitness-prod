@@ -486,9 +486,17 @@ describe('Nutrition Templates Feature — Security, Sanitization, Helpers & Rout
         [tenAgo]: {
           date: tenAgo,
           dayType: 'workout',
-          waterCups: 0,
+          waterCups: 6,
           waterGoal: 8,
-          meals: { 'meal-1': { mealSlotId: 'meal-1', updatedAt: '08:00', items: [{ id: 'x1', name: 'ביצה' }] } },
+          steps: 9123,
+          stepsSource: 'manual',
+          meals: {
+            'meal-1': {
+              mealSlotId: 'meal-1',
+              updatedAt: '08:00',
+              items: [{ id: 'x1', name: 'ביצה', grams: 60, macros: { calories: 90, protein: 7, carbs: 1, fat: 6 } }],
+            },
+          },
         } as never,
       },
     }));
@@ -509,6 +517,11 @@ describe('Nutrition Templates Feature — Security, Sanitization, Helpers & Rout
       );
     const dayCal = (t: Parameters<typeof getActiveTraineeTemplate>[0], date: string) =>
       getActiveTraineeTemplate(t, 'workout', date).meals.reduce((a, m) => a + m.targets.calories, 0);
+
+    // a target change never touches the diary itself (meals, steps, water)
+    const logsSnapshot = async () =>
+      JSON.stringify((await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!.logs);
+    const logsBefore = await logsSnapshot();
 
     const fromThreeAgo = await planAt(400, shiftDateKey(today, -3));
     assert.equal(fromThreeAgo.status, 200);
@@ -534,6 +547,23 @@ describe('Nutrition Templates Feature — Security, Sanitization, Helpers & Rout
     assert.deepEqual((await all.json()).targetHistory, []);
     saved = (await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!;
     assert.equal(dayCal(saved, tenAgo), 300);
+
+    // also a library template assigned to the trainee's group
+    const bulkAgain = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'bulk-group-assign-template',
+        groupId: grpId,
+        templateId: 'tpl-bravo-clean-1',
+        dayType: 'workout',
+      })
+    );
+    assert.equal(bulkAgain.status, 200);
+
+    assert.equal(await logsSnapshot(), logsBefore, 'meals, steps and water must not change');
+    const day = (await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!.logs[tenAgo];
+    assert.equal(day.steps, 9123);
+    assert.equal(day.waterCups, 6);
+    assert.equal(day.meals['meal-1'].items[0].macros.calories, 90);
   });
 
   it('mealSlots, resolveTraineeGoalMode, and mealExport helpers prevent calorie loss, split leaks, and cut/bulk negation', async () => {

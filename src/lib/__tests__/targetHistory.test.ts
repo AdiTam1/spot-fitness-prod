@@ -76,6 +76,9 @@ describe('applyTargetHistory', () => {
     assert.equal(dayCal(next, TODAY), 800);
     assert.equal(dayCal(next, '2027-01-05'), 800);
     assert.equal(livePlanStartDate(next), TODAY);
+    // the diary itself is never touched: same logs object
+    assert.equal(next.logs, prev.logs);
+    assert.equal(applyTargetHistory(prev, withCal(prev, 300), 'all', TODAY).logs, prev.logs);
   });
 
   it('returns the same object when targets did not change (names alone do not count)', () => {
