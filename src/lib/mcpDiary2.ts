@@ -265,7 +265,7 @@ export async function setMealTimeForAgent(
       const day = t.logs?.[date] ?? emptyDay(t, date);
       const existing = day.meals?.[slotId];
       const { isOrphan } = resolveTraineeMealSlotForEditing(t, slotId, { date, dayType: day.dayType });
-      if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee today (see get_day.slots)');
+      if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee on that date (see get_day.slots for the same date)');
       const items = existing?.items || [];
       const { history } = appendMealHistoryEntry(existing, items, {
         kind: 'manual_edit',

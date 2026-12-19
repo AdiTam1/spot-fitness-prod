@@ -1,3 +1,4 @@
+import { sanitizeTargetHistory } from '@/lib/targetHistory';
 import { defaultActivityTargets } from '@/lib/activityDefaults';
 import { runInBackground } from './backgroundWork';
 import crypto from 'crypto';
@@ -224,6 +225,7 @@ interface EmbeddedTraineeMeta {
   restrictToObservationDaysWhenTodayIsObservation?: boolean;
   countObservationInStats?: boolean;
   activeDateRange?: TraineeProfile['activeDateRange'];
+  targetHistory?: unknown;
   metricsSchedule?: TraineeProfile['metricsSchedule'];
   mealCardShortcuts?: TraineeProfile['mealCardShortcuts'];
   savedMeals?: SavedMealPreset[];
@@ -386,6 +388,9 @@ export function mapRowToTrainee(row: Record<string, unknown>): TraineeProfile {
     restrictToObservationDaysWhenTodayIsObservation,
     countObservationInStats,
     activeDateRange: embeddedMeta.activeDateRange,
+    ...(Array.isArray(embeddedMeta.targetHistory) && embeddedMeta.targetHistory.length > 0
+      ? { targetHistory: sanitizeTargetHistory(embeddedMeta.targetHistory) }
+      : {}),
     metricsSchedule: embeddedMeta.metricsSchedule,
     mealCardShortcuts: Array.isArray(embeddedMeta.mealCardShortcuts)
       ? embeddedMeta.mealCardShortcuts
@@ -2859,6 +2864,7 @@ export function packTraineeLogsWithMeta(t: TraineeProfile) {
       ),
       countObservationInStats: Boolean(t.countObservationInStats),
       activeDateRange: t.activeDateRange,
+      ...(t.targetHistory && t.targetHistory.length > 0 ? { targetHistory: t.targetHistory } : {}),
       metricsSchedule: t.metricsSchedule,
       mealCardShortcuts: t.mealCardShortcuts,
       savedMeals: t.savedMeals || [],

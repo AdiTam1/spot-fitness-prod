@@ -204,7 +204,8 @@ export async function getDayForAgent(
   const t = loaded.t;
   const day = t.logs?.[date];
   const dayType: DayType = day?.dayType ?? 'workout';
-  const tpl = getActiveTraineeTemplate(t, dayType);
+  // the plan in force on that date, not today's (GAPS H54)
+  const tpl = getActiveTraineeTemplate(t, dayType, date);
   const slotIds = new Set<string>();
   const slots = [] as Array<Record<string, unknown>>;
   const pushSlot = (id: string, name: string, targets?: MacroTargets, timeHint?: string) => {
@@ -813,7 +814,7 @@ export async function addFoodItemForAgent(
         const day = t.logs?.[date] ?? emptyDay(t, date);
         const existing = day.meals?.[slotId];
         const { isOrphan } = resolveTraineeMealSlotForEditing(t, slotId, { date, dayType: day.dayType });
-        if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee today (see get_day.slots)');
+        if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee on that date (see get_day.slots for the same date)');
         const prevItems = existing?.items || [];
         if (prevItems.length >= MAX_ITEMS_PER_MEAL) return fail('MEAL_FULL', 'This meal already has the maximum number of items');
         const stamped: LoggedFoodItem = { ...item, ...(input.meal_time ? { itemTime: input.meal_time } : {}) };
@@ -896,7 +897,7 @@ export async function logSavedMealForAgent(
         const day = t.logs?.[date] ?? emptyDay(t, date);
         const existing = day.meals?.[slotId];
         const { isOrphan } = resolveTraineeMealSlotForEditing(t, slotId, { date, dayType: day.dayType });
-        if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee today (see get_day.slots)');
+        if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee on that date (see get_day.slots for the same date)');
         const source =
           preset.presetKind === 'dish' && preset.items.length > 1
             ? [groupItemsAsCompositeDish(preset.items, preset.title, { sourcePresetId: preset.id })]
@@ -1111,7 +1112,7 @@ export async function setDayTypeForAgent(
   if (dayType !== 'workout' && dayType !== 'rest') return fail('INVALID_INPUT', "day_type must be 'workout' or 'rest'");
   const action = `mcp.set_day_type:${fingerprint([date, dayType])}`;
   const view = (t: TraineeProfile, replayed: boolean) => {
-    const tpl = getActiveTraineeTemplate(t, t.logs?.[date]?.dayType ?? 'workout');
+    const tpl = getActiveTraineeTemplate(t, t.logs?.[date]?.dayType ?? 'workout', date);
     const sum = (k: 'calories' | 'protein' | 'carbs' | 'fat') => tpl.meals.reduce((a, s) => a + (Number(s.targets?.[k]) || 0), 0);
     return {
       ok: true as const,

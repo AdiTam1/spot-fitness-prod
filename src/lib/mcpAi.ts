@@ -510,7 +510,7 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
         const day = t.logs?.[date] ?? emptyDay(t, date);
         const existing = day.meals?.[slotId];
         const { isOrphan } = resolveTraineeMealSlotForEditing(t, slotId, { date, dayType: day.dayType });
-        if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee today (see get_day.slots)');
+        if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee on that date (see get_day.slots for the same date)');
         const prev = existing?.items || [];
         const seed = `${proposal.at}|${t.id}`;
         let nextItems: LoggedFoodItem[];

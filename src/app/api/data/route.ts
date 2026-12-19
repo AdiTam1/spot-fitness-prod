@@ -62,6 +62,7 @@ import {
   updateServerMetaState,
   updateTraineeAtomic,
 } from '@/lib/serverStore';
+import { israelTodayKey, normalizeTargetEffectiveFrom } from '@/lib/targetHistory';
 import {
   applyPromotedOptionToTraineeTemplates,
   computeNutritionTemplateConflictHash,
@@ -4320,6 +4321,11 @@ async function handleDataPost(
           ? body.expectedBaseHash.trim()
           : undefined;
       const forceOverwrite = Boolean(body.forceOverwrite);
+      // first day the new targets apply; past days keep the targets in force then (GAPS H54)
+      const targetsEffectiveFrom = normalizeTargetEffectiveFrom(
+        body.effectiveFrom,
+        israelTodayKey()
+      );
 
       const access = await requireAccessibleTraineeForCoach(session, traineeId, {
         forbiddenMessage: 'אין הרשאה לערוך מתאמן זה',
@@ -4430,7 +4436,7 @@ async function handleDataPost(
             ? { workoutTemplate: cleanTemplate, ...mirrorUnifiedRest }
             : { restTemplate: cleanTemplate }),
         };
-      });
+      }, undefined, { targetsEffectiveFrom });
       if (planConflicted && conflictLatestPlan) {
         return NextResponse.json(
           {
@@ -4468,6 +4474,7 @@ async function handleDataPost(
         template: cleanTemplate,
         tolerancePercent,
         enableWorkoutRestSplit: savedSplit,
+        targetHistory: updatedTraineeSnapshot?.targetHistory || [],
         baseHash: computeTraineePlanConflictHash(
           cleanTemplate,
           tolerancePercent,
@@ -5796,6 +5803,7 @@ async function handleDataPost(
         traineeId: string;
         workoutTemplate?: NutritionTemplate;
         restTemplate?: NutritionTemplate;
+        targetHistory?: TraineeProfile['targetHistory'];
       }> = [];
       if (syncLinkedTrainees && previousLiveExisting) {
         const baseRefList = [previousLiveExisting];
@@ -5902,7 +5910,14 @@ async function handleDataPost(
 
           if (syncedDeltaEntry && next) {
             syncedTraineeIds.push(tid);
-            syncedPlansDelta.push(syncedDeltaEntry);
+            syncedPlansDelta.push({
+              ...(syncedDeltaEntry as {
+                traineeId: string;
+                workoutTemplate?: NutritionTemplate;
+                restTemplate?: NutritionTemplate;
+              }),
+              targetHistory: (next as TraineeProfile).targetHistory || [],
+            });
             for (const p of pendingPushes) {
               syncPushItems.push({ ...p, trainee: next });
             }

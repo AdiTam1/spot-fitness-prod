@@ -472,6 +472,68 @@ describe('Nutrition Templates Feature — Security, Sanitization, Helpers & Rout
     assert.equal(planJson.template.name, 'Updated Coach Plan');
     assert.equal(planJson.template.meals[0].timeHint, undefined);
     assert.equal(planJson.tolerancePercent, 15);
+
+    // dated targets (GAPS H54): a logged past day keeps the targets in force then
+    const { updateTraineeAtomic } = await import('../../lib/serverStore');
+    const { israelTodayKey, shiftDateKey } = await import('../../lib/targetHistory');
+    const { getActiveTraineeTemplate } = await import('../../lib/mealSlots');
+    const today = israelTodayKey();
+    const tenAgo = shiftDateKey(today, -10);
+    await updateTraineeAtomic(createdTrainee.id, (t) => ({
+      ...t,
+      logs: {
+        ...t.logs,
+        [tenAgo]: {
+          date: tenAgo,
+          dayType: 'workout',
+          waterCups: 0,
+          waterGoal: 8,
+          meals: { 'meal-1': { mealSlotId: 'meal-1', updatedAt: '08:00', items: [{ id: 'x1', name: 'ביצה' }] } },
+        } as never,
+      },
+    }));
+    const planAt = (cal: number, effectiveFrom?: string) =>
+      dataRoute.POST(
+        mkReq('/api/data', 'POST', coachBCookie, {
+          action: 'update-trainee-plan',
+          traineeId: createdTrainee.id,
+          dayType: 'workout',
+          tolerancePercent: 15,
+          ...(effectiveFrom ? { effectiveFrom } : {}),
+          updatedTemplate: {
+            ...updatedT.workoutTemplate,
+            name: 'Updated Coach Plan',
+            meals: [{ id: 'meal-1', name: 'בוקר', targets: { calories: cal, protein: 40, carbs: 50, fat: 12 } }],
+          },
+        })
+      );
+    const dayCal = (t: Parameters<typeof getActiveTraineeTemplate>[0], date: string) =>
+      getActiveTraineeTemplate(t, 'workout', date).meals.reduce((a, m) => a + m.targets.calories, 0);
+
+    const fromThreeAgo = await planAt(400, shiftDateKey(today, -3));
+    assert.equal(fromThreeAgo.status, 200);
+    const fromThreeAgoJson = await fromThreeAgo.json();
+    assert.deepEqual(
+      fromThreeAgoJson.targetHistory.map((v: { until: string }) => v.until),
+      [shiftDateKey(today, -4)]
+    );
+    let saved = (await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!;
+    assert.equal(dayCal(saved, tenAgo), 500);
+    assert.equal(dayCal(saved, shiftDateKey(today, -3)), 400);
+    assert.equal(dayCal(saved, today), 400);
+
+    // no effective date (or a bad one) = from today
+    assert.equal((await planAt(350, 'not-a-date')).status, 200);
+    saved = (await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!;
+    assert.equal(dayCal(saved, tenAgo), 500);
+    assert.equal(dayCal(saved, shiftDateKey(today, -1)), 400);
+    assert.equal(dayCal(saved, today), 350);
+
+    // 'all' rewrites every day on purpose
+    const all = await planAt(300, 'all');
+    assert.deepEqual((await all.json()).targetHistory, []);
+    saved = (await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!;
+    assert.equal(dayCal(saved, tenAgo), 300);
   });
 
   it('mealSlots, resolveTraineeGoalMode, and mealExport helpers prevent calorie loss, split leaks, and cut/bulk negation', async () => {

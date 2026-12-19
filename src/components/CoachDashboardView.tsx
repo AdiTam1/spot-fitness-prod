@@ -155,6 +155,16 @@ import {
   parseRecommendedOptionsText,
 } from '@/lib/mealSlots';
 import {
+  israelTodayKey,
+  livePlanStartDate,
+  normalizeTargetEffectiveFrom,
+  shiftDateKey,
+  traineePlanForDate,
+  TARGET_EFFECTIVE_MAX_FUTURE_DAYS,
+  TARGET_EFFECTIVE_MAX_PAST_DAYS,
+  type TargetEffectiveFrom,
+} from '@/lib/targetHistory';
+import {
   DEFAULT_TEMPLATES,
   getTodayIso,
   sumMacros,
@@ -206,6 +216,7 @@ interface CoachDashboardViewProps {
       syncUnifiedRest?: boolean;
       expectedBaseHash?: string;
       forceOverwrite?: boolean;
+      effectiveFrom?: TargetEffectiveFrom;
     }
   ) => Promise<{
     error?: string;
@@ -1332,6 +1343,9 @@ export function CoachDashboardView({
   const [planToleranceDraft, setPlanToleranceDraft] = useState<number>(
     () => selectedTrainee?.tolerancePercent ?? 10
   );
+  // when the targets being saved take effect; past days keep the targets in force then (GAPS H54)
+  const [planEffectiveMode, setPlanEffectiveMode] = useState<'today' | 'date' | 'all'>('today');
+  const [planEffectiveDate, setPlanEffectiveDate] = useState<string>('');
   const [planDraftKey, setPlanDraftKey] = useState<string>(() =>
     selectedTrainee
       ? `${selectedTrainee.id}:${
@@ -1359,6 +1373,7 @@ export function CoachDashboardView({
     pendingTemplate: NutritionTemplate;
     pendingTolerance: number;
     syncUnifiedRest: boolean;
+    effectiveFrom?: TargetEffectiveFrom;
     latestPlan?: {
       template: NutritionTemplate;
       tolerancePercent: number;
@@ -1999,7 +2014,8 @@ export function CoachDashboardView({
 
   const getTraineeStatus = (t: TraineeProfile) => {
     const log = t.logs[today];
-    const tpl = getActiveTraineeTemplate(t, log?.dayType);
+    const planT = traineePlanForDate(t, today);
+    const tpl = getActiveTraineeTemplate(planT, log?.dayType);
     const target = sumMacros(tpl.meals.map((m) => m.targets));
     const loggedMealsCount = countLoggedMealsInDay(log);
     const isTodayObs =
@@ -2036,7 +2052,7 @@ export function CoachDashboardView({
       };
     }
 
-    const maxAllowed = target.calories * (1 + t.tolerancePercent / 100);
+    const maxAllowed = target.calories * (1 + planT.tolerancePercent / 100);
 
     if (consumed.calories > maxAllowed) {
       return {
@@ -2222,6 +2238,8 @@ export function CoachDashboardView({
       setPlanDraft(JSON.parse(JSON.stringify(activeTraineePlan)));
       setPlanToleranceDraft(selectedTrainee.tolerancePercent ?? 10);
       setPlanDraftKey(activePlanScopeKey);
+      setPlanEffectiveMode('today');
+      setPlanEffectiveDate('');
       setPlanBaseHash(nextHash);
       clearDraftEntriesByPrefixes(['plan:', 'planMeal:']);
       setRecOptionDrafts({});
@@ -2513,6 +2531,27 @@ export function CoachDashboardView({
     }
     const syncUnifiedRest =
       effectiveDayType === 'workout' && !selectedTrainee.enableWorkoutRestSplit;
+    const todayKey = israelTodayKey();
+    if (planEffectiveMode === 'date' && !planEffectiveDate) {
+      showToast('נא לבחור תאריך שממנו השינוי חל', true);
+      return;
+    }
+    const effectiveFrom: TargetEffectiveFrom =
+      planEffectiveMode === 'all'
+        ? 'all'
+        : planEffectiveMode === 'date'
+        ? normalizeTargetEffectiveFrom(planEffectiveDate, todayKey)
+        : todayKey;
+    if (
+      planEffectiveMode === 'date' &&
+      effectiveFrom !== planEffectiveDate
+    ) {
+      showToast(
+        `אפשר לבחור תאריך עד ${TARGET_EFFECTIVE_MAX_PAST_DAYS} ימים אחורה ועד ${TARGET_EFFECTIVE_MAX_FUTURE_DAYS} ימים קדימה`,
+        true
+      );
+      return;
+    }
     clearDraftEntriesByPrefixes(['plan:', 'planMeal:']);
     setRecOptionDrafts({});
     setPlanDraft(flushed.template);
@@ -2532,7 +2571,7 @@ export function CoachDashboardView({
           effectiveDayType,
           flushed.template,
           flushed.tolerancePercent,
-          { syncUnifiedRest, expectedBaseHash: expectedHashSnapshot }
+          { syncUnifiedRest, expectedBaseHash: expectedHashSnapshot, effectiveFrom }
         );
         if (res && typeof res === 'object' && res.conflict) {
           setPlanConflictModal({
@@ -2542,6 +2581,7 @@ export function CoachDashboardView({
             pendingTemplate: flushed.template,
             pendingTolerance: flushed.tolerancePercent,
             syncUnifiedRest,
+            effectiveFrom,
             latestPlan: res.latestPlan,
             errorMessage:
               res.error ||
@@ -2571,8 +2611,14 @@ export function CoachDashboardView({
             )
           );
           showToast(
-            `תוכנית התזונה של ${selectedTrainee.name} נשמרה בהצלחה!`
+            effectiveFrom === 'all'
+              ? `תוכנית התזונה של ${selectedTrainee.name} נשמרה, וחלה על כל הימים`
+              : effectiveFrom === todayKey
+              ? `תוכנית התזונה של ${selectedTrainee.name} נשמרה. ימים קודמים לא השתנו`
+              : `תוכנית התזונה של ${selectedTrainee.name} נשמרה, וחלה מ־${effectiveFrom.split('-').reverse().join('/')}`
           );
+          setPlanEffectiveMode('today');
+          setPlanEffectiveDate('');
         }
         return res;
       }
@@ -7492,6 +7538,72 @@ export function CoachDashboardView({
                     {planTotals.fat}g
                   </div>
 
+                  {(() => {
+                    const todayKey = israelTodayKey();
+                    const liveStart = livePlanStartDate(selectedTrainee);
+                    const pending = liveStart && liveStart > todayKey;
+                    if (!isPlanDirty && !pending) return null;
+                    const fmt = (iso: string) => {
+                      const [y, m, d] = iso.split('-');
+                      return `${Number(d)}/${Number(m)}/${y.slice(2)}`;
+                    };
+                    return (
+                      <div
+                        data-testid="plan-effective-from"
+                        style={{
+                          width: '100%',
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          alignItems: 'center',
+                          gap: 8,
+                          fontSize: 12.5,
+                          color: 'var(--text-dim)',
+                        }}
+                      >
+                        {pending && (
+                          <span style={{ width: '100%' }}>
+                            התוכנית השמורה נכנסת לתוקף ב־{fmt(liveStart)}. עד אז חלה התוכנית הקודמת.
+                          </span>
+                        )}
+                        {isPlanDirty && (
+                          <>
+                            <NativeSelect
+                              size="xs"
+                              label="השינוי חל"
+                              value={planEffectiveMode}
+                              onChange={(e) =>
+                                setPlanEffectiveMode(
+                                  e.currentTarget.value as 'today' | 'date' | 'all'
+                                )
+                              }
+                              data={[
+                                { value: 'today', label: 'מהיום (ימים קודמים לא משתנים)' },
+                                { value: 'date', label: 'מתאריך שאבחר' },
+                                { value: 'all', label: 'על כל הימים, גם בעבר' },
+                              ]}
+                            />
+                            {planEffectiveMode === 'date' && (
+                              <TextInput
+                                size="xs"
+                                type="date"
+                                label="מתאריך"
+                                value={planEffectiveDate}
+                                min={shiftDateKey(todayKey, -TARGET_EFFECTIVE_MAX_PAST_DAYS)}
+                                max={shiftDateKey(todayKey, TARGET_EFFECTIVE_MAX_FUTURE_DAYS)}
+                                onChange={(e) => setPlanEffectiveDate(e.currentTarget.value)}
+                              />
+                            )}
+                            {planEffectiveMode === 'all' && (
+                              <span style={{ color: 'var(--status-warn)', width: '100%' }}>
+                                היעדים של כל הימים שעברו יחושבו מחדש לפי התוכנית הזו.
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                     <button
                       type="button"
@@ -7734,9 +7846,11 @@ export function CoachDashboardView({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               {(() => {
                 const journalDayLog = selectedTrainee.logs?.[coachJournalDate];
+                // the plan in force on that day (target history, GAPS H54)
                 const activeJournalTpl = getActiveTraineeTemplate(
                   selectedTrainee,
-                  journalDayLog?.dayType
+                  journalDayLog?.dayType,
+                  coachJournalDate
                 );
                 return [
                   ...activeJournalTpl.meals.map((slot) => ({
@@ -11921,7 +12035,11 @@ export function CoachDashboardView({
                         snap.dayType,
                         snap.pendingTemplate,
                         snap.pendingTolerance,
-                        { syncUnifiedRest: snap.syncUnifiedRest, forceOverwrite: true }
+                        {
+                          syncUnifiedRest: snap.syncUnifiedRest,
+                          forceOverwrite: true,
+                          ...(snap.effectiveFrom ? { effectiveFrom: snap.effectiveFrom } : {}),
+                        }
                       );
                       if (res && typeof res === 'object' && res.error) return res;
                       const savedTpl = res?.template || snap.pendingTemplate;

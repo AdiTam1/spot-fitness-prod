@@ -1,3 +1,4 @@
+import { isDateKey, israelTodayKey, shiftDateKey, trimTargetHistoryFrom } from '@/lib/targetHistory';
 import type {
   MealChatSummary,
   TraineeFcmTokenEntry,
@@ -146,11 +147,18 @@ export function sanitizeTraineeForRosterList(
       })
     : base.pendingAiJobs;
 
+  // target history: only the versions that can cover the days in this payload (or the last 14 days)
+  const dateKeys = Object.keys(slimLogs).filter(isDateKey).sort();
+  const windowStart = shiftDateKey(israelTodayKey(), -14);
+  const historyFrom = dateKeys.length > 0 && dateKeys[0] < windowStart ? dateKeys[0] : windowStart;
+  const slimTargetHistory = trimTargetHistoryFrom(base.targetHistory, historyFrom);
+
   return {
     ...base,
     logs: slimLogs,
     savedMeals: slimSavedMeals,
     pendingAiJobs: slimPendingJobs,
+    ...(base.targetHistory ? { targetHistory: slimTargetHistory } : {}),
   };
 }
 

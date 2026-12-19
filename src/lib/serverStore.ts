@@ -110,6 +110,7 @@ import {
   type TraineeLoggedFoodsResult,
 } from '@/lib/supabase';
 import { createHash } from 'crypto';
+import { applyTargetHistory, israelTodayKey, type TargetEffectiveFrom } from '@/lib/targetHistory';
 import { buildLoggedFoodIndex, loggedFoodRowsFromLogs, loggedFoodSearchTerms } from '@/lib/loggedFoodIndex';
 export { parseRosterSyncVersion };
 export type { RosterSyncStampParts, RosterSyncViewer };
@@ -1224,10 +1225,31 @@ export async function getTraineeIdsForCoachOnServer(
     .map((t) => t.id);
 }
 
+export interface UpdateTraineeAtomicOptions {
+  /**
+   * When the update changes the trainee's nutrition targets: the first day the new targets apply
+   * (YYYY-MM-DD, or 'all' for every day). Default: today (Israel). See targetHistory.ts.
+   */
+  targetsEffectiveFrom?: TargetEffectiveFrom;
+}
+
+/**
+ * Every plan change is recorded in the dated target history here, whatever writer made it, so past
+ * days keep the targets that were in force (GAPS H54).
+ */
+function withTargetHistory(
+  prev: TraineeProfile,
+  next: TraineeProfile,
+  opts: UpdateTraineeAtomicOptions | undefined
+): TraineeProfile {
+  return applyTargetHistory(prev, next, opts?.targetsEffectiveFrom, israelTodayKey());
+}
+
 export async function updateTraineeAtomic(
   traineeId: string,
   updater: (prev: TraineeProfile) => TraineeProfile | null,
-  maxCasAttempts = 6
+  maxCasAttempts = 6,
+  opts?: UpdateTraineeAtomicOptions
 ): Promise<{ prev: TraineeProfile | null; next: TraineeProfile | null }> {
   return runWithTraineeLock(traineeId, async () => {
     if (isSupabaseConfigured) {
@@ -1235,10 +1257,11 @@ export async function updateTraineeAtomic(
       for (let attempt = 0; attempt < maxCasAttempts; attempt++) {
         const loaded = await loadSingleTraineeWithVersionFromSupabase(traineeId);
         if (!loaded) return { prev: null, next: null };
-        const updated = updater(loaded.trainee);
-        if (!updated || updated === loaded.trainee) {
+        const updatedRaw = updater(loaded.trainee);
+        if (!updatedRaw || updatedRaw === loaded.trainee) {
           return { prev: loaded.trainee, next: loaded.trainee };
         }
+        const updated = withTargetHistory(loaded.trainee, updatedRaw, opts);
         const { conflicted, dbError } = await saveSingleTraineeCasToSupabase(
           updated,
           loaded.updatedAt
@@ -1261,10 +1284,11 @@ export async function updateTraineeAtomic(
       const current = await getServerDbState();
       const existing = current.trainees.find((t) => t.id === traineeId);
       if (!existing) return { prev: null, next: null };
-      const updated = updater(existing);
-      if (!updated || updated === existing) {
+      const updatedRaw = updater(existing);
+      if (!updatedRaw || updatedRaw === existing) {
         return { prev: existing, next: existing };
       }
+      const updated = withTargetHistory(existing, updatedRaw, opts);
       const nextState: ServerDatabaseState = {
         ...current,
         trainees: current.trainees.map((t) => (t.id === traineeId ? updated : t)),

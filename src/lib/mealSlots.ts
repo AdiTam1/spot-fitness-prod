@@ -1,3 +1,4 @@
+import { traineePlanForDate } from '@/lib/targetHistory';
 import {
   DailyLog,
   DayType,
@@ -81,11 +82,21 @@ export function normalizeTemplateFallback(
   };
 }
 
+/**
+ * The plan slots that apply to a day. With `date`, the plan in force on that date (target history,
+ * GAPS H54); without it, the live plan.
+ */
 export function getActiveTraineeTemplate(
-  trainee: Pick<TraineeProfile, 'enableWorkoutRestSplit' | 'workoutTemplate' | 'restTemplate'> | undefined,
-  dayType?: DayType
+  traineeLive:
+    | (Pick<TraineeProfile, 'enableWorkoutRestSplit' | 'workoutTemplate' | 'restTemplate'> & {
+        targetHistory?: TraineeProfile['targetHistory'];
+      })
+    | undefined,
+  dayType?: DayType,
+  date?: string
 ): NutritionTemplate {
-  if (!trainee) return FALLBACK_EMPTY_TEMPLATE;
+  if (!traineeLive) return FALLBACK_EMPTY_TEMPLATE;
+  const trainee = date ? traineePlanForDate(traineeLive, date) : traineeLive;
   const useRest = Boolean(trainee.enableWorkoutRestSplit) && dayType === 'rest';
   const raw = useRest ? trainee.restTemplate || trainee.workoutTemplate : trainee.workoutTemplate;
   return normalizeTemplateFallback(raw, FALLBACK_EMPTY_TEMPLATE);
@@ -346,7 +357,7 @@ export function getCombinedTraineeMealSlots(
 type TraineeSlotContext = Pick<
   TraineeProfile,
   'enableWorkoutRestSplit' | 'workoutTemplate' | 'restTemplate'
-> & { logs?: TraineeProfile['logs'] };
+> & { logs?: TraineeProfile['logs']; targetHistory?: TraineeProfile['targetHistory'] };
 
 export function resolveTraineeMealSlotLabel(
   trainee: TraineeSlotContext | undefined,
@@ -358,17 +369,25 @@ export function resolveTraineeMealSlotLabel(
   if (!trainee) return opts?.fallbackName || id;
   const effectiveDayType: DayType | undefined =
     opts?.dayType ?? (opts?.date ? trainee.logs?.[opts.date]?.dayType : undefined);
-  const primary = getActiveTraineeTemplate(trainee, effectiveDayType);
+  // the plan in force on that date (target history), then the live plan as a name fallback
+  const planT = opts?.date ? traineePlanForDate(trainee, opts.date) : trainee;
+  const primary = getActiveTraineeTemplate(planT, effectiveDayType);
   const inPrimary = primary.meals.find((m) => m.id === id)?.name;
   if (inPrimary) return inPrimary;
 
   // Secondary lookup strictly as historical name fallback (if slot was moved or split toggled later)
   const secondary =
-    Boolean(trainee.enableWorkoutRestSplit) && effectiveDayType === 'rest'
-      ? trainee.workoutTemplate
-      : trainee.restTemplate;
+    Boolean(planT.enableWorkoutRestSplit) && effectiveDayType === 'rest'
+      ? planT.workoutTemplate
+      : planT.restTemplate;
   const inSecondary = (secondary?.meals || []).find((m) => m.id === id)?.name;
   if (inSecondary) return inSecondary;
+  if (planT !== trainee) {
+    const inLive = [...(trainee.workoutTemplate?.meals || []), ...(trainee.restTemplate?.meals || [])].find(
+      (m) => m.id === id
+    )?.name;
+    if (inLive) return inLive;
+  }
 
   return opts?.fallbackName || id;
 }
@@ -380,7 +399,7 @@ export function resolveTraineeMealSlotForEditing(
 ): { slot: MealTemplateSlot; isOrphan: boolean } {
   const effectiveDayType: DayType | undefined =
     opts?.dayType ?? (opts?.date ? trainee?.logs?.[opts.date]?.dayType : undefined);
-  const activeTpl = getActiveTraineeTemplate(trainee, effectiveDayType);
+  const activeTpl = getActiveTraineeTemplate(trainee, effectiveDayType, opts?.date);
   const matched = activeTpl.meals.find((s) => s.id === mealSlotId);
   if (matched) {
     return { slot: matched, isOrphan: false };

@@ -159,6 +159,7 @@ import {
   trackClientEvent,
 } from '@/lib/telemetry/clientTracker';
 import { normalizeHhMmTime } from '@/lib/numericInput';
+import { applyTargetHistory, israelTodayKey, type TargetEffectiveFrom } from '@/lib/targetHistory';
 import {
   PushDeepLinkTarget,
   getAndroidPushStatus,
@@ -5142,6 +5143,7 @@ export default function HomePage() {
           traineeId: string;
           workoutTemplate?: NutritionTemplate;
           restTemplate?: NutritionTemplate;
+          targetHistory?: TraineeProfile['targetHistory'];
         }>)
       : [];
     if (syncedPlansDelta.length > 0) {
@@ -5154,6 +5156,7 @@ export default function HomePage() {
             ...t,
             ...(delta.workoutTemplate ? { workoutTemplate: delta.workoutTemplate } : {}),
             ...(delta.restTemplate ? { restTemplate: delta.restTemplate } : {}),
+            ...(Array.isArray(delta.targetHistory) ? { targetHistory: delta.targetHistory } : {}),
           };
         })
       );
@@ -5256,6 +5259,8 @@ export default function HomePage() {
       sourceTemplateId?: string;
       expectedBaseHash?: string;
       forceOverwrite?: boolean;
+      /** First day the new targets apply (YYYY-MM-DD or 'all'); default today. */
+      effectiveFrom?: TargetEffectiveFrom;
     }
   ): Promise<{
     error?: string;
@@ -5287,10 +5292,13 @@ export default function HomePage() {
       customizedAfterAssign: !isLibraryAssign,
     };
 
+    // 'record': apply the dated-history rule locally (optimistic); 'keep': leave the history as is;
+    // an array: the server's history after the save
     const applyLocalPlanState = (
       tplToStore: NutritionTemplate,
       tolToStore: number,
-      splitOverride?: boolean
+      splitOverride?: boolean,
+      historyMode: 'record' | 'keep' | NonNullable<TraineeProfile['targetHistory']> = 'record'
     ) => {
       setTrainees((prev) =>
         prev.map((t) => {
@@ -5305,7 +5313,7 @@ export default function HomePage() {
                   ) as NutritionTemplate,
                 }
               : {};
-          return {
+          const nextTrainee: TraineeProfile = {
             ...t,
             tolerancePercent: tolToStore,
             ...(splitOverride !== undefined
@@ -5315,6 +5323,9 @@ export default function HomePage() {
               ? { workoutTemplate: tplToStore, ...mirrorRest }
               : { restTemplate: tplToStore }),
           };
+          if (Array.isArray(historyMode)) return { ...nextTrainee, targetHistory: historyMode };
+          if (historyMode === 'keep') return nextTrainee;
+          return applyTargetHistory(t, nextTrainee, opts?.effectiveFrom, israelTodayKey());
         })
       );
     };
@@ -5340,6 +5351,7 @@ export default function HomePage() {
       ...(resolvedSourceId ? { sourceTemplateId: resolvedSourceId } : {}),
       ...(opts?.expectedBaseHash ? { expectedBaseHash: opts.expectedBaseHash } : {}),
       ...(opts?.forceOverwrite ? { forceOverwrite: true } : {}),
+      ...(opts?.effectiveFrom ? { effectiveFrom: opts.effectiveFrom } : {}),
     });
     if (!res || !res.ok) {
       if (res && res.status === 409) {
@@ -5352,10 +5364,13 @@ export default function HomePage() {
             }
           | undefined;
         if (errJson?.conflict && latestPlan?.template) {
+          traineesRef.current = prevTrainees;
+          setTrainees(prevTrainees);
           applyLocalPlanState(
             latestPlan.template,
             latestPlan.tolerancePercent,
-            latestPlan.enableWorkoutRestSplit
+            latestPlan.enableWorkoutRestSplit,
+            'keep'
           );
           return {
             error:
@@ -5385,7 +5400,10 @@ export default function HomePage() {
         serverTol,
         typeof json.enableWorkoutRestSplit === 'boolean'
           ? json.enableWorkoutRestSplit
-          : enableWorkoutRestSplitOpt
+          : enableWorkoutRestSplitOpt,
+        Array.isArray(json.targetHistory)
+          ? (json.targetHistory as NonNullable<TraineeProfile['targetHistory']>)
+          : 'keep'
       );
       return {
         template: json.template as NutritionTemplate,
@@ -5690,7 +5708,7 @@ export default function HomePage() {
                   ) as NutritionTemplate,
                 }
               : {};
-          return {
+          const nextTrainee: TraineeProfile = {
             ...t,
             ...(typeof json.appliedTolerancePercent === 'number'
               ? { tolerancePercent: json.appliedTolerancePercent }
@@ -5702,6 +5720,8 @@ export default function HomePage() {
               ? { workoutTemplate: cloned, ...mirrorRest }
               : { restTemplate: cloned }),
           };
+          // same rule as the server: the new targets apply from today, past days keep theirs
+          return applyTargetHistory(t, nextTrainee, undefined, israelTodayKey());
         })
       );
     } else {

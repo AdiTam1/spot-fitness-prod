@@ -78,6 +78,7 @@ import {
   getOrphanedLoggedSlots,
   resolveTraineeMealSlotForEditing,
 } from '@/lib/mealSlots';
+import { traineePlanForDate } from '@/lib/targetHistory';
 import { hasCompositeComponents } from '@/lib/compositeDishes';
 import { getMealChatSummary } from '@/lib/mealChat';
 import { resolveMealPhotos } from '@/lib/mealHistory';
@@ -997,7 +998,9 @@ export function TraineeMobileView({
     selectedDate
   );
 
-  const activeTemplate = getActiveTraineeTemplate(trainee, dailyLog.dayType);
+  // the plan in force on the selected day (coach target changes do not rewrite the past, GAPS H54)
+  const planTrainee = traineePlanForDate(trainee, selectedDate);
+  const activeTemplate = getActiveTraineeTemplate(planTrainee, dailyLog.dayType);
   const orphanedLoggedSlots = getOrphanedLoggedSlots(
     dailyLog,
     activeTemplate,
@@ -1020,7 +1023,7 @@ export function TraineeMobileView({
   const isOverLimit =
     !isObservationDay &&
     dailyConsumed.calories >
-      dailyTarget.calories * (1 + trainee.tolerancePercent / 100);
+      dailyTarget.calories * (1 + planTrainee.tolerancePercent / 100);
 
   const radius = 78;
   const circumference = 2 * Math.PI * radius;
@@ -1674,7 +1677,7 @@ export function TraineeMobileView({
                     if (opt.id === curType) return;
                     const wouldOrphan = findSlotsBecomingOrphanedOnDayTypeSwitch(
                       dailyLog,
-                      trainee,
+                      planTrainee,
                       opt.id
                     );
                     if (wouldOrphan.length > 0) {
@@ -4089,15 +4092,15 @@ export function TraineeMobileView({
           const currentLogDayType: DayType =
             dailyLog.dayType === 'rest' ? 'rest' : 'workout';
           const effectiveDrawerDayType: DayType =
-            trainee.enableWorkoutRestSplit &&
+            planTrainee.enableWorkoutRestSplit &&
             !hasLoggedMealsInDay &&
             drawerTargetDayType
               ? drawerTargetDayType
-              : trainee.enableWorkoutRestSplit
+              : planTrainee.enableWorkoutRestSplit
               ? currentLogDayType
               : 'workout';
           const effectiveDrawerTpl = getActiveTraineeTemplate(
-            trainee,
+            planTrainee,
             effectiveDrawerDayType
           );
           const effectiveDrawerOrphans = getOrphanedLoggedSlots(
