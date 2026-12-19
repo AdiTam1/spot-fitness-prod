@@ -4,6 +4,7 @@
  * In-process against the local store; Gemini HTTP is stubbed and every request to it is captured,
  * images are served from an in-memory media backend.
  */
+import type { LoggedFoodItem } from '@/types/nutrition';
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -818,5 +819,57 @@ describe('slim AI context row (get_trainee_ai_context) maps to what the AI route
     assert.equal(t.logs['2026-12-18'].meals.b.items[0].name, 'ביצה');
     assert.equal(t.password, '');
     assert.deepEqual(t.savedMeals ?? [], []);
+  });
+});
+
+describe('weight with bones / peel: one-tap toggle, only when the user gave the grams', () => {
+  const bone = { inedible: { part: 'עצמות', edibleFraction: 0.6, included: true } };
+  it('app route: reported grams with bones are scaled and keep the toggle; an estimated weight loses it', async () => {
+    const user = await makeUser();
+    geminiItems = [
+      { name: 'כנפיים ברוטב הבית', grams: 300, calories: 600, protein: 60, carbs: 0, fat: 39, raw: bone },
+      { name: 'שוקיים בתנור', grams: 200, calories: 400, protein: 40, carbs: 0, fat: 26, raw: { ...bone, inputConfidence: 'visual-estimate', fromUserText: false } },
+    ];
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: '300 גרם כנפיים ושוקיים' }));
+    assert.equal(res.status, 200);
+    const items = ((await res.json()) as { items: LoggedFoodItem[] }).items;
+    const w = items.find((x) => x.name === 'כנפיים ברוטב הבית')!;
+    assert.equal(w.grams, 300);
+    assert.deepEqual(w.inedible, { part: 'עצמות', edibleFraction: 0.6, included: true });
+    assert.equal(w.macros.calories, 360, 'counted as weighed with bones');
+    const d = items.find((x) => x.name === 'שוקיים בתנור')!;
+    assert.equal(d.inedible, undefined);
+    assert.equal(d.macros.calories, 400);
+  });
+
+  it('the correction prompt shows edible per100g, so an echoed item is not scaled twice', async () => {
+    const user = await makeUser();
+    const base: LoggedFoodItem = {
+      id: 'b1', name: 'כנפיים ברוטב הבית', unitLabel: '300 גרם', quantity: 1, grams: 300, source: 'ai-text', inputConfidence: 'reported',
+      per100g: { calories: 120, protein: 12, carbs: 0, fat: 7.8 }, macros: { calories: 360, protein: 36, carbs: 0, fat: 23.4 },
+      inedible: { part: 'עצמות', edibleFraction: 0.6, included: true },
+    };
+    geminiItems = [{ name: 'כנפיים ברוטב הבית', grams: 300, calories: 600, protein: 60, carbs: 0, fat: 39, raw: bone }];
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'adjust-meal', adjustmentPrompt: 'הרוטב היה חריף', baseItems: [base] }));
+    assert.equal(res.status, 200);
+    const prompt = lastRequest().map((p) => ('text' in p ? p.text : '')).join('\n');
+    assert.match(prompt, /"per100g":\{"calories":200/);
+    assert.match(prompt, /inedible/);
+    const items = ((await res.json()) as { items: LoggedFoodItem[] }).items;
+    assert.equal(items[0].macros.calories, 360);
+  });
+
+  it('agent: analyze shows the weight basis, commit stores the toggle', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'כנפיים ברוטב הבית', grams: 300, calories: 600, protein: 60, carbs: 0, fat: 39, raw: bone }];
+    const an = await call(user.token, 'analyze_meal', { text: '300 גרם כנפיים' });
+    assert.equal(an.isError, false, an.raw);
+    const v = (an.data!.items as Array<{ weighed?: string; calories: number }>)[0];
+    assert.equal(v.weighed, 'עם עצמות');
+    assert.equal(v.calories, 360);
+    await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const stored = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId].items[0];
+    assert.deepEqual(stored.inedible, { part: 'עצמות', edibleFraction: 0.6, included: true });
+    assert.equal(stored.macros.calories, 360);
   });
 });

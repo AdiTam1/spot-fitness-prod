@@ -296,6 +296,17 @@ export interface PrepAlternative {
   gramsRatio: number;
 }
 
+/**
+ * The reported weight may include a part that is not eaten (bones, peel, pit, shell). `edibleFraction` = eaten
+ * share of that weight. While `included`, per100g/macros are for the weight AS WEIGHED (edible values x fraction);
+ * the UI toggles it with one tap, grams stay as reported. Only offered when the user gave the grams.
+ */
+export interface InediblePartBasis {
+  part: string;
+  edibleFraction: number;
+  included: boolean;
+}
+
 export interface LoggedFoodItem {
   /** Set while mapping the model answer (`grams_defaulted`, `per100g_clamped`); moved to the grounding decision, never persisted. */
   aiQualityFlags?: string[];
@@ -327,6 +338,8 @@ export interface LoggedFoodItem {
   prepState?: string;
   /** The same portion in the other state, offered when the state could not be told (UI button swaps). */
   prepAlternative?: PrepAlternative;
+  /** Weight that includes bones/peel/pit... and the one-tap toggle to the edible-only weight. */
+  inedible?: InediblePartBasis;
   sourcePresetId?: string;
   recipeYieldGrams?: number;
   /** חיווי זמני לעריכת מאמן שטרם נצפתה ע"י המתאמן עצמו */

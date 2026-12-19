@@ -3,7 +3,7 @@ import { readJsonBounded } from '@/lib/boundedBody';
 import { MAX_AI_COMPONENTS, MAX_ITEM_GRAMS, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import { buildAiScanExplanation } from '@/lib/aiExplanation';
 import { createChargedCaller } from '@/lib/chargedCall';
-import { parsePrepFields } from '@/lib/prepState';
+import { finalizeInedibleBasis, parseInedibleField, parsePrepFields, toEdibleBasisForPrompt } from '@/lib/prepState';
 import { waitUntil } from '@vercel/functions';
 import { ISRAELI_FOOD_CATALOG, calculateMacrosForGrams } from '@/data/israeliFoodCatalog';
 import { getBlockedCatalogIds } from '@/lib/catalogGroundingBlocks';
@@ -540,6 +540,7 @@ function mapSingleRawGeminiItem(
     ...(aiValueBasis ? { aiValueBasis } : {}),
     ...(aiRefId ? { aiRefId } : {}),
     ...parsePrepFields(it, { sanitizeText, sanitizeNumber }),
+    ...parseInedibleField(it, { sanitizeText, sanitizeNumber }),
   };
 
   return rawComponents && rawComponents.length > 0
@@ -1059,7 +1060,15 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       for (const st of buildGroundingTraceSteps(combinedDecisions, combinedSanity)) {
         aiTraceSteps.push(st);
       }
-      return { items: itemsRes.items, suggestedExtras: extrasRes.items };
+      // per100g is for the edible part until here; scale the items whose reported weight includes bones/peel.
+      const userGaveMealGrams =
+        (Number(contextParams?.netFoodWeightGrams) || 0) > 0 || /\d/.test(contextParams?.portionOrGrams || '');
+      const withBasis = (list: LoggedFoodItem[]) =>
+        list.map((it) => {
+          const next = finalizeInedibleBasis(it, userGaveMealGrams);
+          return next.components && next.components.length > 0 && next !== it ? recalculateParentDish(next) : next;
+        });
+      return { items: withBasis(itemsRes.items), suggestedExtras: withBasis(extrasRes.items) };
     };
     pushTraceStep('request', `התקבלה בקשת ${mode}${isDryRun ? ' (Sandbox Replay)' : ''}`, 'ok');
 
@@ -2371,6 +2380,8 @@ ${nonSkippedPairs
             .filter((h) => h.prompt)
         : [];
 
+      // Stored items weighed with bones/peel carry per100g as weighed; the model works in edible per100g.
+      const promptBase = (list: LoggedFoodItem[]) => list.map(toEdibleBasisForPrompt);
       const isScoped = cleanSelectedIds.length > 0;
       const scopedPayload = isScoped
         ? buildSelectiveScopedPayload(cleanBaseItems, new Set(cleanSelectedIds))
@@ -2398,14 +2409,14 @@ ${nonSkippedPairs
           isScoped && scopedPayload
             ? `מצב תיקון ממוקד (Scoped Edit — המשתמש בחר ספציפית מה לתקן!):
 הארוחה המלאה עד כה (כולל המרכיבים והשינויים הקודמים):
-${JSON.stringify(cleanBaseItems)}
+${JSON.stringify(promptBase(cleanBaseItems))}
 ${historyBlock}
 
 חלקים נעולים לקריאה בלבד (אסור לשנות, להסיר או להחזיר אותם במערך התשובה!):
-${JSON.stringify(scopedPayload.lockedContextItems)}
+${JSON.stringify(promptBase(scopedPayload.lockedContextItems))}
 
 המטרה היחידה לתיקון ועדכון כעת (targetItems):
-${JSON.stringify(scopedPayload.targetItems)}
+${JSON.stringify(promptBase(scopedPayload.targetItems))}
 ${
   scopedPayload.partialParentMap.length > 0
     ? `\nהערת שיוך חשוב: המרכיבים שנבחרו שייכים למנת האב: ${scopedPayload.partialParentMap
@@ -2417,7 +2428,7 @@ ${
     : '\nהחזר במערך "items" אך ורק את הגרסה המתוקנת של targetItems (ללא הפריטים מהחלק הנעול!).'
 }`
             : `מרכיבי הבסיס הקיימים כרגע בארוחה (JSON):
-${JSON.stringify(cleanBaseItems)}
+${JSON.stringify(promptBase(cleanBaseItems))}
 ${historyBlock}`;
 
         const originalPhotoCount = validatedImages.length - newCorrectionPhotoCount;
@@ -2455,6 +2466,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
 5. **שמירה על מבנה מנה ומרכיבים (\`components\`):** אם הפריט הוא מנה מורכבת ואיננו במצב בחירה חלקית, השב את המנה כולה עם \`components\` מעודכנים — כל מרכיב בשורה משלו (לעולם אל תאחד מרכיבים לשורה אחת ואל תחליף את הפירוט בסה״כ); עדכן שמן/תבלינים בצורה מפורשת (\`componentRole\`: \`"cooking-oil"\` / \`"spice-group"\` עם \`spiceDetails\`).
 6. אם המתאמן ציין שם מאכל מתוקן, שיטת הכנה (אפוי/מבושל/מטוגן) או משקל מפורש בגרמים — אלה נתוני אמת נעולים ו-\`inputConfidence: "reported"\`.
 7. לכל פריט/מרכיב חדש או מעודכן, ספק "per100g" לפי מצב ההכנה המוכן והמדויק בישראל (כגון אורז מבושל ~130 קק"ל, כבד עוף אפוי ~172 קק"ל, שניצל אפוי ~165 קק"ל), וחשב את "macros" לפי grams * per100g / 100. **מים, מים חמים/קרים, סודה, תה/חליטה ללא סוכר ואמריקנו/אספרסו נקי = 0 עד 2 קק"ל ל-100g ואפס שומן (בפירוק קפה/תה לעולם אל תיתן למים חמים ערכים קלוריים!).**
+7א. **חלק שלא נאכל בתוך משקל שדווח (עצמות, קליפה, גרעין, קונכייה, קלח):** שמור \`inedible\` של פריט קיים כמו שהוא; הוסף חדש רק כשהמשתמש נתן גרם ספציפי לפריט (בטקסט או בשדה המשקל) ולפריט יש חלק כזה שלא ברור אם נכלל בשקילה (כנפיים/שוקיים/צלעות עם עצם, דג שלם, בננה/תפוז/אבטיח עם קליפה, אבוקדו/מנגו/תמרים עם גרעין, שרימפס/פיסטוקים בקליפה, תירס בקלח) — החזר \`"inedible": { "part": "עצמות", "edibleFraction": 0.7, "included": true }\`: \`part\` = שם החלק בלבד, \`edibleFraction\` = החלק הנאכל מתוך המשקל כשהוא כולל את החלק הזה, \`included\` = האפשרות הסבירה יותר לפי הניסוח. \`per100g\` תמיד של החלק הנאכל בלבד (השרת מחשב את ההשפעה) ו-\`grams\` נשאר בדיוק המשקל שדווח. אל תחזיר \`inedible\` כשהמשתמש כתב במפורש ("נטו", "בלי עצם", "כולל קליפה"), כשהמשקל הוערך מהתמונה, או כשלפריט אין חלק שלא נאכל. זה בנוסף ל-\`prepState\`/\`prepAlternative\` — פריט יכול לקבל את שניהם.
 8א. **פירוט מלא:** כל פריט ומרכיב שלא נוגעים בהם בתיקון — החזר אותם בדיוק כמו שהם (שם, גרמים עד הנקודה העשרונית, ערכים). פריט חדש שהמתאמן הוסיף עם כמות — שורה משלו בכמות שכתב. לעולם אל תאחד פריטים או מרכיבים שונים לשורה אחת ואל תחזיר סה״כ במקום פירוט — חוץ מפריטים מתחת ל-10 קק״ל כל אחד (תבלינים, רטבים, ממרחים), שמותר לאחד לשורת \`"spice-group"\` אחת עם כל אחד וכמותו ב-\`spiceDetails\`.
 8. אם המשתמש ציין העדפה עקרונית שחוזרת על עצמה ("אני תמיד אופה שניצל בלי שמן", "הקפה שלי תמיד עם חלב סויה"), ציין אותה בקצרה בשדה האופציונלי "learnedRuleHint" (עד 70 תווים), אחרת null.
 
@@ -2879,6 +2891,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
 6. **מצב הגשה/הכנה קובע גם את הגרמים וגם את הערכים (חובה לוודא בכל פריט, כולל ערכים שהגיעו ממאגר/ייחוס/תווית):**
    - קבע לכל פריט באיזה מצב הוא נאכל בפועל: גולמי/יבש, מבושל/מאודה, אפוי/צלוי/גריל, מטוגן (שמן עמוק/מחבת), או מוכן/ארוז — לפי התמונה (צבע, השחמה, ברק שמן, מרקם) והטקסט. פריטים שנאכלים בשני מצבים (בשר, עוף, דג, ירקות כמו גזר/ברוקולי/בצל/עגבנייה/פטריות, ביצה) — הכרע לפי מה שנראה/נכתב; בכל פריט שמצבו (גולמי/יבש/מבושל/אפוי/מטוגן) משפיע על הקלוריות ציין \`"prepState"\` (המצב שבחרת). **אם לא ברור במצב איזה הוא נאכל — אל תכתוב "הנחתי"**: בחר את המצב הסביר יותר ב-\`prepState\` והחזר גם \`"prepAlternative": { "stateLabel", "per100g", "gramsRatio" }\` — אותה מנה במצב השני (\`gramsRatio\` = משקל במצב השני חלקי משקל במצב שבחרת, למשל אורז מבושל→יבש ≈0.4; אם המתאמן דיווח משקל בלי מצב — \`gramsRatio\` = 1, כי המשקל שדווח נשאר והערכים הם שמשתנים). המשתמש יראה כפתור להחלפה ביניהם. אל תחזיר \`prepAlternative\` כשהמצב ברור (דווח במפורש, כתוב בשם הפריט, או נראה בבירור) או כשאין הבדל קלורי משמעותי.
    - ה-"per100g" וה-"grams" חייבים להתייחס לאותו מצב. בישול משנה משקל: אורז/פסטה/קטניות/שיבולת שועל סופגים מים (פי 2–3, צפיפות קלורית יורדת), בשר/עוף/דג מאבדים מים (צפיפות קלורית עולה), ירקות מאבדים מעט מים, תפוח אדמה אפוי מתייבש. אם המתאמן דיווח משקל ומצב ("100 גרם אורז יבש", "150 גרם עוף לפני בישול") — השתמש ב-per100g של אותו מצב בדיוק; אם דיווח משקל בלי מצב — הנח את מצב ההגשה בצלחת והחזר \`prepAlternative\` כמתואר.
+   - **חלק שלא נאכל בתוך משקל שדווח (עצמות, קליפה, גרעין, קונכייה, קלח):** רק כשהמשתמש נתן גרם ספציפי לפריט (בטקסט או בשדה המשקל) ולפריט יש חלק כזה שלא ברור אם נכלל בשקילה (כנפיים/שוקיים/צלעות עם עצם, דג שלם, בננה/תפוז/אבטיח עם קליפה, אבוקדו/מנגו/תמרים עם גרעין, שרימפס/פיסטוקים בקליפה, תירס בקלח) — החזר \`"inedible": { "part": "עצמות", "edibleFraction": 0.7, "included": true }\`: \`part\` = שם החלק בלבד, \`edibleFraction\` = החלק הנאכל מתוך המשקל כשהוא כולל את החלק הזה, \`included\` = האפשרות הסבירה יותר לפי הניסוח. \`per100g\` תמיד של החלק הנאכל בלבד (השרת מחשב את ההשפעה) ו-\`grams\` נשאר בדיוק המשקל שדווח. אל תחזיר \`inedible\` כשהמשתמש כתב במפורש ("נטו", "בלי עצם", "כולל קליפה"), כשהמשקל הוערך מהתמונה, או כשלפריט אין חלק שלא נאכל. זה בנוסף ל-\`prepState\`/\`prepAlternative\` — פריט יכול לקבל את שניהם.
    - **אימות ערכי מאגר/ייחוס/תווית:** לפני שאתה מאמץ ערך, בדוק שהוא של אותו מצב הגשה. ערך שנראה של מצב אחר (אורז ~360 קק"ל = יבש, פסטה ~350 = יבשה, חזה עוף ~110 = גולמי, ~165 = מבושל/צלוי, בשר בקר גולמי ~120-250 לעומת מבושל ~200-290, תפוח אדמה ~77 = גולמי/מבושל ללא שמן, ~190 = מטוגן) — אל תאמץ אותו כפי שהוא: המר לפי ידע או בחר ערך מתאים. טבלת ערכים שעל אריזת מוצר יבש (פסטה, אורז, קטניות, קוואקר) מתייחסת בדרך כלל למוצר **יבש**; המר למצב המבושל אם נאכל מבושל וציין זאת.
    - מטוגן/מוקפץ: הוסף את השמן שנספג כמרכיב נפרד (כלל 2) ולא בתוך ה-per100g של המאכל הבסיסי; אפוי/צלוי/מאודה ללא שמן — ללא שורת שמן.
    - ערכי עזר בקירוב ל-100 גרם **מוכן לאכילה** (קק"ל): אורז לבן מבושל ~130, פסטה מבושלת ~158, עדשים/חומוס מבושלים ~115-165, קוסקוס מבושל ~112, תפוח אדמה מבושל ~87 ואפוי ~93, בטטה אפויה ~90, חזה עוף צלוי/מבושל ~165, ירך עוף עם עור צלוי ~210, סטייק בקר צלוי ~250, דג סלמון אפוי ~200, ביצה קשה ~155, גזר מבושל ~35 ונא ~41, שיבולת שועל מבושלת במים ~70.

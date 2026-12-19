@@ -1,6 +1,16 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { hasPrepAlternative, parsePrepFields, swapPrepState } from '../prepState';
+import {
+  finalizeInedibleBasis,
+  hasInedibleToggle,
+  hasPrepAlternative,
+  inedibleLabel,
+  parseInedibleField,
+  parsePrepFields,
+  swapPrepState,
+  toEdibleBasisForPrompt,
+  toggleInedible,
+} from '../prepState';
 import type { LoggedFoodItem } from '@/types/nutrition';
 
 const deps = {
@@ -68,5 +78,74 @@ describe('swapPrepState', () => {
   it('is a no-op without an alternative', () => {
     const a = { ...item(), prepAlternative: undefined };
     assert.equal(swapPrepState(a), a);
+  });
+});
+
+describe('inedible part in the reported weight (bones / peel / pit)', () => {
+  const wings = (over: Partial<LoggedFoodItem> = {}): LoggedFoodItem => ({
+    id: 'w', name: 'כנפיים', unitLabel: '300 גרם', quantity: 1, grams: 300, source: 'ai-text', inputConfidence: 'reported',
+    per100g: { calories: 200, protein: 20, carbs: 0, fat: 13 },
+    macros: { calories: 600, protein: 60, carbs: 0, fat: 39 },
+    inedible: { part: 'עצמות', edibleFraction: 0.6, included: true },
+    ...over,
+  });
+
+  it('parseInedibleField keeps a sane basis and drops the rest', () => {
+    assert.deepEqual(parseInedibleField({ inedible: { part: 'עצמות', edibleFraction: 0.65, included: true } }, deps),
+      { inedible: { part: 'עצמות', edibleFraction: 0.65, included: true } });
+    assert.equal(parseInedibleField({ inedible: { part: 'עם קליפה', edibleFraction: 0.7 } }, deps).inedible?.part, 'קליפה');
+    assert.equal(parseInedibleField({ inedible: { part: 'עצמות', edibleFraction: 0.7 } }, deps).inedible?.included, false);
+    assert.deepEqual(parseInedibleField({ inedible: { part: 'עצמות', edibleFraction: 1 } }, deps), {});
+    assert.deepEqual(parseInedibleField({ inedible: { part: 'עצמות', edibleFraction: 0.05 } }, deps), {});
+    assert.deepEqual(parseInedibleField({ inedible: { part: '', edibleFraction: 0.6 } }, deps), {});
+    assert.deepEqual(parseInedibleField({}, deps), {});
+  });
+
+  it('finalize scales a reported weight that includes bones; grams stay as reported', () => {
+    const out = finalizeInedibleBasis(wings(), false);
+    assert.equal(out.grams, 300);
+    assert.equal(out.per100g!.calories, 120);
+    assert.equal(out.macros.calories, 360);
+    assert.equal(out.inedible?.included, true);
+    // Edible-only choice: nothing to scale.
+    assert.equal(finalizeInedibleBasis(wings({ inedible: { part: 'עצמות', edibleFraction: 0.6, included: false } }), false).macros.calories, 600);
+  });
+
+  it('finalize drops the toggle when the user gave no grams (estimated weight) and on dish parents', () => {
+    const est = finalizeInedibleBasis(wings({ inputConfidence: 'visual-estimate' }), false);
+    assert.equal(est.inedible, undefined);
+    assert.equal(est.macros.calories, 600);
+    // The meal's grams field counts as user grams.
+    assert.equal(finalizeInedibleBasis(wings({ inputConfidence: 'visual-estimate' }), true).macros.calories, 360);
+    const dish = finalizeInedibleBasis(wings({ components: [wings({ id: 'c' })] }), false);
+    assert.equal(dish.inedible, undefined);
+    assert.equal(dish.components![0].macros.calories, 360);
+  });
+
+  it('toggle swaps with/without on the same grams and back, prep alternative follows the basis', () => {
+    const start = finalizeInedibleBasis(
+      wings({ prepState: 'צלוי', prepAlternative: { stateLabel: 'מטוגן', gramsRatio: 1, per100g: { calories: 290, protein: 18, carbs: 8, fat: 20 } } }),
+      false
+    );
+    assert.equal(start.prepAlternative!.per100g.calories, 174);
+    assert.ok(hasInedibleToggle(start));
+    const off = toggleInedible(start);
+    assert.equal(off.grams, 300);
+    assert.equal(off.inedible?.included, false);
+    assert.equal(off.macros.calories, 600);
+    assert.equal(off.prepAlternative!.per100g.calories, 290);
+    const back = toggleInedible(off);
+    assert.equal(back.macros.calories, 360);
+    // Both toggles compose: swap prep on the bone-in weight.
+    assert.equal(swapPrepState(start).macros.calories, Math.round(174 * 3));
+    assert.equal(inedibleLabel(start.inedible!), 'עם עצמות');
+    assert.equal(inedibleLabel(start.inedible!, false), 'בלי עצמות');
+  });
+
+  it('prompt basis shows the model edible values, so an echoed item is not scaled twice', () => {
+    const stored = finalizeInedibleBasis(wings(), false);
+    const shown = toEdibleBasisForPrompt(stored);
+    assert.equal(shown.per100g!.calories, 200);
+    assert.equal(finalizeInedibleBasis(shown, false).macros.calories, 360);
   });
 });

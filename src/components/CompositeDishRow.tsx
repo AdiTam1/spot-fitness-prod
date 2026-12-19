@@ -36,7 +36,7 @@ import {
 } from '@/lib/compositeDishes';
 import { buildQuotedTargetFromItem } from '@/lib/mealChat';
 import { parseOptionalDecimal } from '@/lib/numericInput';
-import { hasPrepAlternative, swapPrepState } from '@/lib/prepState';
+import { hasInedibleToggle, hasPrepAlternative, inedibleLabel, swapPrepState, toggleInedible } from '@/lib/prepState';
 import {
   anchorFromPointerEvent,
   WhatsAppContextMenu,
@@ -126,37 +126,64 @@ function AiExplanationInfo({ name, onShow, standalone = false }: { name: string;
   );
 }
 
-/** Shows the serving state the AI chose and swaps to the other one (e.g. מבושל <-> יבש) with one tap. */
-function PrepStateToggle({ item, onSwap }: { item: LoggedFoodItem; onSwap: (next: LoggedFoodItem) => void }) {
-  if (!hasPrepAlternative(item)) return null;
+/**
+ * One-tap variants the AI could not settle: serving state (מבושל <-> יבש) and, when the user gave the grams,
+ * whether that weight included bones/peel/pit (עם עצמות <-> בלי). Each pill shows the current value strong and
+ * the other one faint, so two of them still fit one short row.
+ */
+function VariantPill({ current, other, ariaLabel, onTap }: { current: string; other: string; ariaLabel: string; onTap: () => void }) {
   return (
     <button
       type="button"
       data-no-swipe="true"
-      aria-label={`החלף מצב ${item.name} מ${item.prepState} ל${item.prepAlternative.stateLabel}`}
+      aria-label={ariaLabel}
       onClick={(e) => {
         e.stopPropagation();
-        onSwap(swapPrepState(item));
+        onTap();
       }}
       className="glass"
       style={{
-        height: 26,
-        padding: '0 9px',
+        height: 24,
+        padding: '0 8px',
         borderRadius: 999,
         fontSize: 11.5,
-        fontWeight: 700,
-        color: 'var(--accent)',
         display: 'inline-flex',
         alignItems: 'center',
         gap: 4,
         cursor: 'pointer',
+        whiteSpace: 'nowrap',
       }}
     >
-      <RefreshCw size={11} />
-      <span>
-        {item.prepState} · החלף ל{item.prepAlternative.stateLabel}
-      </span>
+      {/* No icon: the ⇄ already says "tap to swap", and two pills must fit one row next to the stepper. */}
+      <span style={{ fontWeight: 800, color: 'var(--accent)' }}>{current}</span>
+      <span aria-hidden style={{ color: 'var(--text-3)', fontWeight: 600 }}>⇄ {other}</span>
     </button>
+  );
+}
+
+function ItemVariantToggles({ item, onChange }: { item: LoggedFoodItem; onChange: (next: LoggedFoodItem) => void }) {
+  const prep = hasPrepAlternative(item);
+  const inedible = hasInedibleToggle(item);
+  if (!prep && !inedible) return null;
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+      {prep && (
+        <VariantPill
+          current={item.prepState!}
+          other={item.prepAlternative!.stateLabel}
+          ariaLabel={`החלף מצב ${item.name} מ${item.prepState} ל${item.prepAlternative!.stateLabel}`}
+          onTap={() => onChange(swapPrepState(item))}
+        />
+      )}
+      {inedible && (
+        <VariantPill
+          current={inedibleLabel(item.inedible!)}
+          other={item.inedible!.included ? 'בלי' : 'עם'}
+          ariaLabel={`${item.name}: המשקל ${inedibleLabel(item.inedible!)}, החלף ל${inedibleLabel(item.inedible!, !item.inedible!.included)}`}
+          onTap={() => onChange(toggleInedible(item))}
+        />
+      )}
+    </div>
   );
 }
 
@@ -863,18 +890,20 @@ export function CompositeDishRow({
               ? ` · קודם: ${item.coachPrevSummary}`
               : ''}
           </div>
-          {!isComposite && (
-            <div>
-              <PrepStateToggle
-                item={item}
-                onSwap={(next) => {
-                  onDraftChange?.(item.id, null);
-                  onUpdateItem(next);
-                }}
-              />
-            </div>
-          )}
           </div>
+
+        {/* Variant toggles get their own full-width row: next to the stepper two pills would wrap into two lines. */}
+        {!isComposite && (hasPrepAlternative(item) || hasInedibleToggle(item)) && (
+          <div style={{ gridColumn: `${infoCol} / -1`, gridRow: 3, minWidth: 0 }}>
+            <ItemVariantToggles
+              item={item}
+              onChange={(next) => {
+                onDraftChange?.(item.id, null);
+                onUpdateItem(next);
+              }}
+            />
+          </div>
+        )}
 
         {/* סטפר מהיר (- / +) שעובד גם על מנה שלמה בפרופורציה! */}
         <span
@@ -1178,9 +1207,9 @@ export function CompositeDishRow({
                               {onShowAiExplanation && <AiExplanationInfo name={comp.name} onShow={onShowAiExplanation} />}
                             </span>
                           )}
-                          <PrepStateToggle
+                          <ItemVariantToggles
                             item={comp}
-                            onSwap={(next) => {
+                            onChange={(next) => {
                               setCompDrafts((prev) => {
                                 const rest = { ...prev };
                                 delete rest[comp.id];

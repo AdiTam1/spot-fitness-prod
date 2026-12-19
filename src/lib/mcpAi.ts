@@ -31,7 +31,7 @@ import { searchFoodForAgent } from '@/lib/mcpDiary';
 import { consumeRoleRateLimit, refundRoleRateLimit } from '@/lib/roleRateLimit';
 import { cleanGeminiKey, callGeminiJson, GEMINI_VISION_MODELS } from '@/lib/geminiClient';
 import { normalizeBarcodeInput } from '@/lib/barcode';
-import { parsePrepFields } from '@/lib/prepState';
+import { inedibleLabel, parseInedibleField, parsePrepFields } from '@/lib/prepState';
 import { buildAiScanExplanation, MAX_EXPLANATION_REASON, MAX_EXPLANATION_SUMMARY } from '@/lib/aiExplanation';
 
 const MAX_IMAGES = 4;
@@ -84,6 +84,8 @@ interface CompactItem {
   n: string; g: number; m: MacroTargets; p?: MacroTargets; c?: string; q?: number; u?: string;
   ic?: 'r' | 'v' | 'c'; ut?: 1;
   cr?: 'i' | 'o' | 's' | 'a'; sd?: string[]; ps?: string; pa?: { l: string; p: MacroTargets; x: number };
+  /** inedible part in the reported weight: part, edible fraction, included (1/0). */
+  ie?: { l: string; f: number; i: 0 | 1 };
   /** The AI's free-text reason for this item (visualReason), shown on the meal page. */
   vr?: string;
   k?: CompactItem[];
@@ -133,14 +135,16 @@ export function proposalRoundTripForTests(it: LoggedFoodItem, photo = false): Lo
 }
 
 /** Role, the spice/sauce group's items with their amounts, prep state and alternative: validated, small. */
-function compactExtras(it: LoggedFoodItem): Pick<CompactItem, 'cr' | 'sd' | 'ps' | 'pa' | 'vr'> {
+function compactExtras(it: LoggedFoodItem): Pick<CompactItem, 'cr' | 'sd' | 'ps' | 'pa' | 'vr' | 'ie'> {
   const vr = safeText(it.visualReason, MAX_EXPLANATION_REASON);
   const cr = CR_SHORT[String(it.componentRole)];
   const sd = Array.isArray(it.spiceDetails)
     ? it.spiceDetails.map((x) => safeText(x, 36)).filter(Boolean).slice(0, 15)
     : [];
   const prep = parsePrepFields(it as unknown as Record<string, unknown>, PREP_DEPS);
+  const { inedible } = parseInedibleField(it as unknown as Record<string, unknown>, PREP_DEPS);
   return {
+    ...(inedible ? { ie: { l: inedible.part, f: inedible.edibleFraction, i: inedible.included ? 1 : 0 } } : {}),
     ...(vr ? { vr } : {}),
     ...(cr ? { cr } : {}),
     ...(sd.length ? { sd } : {}),
@@ -202,6 +206,7 @@ function expand(c: CompactItem, photo: boolean, seed: string, depth = 0): Logged
     ...(c.ps ? { prepState: c.ps } : {}),
     ...(c.ps && c.pa ? { prepAlternative: { stateLabel: c.pa.l, per100g: c.pa.p, gramsRatio: c.pa.x } } : {}),
     ...(c.vr ? { visualReason: c.vr } : {}),
+    ...(c.ie ? { inedible: { part: c.ie.l, edibleFraction: c.ie.f, included: c.ie.i === 1 } } : {}),
     ...(depth < 2 && c.k?.length ? { components: c.k.map((x) => expand(x, photo, `${seed}|${id}`, depth + 1)) } : {}),
   };
 }
@@ -216,6 +221,7 @@ function view(c: CompactItem, i: number) {
     carbs: c.m.carbs,
     fat: c.m.fat,
     ...(c.ps ? { prep_state: c.ps } : {}),
+    ...(c.ie ? { weighed: inedibleLabel({ part: c.ie.l, edibleFraction: c.ie.f, included: c.ie.i === 1 }) } : {}),
     ...(c.sd?.length ? { includes: c.sd } : {}),
     ...(c.vr ? { ai_reason: c.vr } : {}),
     ...(c.k?.length
@@ -223,6 +229,7 @@ function view(c: CompactItem, i: number) {
           components: c.k.map((x) => ({
             name: x.n, grams: x.g, calories: x.m.calories,
             ...(x.ps ? { prep_state: x.ps } : {}),
+            ...(x.ie ? { weighed: inedibleLabel({ part: x.ie.l, edibleFraction: x.ie.f, included: x.ie.i === 1 }) } : {}),
             ...(x.sd?.length ? { includes: x.sd } : {}),
           })),
         }
