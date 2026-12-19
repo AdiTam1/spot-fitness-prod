@@ -87,7 +87,7 @@ import {
 } from '@/lib/traineeMealPushNotifier';
 import { DEFAULT_TEMPLATES, getTodayIso } from '@/data/israeliFoodCatalog';
 import { filterUnacceptedSuggestedExtras, recalculateParentDish } from '@/lib/compositeDishes';
-import { sanitizeMetricsScheduleConfig } from '@/lib/dateUtils';
+import { mergeTraineeActiveDateRange, sanitizeMetricsScheduleConfig } from '@/lib/dateUtils';
 import { normalizePendingAiJobs } from '@/lib/aiJobs';
 import {
   hasTraineeInlineBase64,
@@ -698,28 +698,6 @@ function sanitizeMealShortcuts(raw: unknown): MealCardShortcutId[] | undefined {
     if (cleaned.length >= 2) break;
   }
   return cleaned;
-}
-
-function sanitizeActiveDateRange(raw: unknown): TraineeActiveDateRange | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const obj = raw as TraineeActiveDateRange;
-  const pastDays =
-    obj.pastDays !== undefined
-      ? Math.max(0, Math.min(365, Math.round(Number(obj.pastDays) || 0)))
-      : 1;
-  const futureDays =
-    obj.futureDays !== undefined
-      ? Math.max(0, Math.min(180, Math.round(Number(obj.futureDays) || 0)))
-      : 0;
-  const startDate =
-    typeof obj.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.startDate.trim())
-      ? obj.startDate.trim()
-      : undefined;
-  const endDate =
-    typeof obj.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.endDate.trim())
-      ? obj.endDate.trim()
-      : undefined;
-  return { limitPast: obj.limitPast === true, pastDays, futureDays, startDate, endDate };
 }
 
 function sanitizeQuickChips(
@@ -4154,10 +4132,18 @@ async function handleDataPost(
         typeof body.restrictToObservationDaysWhenTodayIsObservation === 'boolean'
           ? body.restrictToObservationDaysWhenTodayIsObservation
           : undefined;
-      const incomingActiveRange =
-        body.activeDateRange !== undefined
-          ? sanitizeActiveDateRange(body.activeDateRange)
-          : undefined;
+      let incomingActiveRange: TraineeActiveDateRange | undefined;
+      if (body.activeDateRange !== undefined) {
+        const merged = mergeTraineeActiveDateRange(
+          access.trainee.activeDateRange,
+          body.activeDateRange,
+          getTodayIso()
+        );
+        if ('error' in merged) {
+          return NextResponse.json({ error: merged.error }, { status: 400 });
+        }
+        incomingActiveRange = merged.range;
+      }
 
       // Set one explicit day type on many dates at once (coach calendar picker).
       // 'observation' and 'blocked' are mutually exclusive; 'regular' clears both.
@@ -4271,9 +4257,13 @@ async function handleDataPost(
             toggleCountInStats !== undefined
               ? toggleCountInStats
               : t.countObservationInStats,
+          // Re-merged against the row being written (CAS retries can see a newer stored range).
           activeDateRange:
-            incomingActiveRange !== undefined
-              ? incomingActiveRange
+            body.activeDateRange !== undefined && incomingActiveRange !== undefined
+              ? (() => {
+                  const merged = mergeTraineeActiveDateRange(t.activeDateRange, body.activeDateRange, getTodayIso());
+                  return 'error' in merged ? incomingActiveRange : merged.range;
+                })()
               : t.activeDateRange,
           metricsSchedule:
             incomingMetricsSchedule !== undefined

@@ -1196,6 +1196,9 @@ export function CoachDashboardView({
   const [activeLimitPastDraft, setActiveLimitPastDraft] = useState<boolean>(
     selectedTrainee?.activeDateRange?.limitPast === true
   );
+  const [activeStartDraft, setActiveStartDraft] = useState<string>(
+    selectedTrainee?.activeDateRange?.startDate || ''
+  );
   const [numericDrafts, setNumericDrafts] = useState<Record<string, string | number>>({});
   const draftCommitTimersRef = React.useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
@@ -1264,11 +1267,13 @@ export function CoachDashboardView({
     setActivePastDraft(selectedTrainee?.activeDateRange?.pastDays ?? 1);
     setActiveFutureDraft(selectedTrainee?.activeDateRange?.futureDays ?? 0);
     setActiveLimitPastDraft(selectedTrainee?.activeDateRange?.limitPast === true);
+    setActiveStartDraft(selectedTrainee?.activeDateRange?.startDate || '');
   }, [
     selectedTrainee?.id,
     selectedTrainee?.activeDateRange?.pastDays,
     selectedTrainee?.activeDateRange?.futureDays,
     selectedTrainee?.activeDateRange?.limitPast,
+    selectedTrainee?.activeDateRange?.startDate,
   ]);
 
   const [metricsIntervalDrafts, setMetricsIntervalDrafts] = useState<
@@ -5350,11 +5355,35 @@ export function CoachDashboardView({
                     <span>חלון תאריכים פעילים לניווט המתאמן</span>
                   </div>
                   <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                    ברירת המחדל: המתאמן יכול להזין כל יום שעבר. הפעל הגבלה כדי לפתוח רק מספר ימים אחורה (ימי תשקיף וימים מתועדים זמינים תמיד).
+                    ברירת המחדל: המתאמן יכול להזין כל יום שעבר, החל מתאריך תחילת העבודה אם נקבע. הפעל הגבלה כדי לפתוח רק מספר ימים אחורה (ימי תשקיף וימים מתועדים זמינים תמיד).
                   </div>
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'flex-end', gap: 4 }} data-testid="active-start-date">
+                    <TextInput
+                      size="xs"
+                      type="date"
+                      label="תאריך תחילת עבודה"
+                      value={activeStartDraft}
+                      max={getTodayIso()}
+                      onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                        setActiveStartDraft(e.currentTarget.value)
+                      }
+                      style={{ width: 150 }}
+                    />
+                    {activeStartDraft ? (
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        aria-label="נקה תאריך תחילת עבודה"
+                        onClick={() => setActiveStartDraft('')}
+                        style={{ padding: '6px 8px', fontSize: 12, cursor: 'pointer' }}
+                      >
+                        נקה
+                      </button>
+                    ) : null}
+                  </div>
                   <Switch
                     size="xs"
                     color="orange"
@@ -5404,6 +5433,11 @@ export function CoachDashboardView({
                         max: 180,
                         integer: true,
                       });
+                      const startIso = activeStartDraft.trim();
+                      if (startIso && (!/^\d{4}-\d{2}-\d{2}$/.test(startIso) || startIso > getTodayIso())) {
+                        showToast('תאריך תחילת העבודה חייב להיות היום או בעבר', true);
+                        return;
+                      }
                       setActivePastDraft(safePast);
                       setActiveFutureDraft(safeFuture);
                       runBusy(
@@ -5414,6 +5448,8 @@ export function CoachDashboardView({
                               limitPast: activeLimitPastDraft,
                               pastDays: safePast,
                               futureDays: safeFuture,
+                              // '' clears the stored start date; the server keeps it when the key is absent
+                              startDate: startIso,
                             },
                           }),
                         'טווח התאריכים הפעילים למתאמן עודכן'

@@ -241,12 +241,11 @@ export function getResolvedTraineeDateRange(
     0,
     Math.min(180, Math.round(Number(range.futureDays ?? 0) || 0))
   );
-  const minIso =
-    range.startDate && /^\d{4}-\d{2}-\d{2}$/.test(range.startDate)
-      ? range.startDate
-      : pastLimited
-      ? addDaysIso(todayIso, -pastDays)
-      : '';
+  // `startDate` (when the trainee started with the coach) is a floor; a coach limit can only narrow it further.
+  const startIso =
+    range.startDate && /^\d{4}-\d{2}-\d{2}$/.test(range.startDate) ? range.startDate : '';
+  const limitIso = pastLimited ? addDaysIso(todayIso, -pastDays) : '';
+  const minIso = startIso && limitIso ? (startIso > limitIso ? startIso : limitIso) : startIso || limitIso;
   const maxIso =
     range.endDate && /^\d{4}-\d{2}-\d{2}$/.test(range.endDate)
       ? range.endDate
@@ -259,6 +258,47 @@ export function getResolvedTraineeDateRange(
     futureDays,
     pastLimited,
   };
+}
+
+const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Merge a coach's range edit into the stored range. `startDate` / `endDate` keep their stored value when the edit
+ * leaves the key out, and are cleared by an explicit '' or null, so saving the past-days limit never drops the
+ * trainee's start date. A start date in the future is refused: it would close today's logging until that day.
+ */
+export function mergeTraineeActiveDateRange(
+  prev: TraineeActiveDateRange | undefined,
+  raw: unknown,
+  todayIso: string
+): { range: TraineeActiveDateRange } | { error: string } {
+  if (!raw || typeof raw !== 'object') return { error: 'טווח תאריכים לא תקין' };
+  const obj = raw as Record<string, unknown>;
+  const base = prev || {};
+  const num = (value: unknown, fallback: number, max: number) =>
+    value !== undefined ? Math.max(0, Math.min(max, Math.round(Number(value) || 0))) : fallback;
+  const pickDate = (key: 'startDate' | 'endDate'): { value?: string } | { error: string } => {
+    if (!(key in obj)) return { value: base[key] };
+    const v = obj[key];
+    if (v === null || v === '') return { value: undefined };
+    if (typeof v !== 'string' || !DATE_KEY_RE.test(v.trim())) return { error: 'תאריך לא תקין' };
+    return { value: v.trim() };
+  };
+  const start = pickDate('startDate');
+  if ('error' in start) return start;
+  const end = pickDate('endDate');
+  if ('error' in end) return end;
+  if (start.value && start.value > todayIso && start.value !== base.startDate) {
+    return { error: 'תאריך תחילת העבודה לא יכול להיות בעתיד' };
+  }
+  const range: TraineeActiveDateRange = {
+    limitPast: 'limitPast' in obj ? obj.limitPast === true : base.limitPast === true,
+    pastDays: num(obj.pastDays, base.pastDays ?? 1, 365),
+    futureDays: num(obj.futureDays, base.futureDays ?? 0, 180),
+  };
+  if (start.value) range.startDate = start.value;
+  if (end.value) range.endDate = end.value;
+  return { range };
 }
 
 /**

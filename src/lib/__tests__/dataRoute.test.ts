@@ -254,6 +254,36 @@ describe('coach-manage-observation-days setDayStatus', () => {
   });
 });
 
+describe('coach-manage-observation-days activeDateRange keeps the start date', () => {
+  const save = (activeDateRange: unknown) =>
+    postData(adminCookie, { action: 'coach-manage-observation-days', traineeId: A.id, activeDateRange });
+  const range = async () => (await (await getData(adminCookie, `?traineeId=${A.id}`)).json()).trainee.activeDateRange;
+
+  it('sets a start date, and a later save without the key keeps it', async () => {
+    assert.equal((await save({ limitPast: false, pastDays: 1, futureDays: 0, startDate: '2026-01-05' })).status, 200);
+    assert.equal((await range()).startDate, '2026-01-05');
+    assert.equal((await save({ limitPast: true, pastDays: 7, futureDays: 2 })).status, 200);
+    const r = await range();
+    assert.equal(r.startDate, '2026-01-05');
+    assert.equal(r.limitPast, true);
+    assert.equal(r.pastDays, 7);
+  });
+
+  it('an explicit empty value clears it', async () => {
+    assert.equal((await save({ limitPast: true, pastDays: 7, futureDays: 2, startDate: '' })).status, 200);
+    assert.equal((await range()).startDate, undefined);
+  });
+
+  it('refuses a future or malformed start date', async () => {
+    assert.equal((await save({ startDate: '2999-01-01' })).status, 400);
+    assert.equal((await save({ startDate: 'yesterday' })).status, 400);
+  });
+
+  it('restores the open window for the tests after this block', async () => {
+    assert.equal((await save({ limitPast: false, pastDays: 1, futureDays: 0, startDate: '' })).status, 200);
+  });
+});
+
 describe('/api/data account creation never uses a shared default password', () => {
   const loginRoute = async (email: string, password: string) => {
     const sess = (await import('../../app/api/auth/session/route')) as unknown as Record<string, Handler>;
