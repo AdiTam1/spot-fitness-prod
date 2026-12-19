@@ -36,7 +36,16 @@ import {
 } from '@/lib/compositeDishes';
 import { buildQuotedTargetFromItem } from '@/lib/mealChat';
 import { parseOptionalDecimal } from '@/lib/numericInput';
-import { hasInedibleToggle, hasPrepAlternative, inedibleLabel, swapPrepState, toggleInedible } from '@/lib/prepState';
+import {
+  hasInedibleToggle,
+  hasPrepAlternative,
+  hasVariantAlternative,
+  inedibleLabel,
+  shortOtherLabel,
+  swapPrepState,
+  swapVariant,
+  toggleInedible,
+} from '@/lib/prepState';
 import {
   anchorFromPointerEvent,
   WhatsAppContextMenu,
@@ -127,8 +136,8 @@ function AiExplanationInfo({ name, onShow, standalone = false }: { name: string;
 }
 
 /**
- * One-tap variants the AI could not settle: serving state (מבושל <-> יבש) and, when the user gave the grams,
- * whether that weight included bones/peel/pit (עם עצמות <-> בלי). Each pill shows the current value strong and
+ * One-tap variants the AI could not settle: serving state (מבושל <-> יבש), when the user gave the grams whether
+ * that weight included bones/peel/pit (עם עצמות <-> בלי), and the composition (עם עור <-> בלי, מסוננת <-> בשמן). Each pill shows the current value strong and
  * the other one faint, so two of them still fit one short row.
  */
 function VariantPill({ current, other, ariaLabel, onTap }: { current: string; other: string; ariaLabel: string; onTap: () => void }) {
@@ -164,7 +173,8 @@ function VariantPill({ current, other, ariaLabel, onTap }: { current: string; ot
 function ItemVariantToggles({ item, onChange }: { item: LoggedFoodItem; onChange: (next: LoggedFoodItem) => void }) {
   const prep = hasPrepAlternative(item);
   const inedible = hasInedibleToggle(item);
-  if (!prep && !inedible) return null;
+  const variant = hasVariantAlternative(item);
+  if (!prep && !inedible && !variant) return null;
   return (
     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
       {prep && (
@@ -181,6 +191,14 @@ function ItemVariantToggles({ item, onChange }: { item: LoggedFoodItem; onChange
           other={item.inedible!.included ? 'בלי' : 'עם'}
           ariaLabel={`${item.name}: המשקל ${inedibleLabel(item.inedible!)}, החלף ל${inedibleLabel(item.inedible!, !item.inedible!.included)}`}
           onTap={() => onChange(toggleInedible(item))}
+        />
+      )}
+      {variant && (
+        <VariantPill
+          current={item.variantAlternative!.currentLabel}
+          other={shortOtherLabel(item.variantAlternative!.currentLabel, item.variantAlternative!.otherLabel)}
+          ariaLabel={`${item.name}: ${item.variantAlternative!.currentLabel}, החלף ל${item.variantAlternative!.otherLabel}`}
+          onTap={() => onChange(swapVariant(item))}
         />
       )}
     </div>
@@ -893,7 +911,7 @@ export function CompositeDishRow({
           </div>
 
         {/* Variant toggles get their own full-width row: next to the stepper two pills would wrap into two lines. */}
-        {!isComposite && (hasPrepAlternative(item) || hasInedibleToggle(item)) && (
+        {!isComposite && (hasPrepAlternative(item) || hasInedibleToggle(item) || hasVariantAlternative(item)) && (
           <div style={{ gridColumn: `${infoCol} / -1`, gridRow: 3, minWidth: 0 }}>
             <ItemVariantToggles
               item={item}

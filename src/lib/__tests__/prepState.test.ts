@@ -5,6 +5,10 @@ import {
   hasInedibleToggle,
   hasPrepAlternative,
   inedibleLabel,
+  itemStateSummary,
+  parseVariantField,
+  shortOtherLabel,
+  swapVariant,
   parseInedibleField,
   parsePrepFields,
   swapPrepState,
@@ -147,5 +151,60 @@ describe('inedible part in the reported weight (bones / peel / pit)', () => {
     const shown = toEdibleBasisForPrompt(stored);
     assert.equal(shown.per100g!.calories, 200);
     assert.equal(finalizeInedibleBasis(shown, false).macros.calories, 360);
+  });
+});
+
+describe('composition variant (with skin / skinless, drained / in oil)', () => {
+  const thigh = (over: Partial<LoggedFoodItem> = {}): LoggedFoodItem => ({
+    id: 't', name: 'פרגית', unitLabel: '200 גרם', quantity: 1, grams: 200, source: 'ai-text', inputConfidence: 'reported',
+    per100g: { calories: 230, protein: 24, carbs: 0, fat: 15 },
+    macros: { calories: 460, protein: 48, carbs: 0, fat: 30 },
+    variantAlternative: { currentLabel: 'עם עור', otherLabel: 'בלי עור', per100g: { calories: 180, protein: 26, carbs: 0, fat: 8.5 } },
+    ...over,
+  });
+
+  it('parseVariantField keeps a plausible alternative and drops the rest', () => {
+    const v = parseVariantField({ variantAlternative: thigh().variantAlternative }, deps).variantAlternative;
+    assert.equal(v?.otherLabel, 'בלי עור');
+    assert.deepEqual(parseVariantField({ variantAlternative: { currentLabel: 'עם עור', otherLabel: 'עם עור', per100g: { calories: 180, protein: 26, carbs: 0, fat: 8.5 } } }, deps), {});
+    assert.deepEqual(parseVariantField({ variantAlternative: { currentLabel: 'א', otherLabel: 'ב', per100g: { calories: 900, protein: 1, carbs: 1, fat: 1 } } }, deps), {});
+    assert.deepEqual(parseVariantField({}, deps), {});
+  });
+
+  it('swap keeps grams, swaps values and labels, and swaps back', () => {
+    const off = swapVariant(thigh());
+    assert.equal(off.grams, 200);
+    assert.equal(off.macros.calories, 360);
+    assert.equal(off.variantAlternative?.currentLabel, 'בלי עור');
+    assert.equal(off.variantAlternative?.per100g.calories, 230);
+    assert.equal(swapVariant(off).macros.calories, 460);
+  });
+
+  it('all three toggles compose: prep and bones carry the variant along', () => {
+    const start = thigh({
+      prepState: 'צלוי',
+      prepAlternative: { stateLabel: 'מטוגן', gramsRatio: 1, per100g: { calories: 276, protein: 22, carbs: 6, fat: 18 } },
+      inedible: { part: 'עצמות', edibleFraction: 0.75, included: false },
+    });
+    // Prep swap moves the variant by the same ratio (230 -> 276 = x1.2): skinless fried ~216.
+    const fried = swapPrepState(start);
+    assert.equal(fried.variantAlternative!.per100g.calories, 216);
+    // Carbs 0 -> 6 has no ratio: the variant gets the same difference.
+    assert.equal(fried.variantAlternative!.per100g.carbs, 6);
+    // Bones on: every alternative is scaled to the weight as weighed.
+    const bones = toggleInedible(fried);
+    assert.equal(bones.variantAlternative!.per100g.calories, 162);
+    assert.equal(bones.prepAlternative!.per100g.calories, 173);
+    // Variant swap moves the prep alternative the same way.
+    const skinless = swapVariant(bones);
+    assert.equal(skinless.macros.calories, Math.round(162 * 2));
+    assert.ok(skinless.prepAlternative!.per100g.calories < 173);
+  });
+
+  it('labels for pills and the coach view', () => {
+    assert.equal(shortOtherLabel('עם עור', 'בלי עור'), 'בלי');
+    assert.equal(shortOtherLabel('מסוננת', 'בשמן'), 'בשמן');
+    assert.equal(itemStateSummary(thigh({ prepState: 'צלוי', inedible: { part: 'עצמות', edibleFraction: 0.75, included: true } })), 'צלוי · עם עצמות · עם עור');
+    assert.equal(itemStateSummary({ ...thigh(), variantAlternative: undefined }), '');
   });
 });

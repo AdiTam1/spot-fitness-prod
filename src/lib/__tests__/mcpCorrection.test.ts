@@ -873,3 +873,32 @@ describe('weight with bones / peel: one-tap toggle, only when the user gave the 
     assert.equal(stored.macros.calories, 360);
   });
 });
+
+describe('composition variant (skin / drained) reaches the app, the agent and the diary', () => {
+  const skin = { variantAlternative: { currentLabel: 'עם עור', otherLabel: 'בלי עור', per100g: { calories: 180, protein: 26, carbs: 0, fat: 8.5 } } };
+  it('app route keeps it; with bones it is scaled to the weight as weighed like the item', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'פרגיות על האש מיוחדות', grams: 200, calories: 460, protein: 48, carbs: 0, fat: 30,
+      raw: { ...skin, inedible: { part: 'עצמות', edibleFraction: 0.75, included: true } } }];
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: '200 גרם פרגיות' }));
+    assert.equal(res.status, 200);
+    const it0 = ((await res.json()) as { items: LoggedFoodItem[] }).items[0];
+    assert.equal(it0.macros.calories, 346, '230 x 0.75 = 173 per 100 g as weighed');
+    assert.deepEqual(it0.variantAlternative?.per100g.calories, 135);
+    assert.equal(it0.variantAlternative?.currentLabel, 'עם עור');
+  });
+
+  it('agent sees the variant and the commit stores it', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'טונה בקופסה', grams: 100, calories: 190, protein: 27, carbs: 0, fat: 9,
+      raw: { variantAlternative: { currentLabel: 'בשמן', otherLabel: 'מסוננת', per100g: { calories: 130, protein: 28, carbs: 0, fat: 2 } } } }];
+    const an = await call(user.token, 'analyze_meal', { text: 'קופסת טונה' });
+    assert.equal(an.isError, false, an.raw);
+    const v = (an.data!.items as Array<{ variant?: string; variant_other?: string }>)[0];
+    assert.equal(v.variant, 'בשמן');
+    assert.equal(v.variant_other, 'מסוננת');
+    await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const stored = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId].items[0];
+    assert.equal(stored.variantAlternative?.otherLabel, 'מסוננת');
+  });
+});

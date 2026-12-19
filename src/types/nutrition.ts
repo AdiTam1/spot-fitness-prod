@@ -307,6 +307,17 @@ export interface InediblePartBasis {
   included: boolean;
 }
 
+/**
+ * A composition the AI could not settle (with skin / skinless, tuna drained / in oil, fat trimmed / not, with
+ * the syrup / drained...). `per100g` is the OTHER option in the item's current serving state and weight basis;
+ * the UI swaps with one tap, grams unchanged. One per item.
+ */
+export interface VariantAlternative {
+  currentLabel: string;
+  otherLabel: string;
+  per100g: MacroTargets;
+}
+
 export interface LoggedFoodItem {
   /** Set while mapping the model answer (`grams_defaulted`, `per100g_clamped`); moved to the grounding decision, never persisted. */
   aiQualityFlags?: string[];
@@ -340,6 +351,8 @@ export interface LoggedFoodItem {
   prepAlternative?: PrepAlternative;
   /** Weight that includes bones/peel/pit... and the one-tap toggle to the edible-only weight. */
   inedible?: InediblePartBasis;
+  /** Composition alternative (skin / drained / fat trimmed) and its one-tap swap. */
+  variantAlternative?: VariantAlternative;
   sourcePresetId?: string;
   recipeYieldGrams?: number;
   /** חיווי זמני לעריכת מאמן שטרם נצפתה ע"י המתאמן עצמו */

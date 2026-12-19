@@ -1,4 +1,4 @@
-import type { InediblePartBasis, LoggedFoodItem, MacroTargets, PrepAlternative } from '@/types/nutrition';
+import type { InediblePartBasis, LoggedFoodItem, MacroTargets, PrepAlternative, VariantAlternative } from '@/types/nutrition';
 
 /**
  * Serving-state (raw / cooked / baked / fried) support: the model may answer with the state it believes the item
@@ -87,7 +87,27 @@ export function swapPrepState(item: LoggedFoodItem): LoggedFoodItem {
       per100g: prevPer100g,
       gramsRatio: Math.round((1 / alt.gramsRatio) * 1000) / 1000,
     },
+    // The other composition (e.g. skinless) moves to the new serving state the same way the item did.
+    ...(item.variantAlternative
+      ? { variantAlternative: { ...item.variantAlternative, per100g: transferPer100g(item.variantAlternative.per100g, prevPer100g, per) } }
+      : {}),
   };
+}
+
+/**
+ * Moves `target` the way `from` became `to`, per macro: by ratio when `from` has the macro, else by the difference
+ * (0 g carbs in chicken has no ratio). Used to keep the prep and variant alternatives on the item's current basis.
+ */
+export function transferPer100g(target: MacroTargets, from: MacroTargets, to: MacroTargets): MacroTargets {
+  const one = (k: keyof MacroTargets, cap: number, digits: number) => {
+    const f = Number(from[k]) || 0;
+    const t = Number(to[k]) || 0;
+    const v = Number(target[k]) || 0;
+    const next = f > 0 ? (v * t) / f : v + (t - f);
+    const p = 10 ** digits;
+    return Math.min(cap, Math.max(0, Math.round(next * p) / p));
+  };
+  return { calories: one('calories', 950, 0), protein: one('protein', 100, 1), carbs: one('carbs', 100, 1), fat: one('fat', 100, 1) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -148,6 +168,9 @@ function rescaleBasis(item: LoggedFoodItem, factor: number, included: boolean): 
     ...(item.prepAlternative
       ? { prepAlternative: { ...item.prepAlternative, per100g: scalePer100g(item.prepAlternative.per100g, factor) } }
       : {}),
+    ...(item.variantAlternative
+      ? { variantAlternative: { ...item.variantAlternative, per100g: scalePer100g(item.variantAlternative.per100g, factor) } }
+      : {}),
     inedible: { ...item.inedible, included },
   };
 }
@@ -185,4 +208,68 @@ export function toEdibleBasisForPrompt(item: LoggedFoodItem): LoggedFoodItem {
   }
   if (!item.inedible?.included || !item.per100g) return item;
   return rescaleBasis(item, 1 / item.inedible.edibleFraction, true);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Composition variant (with skin / skinless, drained / in oil, fat trimmed)
+// ---------------------------------------------------------------------------------------------------------------
+
+/** Reads `variantAlternative` from an untrusted object (model answer or client payload). */
+export function parseVariantField(
+  obj: Record<string, unknown>,
+  deps: PrepFieldDeps
+): { variantAlternative?: VariantAlternative } {
+  const raw = obj.variantAlternative as Record<string, unknown> | undefined;
+  if (!raw || typeof raw !== 'object') return {};
+  const currentLabel = deps.sanitizeText(raw.currentLabel, 20);
+  const otherLabel = deps.sanitizeText(raw.otherLabel, 20);
+  const p = raw.per100g as Record<string, unknown> | undefined;
+  if (!currentLabel || !otherLabel || currentLabel === otherLabel || !p || typeof p !== 'object') return {};
+  const per100g: MacroTargets = {
+    calories: Math.round(deps.sanitizeNumber(p.calories, 0, 950, NaN)),
+    protein: Math.round(deps.sanitizeNumber(p.protein, 0, 100, NaN) * 10) / 10,
+    carbs: Math.round(deps.sanitizeNumber(p.carbs, 0, 100, NaN) * 10) / 10,
+    fat: Math.round(deps.sanitizeNumber(p.fat, 0, 100, NaN) * 10) / 10,
+  };
+  if (!plausibleMacros(per100g)) return {};
+  return { variantAlternative: { currentLabel, otherLabel, per100g } };
+}
+
+export function hasVariantAlternative(item: LoggedFoodItem): item is LoggedFoodItem & { variantAlternative: VariantAlternative } {
+  return Boolean(item.variantAlternative && item.per100g && !(item.components && item.components.length > 0));
+}
+
+/** Swaps to the other composition on the same grams; the prep alternative follows, the old values become the alternative. */
+export function swapVariant(item: LoggedFoodItem): LoggedFoodItem {
+  if (!hasVariantAlternative(item) || !item.per100g) return item;
+  const v = item.variantAlternative;
+  const prev = item.per100g;
+  const per100g = v.per100g;
+  return {
+    ...item,
+    per100g,
+    macros: macrosFor(per100g, item.grams),
+    ...(item.prepAlternative
+      ? { prepAlternative: { ...item.prepAlternative, per100g: transferPer100g(item.prepAlternative.per100g, prev, per100g) } }
+      : {}),
+    variantAlternative: { currentLabel: v.otherLabel, otherLabel: v.currentLabel, per100g: prev },
+  };
+}
+
+/** Short text for the faint side of a pill: "עם עור" vs "בלי עור" shows just "בלי". */
+export function shortOtherLabel(current: string, other: string): string {
+  const [c0, ...cRest] = current.trim().split(/\s+/);
+  const [o0, ...oRest] = other.trim().split(/\s+/);
+  const negations = ['עם', 'בלי', 'ללא', 'כולל'];
+  if (cRest.length > 0 && cRest.join(' ') === oRest.join(' ') && negations.includes(c0) && negations.includes(o0)) return o0;
+  return other;
+}
+
+/** The states the item is counted in, for read-only views (coach dashboard): "מבושל · עם עצמות · בלי עור". */
+export function itemStateSummary(item: LoggedFoodItem): string {
+  const parts: string[] = [];
+  if (item.prepState) parts.push(item.prepState);
+  if (item.inedible) parts.push(inedibleLabel(item.inedible));
+  if (item.variantAlternative) parts.push(item.variantAlternative.currentLabel);
+  return parts.join(' · ');
 }

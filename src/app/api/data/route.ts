@@ -1,4 +1,4 @@
-import { parseInedibleField, parsePrepFields } from '@/lib/prepState';
+import { parseInedibleField, parsePrepFields, parseVariantField } from '@/lib/prepState';
 import { NextRequest, NextResponse } from 'next/server';
 import { waitUntil } from '@vercel/functions';
 import {
@@ -860,6 +860,7 @@ function sanitizeSingleLoggedItem(
     ...(componentRole ? { componentRole } : {}),
     ...parsePrepFields(obj as Record<string, unknown>, { sanitizeText, sanitizeNumber }),
     ...parseInedibleField(obj as Record<string, unknown>, { sanitizeText, sanitizeNumber }),
+    ...parseVariantField(obj as Record<string, unknown>, { sanitizeText, sanitizeNumber }),
     ...(spiceDetails && spiceDetails.length > 0 ? { spiceDetails } : {}),
     ...(inputConfidence ? { inputConfidence } : {}),
     ...(obj.sourcePresetId

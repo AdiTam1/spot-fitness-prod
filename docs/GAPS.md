@@ -523,6 +523,7 @@ Found while an external browser agent drove the live site. Fixed items are liste
 
 ### H48 — Weight with bones / peel: one-tap toggle (2026-12-19)
 Added `inedible: { part, edibleFraction, included }` next to `prepState`/`prepAlternative`. Offered only when the user gave the grams (item `inputConfidence: 'reported'` or the meal's net-weight / portion field). The model gives per100g for the edible part; the server scales it after grounding (`finalizeInedibleBasis`), and correction prompts get edible values back (`toEdibleBasisForPrompt`) so nothing is scaled twice. Open:
-- Composition variants that are not a waste fraction (skin on / skinless, canned in oil drained / not) are not covered: they change per100g arbitrarily and would need a second alternative (2x2 values with the cooking state).
+- DONE (2026-12-19): composition variants (skin on / skinless, tuna in oil / drained, fat trimmed, fruit in syrup...) as `variantAlternative` (one per item, not gated on user grams). The three toggles compose without 2x2 tables: each swap moves the other alternatives by the same per-macro ratio (difference when the macro is 0), see `transferPer100g`. Approximation: skin's share of the change is assumed the same raw and cooked.
+- DONE: the coach dashboard shows the counted state ("צלוי · עם עצמות · עם עור") for items and components.
 - `edibleFraction` comes from the model; no reference table per food yet (e.g. wings ~0.6, banana ~0.65). Worth checking real answers in the admin AI trace.
-- The coach dashboard does not show the weight basis.
+- When grounding replaces the AI per100g with catalog values, `prepAlternative`/`variantAlternative` stay the AI's own numbers (pre-existing for prep). Could be moved with `transferPer100g` if the AI per100g were kept through grounding.
