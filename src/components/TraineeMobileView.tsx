@@ -665,7 +665,11 @@ export function TraineeMobileView({
   const openExternalMeal = (req: ExternalMealRequest) => {
     const latestT = latestTraineeRef.current;
     const existingLog = latestT.logs?.[req.date];
+    // A chat/coach-edits request may open a locked day read-only: never write its day type (the server refuses it).
+    const reqLock = externalDayLock(req.date);
     if (
+      !reqLock.closed &&
+      !reqLock.pending &&
       latestT.enableWorkoutRestSplit &&
       req.dayType &&
       existingLog &&
@@ -2311,7 +2315,10 @@ export function TraineeMobileView({
                       traineeId={isCoachPreview ? trainee.id : undefined}
                       canSelectDate={(iso) =>
                         isDateActiveForTrainee(iso, trainee, todayIso) &&
-                        (!olderLogsInfo?.hasOlderLogs ||
+                        // a day older than the loaded window is loaded on its own when selected (loadOldDay), except
+                        // in the coach preview, which does not load single days
+                        (!(isCoachPreview || (!onLoadSpecificDate && !onLoadOlderLogs)) ||
+                          !olderLogsInfo?.hasOlderLogs ||
                           !olderLogsInfo.cutoffDateIso ||
                           iso >= olderLogsInfo.cutoffDateIso)
                       }
@@ -3944,7 +3951,11 @@ export function TraineeMobileView({
           }
           const latestT = latestTraineeRef.current;
           const existingLog = latestT.logs?.[targetDate];
+          // The chat opens read-only on a locked day; its day type is never written there (the server refuses it).
+          const targetLock = externalDayLock(targetDate);
           if (
+            !targetLock.closed &&
+            !targetLock.pending &&
             latestT.enableWorkoutRestSplit &&
             dayType &&
             existingLog &&
