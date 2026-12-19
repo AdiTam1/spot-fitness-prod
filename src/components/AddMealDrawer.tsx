@@ -1661,7 +1661,14 @@ export function AddMealDrawer({
     const controller = new AbortController();
     if (Date.now() - lastHistoryFetch >= HISTORY_REFETCH_MS) {
       historyFetchedAt.set(historyKey, Date.now());
-      fetch('/api/food/history', { signal: controller.signal })
+      // a coach adding for a trainee reads the trainee's history, not their own
+      const viewingOtherTrainee = effectiveViewerRole !== 'trainee' && Boolean(traineeId);
+      fetch(
+        viewingOtherTrainee
+          ? `/api/food/history?traineeId=${encodeURIComponent(traineeId!)}`
+          : '/api/food/history',
+        { signal: controller.signal }
+      )
         .then((res) => (res.ok ? res.json() : null))
         .then((data: { items?: UserFoodHistoryItem[] } | null) => {
           if (!data?.items) {
@@ -1670,7 +1677,11 @@ export function AddMealDrawer({
           }
           if (controller.signal.aborted) return;
           setPersonalHistory((prev) => {
-            const merged = mergeServerAndLocalHistory(data.items || [], prev);
+            // the coach's local copy is only a cache of the trainee's server list (older versions of this
+            // drawer merged the coach's own picks into it), so the server list replaces it
+            const merged = viewingOtherTrainee
+              ? data.items || []
+              : mergeServerAndLocalHistory(data.items || [], prev);
             saveLocalFoodHistory(traineeId, merged);
             return merged;
           });
@@ -1733,6 +1744,8 @@ export function AddMealDrawer({
       keepalive: true,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        // a coach logging for a trainee records the pick in the trainee's history
+        ...(effectiveViewerRole !== 'trainee' && traineeId ? { traineeId } : {}),
         item: slimHistoryItem,
         actionKind,
         lastUnitLabel,
