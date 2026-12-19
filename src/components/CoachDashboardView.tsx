@@ -140,7 +140,7 @@ import { AdminAppVersionsAndPushPanel } from './AdminAppVersionsAndPushPanel';
 import { AdminMonitoringPanel } from './AdminMonitoringPanel';
 import { buildTraineeAiContextLines } from '@/lib/aiTraineeContext';
 import { hasCompositeComponents, isAiInvolvedItem } from '@/lib/compositeDishes';
-import { itemStateSummary } from '@/lib/prepState';
+import { aiValuesLabel, itemStateSummary } from '@/lib/prepState';
 import {
   collectDayConsumedItems,
   computeNutritionTemplateConflictHash,
@@ -7897,7 +7897,7 @@ export function CoachDashboardView({
                               )}
                               {isAiInvolvedItem(it) && (
                                 <span style={{ color: 'var(--warn-text)', fontSize: 11.5, fontWeight: 700, marginInlineStart: 4 }}>
-                                  · הערכת AI
+                                  · {aiValuesLabel(it)}
                                 </span>
                               )}
                               {isComposite && (
@@ -7981,7 +7981,9 @@ export function CoachDashboardView({
                                   <span>
                                     {comp.name} ({comp.grams % 1 === 0 ? Math.round(comp.grams) : comp.grams}g)
                                     {itemStateSummary(comp) ? ` · ${itemStateSummary(comp)}` : ''}
-                                    {isAiInvolvedItem(comp) && !isAiInvolvedItem(it) ? ' · הערכת AI' : ''}
+                                    {(isAiInvolvedItem(comp) && !isAiInvolvedItem(it)) || comp.catalogRef?.applied
+                                      ? ` · ${aiValuesLabel(comp)}`
+                                      : ''}
                                     {comp.spiceDetails && comp.spiceDetails.length > 0 ? ` · ${comp.spiceDetails.join(', ')}` : ''}
                                   </span>
                                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>

@@ -924,6 +924,7 @@ export function AddMealDrawer({
   useEffect(() => {
     if (!opened) {
       setAiExplIdx(null);
+      setAiExplFocusId(null);
       setAiExplRequest(null);
       setLocalAiExplanation(null);
       return;
@@ -966,13 +967,23 @@ export function AddMealDrawer({
     return names;
   }, [aiExplanations]);
   const itemHasAiExplanation = (it: LoggedFoodItem): boolean =>
-    aiExplanations.length > 0 &&
-    (aiExplainedNames.has(it.name.trim()) ||
-      it.source === 'ai-photo' ||
-      it.source === 'ai-text' ||
-      Boolean(it.components?.some((c) => aiExplainedNames.has(c.name.trim()))));
+    // A catalog alternative is explained in the same panel ("which catalog row, with what values").
+    Boolean(it.catalogRef) ||
+    (aiExplanations.length > 0 &&
+      (aiExplainedNames.has(it.name.trim()) ||
+        it.source === 'ai-photo' ||
+        it.source === 'ai-text' ||
+        Boolean(it.components?.some((c) => aiExplainedNames.has(c.name.trim())))));
+  /** The item whose (i) opened the panel: its catalog row (if any) is shown under the scan's explanation. */
+  const [aiExplFocusId, setAiExplFocusId] = useState<string | null>(null);
   /** (i) next to "הערכת AI": the newest scan that explains this item, else the newest scan. */
-  const openAiExplanationForItem = (itemName: string) => {
+  const openAiExplanationForItem = (itemName: string, item?: LoggedFoodItem) => {
+    setAiExplFocusId(item?.id ?? null);
+    if (aiExplanations.length === 0) {
+      // No stored scan text (older meal): the panel still shows the catalog row.
+      if (item?.catalogRef) setAiExplIdx(0);
+      return;
+    }
     const name = itemName.trim();
     let target = aiExplanations.length - 1;
     for (let i = aiExplanations.length - 1; i >= 0; i--) {
@@ -4527,12 +4538,18 @@ export function AddMealDrawer({
    * page's bottom bar (it takes room instead of covering the buttons). Several scans: previous / next and "x of N".
    */
   const renderAiExplanationPanel = () => {
-    if (aiExplIdx === null || aiExplanations.length === 0) return null;
-    const idx = Math.min(Math.max(0, aiExplIdx), aiExplanations.length - 1);
-    const entry = aiExplanations[idx];
+    if (aiExplIdx === null) return null;
+    const focusItem = aiExplFocusId
+      ? items.flatMap((it) => [it, ...(it.components || [])]).find((it) => it.id === aiExplFocusId)
+      : undefined;
+    const catalogRef = focusItem?.catalogRef;
+    if (aiExplanations.length === 0 && !catalogRef) return null;
+    const idx = Math.min(Math.max(0, aiExplIdx), Math.max(0, aiExplanations.length - 1));
+    const entry = aiExplanations.length > 0 ? aiExplanations[idx] : null;
     const total = aiExplanations.length;
-    const modeLabel =
-      entry.mode === 'adjust'
+    const modeLabel = !entry
+      ? 'ערכי המאגר'
+      : entry.mode === 'adjust'
         ? 'תיקון AI'
         : entry.mode === 'photo'
         ? 'ניתוח תמונה'
@@ -4591,7 +4608,13 @@ export function AddMealDrawer({
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--text)', lineHeight: 1.3 }}>הסבר ה-AI</div>
             <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
-              {modeLabel} · <bdi className="ltr-num">{entry.timeLabel}</bdi>
+              {modeLabel}
+              {entry && (
+                <>
+                  {' · '}
+                  <bdi className="ltr-num">{entry.timeLabel}</bdi>
+                </>
+              )}
             </div>
           </div>
           {total > 1 && (
@@ -4626,6 +4649,7 @@ export function AddMealDrawer({
             aria-label="סגור את הסבר ה-AI"
             onClick={() => {
               setAiExplIdx(null);
+              setAiExplFocusId(null);
               setAiExplRequest(null);
             }}
             className="hit-44"
@@ -4635,10 +4659,45 @@ export function AddMealDrawer({
           </button>
         </div>
         <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, paddingInlineStart: 2 }}>
-          {entry.explanation.summary && (
+          {catalogRef && focusItem && (
+            <div
+              data-testid="ai-explanation-catalog"
+              style={{
+                borderRadius: 14,
+                padding: '8px 10px',
+                background: 'var(--surface-2)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 3,
+                fontSize: 12.5,
+                lineHeight: 1.45,
+              }}
+            >
+              <div style={{ fontWeight: 700, color: 'var(--text)' }}>
+                {catalogRef.applied ? 'מוצגים ערכי המאגר' : 'פריט דומה במאגר'} · {focusItem.name}
+              </div>
+              <div style={{ color: 'var(--text)' }}>
+                <bdi>{catalogRef.name}</bdi>
+              </div>
+              <div className="num-mono" style={{ color: 'var(--text-2)' }}>
+                ל-100 גרם: {catalogRef.per100g.calories} קק״ל · ח׳ {catalogRef.per100g.protein}g · פ׳ {catalogRef.per100g.carbs}g · ש׳{' '}
+                {catalogRef.per100g.fat}g
+              </div>
+              <div className="num-mono" style={{ color: 'var(--text-2)' }}>
+                הערכת AI ל-100 גרם: {catalogRef.aiPer100g.calories} קק״ל · ח׳ {catalogRef.aiPer100g.protein}g · פ׳{' '}
+                {catalogRef.aiPer100g.carbs}g · ש׳ {catalogRef.aiPer100g.fat}g
+              </div>
+              <div style={{ color: 'var(--text-2)', fontSize: 11.5 }}>
+                {catalogRef.applied
+                  ? 'לחיצה על "AI ומאגר" מחזירה להערכת ה-AI.'
+                  : 'לחיצה על "הערכת AI" מחליפה לערכי המאגר.'}
+              </div>
+            </div>
+          )}
+          {entry?.explanation.summary && (
             <div style={{ fontSize: 13, color: 'var(--text)', lineHeight: 1.5 }}>{entry.explanation.summary}</div>
           )}
-          {(entry.explanation.reasons || []).length > 0 && (
+          {entry && (entry.explanation.reasons || []).length > 0 && (
             <ul style={{ margin: 0, paddingInlineStart: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
               {(entry.explanation.reasons || []).map((r, i) => (
                 <li key={`${entry.entryId}-${i}`} style={{ fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.45 }}>
@@ -9433,7 +9492,7 @@ export function AddMealDrawer({
                           })
                         }
                         highlightedItemId={highlightedMealItemId}
-                        onShowAiExplanation={aiExplanations.length > 0 ? openAiExplanationForItem : undefined}
+                        onShowAiExplanation={openAiExplanationForItem}
                         hasAiExplanation={itemHasAiExplanation}
                         onQuoteToChat={handleQuoteItemToChat}
                         onRequestEditWithAi={(targetId) => {

@@ -5,7 +5,10 @@ import {
   hasInedibleToggle,
   hasPrepAlternative,
   inedibleLabel,
+  aiValuesLabel,
   itemStateSummary,
+  parseCatalogRefField,
+  swapCatalogValues,
   parseVariantField,
   shortOtherLabel,
   swapVariant,
@@ -206,5 +209,47 @@ describe('composition variant (with skin / skinless, drained / in oil)', () => {
     assert.equal(shortOtherLabel('מסוננת', 'בשמן'), 'בשמן');
     assert.equal(itemStateSummary(thigh({ prepState: 'צלוי', inedible: { part: 'עצמות', edibleFraction: 0.75, included: true } })), 'צלוי · עם עצמות · עם עור');
     assert.equal(itemStateSummary({ ...thigh(), variantAlternative: undefined }), '');
+  });
+});
+
+describe('AI values vs a generic catalog row ("הערכת AI" <-> "AI ומאגר")', () => {
+  const rice = (over: Partial<LoggedFoodItem> = {}): LoggedFoodItem => ({
+    id: 'r', name: 'אורז', unitLabel: '200 גרם', quantity: 1, grams: 200, source: 'ai-text', inputConfidence: 'reported',
+    per100g: { calories: 155, protein: 3, carbs: 33, fat: 0.5 },
+    macros: { calories: 310, protein: 6, carbs: 66, fat: 1 },
+    catalogRef: { id: 'cat-rice', name: 'אורז לבן מבושל', per100g: { calories: 130, protein: 2.7, carbs: 28, fat: 0.3 }, aiPer100g: { calories: 155, protein: 3, carbs: 33, fat: 0.5 }, applied: false },
+    ...over,
+  });
+
+  it('swap applies the catalog values (same grams), sets the match id, and swaps back to the AI values', () => {
+    const cat = swapCatalogValues(rice());
+    assert.equal(cat.grams, 200);
+    assert.equal(cat.macros.calories, 260);
+    assert.equal(cat.matchedCatalogId, 'cat-rice');
+    assert.equal(cat.catalogRef?.applied, true);
+    assert.equal(aiValuesLabel(cat), 'AI ומאגר');
+    const back = swapCatalogValues(cat);
+    assert.equal(back.macros.calories, 310);
+    assert.equal(back.matchedCatalogId, undefined);
+    assert.equal(aiValuesLabel(back), 'הערכת AI');
+  });
+
+  it('the other toggles keep both value sets consistent', () => {
+    const start = rice({ prepState: 'מבושל', prepAlternative: { stateLabel: 'יבש', gramsRatio: 1, per100g: { calories: 360, protein: 7, carbs: 79, fat: 0.6 } } });
+    // Catalog on: the prep alternative moves by the same ratio (155 -> 130).
+    const cat = swapCatalogValues(start);
+    assert.equal(cat.prepAlternative!.per100g.calories, Math.round((360 * 130) / 155));
+    // Prep swap on the catalog values moves both stored sets too.
+    const dry = swapPrepState(cat);
+    assert.equal(dry.catalogRef!.per100g.calories, dry.per100g!.calories);
+    assert.ok(dry.catalogRef!.aiPer100g.calories > dry.catalogRef!.per100g.calories);
+    // Back to AI on the dry state, then back to cooked: the original AI values return.
+    assert.equal(swapPrepState(swapCatalogValues(dry)).per100g!.calories, 155);
+  });
+
+  it('parseCatalogRefField keeps a sane ref and drops a broken one', () => {
+    assert.equal(parseCatalogRefField({ catalogRef: rice().catalogRef }, deps).catalogRef?.name, 'אורז לבן מבושל');
+    assert.deepEqual(parseCatalogRefField({ catalogRef: { ...rice().catalogRef, per100g: { calories: 900, protein: 1, carbs: 1, fat: 1 } } }, deps), {});
+    assert.deepEqual(parseCatalogRefField({ catalogRef: { ...rice().catalogRef, id: '' } }, deps), {});
   });
 });

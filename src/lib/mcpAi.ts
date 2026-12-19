@@ -31,7 +31,7 @@ import { searchFoodForAgent } from '@/lib/mcpDiary';
 import { consumeRoleRateLimit, refundRoleRateLimit } from '@/lib/roleRateLimit';
 import { cleanGeminiKey, callGeminiJson, GEMINI_VISION_MODELS } from '@/lib/geminiClient';
 import { normalizeBarcodeInput } from '@/lib/barcode';
-import { inedibleLabel, parseInedibleField, parsePrepFields, parseVariantField } from '@/lib/prepState';
+import { inedibleLabel, parseCatalogRefField, parseInedibleField, parsePrepFields, parseVariantField } from '@/lib/prepState';
 import { buildAiScanExplanation, MAX_EXPLANATION_REASON, MAX_EXPLANATION_SUMMARY } from '@/lib/aiExplanation';
 
 const MAX_IMAGES = 4;
@@ -88,6 +88,8 @@ interface CompactItem {
   ie?: { l: string; f: number; i: 0 | 1 };
   /** composition variant: current label, other label, other per100g. */
   va?: { c: string; o: string; p: MacroTargets };
+  /** generic catalog alternative: id, name, catalog per100g, AI per100g, applied (1/0). */
+  cv?: { i: string; n: string; p: MacroTargets; a: MacroTargets; x: 0 | 1 };
   /** The AI's free-text reason for this item (visualReason), shown on the meal page. */
   vr?: string;
   k?: CompactItem[];
@@ -137,7 +139,7 @@ export function proposalRoundTripForTests(it: LoggedFoodItem, photo = false): Lo
 }
 
 /** Role, the spice/sauce group's items with their amounts, prep state and alternative: validated, small. */
-function compactExtras(it: LoggedFoodItem): Pick<CompactItem, 'cr' | 'sd' | 'ps' | 'pa' | 'vr' | 'ie' | 'va'> {
+function compactExtras(it: LoggedFoodItem): Pick<CompactItem, 'cr' | 'sd' | 'ps' | 'pa' | 'vr' | 'ie' | 'va' | 'cv'> {
   const vr = safeText(it.visualReason, MAX_EXPLANATION_REASON);
   const cr = CR_SHORT[String(it.componentRole)];
   const sd = Array.isArray(it.spiceDetails)
@@ -146,7 +148,9 @@ function compactExtras(it: LoggedFoodItem): Pick<CompactItem, 'cr' | 'sd' | 'ps'
   const prep = parsePrepFields(it as unknown as Record<string, unknown>, PREP_DEPS);
   const { inedible } = parseInedibleField(it as unknown as Record<string, unknown>, PREP_DEPS);
   const { variantAlternative: va } = parseVariantField(it as unknown as Record<string, unknown>, PREP_DEPS);
+  const { catalogRef: cref } = parseCatalogRefField(it as unknown as Record<string, unknown>, PREP_DEPS);
   return {
+    ...(cref ? { cv: { i: cref.id, n: cref.name, p: cref.per100g, a: cref.aiPer100g, x: cref.applied ? 1 : 0 } } : {}),
     ...(va ? { va: { c: va.currentLabel, o: va.otherLabel, p: va.per100g } } : {}),
     ...(inedible ? { ie: { l: inedible.part, f: inedible.edibleFraction, i: inedible.included ? 1 : 0 } } : {}),
     ...(vr ? { vr } : {}),
@@ -212,6 +216,7 @@ function expand(c: CompactItem, photo: boolean, seed: string, depth = 0): Logged
     ...(c.vr ? { visualReason: c.vr } : {}),
     ...(c.ie ? { inedible: { part: c.ie.l, edibleFraction: c.ie.f, included: c.ie.i === 1 } } : {}),
     ...(c.va ? { variantAlternative: { currentLabel: c.va.c, otherLabel: c.va.o, per100g: c.va.p } } : {}),
+    ...(c.cv ? { catalogRef: { id: c.cv.i, name: c.cv.n, per100g: c.cv.p, aiPer100g: c.cv.a, applied: c.cv.x === 1 } } : {}),
     ...(depth < 2 && c.k?.length ? { components: c.k.map((x) => expand(x, photo, `${seed}|${id}`, depth + 1)) } : {}),
   };
 }
@@ -228,6 +233,7 @@ function view(c: CompactItem, i: number) {
     ...(c.ps ? { prep_state: c.ps } : {}),
     ...(c.ie ? { weighed: inedibleLabel({ part: c.ie.l, edibleFraction: c.ie.f, included: c.ie.i === 1 }) } : {}),
     ...(c.va ? { variant: c.va.c, variant_other: c.va.o } : {}),
+    ...(c.cv ? { catalog_alternative: { name: c.cv.n, calories_per_100g: c.cv.p.calories } } : {}),
     ...(c.sd?.length ? { includes: c.sd } : {}),
     ...(c.vr ? { ai_reason: c.vr } : {}),
     ...(c.k?.length

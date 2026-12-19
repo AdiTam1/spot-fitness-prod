@@ -1,4 +1,11 @@
-import type { InediblePartBasis, LoggedFoodItem, MacroTargets, PrepAlternative, VariantAlternative } from '@/types/nutrition';
+import type {
+  CatalogValueRef,
+  InediblePartBasis,
+  LoggedFoodItem,
+  MacroTargets,
+  PrepAlternative,
+  VariantAlternative,
+} from '@/types/nutrition';
 
 /**
  * Serving-state (raw / cooked / baked / fried) support: the model may answer with the state it believes the item
@@ -91,7 +98,12 @@ export function swapPrepState(item: LoggedFoodItem): LoggedFoodItem {
     ...(item.variantAlternative
       ? { variantAlternative: { ...item.variantAlternative, per100g: transferPer100g(item.variantAlternative.per100g, prevPer100g, per) } }
       : {}),
+    ...(item.catalogRef ? { catalogRef: transferCatalogRef(item.catalogRef, prevPer100g, per) } : {}),
   };
+}
+
+function transferCatalogRef(ref: CatalogValueRef, from: MacroTargets, to: MacroTargets): CatalogValueRef {
+  return { ...ref, per100g: transferPer100g(ref.per100g, from, to), aiPer100g: transferPer100g(ref.aiPer100g, from, to) };
 }
 
 /**
@@ -170,6 +182,9 @@ function rescaleBasis(item: LoggedFoodItem, factor: number, included: boolean): 
       : {}),
     ...(item.variantAlternative
       ? { variantAlternative: { ...item.variantAlternative, per100g: scalePer100g(item.variantAlternative.per100g, factor) } }
+      : {}),
+    ...(item.catalogRef
+      ? { catalogRef: { ...item.catalogRef, per100g: scalePer100g(item.catalogRef.per100g, factor), aiPer100g: scalePer100g(item.catalogRef.aiPer100g, factor) } }
       : {}),
     inedible: { ...item.inedible, included },
   };
@@ -253,6 +268,7 @@ export function swapVariant(item: LoggedFoodItem): LoggedFoodItem {
       ? { prepAlternative: { ...item.prepAlternative, per100g: transferPer100g(item.prepAlternative.per100g, prev, per100g) } }
       : {}),
     variantAlternative: { currentLabel: v.otherLabel, otherLabel: v.currentLabel, per100g: prev },
+    ...(item.catalogRef ? { catalogRef: transferCatalogRef(item.catalogRef, prev, per100g) } : {}),
   };
 }
 
@@ -272,4 +288,64 @@ export function itemStateSummary(item: LoggedFoodItem): string {
   if (item.inedible) parts.push(inedibleLabel(item.inedible));
   if (item.variantAlternative) parts.push(item.variantAlternative.currentLabel);
   return parts.join(' · ');
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// AI values vs a generic catalog match ("הערכת AI" <-> "AI ומאגר")
+// ---------------------------------------------------------------------------------------------------------------
+
+function parseMacros(p: unknown, deps: PrepFieldDeps): MacroTargets | null {
+  if (!p || typeof p !== 'object') return null;
+  const o = p as Record<string, unknown>;
+  const m: MacroTargets = {
+    calories: Math.round(deps.sanitizeNumber(o.calories, 0, 950, NaN)),
+    protein: Math.round(deps.sanitizeNumber(o.protein, 0, 100, NaN) * 10) / 10,
+    carbs: Math.round(deps.sanitizeNumber(o.carbs, 0, 100, NaN) * 10) / 10,
+    fat: Math.round(deps.sanitizeNumber(o.fat, 0, 100, NaN) * 10) / 10,
+  };
+  return plausibleMacros(m) ? m : null;
+}
+
+/** Reads `catalogRef` from an untrusted object (client payload / stored item). */
+export function parseCatalogRefField(obj: Record<string, unknown>, deps: PrepFieldDeps): { catalogRef?: CatalogValueRef } {
+  const raw = obj.catalogRef as Record<string, unknown> | undefined;
+  if (!raw || typeof raw !== 'object') return {};
+  const id = deps.sanitizeText(raw.id, 80);
+  const name = deps.sanitizeText(raw.name, 80);
+  const per100g = parseMacros(raw.per100g, deps);
+  const aiPer100g = parseMacros(raw.aiPer100g, deps);
+  if (!id || !name || !per100g || !aiPer100g) return {};
+  return { catalogRef: { id, name, per100g, aiPer100g, applied: raw.applied === true } };
+}
+
+export function hasCatalogToggle(item: LoggedFoodItem): item is LoggedFoodItem & { catalogRef: CatalogValueRef } {
+  return Boolean(item.catalogRef && item.per100g && !(item.components && item.components.length > 0));
+}
+
+/** One tap on the badge: AI values <-> the catalog row's, same grams; the other alternatives follow. */
+export function swapCatalogValues(item: LoggedFoodItem): LoggedFoodItem {
+  if (!hasCatalogToggle(item) || !item.per100g) return item;
+  const ref = item.catalogRef;
+  const prev = item.per100g;
+  const applied = !ref.applied;
+  const per100g = applied ? ref.per100g : ref.aiPer100g;
+  const { matchedCatalogId: _m, ...rest } = item;
+  return {
+    ...rest,
+    per100g,
+    macros: macrosFor(per100g, item.grams),
+    ...(applied ? { matchedCatalogId: ref.id } : {}),
+    ...(item.prepAlternative
+      ? { prepAlternative: { ...item.prepAlternative, per100g: transferPer100g(item.prepAlternative.per100g, prev, per100g) } }
+      : {}),
+    ...(item.variantAlternative
+      ? { variantAlternative: { ...item.variantAlternative, per100g: transferPer100g(item.variantAlternative.per100g, prev, per100g) } }
+      : {}),
+    catalogRef: { ...ref, applied },
+  };
+}
+
+/** Badge text: what the values are based on. */
+export function aiValuesLabel(item: LoggedFoodItem): string {
+  return item.catalogRef?.applied ? 'AI ומאגר' : 'הערכת AI';
 }

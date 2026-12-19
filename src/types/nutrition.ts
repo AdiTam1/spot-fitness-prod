@@ -318,6 +318,19 @@ export interface VariantAlternative {
   per100g: MacroTargets;
 }
 
+/**
+ * A generic catalog match whose values differ from the AI's. The AI values stay the default; the user can switch
+ * to the catalog's ("AI ומאגר") with one tap on the badge. Both per100g are on the item's current serving state,
+ * composition and weight basis. Personal products and brand matches still apply the catalog directly (no toggle).
+ */
+export interface CatalogValueRef {
+  id: string;
+  name: string;
+  per100g: MacroTargets;
+  aiPer100g: MacroTargets;
+  applied: boolean;
+}
+
 export interface LoggedFoodItem {
   /** Set while mapping the model answer (`grams_defaulted`, `per100g_clamped`); moved to the grounding decision, never persisted. */
   aiQualityFlags?: string[];
@@ -353,6 +366,8 @@ export interface LoggedFoodItem {
   inedible?: InediblePartBasis;
   /** Composition alternative (skin / drained / fat trimmed) and its one-tap swap. */
   variantAlternative?: VariantAlternative;
+  /** Generic catalog values offered next to the AI's (see CatalogValueRef). */
+  catalogRef?: CatalogValueRef;
   sourcePresetId?: string;
   recipeYieldGrams?: number;
   /** חיווי זמני לעריכת מאמן שטרם נצפתה ע"י המתאמן עצמו */
