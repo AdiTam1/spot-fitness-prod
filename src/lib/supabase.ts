@@ -1518,6 +1518,33 @@ export async function searchTraineeLoggedFoodsFromSupabase(
   }
 }
 
+/** One page of a trainee's logged food names (RPC `list_trainee_logged_foods`, cached list). null = unavailable / not found. */
+export async function listTraineeLoggedFoodsFromSupabase(
+  traineeId: string,
+  sort: 'most_used' | 'recent',
+  offset: number,
+  limit: number
+): Promise<{ total: number; rows: unknown[] } | null> {
+  if (!supabase || Date.now() < loggedFoodsRpcMissingUntil) return null;
+  try {
+    const { data, error } = await supabase.rpc('list_trainee_logged_foods', {
+      p_id: traineeId,
+      p_sort: sort,
+      p_offset: offset,
+      p_limit: limit,
+    });
+    if (error) {
+      markLoggedFoodsRpcMissing(error.code);
+      return null;
+    }
+    if (data == null) return null;
+    const payload = data as { total?: unknown; rows?: unknown };
+    return { total: Number(payload.total) || 0, rows: Array.isArray(payload.rows) ? payload.rows : [] };
+  } catch {
+    return null;
+  }
+}
+
 export async function loadTraineeAccessStateFromSupabase(
   traineeId: string
 ): Promise<TraineeAccessLookupResult> {

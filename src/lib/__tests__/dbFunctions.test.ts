@@ -353,15 +353,34 @@ describe('get_trainee_logged_foods / search_trainee_logged_foods (logged-food se
     assert.deepEqual(none.rows, []);
   });
 
+  it('list pages the cached names (most used / recent), names, counts and dates only', async () => {
+    const full = (await call(id)).rows as Array<Record<string, unknown>>;
+    const page = async (sort: string, offset: number, limit: number) =>
+      (await q('select list_trainee_logged_foods($1, $2, $3, $4) as r', [id, sort, offset, limit])).rows[0].r;
+    const p1 = await page('most_used', 0, 2);
+    assert.equal(p1.total, full.length);
+    assert.equal(p1.rows.length, Math.min(2, full.length));
+    assert.deepEqual(Object.keys(p1.rows[0]).sort(), ['lastDate', 'name', 'parentName', 'uses']);
+    const uses = (await page('most_used', 0, 300)).rows.map((r: { uses: number }) => Number(r.uses));
+    assert.deepEqual(uses, [...uses].sort((a, b) => b - a));
+    const dates = (await page('recent', 0, 300)).rows.map((r: { lastDate: string }) => r.lastDate);
+    assert.deepEqual(dates, [...dates].sort().reverse());
+    const all = [...(await page('most_used', 0, 2)).rows, ...(await page('most_used', 2, 300)).rows].map((r: { name: string }) => r.name);
+    assert.equal(new Set(all).size, full.length, 'two pages cover the list without overlap');
+    assert.deepEqual((await page('most_used', full.length, 10)).rows, []);
+  });
+
   it('unknown trainee: null; anon and authenticated cannot call the functions or read the cache', async () => {
     assert.equal(await call('no-such-trainee'), null);
     assert.equal((await q('select search_trainee_logged_foods($1, $2, $3) as r', ['no-such-trainee', 'x', ['x']])).rows[0].r, null);
+    assert.equal((await q('select list_trainee_logged_foods($1) as r', ['no-such-trainee'])).rows[0].r, null);
     for (const role of ['anon', 'authenticated']) {
       const c = await pool.connect();
       try {
         await c.query(`set role ${role}`);
         await assert.rejects(c.query('select get_trainee_logged_foods($1)', [id]), /permission denied/i, role);
         await assert.rejects(c.query('select search_trainee_logged_foods($1, $2, $3)', [id, 'x', ['x']]), /permission denied/i, role);
+        await assert.rejects(c.query('select list_trainee_logged_foods($1)', [id]), /permission denied/i, role);
         await assert.rejects(c.query('select * from trainee_logged_foods_cache'), /permission denied/i, role);
       } finally {
         await c.query('reset role');

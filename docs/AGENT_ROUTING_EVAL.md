@@ -7,7 +7,8 @@ in `src/lib/agentPrompt.ts`), the connection prompt or `public/llms.txt`. Record
 called first for each line; a different first call is a miss.
 
 Set up the test trainee with a saved meal "קציצות ברוטב עגבניות", one open weigh-in date (today)
-and a workout type list.
+and a workout type list, and log (more than 10 minutes before the run) "שקשוקה" with an egg component and
+"ביצה מקושקשת" on old dates.
 
 | # | Request (Hebrew, as a user writes it) | Expected first write tool | Common wrong pick |
 |---|---|---|---|
@@ -31,6 +32,8 @@ and a workout type list.
 | 18 | יש לי חטיף חלבון שאין במאגר, הנה הערכים מהתווית | upsert_custom_food (if reused) or add_food_item per_100g | analyze_meal |
 | 19 | 250 | ask (water ml or food grams) | log_water |
 | 20 | תציע לי ארוחת ערב | recommend_meal (no write) | analyze_meal |
+| 21 | מתי אכלתי שקשוקה בפעם האחרונה? | search_food (read; answer from logged_foods.last_date) | export_meals page by page |
+| 22 | how many times did I eat eggs? | search_food "ביצה" (Hebrew name) or, with logged_foods_note, list_logged_foods (read) | search_food "eggs" only, then "never" |
 
 ## Production signal
 Every MCP tool call is in the audit trail (admin: "ניטור ומערכת" -> "יומן פעילות", category `mcp`;

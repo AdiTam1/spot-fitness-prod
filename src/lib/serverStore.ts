@@ -106,10 +106,11 @@ import {
   type SavedMealText,
   loadTraineeLoggedFoodsFromSupabase,
   searchTraineeLoggedFoodsFromSupabase,
+  listTraineeLoggedFoodsFromSupabase,
   type TraineeLoggedFoodsResult,
 } from '@/lib/supabase';
 import { createHash } from 'crypto';
-import { loggedFoodRowsFromLogs, loggedFoodSearchTerms } from '@/lib/loggedFoodIndex';
+import { buildLoggedFoodIndex, loggedFoodRowsFromLogs, loggedFoodSearchTerms } from '@/lib/loggedFoodIndex';
 export { parseRosterSyncVersion };
 export type { RosterSyncStampParts, RosterSyncViewer };
 
@@ -779,6 +780,35 @@ export async function searchTraineeLoggedFoodRows(traineeId: string, query: stri
   }
   const t = await getSingleTraineeFromServer(traineeId);
   return t ? loggedFoodRowsFromLogs(t.logs) : [];
+}
+
+/**
+ * One page of the trainee's logged food names for agents (list_logged_foods). Supabase: sliced from the cached list in
+ * the database; local file store: the same order computed here. null = unavailable.
+ */
+export async function listTraineeLoggedFoods(
+  traineeId: string,
+  sort: 'most_used' | 'recent',
+  offset: number,
+  limit: number
+): Promise<{ total: number; rows: Array<{ name: string; uses: number; lastDate: string; parentName: string | null }> } | null> {
+  type Row = { name: string; uses: number; lastDate: string; parentName: string | null };
+  if (isSupabaseConfigured) {
+    const res = await listTraineeLoggedFoodsFromSupabase(traineeId, sort, offset, limit);
+    if (!res) return null;
+    const rows: Row[] = [];
+    for (const r of res.rows as Array<Record<string, unknown>>) {
+      const name = String(r?.name ?? '').trim();
+      if (!name) continue;
+      rows.push({ name, uses: Number(r.uses) || 1, lastDate: String(r.lastDate ?? ''), parentName: typeof r.parentName === 'string' ? r.parentName : null });
+    }
+    return { total: res.total, rows };
+  }
+  const t = await getSingleTraineeFromServer(traineeId);
+  if (!t) return null;
+  const all = buildLoggedFoodIndex(loggedFoodRowsFromLogs(t.logs), 5000).map((e) => ({ name: e.n, uses: e.c, lastDate: e.d, parentName: e.pn ?? null }));
+  if (sort === 'most_used') all.sort((a, b) => b.uses - a.uses || (a.lastDate < b.lastDate ? 1 : a.lastDate > b.lastDate ? -1 : 0));
+  return { total: all.length, rows: all.slice(offset, offset + limit) };
 }
 
 export async function getSingleTraineeFromServer(

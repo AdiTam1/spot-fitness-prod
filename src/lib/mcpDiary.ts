@@ -12,7 +12,7 @@
  */
 import { describeIssues, hasImpossibleValues, plausibilityWarning } from '@/lib/nutritionPlausibility';
 import crypto from 'node:crypto';
-import { getSemanticSearchEnabledFast, getSingleTraineeFromServer, getSingleTraineeWindowFromServer, searchTraineeLoggedFoodRows, updateTraineeAtomic } from '@/lib/serverStore';
+import { getSemanticSearchEnabledFast, getSingleTraineeFromServer, getSingleTraineeWindowFromServer, listTraineeLoggedFoods, searchTraineeLoggedFoodRows, updateTraineeAtomic } from '@/lib/serverStore';
 import { buildLoggedFoodIndex, searchLoggedFoods, type LoggedFoodEntry } from '@/lib/loggedFoodIndex';
 import { checkAgentCall, type AgentCallContext, type GuardFailure } from '@/lib/mcpGuard';
 import { israelDateKey, MCP_IDEMPOTENCY_KEY_RE } from '@/lib/mcpWater';
@@ -363,6 +363,49 @@ async function loggedFoodsForAgent(traineeId: string, query: string, limit: numb
   return searchLoggedFoods(buildLoggedFoodIndex(rows), query, Math.min(limit, MAX_LOGGED_FOOD_RESULTS)).map(projectLoggedFood);
 }
 
+export const LOGGED_FOODS_PAGE_DEFAULT = 150;
+export const LOGGED_FOODS_PAGE_MAX = 300;
+
+/**
+ * list_logged_foods: the names of every food the user ever logged, one page at a time (most used or most recent
+ * first), so the agent itself can match by meaning what search_food's name match missed. Names, counts and dates only.
+ */
+export async function listLoggedFoodsForAgent(
+  traineeId: string,
+  input: { sort?: 'most_used' | 'recent'; offset?: number; limit?: number },
+  ctx: AgentCallContext,
+  now: Date = new Date()
+) {
+  const sort = input.sort === 'recent' ? 'recent' : 'most_used';
+  const offset = Math.max(0, Math.floor(Number(input.offset) || 0));
+  const limit = Math.min(LOGGED_FOODS_PAGE_MAX, Math.max(1, Math.floor(Number(input.limit) || LOGGED_FOODS_PAGE_DEFAULT)));
+  let t: TraineeProfile | null | undefined;
+  try {
+    t = await getSingleTraineeWindowFromServer(traineeId, NO_DAYS.from, NO_DAYS.to);
+  } catch {
+    return fail('UNAVAILABLE', 'Temporarily unavailable');
+  }
+  if (!t) return fail('NOT_FOUND', 'Trainee not found');
+  const denied = checkAgentCall(t, ctx, 'diary:read', now.getTime());
+  if (denied) return guardFail(denied);
+  const page = await listTraineeLoggedFoods(traineeId, sort, offset, limit).catch(() => null);
+  if (!page) return fail('UNAVAILABLE', 'The list of logged foods is temporarily unavailable');
+  const next = offset + page.rows.length;
+  return {
+    ok: true as const,
+    sort,
+    total: page.total,
+    offset,
+    foods: page.rows.map((r) => ({
+      name: safeText(r.name, 80),
+      times_logged: r.uses,
+      last_date: r.lastDate,
+      ...(r.parentName ? { part_of: safeText(r.parentName, 80) } : {}),
+    })),
+    ...(next < page.total && page.rows.length > 0 ? { next_offset: next } : {}),
+  };
+}
+
 export async function searchFoodForAgent(
   traineeId: string,
   input: { query?: string; barcode?: string; limit?: number },
@@ -456,7 +499,11 @@ export async function searchFoodForAgent(
       results: [...customOut, ...catalogItems.map(projectCatalogItem)].slice(0, limit),
       saved_meals: rankedPresets.map((r) => projectSavedMeal(r.entry, r.score, r.match)),
       ...(otherSaved.length > 0 ? { other_saved_meals: otherSaved } : {}),
-      ...(loggedFoods.length > 0 ? { logged_foods: loggedFoods } : {}),
+      ...(loggedFoods.length > 0
+        ? { logged_foods: loggedFoods }
+        : mayReadDiary
+        ? { logged_foods_note: 'No food in the user\'s diary matches this name. To match by meaning (another word, another language, part of a dish), read the names with list_logged_foods and search_food the one that fits.' }
+        : {}),
       semantic,
     };
   } catch {

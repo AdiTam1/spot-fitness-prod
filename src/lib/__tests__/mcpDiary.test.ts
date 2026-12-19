@@ -105,8 +105,8 @@ describe('scope gating', () => {
   it('each preset lists exactly its tools', async () => {
     const [w, r, f] = [W, R, F];
     assert.deepEqual(await toolNames(w.token), ['log_water']);
-    assert.deepEqual(await toolNames(r.token), ['export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'search_food']);
-    assert.deepEqual(await toolNames(f.token), ['add_cardio_session', 'add_food_item', 'export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'log_body', 'log_metrics', 'log_saved_meal', 'log_water', 'remove_cardio_session', 'remove_food_item', 'restore_meal_history', 'search_food', 'set_day_type', 'set_meal_time', 'update_food_item']);
+    assert.deepEqual(await toolNames(r.token), ['export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'list_logged_foods', 'search_food']);
+    assert.deepEqual(await toolNames(f.token), ['add_cardio_session', 'add_food_item', 'export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'list_logged_foods', 'log_body', 'log_metrics', 'log_saved_meal', 'log_water', 'remove_cardio_session', 'remove_food_item', 'restore_meal_history', 'search_food', 'set_day_type', 'set_meal_time', 'update_food_item']);
   });
 
   it('a read-only token cannot call a write tool even by name', async () => {
@@ -210,6 +210,18 @@ describe('writes', () => {
     assert.ok(hit.times_logged >= 1 && /^\d{4}-\d{2}-\d{2}$/.test(hit.last_date));
     const none = await call(R.token, 'search_food', { query: 'ממש לא קיים בכלל' });
     assert.equal(none.data!.logged_foods, undefined);
+    assert.match(String(none.data!.logged_foods_note), /list_logged_foods/);
+    // by meaning: the agent reads the names and picks the one it means
+    const list = await call(R.token, 'list_logged_foods', {});
+    assert.equal(list.isError, false, list.raw);
+    assert.ok(list.data!.total >= 1);
+    const entry = list.data!.foods.find((x: any) => x.name === 'פשטידת זוקיני של אמא');
+    assert.ok(entry && entry.times_logged >= 1 && /^\d{4}-\d{2}-\d{2}$/.test(entry.last_date), list.raw);
+    assert.equal(Object.keys(entry).some((k) => /per_100g|grams|macros/.test(k)), false, 'names, counts and dates only');
+    const page = await call(R.token, 'list_logged_foods', { limit: 1, sort: 'recent' });
+    assert.equal(page.data!.foods.length, 1);
+    if (page.data!.total > 1) assert.equal(page.data!.next_offset, 1);
+    else assert.equal(page.data!.next_offset, undefined);
     await store.updateTraineeAtomic(traineeId, (t) => {
       const logs = { ...t.logs };
       delete logs[date];

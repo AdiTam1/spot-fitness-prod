@@ -269,6 +269,39 @@ as $$
   from public.spot_logged_foods_cached(p_id, p_min_age_seconds) c;
 $$;
 
+-- Agents (MCP list_logged_foods): one page of the cached list, names only, so the agent (a language model) can match by
+-- meaning what a name search missed (another word, another language, a dish that contains it). NULL = unknown trainee.
+create or replace function public.list_trainee_logged_foods(
+  p_id text, p_sort text default 'most_used', p_offset integer default 0, p_limit integer default 200, p_min_age_seconds integer default 600
+)
+returns jsonb
+language sql
+volatile
+security invoker
+set search_path = public
+as $$
+  select jsonb_build_object(
+    'stamp', c.out_stamp,
+    'total', jsonb_array_length(c.out_rows),
+    'rows', coalesce((
+      select jsonb_agg(jsonb_build_object('name', p.r->>'name', 'uses', p.r->'uses', 'lastDate', p.r->>'lastDate', 'parentName', p.r->'parentName') order by p.ord)
+      from (
+        select x.r, row_number() over (
+                 order by
+                   case when p_sort = 'recent' then coalesce(x.r->>'lastDate', '') end desc,
+                   coalesce(public.spot_jsonb_num(x.r->'uses'), 0) desc,
+                   coalesce(x.r->>'lastDate', '') desc,
+                   x.n
+               ) as ord
+        from jsonb_array_elements(c.out_rows) with ordinality as x(r, n)
+      ) p
+      where p.ord > greatest(0, coalesce(p_offset, 0))
+        and p.ord <= greatest(0, coalesce(p_offset, 0)) + greatest(1, least(coalesce(p_limit, 200), 300))
+    ), '[]'::jsonb)
+  )
+  from public.spot_logged_foods_cached(p_id, p_min_age_seconds) c;
+$$;
+
 do $$
 declare
   r text;
@@ -278,7 +311,8 @@ begin
     'public.spot_build_trainee_logged_foods(text, integer)',
     'public.spot_logged_foods_cached(text, integer)',
     'public.get_trainee_logged_foods(text, text, integer)',
-    'public.search_trainee_logged_foods(text, text, text[], integer, integer)'
+    'public.search_trainee_logged_foods(text, text, text[], integer, integer)',
+    'public.list_trainee_logged_foods(text, text, integer, integer, integer)'
   ] loop
     execute format('revoke all on function %s from public', f);
     foreach r in array array['anon', 'authenticated'] loop
