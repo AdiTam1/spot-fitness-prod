@@ -301,7 +301,7 @@ function registerDiaryTools(
       {
         title: 'Get daily steps',
         description:
-          'Daily steps for up to 31 days (default: last 7). IMPORTANT: steps reach the account only when the user opens the SPOT app on their device, so recent days (especially today) may be missing or outdated. Say so to the user instead of treating a missing value as zero. Agents cannot set steps.',
+          'Daily steps for up to 31 days (default: last 7). IMPORTANT: steps reach the account only when the user opens the SPOT app on their device, so recent days (especially today) may be missing or outdated. Say so to the user instead of treating a missing value as zero. Each day: steps (what the app shows and counts toward the goal), device_steps (raw phone/watch count) and coach_adjustment (null, or the coach\'s fixed / at_least / add adjustment of that day; mention it when you report the day). Agents cannot set steps or change the coach\'s adjustment.',
         inputSchema: { from: z.string().optional(), to: z.string().optional() },
         annotations: readOnly,
       },

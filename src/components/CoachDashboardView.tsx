@@ -94,6 +94,7 @@ import {
   TraineeMetricsScheduleConfig,
   TraineeProfile,
   TraineeServingTool,
+  StepsOverride,
 } from '@/types/nutrition';
 import { CalendarSheet } from './journal/CalendarSheet';
 import {
@@ -108,6 +109,8 @@ import {
   sanitizeMetricsScheduleConfig,
 } from '@/lib/dateUtils';
 import { cardioTotalsForLogs, formatKm, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
+import { getDeviceSteps, getEffectiveStepsOverride } from '@/lib/stepsOverride';
+import { StepsOverrideEditor } from './StepsOverrideEditor';
 import {
   normalizeHhMmTime,
   parseOptionalDecimal,
@@ -288,6 +291,12 @@ interface CoachDashboardViewProps {
     traineeId: string,
     activityTargets: TraineeActivityTargets
   ) => Promise<{ error?: string }> | void;
+  /** Set (or clear with null) a trainee's step override for one day. */
+  onSetStepsOverride?: (
+    traineeId: string,
+    date: string,
+    override: Pick<StepsOverride, 'mode' | 'value'> | null
+  ) => Promise<{ error?: string }>;
   onUpdateAiNotesAndSplit?: (
     traineeId: string,
     payload: {
@@ -476,6 +485,7 @@ export function CoachDashboardView({
   onManageObservationDays,
   onUpdateDayType,
   onUpdateActivityTargets,
+  onSetStepsOverride,
   onUpdateAiNotesAndSplit,
   onOpenCoachOnboarding,
   onDeleteTrainee,
@@ -602,6 +612,7 @@ export function CoachDashboardView({
     'roster' | 'templates' | 'inspector' | 'users' | 'coaches' | 'scrapers' | 'monitoring'
   >('roster');
   const [mealExportOpen, setMealExportOpen] = useState(false);
+  const [stepsOverrideOpen, setStepsOverrideOpen] = useState(false);
   const [monitoringTabRequest, setMonitoringTabRequest] = useState<{
     tab: 'diagnostics' | 'ai';
     nonce: number;
@@ -4690,6 +4701,15 @@ export function CoachDashboardView({
               const todaySleep = selectedTrainee.logs[today]?.sleepHours;
               const todaySteps = selectedTrainee.logs[today]?.steps;
               const todayStepsSource = selectedTrainee.logs[today]?.stepsSource;
+              const todayLog = selectedTrainee.logs[today];
+              const todayStepsOverride = getEffectiveStepsOverride(todayLog);
+              const stepsOverrideModeText = todayLog?.stepsOverride
+                ? todayLog.stepsOverride.mode === 'fixed'
+                  ? ' (קבוע ע״י מאמן)'
+                  : todayLog.stepsOverride.mode === 'atLeast'
+                    ? ' (מינימום מאמן)'
+                    : ' (כולל תוספת מאמן)'
+                : '';
 
               return (
                 <div
@@ -4786,10 +4806,50 @@ export function CoachDashboardView({
                       >
                         צעדים היום: {(todaySteps ?? 0).toLocaleString()} /{' '}
                         {(act.dailyStepsTarget ?? 8000).toLocaleString()}
-                        {todayStepsSource && todayStepsSource !== 'manual'
-                          ? ' (אוטומטי)'
-                          : ''}
+                        {stepsOverrideModeText ||
+                          (todayStepsSource && todayStepsSource !== 'manual' ? ' (אוטומטי)' : '')}
                       </span>
+                      {onSetStepsOverride && (
+                        <button
+                          type="button"
+                          className="glass"
+                          onClick={() => setStepsOverrideOpen(true)}
+                          style={{
+                            padding: '4px 10px',
+                            borderRadius: 999,
+                            fontSize: 13,
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                            fontFamily: 'inherit',
+                          }}
+                        >
+                          עדכון צעדים
+                        </button>
+                      )}
+                      {onSetStepsOverride && (
+                        <Modal
+                          opened={stepsOverrideOpen}
+                          onClose={() => setStepsOverrideOpen(false)}
+                          title={`עדכון צעדים להיום — ${selectedTrainee.name}`}
+                          centered
+                          radius="lg"
+                        >
+                          <StepsOverrideEditor
+                            deviceSteps={getDeviceSteps(todayLog)}
+                            override={todayStepsOverride}
+                            onSave={async (o) => {
+                              const out = await onSetStepsOverride(selectedTrainee.id, today, o);
+                              if (!out.error) setStepsOverrideOpen(false);
+                              return out;
+                            }}
+                            onClear={async () => {
+                              const out = await onSetStepsOverride(selectedTrainee.id, today, null);
+                              if (!out.error) setStepsOverrideOpen(false);
+                              return out;
+                            }}
+                          />
+                        </Modal>
+                      )}
                     </div>
                   </div>
 

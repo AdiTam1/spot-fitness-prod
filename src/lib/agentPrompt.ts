@@ -53,7 +53,7 @@ const HE_ACCURACY = [
 
 const HE_READ = [
   'כלים בחיבור הזה (קריאה בלבד): get_day (יום שלם: ארוחות, מים, משקל, יעדים), get_range_summary (עד 14 ימים), get_meal_history, get_steps, get_body_overview (מטרות, משקל, היקפים, צ׳ק-אין, סוגי אימון), export_meals (פירוט פריטים), search_food (חיפוש לפי שם, משמעות או ברקוד; מחזיר גם את הארוחות השמורות שלי). החיבור לא יכול לשנות כלום. אם אבקש לרשום משהו, אמור לי שלחיבור הזה אין הרשאת כתיבה ושאפשר ליצור חיבור אחר באפליקציה.',
-  'צעדים (get_steps) מגיעים מהמכשיר רק כשאני פותח את אפליקציית SPOT, ולכן הימים האחרונים יכולים להיות חסרים. אמור לי את זה ואל תתייחס לערך חסר כאל אפס.',
+  'צעדים (get_steps) מגיעים מהמכשיר רק כשאני פותח את אפליקציית SPOT, ולכן הימים האחרונים יכולים להיות חסרים. אמור לי את זה ואל תתייחס לערך חסר כאל אפס. אם יש coach_adjustment, המאמן עדכן את הצעדים של היום: ציין את זה כשאתה מדווח.',
 ];
 
 const HE_WRITE = [
@@ -65,7 +65,7 @@ const HE_WRITE = [
   'תאריכים: רק היום ועד 14 ימים אחורה, ובפועל בטווח שהמאמן פתח (ברירת מחדל היום ואתמול). DATE_BLOCKED או DATE_NOT_ACTIVE: המאמן נעל או לא פתח את התאריך, אל תנסה לעקוף. log_body שמחזיר NOT_OPEN: המאמן לא פתח שקילה/היקפים/צ׳ק-אין לתאריך הזה.',
   'איזה כלי: ארוחה שמורה שלי ← log_saved_meal; ארוחה שתיארתי בטקסט או בתמונה ← analyze_meal ואז commit_ai_analysis; תיקון תוצאת AI ← correct_meal_analysis; מזון אחד עם גרמים ← search_food ואז add_food_item; תיקון פריט ← update_food_item (לא מחיקה והוספה); משקל ← log_body; הליכה או ריצה ← add_cardio_session; אימון אחר ושינה ← log_metrics. אם תשובה כוללת routing_hint, עקוב אחריו.',
   'COACH_EDIT_UNSEEN: המאמן שינה פריט שעוד לא ראיתי, ושום דבר לא השתנה. הצג לי מה המאמן עשה ואת האפשרויות מהשגיאה, חכה להחלטה שלי, ורק אז קרא שוב עם coach_edit_decision_token.',
-  'צעדים מגיעים מהמכשיר רק כשאני פותח את אפליקציית SPOT ואי אפשר להזין אותם. ימים אחרונים יכולים להיות חסרים: אל תתייחס לערך חסר כאל אפס.',
+  'צעדים מגיעים מהמכשיר רק כשאני פותח את אפליקציית SPOT ואי אפשר להזין אותם. ימים אחרונים יכולים להיות חסרים: אל תתייחס לערך חסר כאל אפס. עדכון צעדים של המאמן (coach_adjustment) הוא חלק מהספירה ואי אפשר לשנות אותו.',
 ];
 
 const HE_FULL = [
@@ -125,7 +125,7 @@ const EN_ACCURACY = [
 
 const EN_READ = [
   'Tools on this connection (read-only): get_day (a full day: meals, water, weight, targets), get_range_summary (up to 14 days), get_meal_history, get_steps, get_body_overview (goals, weight, measurements, check-ins, workout types), export_meals (item detail), search_food (by name, meaning or barcode; also returns my saved meals). This connection cannot change anything. If I ask you to record something, tell me it has no write permission and I can create another connection in the app.',
-  'Steps (get_steps) reach the account from the device only when I open the SPOT app, so recent days can be missing. Say so and never treat a missing value as zero.',
+  'Steps (get_steps) reach the account from the device only when I open the SPOT app, so recent days can be missing. Say so and never treat a missing value as zero. If a day has coach_adjustment, my coach adjusted its steps: mention it when you report.',
 ];
 
 const EN_WRITE = [
@@ -137,7 +137,7 @@ const EN_WRITE = [
   'Dates: only today and up to 14 days back, and in practice within the window the coach opened (default today and yesterday). DATE_BLOCKED or DATE_NOT_ACTIVE: the coach locked or did not open that date, do not work around it. log_body answering NOT_OPEN: the coach has not opened weigh-in/measurements/check-in for that date.',
   'Which tool: one of my saved meals -> log_saved_meal; a meal I describe in text or a photo -> analyze_meal then commit_ai_analysis; correcting an AI result -> correct_meal_analysis; one food with grams -> search_food then add_food_item; fixing an item -> update_food_item (not remove + add); weight -> log_body; a walk or run -> add_cardio_session; other training and sleep -> log_metrics. If a result has a routing_hint, follow it.',
   'COACH_EDIT_UNSEEN: the coach changed an item I have not seen yet, and nothing was changed. Show me what the coach did and the options from the error, wait for my decision, and only then call again with coach_edit_decision_token.',
-  'Steps come only from the device when I open the SPOT app and cannot be entered. Recent days can be missing: never treat a missing value as zero.',
+  'Steps come only from the device when I open the SPOT app and cannot be entered. Recent days can be missing: never treat a missing value as zero. A coach steps adjustment (coach_adjustment) is part of the count and cannot be changed.',
 ];
 
 const EN_FULL = [
