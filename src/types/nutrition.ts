@@ -454,6 +454,11 @@ export interface MealHistoryEntry {
   aiDetail?: MealHistoryAiDetail;
   itemsSnapshot?: LoggedFoodItem[];
   mealTimeSnapshot?: string;
+  /**
+   * Which install wrote the event (a random id kept in the browser's localStorage; 'agent' for MCP writes).
+   * Lets a save from one device detect an edit made on the same user's OTHER device after it last synced.
+   */
+  deviceId?: string;
 }
 
 export interface CoachDeletedItemNotice {

@@ -22,7 +22,7 @@ import { acknowledgeCoachEdits, coachEditGate } from '@/lib/mcpCoachEdits';
 import { allowedWorkoutTypes, displayWorkoutLabel, matchWorkoutType, stampWorkoutLog } from '@/lib/workoutTypes';
 import { isMetricScheduledForDate } from '@/lib/dateUtils';
 import { getActiveTraineeTemplate, resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
-import { appendMealHistoryEntry, dismissCoachMealAlerts, resolveMealPhotos } from '@/lib/mealHistory';
+import { AGENT_DEVICE_ID, appendMealHistoryEntry, dismissCoachMealAlerts, resolveMealPhotos } from '@/lib/mealHistory';
 import { extractMediaPathFromUrl } from '@/lib/mediaServer';
 import { agentDateDenial, agentDateInputError, agentOldDateGate } from '@/lib/mcpDateGuard';
 import { getCardioSessions } from '@/lib/cardio';
@@ -823,7 +823,7 @@ export async function addFoodItemForAgent(
           kind: 'manual_add',
           actorId: t.id,
           actorName: t.name,
-          actorRole: 'trainee',
+          actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
           summary: `נוסף דרך סוכן AI: ${name} ${grams} גרם`,
         });
         const meal: LoggedMealEntry = { ...(existing ?? { mealSlotId: slotId, items: [], updatedAt: '' }), mealSlotId: slotId, items: nextItems, history, updatedAt: now.toISOString() };
@@ -914,7 +914,7 @@ export async function logSavedMealForAgent(
           kind: 'manual_add',
           actorId: t.id,
           actorName: t.name,
-          actorRole: 'trainee',
+          actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
           summary: `נוספה ארוחה שמורה דרך סוכן AI: ${safeText(preset.title, 60)}${servings !== 1 ? ` x${servings}` : ''}`,
         });
         // Like the app: the saved meal's photo goes to a meal that has none. Only a stored-media URL:
@@ -990,7 +990,7 @@ export async function removeFoodItemForAgent(
           kind: 'manual_remove',
           actorId: t.id,
           actorName: t.name,
-          actorRole: 'trainee',
+          actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
           summary: `הוסר דרך סוכן AI: ${safeText(target.name, 60)}`,
         });
         const changedMeal: LoggedMealEntry = { ...meal, items: nextItems, history, updatedAt: now.toISOString() };

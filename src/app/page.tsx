@@ -4,6 +4,8 @@ import { clearLoggedFoodsCache } from '@/lib/loggedFoodsClient';
 import { clearStepsHistoryCache } from '@/lib/stepsHistoryClient';
 import { applyWeighIn } from '@/lib/weightHistory';
 import { conflictBasesForSave } from '@/lib/mealHistoryMerge';
+import { getClientDeviceId } from '@/lib/clientDeviceId';
+import { buildDayBase, buildFullSaveBases } from '@/lib/staleMerge';
 import { requestDecision } from '@/lib/decisionPrompt';
 import { buildConflictDialogDetail, toLiteItems, type ConflictServerDetail } from '@/lib/conflictDetail';
 import {
@@ -187,12 +189,24 @@ import {
   unregisterWebPushOnLogout,
 } from '@/lib/webPushClient';
 
-type ConflictEditor = 'coach' | 'trainee' | 'other_coach';
+type ConflictEditor = 'coach' | 'trainee' | 'other_coach' | 'own_device';
 function editorForConflictCode(code: string): ConflictEditor {
-  return code === 'MEAL_EDITED_BY_COACH' ? 'coach' : code === 'MEAL_EDITED_BY_OTHER_COACH' ? 'other_coach' : 'trainee';
+  return code === 'MEAL_EDITED_BY_COACH'
+    ? 'coach'
+    : code === 'MEAL_EDITED_BY_OTHER_COACH'
+    ? 'other_coach'
+    : code === 'MEAL_EDITED_ON_OTHER_DEVICE'
+    ? 'own_device'
+    : 'trainee';
 }
 function otherSideLabel(editor: ConflictEditor): string {
-  return editor === 'coach' ? 'המאמן' : editor === 'other_coach' ? 'מאמן אחר' : 'המתאמן';
+  return editor === 'coach'
+    ? 'המאמן'
+    : editor === 'other_coach'
+    ? 'מאמן אחר'
+    : editor === 'own_device'
+    ? 'מכשיר אחר שלך'
+    : 'המתאמן';
 }
 
 export default function HomePage() {
@@ -2027,7 +2041,8 @@ export default function HomePage() {
     mutationEpochRef.current += 1;
     setSyncingCount(activePostOpsRef.current.size);
     setSyncError(null);
-    const bodyStr = JSON.stringify(payload);
+    // every write carries this install's id (stamped by the server on the meal-history events it writes)
+    const bodyStr = JSON.stringify(payload.deviceId ? payload : { ...payload, deviceId: getClientDeviceId() });
     const payloadKB = Math.round(bodyStr.length / 1024);
     const startedAt = Date.now();
     try {
@@ -2179,7 +2194,8 @@ export default function HomePage() {
         ? conflictBasesForSave(
             actorRole,
             prevProfile.logs?.[granular.date]?.meals?.[granular.mealSlotId],
-            String(currentUser?.id || '')
+            String(currentUser?.id || ''),
+            getClientDeviceId()
           )
         : [];
 
@@ -2190,6 +2206,14 @@ export default function HomePage() {
             traineeId: granular.traineeId,
             date: granular.date,
             patch: granular.patch,
+            // what this device held before the edit: water goes in as a change, cardio sessions are merged
+            ...(() => {
+              const before = buildDayBase(prevProfile?.logs?.[granular.date]);
+              const base: Record<string, unknown> = {};
+              if ('waterCups' in granular.patch && typeof before.waterCups === 'number') base.waterCups = before.waterCups;
+              if ('cardioLog' in granular.patch && before.cardio) base.cardio = before.cardio;
+              return prevProfile?.logs?.[granular.date] && Object.keys(base).length > 0 ? { base } : {};
+            })(),
           }
         : granular.kind === 'upsert-meal-slot'
         ? {
@@ -2198,13 +2222,15 @@ export default function HomePage() {
             date: granular.date,
             mealSlotId: granular.mealSlotId,
             meal: granular.meal,
-            // lets the server detect that the OTHER side (coach <-> trainee) changed this meal after we last saw it
+            // lets the server detect that the OTHER side (coach <-> trainee), or this user's other device, changed
+            // this meal after we last saw it. The device id is stored with the queued payload: a replay keeps it.
             ...Object.fromEntries(knownEventBases.map((b) => [b.field, b.id])),
+            deviceId: getClientDeviceId(),
           }
-        : {
-            action,
-            trainee: granular.delta,
-          };
+        : (() => {
+            const bases = buildFullSaveBases(prevProfile, granular.delta);
+            return { action, trainee: granular.delta, ...(bases ? { bases } : {}) };
+          })();
 
     const idemKey = isGranularOutboxEligible ? generateOutboxItemId() : '';
     const granularDate = granular.kind === 'full-delta' ? '' : granular.date;
@@ -2316,7 +2342,8 @@ export default function HomePage() {
       if (
         conflict?.code === 'MEAL_EDITED_BY_COACH' ||
         conflict?.code === 'MEAL_EDITED_BY_TRAINEE' ||
-        conflict?.code === 'MEAL_EDITED_BY_OTHER_COACH'
+        conflict?.code === 'MEAL_EDITED_BY_OTHER_COACH' ||
+        conflict?.code === 'MEAL_EDITED_ON_OTHER_DEVICE'
       ) {
         const decisionKey = coachConflictKey(
           granular.traineeId,

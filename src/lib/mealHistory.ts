@@ -256,6 +256,14 @@ export function computeMealItemChanges(
   return changes;
 }
 
+/** `MealHistoryEntry.deviceId` of edits made through an MCP agent (any agent: they are one "other device" to the app). */
+export const AGENT_DEVICE_ID = 'agent';
+
+/** A client-supplied install id: 8-64 chars of [A-Za-z0-9_-]; anything else is dropped (no device tracking). */
+export function sanitizeDeviceId(raw: unknown): string {
+  return typeof raw === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(raw) ? raw : '';
+}
+
 export function appendMealHistoryEntry(
   prevMeal: LoggedMealEntry | undefined,
   nextItems: LoggedFoodItem[],
@@ -271,6 +279,8 @@ export function appendMealHistoryEntry(
     nextMealTime?: string;
     aiDetail?: MealHistoryAiDetail;
     includeSnapshot?: boolean;
+    /** the writing install (see MealHistoryEntry.deviceId) */
+    deviceId?: string;
   }
 ): {
   history: MealHistoryEntry[];
@@ -334,6 +344,7 @@ export function appendMealHistoryEntry(
     actorId: params.actorId,
     actorName: params.actorName,
     actorRole: params.actorRole,
+    ...(params.deviceId ? { deviceId: params.deviceId } : {}),
     summary: autoSummary,
     deltaCalories: nextTotals.calories - prevTotals.calories,
     deltaProtein: Math.round((nextTotals.protein - prevTotals.protein) * 10) / 10,
@@ -371,6 +382,8 @@ export function applyCoachDiffToMeal(params: {
   presetHistory?: MealHistoryEntry[];
   /** Overrides the text shown to the trainee in the coach-edit banner/alert. */
   summaryText?: string;
+  /** the coach's install (see MealHistoryEntry.deviceId) */
+  deviceId?: string;
 }): {
   meal: LoggedMealEntry;
   changed: boolean;
@@ -463,6 +476,7 @@ export function applyCoachDiffToMeal(params: {
       actorId: coachId,
       actorName: coachName,
       actorRole: 'coach',
+      deviceId: params.deviceId,
       prevMealTime: prevMeal?.mealTime,
       nextMealTime: nextMeal.mealTime,
       summary:

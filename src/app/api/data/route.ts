@@ -98,6 +98,7 @@ import {
 } from '@/lib/mediaOffload';
 import {
   appendMealHistoryEntry,
+  sanitizeDeviceId,
   buildConflictHistoryEvent,
   prependHistoryEvent,
   applyCoachDiffToMeal,
@@ -117,16 +118,19 @@ import { MAX_RECIPE_YIELD_GRAMS } from '@/lib/itemLimits';
 import { sanitizeTraineeOnboarding } from '@/lib/traineeOnboardingSanitize';
 import { MAX_MEALS_PER_DAY, filterTraineePhotoUrls, guardItemCoachMarks, guardMealTime, guardPhotoStore, isAllowedTraineePhotoUrl } from '@/lib/traineeMealGuard';
 import { appendOverrideEvents, reconcileIncomingLogs } from '@/lib/staleLogsGuard';
+import { applyFullSaveBases, mergeCardioSessions, mergeCounter, readBaseSigs } from '@/lib/staleMerge';
 import { sortIsoWeighIns } from '@/lib/weightHistory';
 import { sanitizeCustomUnits, sanitizeServingTools } from '@/lib/servingToolsSanitize';
 import { buildServerConflictDetail, toLiteItems, type ConflictServerDetail } from '@/lib/conflictDetail';
 import {
   isStaleAgainstCoachEdit,
   isStaleAgainstOtherStaffEdit,
+  isStaleAgainstOwnOtherDevice,
   isStaleAgainstTraineeEdit,
   mergeHistoryLists,
   newestNonTraineeEventId,
   newestOtherStaffEventId,
+  newestOwnOtherDeviceEventId,
   newestTraineeEventId,
   sanitizeTraineeClientHistory,
 } from '@/lib/mealHistoryMerge';
@@ -223,7 +227,11 @@ async function requireAccessibleTraineeForCoach(
   return { ok: true, trainee: outcome.trainee };
 }
 
-type MealConflictCode = 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE' | 'MEAL_EDITED_BY_OTHER_COACH';
+type MealConflictCode =
+  | 'MEAL_EDITED_BY_COACH'
+  | 'MEAL_EDITED_BY_TRAINEE'
+  | 'MEAL_EDITED_BY_OTHER_COACH'
+  | 'MEAL_EDITED_ON_OTHER_DEVICE';
 
 async function runBatched<T>(
   items: T[],
@@ -315,7 +323,8 @@ function recordTraineeMealDiffsToHistory(
   existingLogs: Record<string, DailyLog>,
   nextLogs: Record<string, DailyLog>,
   actorId: string,
-  actorName: string
+  actorName: string,
+  deviceId = ''
 ): Record<string, DailyLog> {
   const out = { ...nextLogs };
   const allDates = new Set([
@@ -346,6 +355,7 @@ function recordTraineeMealDiffsToHistory(
       const cleanClientHist = sanitizeTraineeClientHistory(nextMeal?.history, prevMeal?.history, {
         id: actorId,
         name: actorName,
+        deviceId,
       });
       const mergedHist = mergeHistoryLists(prevMeal?.history, cleanClientHist);
       // judged on the cleaned list: an event the sanitizer dropped must not suppress the server's own diff event
@@ -485,6 +495,7 @@ function recordTraineeMealDiffsToHistory(
             actorId,
             actorName,
             actorRole: 'trainee',
+            deviceId,
             prevMealTime: prevMeal?.mealTime,
             nextMealTime: nextMeal?.mealTime,
           }
@@ -2726,6 +2737,7 @@ async function handleDataPost(
           actorId: session.id,
           actorName: t.name,
           actorRole: 'trainee',
+          deviceId: sanitizeDeviceId((body as { deviceId?: unknown }).deviceId),
           summary: `שחזור פריט שנמחק ע"י מאמן: ${cleanRestored.name}`,
         });
 
@@ -2835,6 +2847,7 @@ async function handleDataPost(
           actorId: session.id,
           actorName: session.role === 'trainee' ? t.name : session.name,
           actorRole: session.role,
+          deviceId: sanitizeDeviceId((body as { deviceId?: unknown }).deviceId),
           prevMealTime: meal.mealTime,
           nextMealTime: restoredMealTime,
           summary:
@@ -2911,6 +2924,9 @@ async function handleDataPost(
       if (!rawPatch) {
         return NextResponse.json({ error: 'חסרים נתוני עדכון ליום' }, { status: 400 });
       }
+      // what the client held before the edit: water is applied as a change, cardio sessions are merged
+      const patchBase =
+        body.base && typeof body.base === 'object' ? (body.base as Record<string, unknown>) : {};
 
       if (session.role === 'trainee') {
         const selfOutcome = await getSingleTraineeOutcomeFromServer(session.id);
@@ -2993,10 +3009,11 @@ async function handleDataPost(
         }
         if ('waterCups' in rawPatch && rawPatch.waterCups !== null) {
           // 2 decimals: the trainee can log free amounts in ml (ml / 250 per cup)
-          nextDay.waterCups =
+          const incomingCups =
             Math.round(
               sanitizeNumber(rawPatch.waterCups, 0, 50, curDay.waterCups || 0) * 100
             ) / 100;
+          nextDay.waterCups = mergeCounter(curDay.waterCups, incomingCups, patchBase.waterCups, 0, 50);
         }
         // The daily water goal is not a trainee setting either (no trainee screen edits it).
         if ('waterGoal' in rawPatch && rawPatch.waterGoal !== null && session.role !== 'trainee') {
@@ -3085,7 +3102,9 @@ async function handleDataPost(
           } else if ('sessions' in rawCl) {
             // Current format: sessions[] is the source of truth; completed / mode /
             // durationMinutes are derived here and never trusted from the client.
-            nextDay.cardioLog = buildCardioLog(rawCl.sessions);
+            nextDay.cardioLog = buildCardioLog(
+              mergeCardioSessions(curDay, rawCl.sessions, readBaseSigs(patchBase.cardio))
+            );
           } else {
             // Legacy single-entry format (stale PWA clients still sending the old shape).
             const existingSessions = Array.isArray(curDay.cardioLog?.sessions)
@@ -3226,6 +3245,9 @@ async function handleDataPost(
       const knownCoachEventId = (body as { baseCoachEventId?: unknown }).baseCoachEventId;
       const knownTraineeEventId = (body as { baseTraineeEventId?: unknown }).baseTraineeEventId;
       const knownOtherStaffEventId = (body as { baseOtherStaffEventId?: unknown }).baseOtherStaffEventId;
+      // the sending install, and the newest edit of the same user's OTHER install it had seen (see staleness below)
+      const clientDeviceId = sanitizeDeviceId((body as { deviceId?: unknown }).deviceId);
+      const knownOwnDeviceEventId = (body as { baseOwnDeviceEventId?: unknown }).baseOwnDeviceEventId;
       const overrideConcurrentEdit =
         (body as { overrideConcurrentEdit?: unknown }).overrideConcurrentEdit === true ||
         (body as { overrideCoachEdit?: unknown }).overrideCoachEdit === true;
@@ -3323,26 +3345,40 @@ async function handleDataPost(
               : isStaleAgainstOtherStaffEdit(storedHistory, knownOtherStaffEventId, rawMeal.history, session.id)
               ? 'MEAL_EDITED_BY_OTHER_COACH'
               : null;
-          if (staleCode && !overrideConcurrentEdit) {
+          // checked last: an edit by the other side is the more important thing to tell
+          const ownDeviceStale =
+            !staleCode &&
+            isStaleAgainstOwnOtherDevice(storedHistory, knownOwnDeviceEventId, rawMeal.history, session.id, clientDeviceId);
+          const effectiveStaleCode: MealConflictCode | null = staleCode || (ownDeviceStale ? 'MEAL_EDITED_ON_OTHER_DEVICE' : null);
+          if (effectiveStaleCode && !overrideConcurrentEdit) {
             editConflict = {
-              code: staleCode,
+              code: effectiveStaleCode,
               eventId:
-                staleCode === 'MEAL_EDITED_BY_COACH'
+                effectiveStaleCode === 'MEAL_EDITED_BY_COACH'
                   ? newestNonTraineeEventId(storedHistory)
-                  : staleCode === 'MEAL_EDITED_BY_TRAINEE'
+                  : effectiveStaleCode === 'MEAL_EDITED_BY_TRAINEE'
                   ? newestTraineeEventId(storedHistory)
+                  : effectiveStaleCode === 'MEAL_EDITED_ON_OTHER_DEVICE'
+                  ? newestOwnOtherDeviceEventId(storedHistory, session.id, clientDeviceId)
                   : newestOtherStaffEventId(storedHistory, session.id),
             };
             conflictDetail = buildServerConflictDetail(
               storedMeal,
               rawMeal.history,
-              staleCode === 'MEAL_EDITED_BY_COACH' ? 'trainee' : staleCode === 'MEAL_EDITED_BY_TRAINEE' ? 'coach' : 'staff',
-              session.id
+              effectiveStaleCode === 'MEAL_EDITED_BY_COACH'
+                ? 'trainee'
+                : effectiveStaleCode === 'MEAL_EDITED_BY_TRAINEE'
+                ? 'coach'
+                : effectiveStaleCode === 'MEAL_EDITED_ON_OTHER_DEVICE'
+                ? 'own_device'
+                : 'staff',
+              session.id,
+              clientDeviceId
             );
             return t;
           }
           // keep-mine: the version that gets replaced stays in the history as a restorable snapshot
-          const overriddenMeal = staleCode && overrideConcurrentEdit ? storedMeal : undefined;
+          const overriddenMeal = effectiveStaleCode && overrideConcurrentEdit ? storedMeal : undefined;
           const withOverrideEvent = (u: TraineeProfile): TraineeProfile => {
             const day = u.logs?.[dateKey];
             const m = day?.meals?.[mealSlotId];
@@ -3393,7 +3429,8 @@ async function handleDataPost(
             t.logs || {},
             candidateLogs,
             session.id,
-            t.name
+            t.name,
+            clientDeviceId
           );
           const updated: TraineeProfile = {
             ...t,
@@ -3424,6 +3461,7 @@ async function handleDataPost(
           coachName: session.name,
           nowIso,
           slotName,
+          deviceId: clientDeviceId,
         });
         const newAlerts = diffRes.changed
           ? [
@@ -3499,6 +3537,8 @@ async function handleDataPost(
             'המאמן ערך את הארוחה (או הוסיף משוב) לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסת המאמן',
           MEAL_EDITED_BY_TRAINEE: 'המתאמן עדכן את הארוחה לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסת המתאמן',
           MEAL_EDITED_BY_OTHER_COACH: 'מאמן אחר ערך את הארוחה לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסתו',
+          MEAL_EDITED_ON_OTHER_DEVICE:
+            'הארוחה עודכנה ממכשיר אחר שלך (או דרך סוכן) לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסה ההיא',
         };
         ctx.setErrorCode(conflict.code, errorByCode[conflict.code]);
         return NextResponse.json(
@@ -3606,90 +3646,92 @@ async function handleDataPost(
         );
       }
 
-      const safeWeight = sanitizeNumber(
-        traineeInput.currentWeight,
-        30,
-        300,
-        liveTrainee.currentWeight
-      );
-
       let prevTraineeSnapshot = null as TraineeProfile | null;
       let nextTraineeSnapshot = null as TraineeProfile | null;
 
       await updateTraineeAtomic(session.id, (existing) => {
         prevTraineeSnapshot = existing;
+        // what this device saw before the edit (lists, days): keeps what another device saved meanwhile
+        const ti = applyFullSaveBases(existing, traineeInput, (body as { bases?: unknown }).bases);
         const todayBlocked = (existing.blockedDates || []).includes(getTodayIso());
         const mergedLogs = stampWorkoutTypeIds(
           existing,
           existing.logs,
           revertDisallowedTraineeLogChanges(
             existing,
-            mergeLogsPreservingPendingAi(existing, traineeInput.logs, true),
+            mergeLogsPreservingPendingAi(existing, ti.logs, true),
             getTodayIso()
           )
         );
         // meals this client never touched but holds in an older version must not overwrite the other side's edit
         const staleGuard = reconcileIncomingLogs(existing.logs, mergedLogs || {});
         const historyAwareLogs = appendOverrideEvents(
-          recordTraineeMealDiffsToHistory(existing.logs || {}, staleGuard.logs, session.id, existing.name),
+          recordTraineeMealDiffsToHistory(existing.logs || {}, staleGuard.logs, session.id, existing.name, sanitizeDeviceId((body as { deviceId?: unknown }).deviceId)),
           staleGuard.overridden,
           { id: session.id, name: existing.name, role: 'trainee' },
           new Date().toISOString()
         );
         const updated: TraineeProfile = {
           ...existing,
-          name: sanitizeText(traineeInput.name, 80) || existing.name,
+          name: sanitizeText(ti.name, 80) || existing.name,
+          // not sent = not changed by this save (the onboarding fallback is only for a goal sent empty)
           goal:
-            typeof traineeInput.goal === 'string' && sanitizeText(traineeInput.goal, 120)
-              ? sanitizeText(traineeInput.goal, 120)
-              : traineeInput.onboarding?.goal && sanitizeText(traineeInput.onboarding.goal, 120)
-              ? sanitizeText(traineeInput.onboarding.goal, 120)
+            ti.goal === undefined
+              ? existing.goal
+              : typeof ti.goal === 'string' && sanitizeText(ti.goal, 120)
+              ? sanitizeText(ti.goal, 120)
+              : ti.onboarding?.goal && sanitizeText(ti.onboarding.goal, 120)
+              ? sanitizeText(ti.onboarding.goal, 120)
               : existing.goal,
-          currentWeight: todayBlocked ? existing.currentWeight : safeWeight,
+          // not sent = not changed by this save (a stale copy must not move the weight back)
+          currentWeight:
+            todayBlocked || ti.currentWeight === undefined
+              ? existing.currentWeight
+              : sanitizeNumber(ti.currentWeight, 30, 300, existing.currentWeight),
           targetWeight: sanitizeNumber(
-            traineeInput.targetWeight,
+            ti.targetWeight,
             30,
             300,
             existing.targetWeight
           ),
           weightHistory:
-            !todayBlocked && Array.isArray(traineeInput.weightHistory)
+            !todayBlocked && Array.isArray(ti.weightHistory)
               ? sortIsoWeighIns(
-                  guardWeightHistory(existing, existing.weightHistory, sanitizeWeightHistory(traineeInput.weightHistory.slice(-400)), getTodayIso())
+                  guardWeightHistory(existing, existing.weightHistory, sanitizeWeightHistory(ti.weightHistory.slice(-400)), getTodayIso())
                 ).slice(-60)
               : existing.weightHistory,
           measurementsHistory:
-            !todayBlocked && Array.isArray(traineeInput.measurementsHistory)
-              ? guardMeasurementsHistory(existing, existing.measurementsHistory, sanitizeMeasurementsHistory(traineeInput.measurementsHistory.slice(-60)), getTodayIso())
+            !todayBlocked && Array.isArray(ti.measurementsHistory)
+              ? guardMeasurementsHistory(existing, existing.measurementsHistory, sanitizeMeasurementsHistory(ti.measurementsHistory.slice(-60)), getTodayIso())
               : existing.measurementsHistory,
-          weeklyCheckIns: Array.isArray(traineeInput.weeklyCheckIns)
-            ? guardWeeklyCheckIns(existing, existing.weeklyCheckIns, sanitizeWeeklyCheckIns(traineeInput.weeklyCheckIns.slice(-52)), getTodayIso())
+          weeklyCheckIns: Array.isArray(ti.weeklyCheckIns)
+            ? guardWeeklyCheckIns(existing, existing.weeklyCheckIns, sanitizeWeeklyCheckIns(ti.weeklyCheckIns.slice(-52)), getTodayIso())
             : existing.weeklyCheckIns,
-          onboarding: sanitizeTraineeOnboarding(traineeInput.onboarding, existing.onboarding),
-          favoriteFoodIds: Array.isArray(traineeInput.favoriteFoodIds)
-            ? Array.from(new Set(traineeInput.favoriteFoodIds.map((x: unknown) => sanitizeText(x, 120)).filter(Boolean))).slice(0, 50)
+          onboarding: sanitizeTraineeOnboarding(ti.onboarding, existing.onboarding),
+          favoriteFoodIds: Array.isArray(ti.favoriteFoodIds)
+            ? Array.from(new Set(ti.favoriteFoodIds.map((x: unknown) => sanitizeText(x, 120)).filter(Boolean))).slice(0, 50)
             : existing.favoriteFoodIds,
           mealCardShortcuts:
-            traineeInput.mealCardShortcuts !== undefined
-              ? sanitizeMealShortcuts(traineeInput.mealCardShortcuts)
+            ti.mealCardShortcuts !== undefined
+              ? sanitizeMealShortcuts(ti.mealCardShortcuts)
               : existing.mealCardShortcuts,
           savedMeals: sanitizeIncomingSavedMeals(
             existing.savedMeals,
-            traineeInput.savedMeals
+            ti.savedMeals
           ),
-          customServingTools: Array.isArray(traineeInput.customServingTools)
-            ? sanitizeServingTools(traineeInput.customServingTools)
+          customServingTools: Array.isArray(ti.customServingTools)
+            ? sanitizeServingTools(ti.customServingTools)
             : existing.customServingTools,
-          customFoodUnits: Array.isArray(traineeInput.customFoodUnits)
-            ? sanitizeCustomUnits(traineeInput.customFoodUnits)
+          customFoodUnits: Array.isArray(ti.customFoodUnits)
+            ? sanitizeCustomUnits(ti.customFoodUnits)
             : existing.customFoodUnits,
-          recentContextChips: Array.isArray(traineeInput.recentContextChips)
-            ? sanitizeQuickChips(traineeInput.recentContextChips, 'user', 60)
+          recentContextChips: Array.isArray(ti.recentContextChips)
+            ? sanitizeQuickChips(ti.recentContextChips, 'user', 60)
             : existing.recentContextChips,
-          recentLabelProducts: Array.isArray(traineeInput.recentLabelProducts)
+          recentLabelProducts: Array.isArray(ti.recentLabelProducts)
             ? Array.from(
                 new Set([
-                  ...traineeInput.recentLabelProducts
+                  ...ti.recentLabelProducts
                     .map((s) => sanitizeText(s, 70))
                     .filter(Boolean),
                   ...(existing.recentLabelProducts || []),
@@ -4576,7 +4618,9 @@ async function handleDataPost(
 
       await updateTraineeAtomic(traineeInput.id, (t) => {
         prevSnapshot = t;
-        const mergedLogsRaw = stampWorkoutTypeIds(t, t.logs, mergeLogsPreservingPendingAi(t, traineeInput.logs));
+        // days only: a coach view older than the trainee's latest save must not drop the meals/water added meanwhile
+        const baseAwareLogs = applyFullSaveBases(t, { logs: traineeInput.logs }, (body as { bases?: unknown }).bases).logs;
+        const mergedLogsRaw = stampWorkoutTypeIds(t, t.logs, mergeLogsPreservingPendingAi(t, baseAwareLogs));
         const nowIso = new Date().toISOString();
         // meals this coach client never touched but holds in an older version must not overwrite the trainee's edit
         const staleGuard = reconcileIncomingLogs(t.logs, mergedLogsRaw || {});

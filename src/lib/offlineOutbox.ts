@@ -28,9 +28,18 @@ export interface OfflineOutboxItem {
   lastError?: string;
 }
 
-export type MealConflictCode = 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE' | 'MEAL_EDITED_BY_OTHER_COACH';
+export type MealConflictCode =
+  | 'MEAL_EDITED_BY_COACH'
+  | 'MEAL_EDITED_BY_TRAINEE'
+  | 'MEAL_EDITED_BY_OTHER_COACH'
+  | 'MEAL_EDITED_ON_OTHER_DEVICE';
 
-const MEAL_CONFLICT_CODES = new Set<string>(['MEAL_EDITED_BY_COACH', 'MEAL_EDITED_BY_TRAINEE', 'MEAL_EDITED_BY_OTHER_COACH']);
+const MEAL_CONFLICT_CODES = new Set<string>([
+  'MEAL_EDITED_BY_COACH',
+  'MEAL_EDITED_BY_TRAINEE',
+  'MEAL_EDITED_BY_OTHER_COACH',
+  'MEAL_EDITED_ON_OTHER_DEVICE',
+]);
 
 export interface FlushOfflineOutboxResult {
   synced: number;

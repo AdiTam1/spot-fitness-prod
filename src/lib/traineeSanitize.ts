@@ -216,13 +216,13 @@ export function buildTraineeUpdateDeltaPayload(
     return next;
   }
 
-  const delta: TraineeUpdateDeltaPayload = {
-    id: next.id,
-    name: next.name,
-    goal: next.goal,
-    currentWeight: next.currentWeight,
-    targetWeight: next.targetWeight,
-  };
+  // Scalars only when this edit changed them: a stale copy sending its old weight / goal / target would undo a
+  // change made meanwhile on another device or by the coach (the server keeps the stored value when one is absent).
+  const delta: TraineeUpdateDeltaPayload = { id: next.id };
+  if (next.name !== prev.name) delta.name = next.name;
+  if (next.goal !== prev.goal) delta.goal = next.goal;
+  if (next.currentWeight !== prev.currentWeight) delta.currentWeight = next.currentWeight;
+  if (next.targetWeight !== prev.targetWeight) delta.targetWeight = next.targetWeight;
 
   const prevLogs = prev.logs || {};
   const nextLogs = next.logs || {};

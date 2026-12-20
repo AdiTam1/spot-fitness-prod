@@ -26,7 +26,7 @@ import {
   type DiaryFail,
 } from '@/lib/mcpDiary';
 import { israelDateKey } from '@/lib/mcpWater';
-import { appendMealHistoryEntry, dismissCoachMealAlerts, stripTransientCoachBadges } from '@/lib/mealHistory';
+import { AGENT_DEVICE_ID, appendMealHistoryEntry, dismissCoachMealAlerts, stripTransientCoachBadges } from '@/lib/mealHistory';
 import { acknowledgeCoachEdits, coachEditGate } from '@/lib/mcpCoachEdits';
 import { allowedWorkoutTypes, catalogFor } from '@/lib/workoutTypes';
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
@@ -219,7 +219,7 @@ export async function updateFoodItemForAgent(
           kind: 'manual_edit',
           actorId: t.id,
           actorName: t.name,
-          actorRole: 'trainee',
+          actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
           summary: 'עודכן דרך סוכן AI',
         });
         const changedMeal: LoggedMealEntry = { ...meal, items: nextItems, history, updatedAt: now.toISOString() };
@@ -271,7 +271,7 @@ export async function setMealTimeForAgent(
         kind: 'manual_edit',
         actorId: t.id,
         actorName: t.name,
-        actorRole: 'trainee',
+        actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
         prevMealTime: existing?.mealTime,
         nextMealTime: input.meal_time ?? '',
         summary: input.meal_time ? `שעת הארוחה הוגדרה ל-${input.meal_time} דרך סוכן AI` : 'שעת הארוחה אופסה דרך סוכן AI',
@@ -356,7 +356,7 @@ export async function restoreMealHistoryForAgent(
         kind: 'rollback_snapshot',
         actorId: t.id,
         actorName: t.name,
-        actorRole: 'trainee',
+        actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
         prevMealTime: meal.mealTime,
         nextMealTime: restoredTime,
         summary: `הוחזר למצב מתוך ההיסטוריה (${safeText(ev.timeLabel, 20)}) דרך סוכן AI`,

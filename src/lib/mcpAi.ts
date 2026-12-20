@@ -15,7 +15,7 @@ import { signScopedBlob, verifyScopedBlob } from '@/lib/serverAuth';
 import { callAppRoute } from '@/lib/mcpInternalCall';
 import { israelDateKey } from '@/lib/mcpWater';
 import type { AgentCallContext } from '@/lib/mcpGuard';
-import { appendMealHistoryEntry } from '@/lib/mealHistory';
+import { AGENT_DEVICE_ID, appendMealHistoryEntry } from '@/lib/mealHistory';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
 import { MAX_AI_COMPONENTS, MAX_ITEM_GRAMS, MAX_ITEM_QUANTITY } from '@/lib/itemLimits';
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
@@ -574,7 +574,7 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
         const lastCorrection = proposal.h?.[proposal.h.length - 1]?.p || '';
         const { history } = appendMealHistoryEntry(existing, nextItems, replace
           ? {
-              kind: 'ai_adjust', actorId: t.id, actorName: t.name, actorRole: 'trainee',
+              kind: 'ai_adjust', actorId: t.id, actorName: t.name, actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
               summary: `תוקן דרך סוכן AI (תיקון ארוחה): ${lastCorrection.slice(0, 100)}`,
               // Same field the app records, so a later correction (app or agent) sees this one in its history.
               aiDetail: {
@@ -585,7 +585,7 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
               },
             }
           : {
-              kind: 'ai_analyze', actorId: t.id, actorName: t.name, actorRole: 'trainee',
+              kind: 'ai_analyze', actorId: t.id, actorName: t.name, actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
               summary: `נוסף דרך סוכן AI (ניתוח ארוחה): ${fresh.map((f) => f.name).join(', ').slice(0, 120)}`,
               aiDetail: {
                 mode: proposal.photo ? ('photo' as const) : ('text' as const),
