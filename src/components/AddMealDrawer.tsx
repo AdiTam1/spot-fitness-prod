@@ -178,8 +178,12 @@ import {
   extractSelectedItemsForPreset,
   filterUnacceptedSuggestedExtras,
   groupItemsAsCompositeDish,
+  addItemsToDish,
+  extractComponentFromDish,
   groupSelectedInMeal,
   hasCompositeComponents,
+  isPotPlate,
+  ungroupDishInMeal,
   normalizeSuggestedExtraName,
   recalculateParentDish,
   removeSelectedFromItems,
@@ -3878,6 +3882,54 @@ export function AddMealDrawer({
       title: 'הפריטים הוסרו',
       message: 'הפריטים שנבחרו הוסרו מהארוחה.',
       color: 'orange',
+    });
+  };
+
+  /** "פרק מנה" (spec B1): the dish's components replace it in place; ids are kept, so history records a split. */
+  const handleUngroupDish = (dishId: string) => {
+    const dish = items.find((it) => it.id === dishId);
+    const res = ungroupDishInMeal(items, dishId);
+    if (!res.ok) return;
+    setItems(res.items);
+    setEditingItemId(null);
+    notifications.show({
+      title: 'המנה פורקה',
+      message: `"${dish?.name || 'המנה'}" פורקה ל-${res.released.length} פריטים נפרדים.`,
+      color: 'teal',
+    });
+  };
+
+  /** "הוצא מהמנה" (spec B2): one component becomes a separate item right after its dish. */
+  const handleExtractComponent = (dishId: string, componentId: string) => {
+    const res = extractComponentFromDish(items, dishId, componentId);
+    if (!res.ok) return;
+    setItems(res.items);
+    notifications.show({
+      title: 'הוצא מהמנה',
+      message: `"${res.extracted.name}" הוא עכשיו פריט נפרד בארוחה.`,
+      color: 'teal',
+    });
+  };
+
+  /** "הוסף למנה" (spec B2): exactly one selected dish receives the other selected (plain) items. */
+  const addToDishTarget = (() => {
+    const sel = items.filter((it) => selectedIds.has(it.id));
+    const dishes = sel.filter((it) => hasCompositeComponents(it));
+    if (dishes.length !== 1 || sel.length < 2 || isPotPlate(dishes[0])) return null;
+    return { dish: dishes[0], others: sel.filter((it) => it.id !== dishes[0].id) };
+  })();
+  const handleAddSelectedToDish = () => {
+    if (!addToDishTarget) return;
+    const res = addItemsToDish(items, addToDishTarget.dish.id, { itemIds: addToDishTarget.others.map((it) => it.id) });
+    if (!res.ok) return;
+    setItems(res.items);
+    setEditingItemId(res.dish.id);
+    setSelectedIds(new Set());
+    setSelectionMode(false);
+    notifications.show({
+      title: 'נוסף למנה',
+      message: `${addToDishTarget.others.length} פריטים נוספו למנה "${res.dish.name}".`,
+      color: 'teal',
     });
   };
 
@@ -9616,6 +9668,8 @@ export function AddMealDrawer({
                           setTargetDishIdForAdd(dishId);
                           navigateTab('catalog');
                         }}
+                        onUngroupDish={handleUngroupDish}
+                        onExtractComponent={handleExtractComponent}
                         canSyncBackPreset={Boolean(
                           item.sourcePresetId &&
                             onSavedMealAction &&
@@ -10129,6 +10183,27 @@ export function AddMealDrawer({
                   >
                     <Layers size={15} />
                     <span>אחד למנה</span>
+                  </button>
+                )}
+                {addToDishTarget && (
+                  <button
+                    type="button"
+                    onClick={handleAddSelectedToDish}
+                    className="glass"
+                    style={{
+                      height: 50,
+                      padding: '0 14px',
+                      borderRadius: 999,
+                      fontSize: 13.5,
+                      fontWeight: 700,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Plus size={15} />
+                    <span>הוסף ל&quot;{addToDishTarget.dish.name.slice(0, 14)}&quot;</span>
                   </button>
                 )}
                 {onSendChatMessage && traineeId && selectedDate && (

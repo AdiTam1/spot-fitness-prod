@@ -20,12 +20,15 @@ import {
   Trash2,
   Wand2,
   Info,
+  LogOut,
+  Ungroup,
 } from 'lucide-react';
 import { ItemTimePill } from './ui/ItemTimePill';
 import { LoggedFoodItem, MealChatQuotedTarget } from '@/types/nutrition';
 import {
   clampGrams,
   hasCompositeComponents,
+  isPotPlate,
   recalculateParentDish,
   isAiInvolvedItem,
   applyManualMacroEdit,
@@ -77,6 +80,10 @@ interface CompositeDishRowProps {
   onUpdateItem: (nextItem: LoggedFoodItem) => void;
   onRemoveItem: (itemId: string) => void;
   onRequestAddIngredient?: (dishId: string) => void;
+  /** "פרק מנה": the dish becomes its components in place (not offered for a home-pot plate). */
+  onUngroupDish?: (dishId: string) => void;
+  /** "הוצא מהמנה": one component becomes a separate item of the meal (not offered for a home-pot plate). */
+  onExtractComponent?: (dishId: string, componentId: string) => void;
   canSyncBackPreset?: boolean;
   onSyncBackPreset?: (dish: LoggedFoodItem) => void;
   itemDraft?: ItemFieldDraft;
@@ -334,6 +341,8 @@ export function CompositeDishRow({
   onUpdateItem,
   onRemoveItem,
   onRequestAddIngredient,
+  onUngroupDish,
+  onExtractComponent,
   canSyncBackPreset,
   onSyncBackPreset,
   itemDraft,
@@ -347,6 +356,8 @@ export function CompositeDishRow({
 }: CompositeDishRowProps) {
   const hideMenuDots = useIsNativeOrHomeScreenApp();
   const isComposite = hasCompositeComponents(item);
+  // a home-pot plate: cooked plate grams over raw-pot proportions, so it is never split (compositeDishes.isPotPlate)
+  const canSplit = isComposite && !isPotPlate(item);
   const [compEditingId, setCompEditingId] = useState<string | null>(null);
   const [compDrafts, setCompDrafts] = useState<Record<string, ItemFieldDraft>>({});
   const [swipeOffsets, setSwipeOffsets] = useState<Record<string, number>>({});
@@ -1484,6 +1495,28 @@ export function CompositeDishRow({
                           <Trash2 size={13} />
                           <span>הסר מרכיב מהמנה</span>
                         </button>
+                        {canSplit && onExtractComponent && item.components!.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => onExtractComponent(item.id, comp.id)}
+                            style={{
+                              alignSelf: 'flex-start',
+                              background: 'transparent',
+                              border: 0,
+                              padding: '4px 0',
+                              color: 'var(--info-text)',
+                              fontSize: 12.5,
+                              fontWeight: 700,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <LogOut size={13} />
+                            <span>הוצא מהמנה</span>
+                          </button>
+                        )}
                       </div>
                     </Collapse>
                   </div>
@@ -1535,6 +1568,29 @@ export function CompositeDishRow({
                 <Trash2 size={14} />
                 <span>הסר מנה שלמה</span>
               </button>
+              {canSplit && onUngroupDish && (
+                <button
+                  type="button"
+                  aria-label={`פרק את ${item.name} לפריטים נפרדים`}
+                  onClick={() => onUngroupDish(item.id)}
+                  style={{
+                    background: 'transparent',
+                    border: 0,
+                    padding: '4px 0',
+                    color: 'var(--info-text)',
+                    fontFamily: 'inherit',
+                    fontSize: 13,
+                    fontWeight: 700,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Ungroup size={14} />
+                  <span>פרק מנה</span>
+                </button>
+              )}
             </div>
           </div>
         ) : (
