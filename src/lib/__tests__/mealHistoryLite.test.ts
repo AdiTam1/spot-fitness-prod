@@ -137,6 +137,18 @@ describe('/api/data: lite in the sync, full on demand, never stored lite', () =>
     assert.ok(full.every((e) => Array.isArray(e.itemsSnapshot)));
   });
 
+  it('the month-range and single-day loads send lite histories too', async () => {
+    await seed();
+    const range = await (await data.GET(mk(`/api/data?rangeFrom=${DATE}&rangeTo=${DATE}`, 'GET', A.cookie))).json();
+    const rm = range.logs[DATE].meals[SLOT];
+    assert.equal(rm.historyLite, true);
+    assert.equal(rm.history[1].aiDetail.explanation, undefined);
+    const day = await (await data.GET(mk(`/api/data?dayOnly=${DATE}`, 'GET', A.cookie))).json();
+    const dm = day.dayLog.meals[SLOT];
+    assert.equal(dm.historyLite, true);
+    assert.equal(dm.history.filter((e: MealHistoryEntry) => e.itemsSnapshot).length, 1);
+  });
+
   it('access: a trainee always gets their own meal; the admin may read any trainee; bad input is refused', async () => {
     await seed();
     const asB = await (await data.GET(mk(`/api/data?mealHistory=1&date=${DATE}&slot=${SLOT}&traineeId=${A.id}`, 'GET', B.cookie))).json();
