@@ -64,6 +64,24 @@ export function trimTargetHistoryForLogs(
   return trimTargetHistoryFrom(history, historyFrom);
 }
 
+/**
+ * Signature of the trainee's inbox entries (ids and read marks). A sync whose client already holds this signature
+ * gets no `pushHistory` (it can be up to 60 entries of Hebrew text: the biggest field that changes rarely).
+ */
+export function pushHistorySignature(history: TraineeProfile['pushHistory']): string {
+  if (!Array.isArray(history) || history.length === 0) return '';
+  let h = 0x811c9dc5;
+  const src = history.map((e) => `${e?.id || ''}|${e?.readAt || ''}`).join(';');
+  for (let i = 0; i < src.length; i++) {
+    h ^= src.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `${history.length}-${h.toString(36)}`;
+}
+
+/** The coach roster shows only the latest few pushes per trainee (CoachPushModal); the preview loads the rest. */
+export const ROSTER_PUSH_HISTORY_KEEP = 4;
+
 export function sanitizeTraineeForClient(
   trainee: TraineeProfile
 ): TraineeProfile {
@@ -99,7 +117,10 @@ export function sanitizeTraineeForClient(
 export function sanitizeTraineeForRosterList(
   trainee: TraineeProfile
 ): TraineeProfile {
-  const base = sanitizeTraineeForClient(trainee);
+  const full = sanitizeTraineeForClient(trainee);
+  const base: TraineeProfile = Array.isArray(full.pushHistory) && full.pushHistory.length > ROSTER_PUSH_HISTORY_KEEP
+    ? { ...full, pushHistory: full.pushHistory.slice(0, ROSTER_PUSH_HISTORY_KEEP) }
+    : full;
   const rawLogs = base.logs || {};
   const slimLogs: TraineeProfile['logs'] = {};
 
@@ -271,9 +292,17 @@ export function mergeHydratedTraineeFieldsForRoster(
     return rosterTrainees;
   }
   const prevById = new Map(prevTrainees.map((t) => [t.id, t]));
-  return rosterTrainees.map((incoming) => {
-    const prev = prevById.get(incoming.id);
-    if (!prev) return incoming;
+  return rosterTrainees.map((rawIncoming) => {
+    const prev = prevById.get(rawIncoming.id);
+    if (!prev) return rawIncoming;
+    // the sync left pushHistory out because this client holds the same version: keep it
+    const incoming: TraineeProfile =
+      rawIncoming.pushHistory === undefined &&
+      rawIncoming.pushHistorySig &&
+      rawIncoming.pushHistorySig === prev.pushHistorySig &&
+      Array.isArray(prev.pushHistory)
+        ? { ...rawIncoming, pushHistory: prev.pushHistory }
+        : rawIncoming;
 
     let nextSavedMeals = incoming.savedMeals;
     let savedRestored = false;

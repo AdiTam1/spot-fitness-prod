@@ -83,6 +83,7 @@ import { DEFAULT_WORKOUT_TYPES, catalogFor, dedupeWorkoutTypes, mergeWorkoutCata
 import { applyStepsPatch, mergeDayStepsForFullSave, STEPS_FIELDS } from '@/lib/stepsOverride';
 import { guardMeasurementsHistory, guardWeeklyCheckIns, guardWeightHistory, revertDisallowedTraineeLogChanges, stampWorkoutTypeIds, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
 import { shouldNotifyTraineeCoachMealChange } from '@/lib/pushDispatcher';
+import { pushHistorySignature } from '@/lib/traineeSanitize';
 import {
   buildPlanChangeNotice,
   detectCoachChangedLoggedMeals,
@@ -1259,6 +1260,20 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
     }
     // Meal histories go lite: the meal page loads one meal's full history when it opens (?mealHistory=1).
     clientProfile = liteTraineeHistories(clientProfile);
+    // the inbox history changes rarely and is the biggest text field: send it only when the client lacks this version
+    {
+      const pushSig = pushHistorySignature(clientProfile.pushHistory);
+      if (pushSig) {
+        const heldPushSig = sanitizeText(searchParams.get('phs') || '', 40);
+        if (heldPushSig === pushSig) {
+          const { pushHistory: _held, ...withoutPush } = clientProfile;
+          void _held;
+          clientProfile = { ...withoutPush, pushHistorySig: pushSig } as TraineeProfile;
+        } else {
+          clientProfile = { ...clientProfile, pushHistorySig: pushSig };
+        }
+      }
+    }
 
     const sentLogEntries = Object.values(clientProfile.logs || {});
     let approxPhotosCount = 0;

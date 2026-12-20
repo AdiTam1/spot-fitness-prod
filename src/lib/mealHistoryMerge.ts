@@ -303,6 +303,24 @@ export function isStaleAgainstOwnOtherDevice(
   deviceId: string
 ): boolean {
   if (!deviceId) return false;
+  if (typeof knownOwnDeviceEventId !== 'string') return false; // legacy client: no check
+  if (Array.isArray(clientHistory)) {
+    // Every own other-device event the client has not seen counts, not just the "newest": event times come from
+    // the devices' own clocks, so a device whose clock is behind would hide its edit behind an older one.
+    const seen = new Set(clientHistory.map((e) => e?.id).filter(Boolean));
+    if (knownOwnDeviceEventId) seen.add(knownOwnDeviceEventId);
+    const clientTimes = clientHistory.map((e) => Date.parse(e?.timestamp || '')).filter((t) => Number.isFinite(t));
+    const atCap = clientHistory.length >= MAX_MEAL_HISTORY_ENTRIES_MERGED;
+    const oldestHeld = clientTimes.length > 0 ? Math.min(...clientTimes) : NaN;
+    return (serverHistory || []).some((e) => {
+      if (!e || typeof e.id !== 'string' || seen.has(e.id)) return false;
+      if (e.actorId !== selfId || !e.deviceId || e.deviceId === deviceId || NON_CONTENT_KINDS.has(e.kind)) return false;
+      // a list at the cap lost its oldest events: an event older than all it holds was trimmed, not unseen
+      const ts = Date.parse(e.timestamp || '');
+      if (atCap && Number.isFinite(ts) && Number.isFinite(oldestHeld) && ts < oldestHeld) return false;
+      return true;
+    });
+  }
   return isStaleAgainstEvents(
     newestOwnOtherDeviceEventId(serverHistory, selfId, deviceId),
     serverHistory,
