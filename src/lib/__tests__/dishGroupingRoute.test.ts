@@ -144,3 +144,20 @@ describe('saved pot turned back into a plain saved meal (app)', () => {
     assert.equal(sm.items[0].recipeYieldGrams, undefined);
   });
 });
+
+describe('saved meals: compact answers (Vercel FOT)', () => {
+  it('with compactSaved, upsert answers with the one saved meal and delete with its id; without it, the full list', async () => {
+    await store.updateTraineeAtomic(tid, (t) => ({ ...t, savedMeals: [{ id: 'sm-a', title: 'א', items: [it0('x', 'ביצה', 90)], createdAt: new Date().toISOString() }] as never }));
+    const up = await data.POST(mk('/api/data', 'POST', tc, { action: 'trainee-manage-saved-meals', op: 'upsert', compactSaved: true, preset: { title: 'חדשה', items: [it0('n1', 'לחם', 100)] } }));
+    const uj = await up.json();
+    assert.equal(uj.compactSaved, true);
+    assert.equal(uj.upsertedPreset.title, 'חדשה');
+    assert.equal(uj.savedMeals, undefined, 'no full list');
+    const del = await data.POST(mk('/api/data', 'POST', tc, { action: 'trainee-manage-saved-meals', op: 'delete', compactSaved: true, presetId: 'sm-a' }));
+    assert.deepEqual(await del.json(), { ok: true, compactSaved: true, deletedPresetId: 'sm-a' });
+    const legacy = await data.POST(mk('/api/data', 'POST', tc, { action: 'trainee-manage-saved-meals', op: 'upsert', preset: { id: uj.upsertedPreset.id, title: 'שונה' } }));
+    const lj = await legacy.json();
+    assert.ok(Array.isArray(lj.savedMeals), 'an older client still gets the list');
+    assert.equal(lj.savedMeals.length, 1);
+  });
+});

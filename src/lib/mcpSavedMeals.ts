@@ -51,6 +51,8 @@ function withYield(items: LoggedFoodItem[], yieldGrams: number | undefined): Log
   return [yieldGrams ? { ...dish, recipeYieldGrams: yieldGrams } : (dish as LoggedFoodItem)];
 }
 
+const normTitle = (s: unknown) => safeText(s, 90).toLocaleLowerCase('he').replace(/\s+/g, ' ').trim();
+
 const storedPhoto = (url: unknown): url is string => typeof url === 'string' && Boolean(extractMediaPathFromUrl(url));
 
 export async function upsertSavedMealForAgent(
@@ -96,6 +98,9 @@ export async function upsertSavedMealForAgent(
       const current = t.savedMeals || [];
       const existing = editId ? current.find((m) => m.id === editId) : undefined;
       if (editId && !existing) return fail('NOT_FOUND', 'No such saved meal (use search_food and its saved_meals)');
+      // The new id comes from the key: a retry after the key left the replay window must not add a second copy.
+      const sameKeyCopy = creating ? current.find((m) => m.id === newId) : undefined;
+      if (sameKeyCopy) return { next: t, result: { ok: true, saved_meal: projectOut(sameKeyCopy), created: true, replayed: true } };
       if (creating && current.length >= MAX_SAVED_MEALS) {
         return fail('SAVED_MEALS_FULL', `The user already has ${MAX_SAVED_MEALS} saved meals, the maximum. Nothing was saved: ask which one to delete (delete_saved_meal), then try again.`);
       }
@@ -154,12 +159,14 @@ export async function upsertSavedMealForAgent(
 
 export async function deleteSavedMealForAgent(
   traineeId: string,
-  input: { saved_meal_id: string; idempotency_key: string },
+  input: { saved_meal_id: string; title: string; idempotency_key: string },
   ctx: AgentCallContext,
   now: Date = new Date()
 ): Promise<DiaryResult<{ deleted: { saved_meal_id: string; title: string }; replayed: boolean }>> {
   const id = safeText(input.saved_meal_id, 60);
   if (!id) return fail('INVALID_INPUT', 'saved_meal_id is required (from search_food.saved_meals)');
+  const confirmTitle = normTitle(input.title);
+  if (!confirmTitle) return fail('INVALID_INPUT', 'title is required: the saved meal\'s title as search_food shows it');
   return agentWrite<{ deleted: { saved_meal_id: string; title: string }; replayed: boolean }>(traineeId, ctx, now, {
     key: input.idempotency_key,
     action: `mcp.delete_saved_meal:${fingerprint([id])}`,
@@ -167,6 +174,10 @@ export async function deleteSavedMealForAgent(
     apply: (t) => {
       const hit = (t.savedMeals || []).find((m) => m.id === id);
       if (!hit) return fail('NOT_FOUND', 'No such saved meal (use search_food and its saved_meals)');
+      // Deleting cannot be undone: the id and the title must name the same saved meal (a wrong or invented id fails).
+      if (normTitle(hit.title) !== confirmTitle) {
+        return fail('INVALID_INPUT', `That saved_meal_id is "${safeText(hit.title, 90)}", not the title given. Nothing was deleted: check with search_food which saved meal the user means.`);
+      }
       return {
         next: { ...t, savedMeals: (t.savedMeals || []).filter((m) => m.id !== id) },
         result: { ok: true, deleted: { saved_meal_id: id, title: safeText(hit.title, 90) }, replayed: false },

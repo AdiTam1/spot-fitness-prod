@@ -1249,9 +1249,19 @@ describe('MCP / app parity round (docs/MCP_UI_PARITY_SPEC.md)', () => {
     assert.match((await call(D.token, 'upsert_saved_meal', { title: 'x1', from_meal: { ...base, item_ids: ['nope'] }, idempotency_key: key() })).text, /NOT_FOUND/);
 
     // delete
-    const del = await call(D.token, 'delete_saved_meal', { saved_meal_id: whole.data!.saved_meal.saved_meal_id, idempotency_key: key() });
+    const wholeId = whole.data!.saved_meal.saved_meal_id as string;
+    const wrong = await call(D.token, 'delete_saved_meal', { saved_meal_id: wholeId, title: 'טוסט גבינה', idempotency_key: key() });
+    assert.match(wrong.text, /Nothing was deleted/, 'id and title must name the same saved meal');
+    assert.equal((await store.getSingleTraineeFromServer(traineeId))!.savedMeals!.length, 2);
+    const del = await call(D.token, 'delete_saved_meal', { saved_meal_id: wholeId, title: ' בוקר  רגיל ', idempotency_key: key() });
     assert.equal(del.data!.deleted.title, 'בוקר רגיל');
-    assert.match((await call(D.token, 'delete_saved_meal', { saved_meal_id: 'nope', idempotency_key: key() })).text, /NOT_FOUND/);
+    assert.match((await call(D.token, 'delete_saved_meal', { saved_meal_id: 'nope', title: 'x', idempotency_key: key() })).text, /NOT_FOUND/);
+
+    // a retry after its key left the replay window finds the saved meal its key made: no second copy
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, recentMcpIdempotencyKeys: [] }));
+    const late = await call(D.token, 'upsert_saved_meal', { title: 'טוסט', kind: 'dish', from_meal: { ...base, item_ids: [a, b] }, idempotency_key: k1 });
+    assert.equal(late.data!.replayed, true, late.raw);
+    assert.equal((await store.getSingleTraineeFromServer(traineeId))!.savedMeals!.filter((m) => m.id === smId).length, 1);
 
     // the cap refuses a new one and keeps every existing one (the app used to drop the oldest)
     const { MAX_SAVED_MEALS } = await import('../savedMealPreset');

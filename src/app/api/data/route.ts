@@ -2099,9 +2099,13 @@ async function handleDataPost(
 
       let presetNotFound = false;
       let savedMealsFull = false;
+      let upsertedPresetId = '';
       const { next: updatedSavedTrainee } = await updateTraineeAtomic(
         targetId,
         (prevTr) => {
+          presetNotFound = false; // reset per CAS attempt
+          savedMealsFull = false;
+          upsertedPresetId = '';
           const currentMeals = [...(prevTr.savedMeals || [])];
           let nextMeals = [...currentMeals];
 
@@ -2173,6 +2177,7 @@ async function handleDataPost(
               : undefined;
             const sanitized = buildSanitizedSavedPreset(rawPreset, existing);
             if (!sanitized) return prevTr;
+            upsertedPresetId = sanitized.id;
             if (existing) {
               nextMeals = currentMeals.map((m) => (m.id === existing.id ? sanitized : m));
             } else if (currentMeals.length >= MAX_SAVED_MEALS) {
@@ -2211,6 +2216,20 @@ async function handleDataPost(
           presetId,
           updatedPreset,
         });
+      }
+
+      // FOT: a client that asks for it gets only the saved meal that changed, not the whole list (up to
+      // MAX_SAVED_MEALS presets with all their items). Older clients do not send the flag and keep the full list.
+      if (body.compactSaved === true && updatedSavedTrainee) {
+        if (op === 'delete') {
+          return NextResponse.json({ ok: true, compactSaved: true, deletedPresetId: presetId });
+        }
+        const upsertedPreset = upsertedPresetId
+          ? (updatedSavedTrainee.savedMeals || []).find((m) => m.id === upsertedPresetId)
+          : undefined;
+        if (upsertedPreset) {
+          return NextResponse.json({ ok: true, compactSaved: true, upsertedPreset });
+        }
       }
 
       return NextResponse.json({
@@ -2643,6 +2662,11 @@ async function handleDataPost(
       let alreadyInDish = '';
       let alreadyInDishSplit = false;
       const { next: updated } = await updateTraineeAtomic(session.id, (t) => {
+        // The updater re-runs after a CAS conflict: a flag left from an earlier attempt would answer for a state that
+        // was not written (e.g. 409 "already in a dish" after the retry did restore the item).
+        notFoundForRestore = false;
+        alreadyInDish = '';
+        alreadyInDishSplit = false;
         if (t.status !== 'active') return null;
         const dayLog = t.logs[dateKey];
         const meal = dayLog?.meals?.[mealSlotId];

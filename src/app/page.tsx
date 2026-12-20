@@ -3195,6 +3195,8 @@ export default function HomePage() {
         traineeId,
         ...payload,
         ...(isCompactOp ? { compact: true } : {}),
+        // upsert/delete: answer with the changed saved meal only, not the whole list (Vercel FOT)
+        ...(payload.op === 'upsert' || payload.op === 'delete' ? { compactSaved: true } : {}),
       });
     if (!res || !res.ok) {
       const errInfo = await parseApiErrorDetails(
@@ -3232,7 +3234,29 @@ export default function HomePage() {
       return { error: errInfo.message };
     }
     const json = await res.json().catch(() => null);
-    if (json?.compact && json?.updatedPreset) {
+    if (json?.compactSaved && json?.upsertedPreset?.id) {
+      const up = json.upsertedPreset as SavedMealPreset;
+      setTrainees((prev) =>
+        prev.map((t) => {
+          if (t.id !== traineeId) return t;
+          const list = t.savedMeals || [];
+          return {
+            ...t,
+            savedMeals: list.some((m) => m.id === up.id)
+              ? list.map((m) => (m.id === up.id ? up : m))
+              : [up, ...list],
+          };
+        })
+      );
+    } else if (json?.compactSaved && typeof json?.deletedPresetId === 'string') {
+      setTrainees((prev) =>
+        prev.map((t) =>
+          t.id === traineeId
+            ? { ...t, savedMeals: (t.savedMeals || []).filter((m) => m.id !== json.deletedPresetId) }
+            : t
+        )
+      );
+    } else if (json?.compact && json?.updatedPreset) {
       setTrainees((prev) =>
         prev.map((t) =>
           t.id === traineeId

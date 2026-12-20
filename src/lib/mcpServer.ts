@@ -680,6 +680,7 @@ function registerDiaryTools(
           'Delete one of the user\'s saved meals (search_food.saved_meals). Only when the user asked to delete that saved meal, by name: confirm which one first when more than one could match. The diary is not changed: meals already logged from it stay. Its coach chat thread, if any, is deleted with it.',
         inputSchema: {
           saved_meal_id: z.string().min(1).max(60).describe('From search_food.saved_meals'),
+          title: z.string().min(1).max(90).describe('Its title exactly as search_food shows it; a mismatch deletes nothing'),
           idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC),
         },
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
