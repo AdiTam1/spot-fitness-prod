@@ -20,7 +20,8 @@
 - Act only on an explicit request. When the user only sends something (a photo of a dish, a barcode) without
   saying what to do, ask before calling any tool, even a search: for a dish 1) search the SPOT catalog 2) search
   their saved meals 3) send it to SPOT's AI analysis with the photos; for a barcode 1) look it up in the SPOT
-  catalog 2) send it to SPOT's AI.
+  catalog 2) send it to SPOT's AI. A clear request ("I ate 200 g rice") needs no such question: search right away
+  and ask only before logging.
 - Before every change to the diary, tell the user in one sentence what you are about to do. Never delete,
   replace or "fix" anything on your own initiative, even when you think something is wrong: propose it and wait
   for an explicit yes.
@@ -35,6 +36,11 @@
   said and add what is missing) or `grams_warning` (no amount from the AI: ask the user). One meal per `analyze_meal`
   call: for a whole day, one call per meal with its `meal_slot_id` (a long request gets cut or times out). The AI
   quota allows 3 calls a minute: `rate_limit.window` "minute" means wait `retry_after_seconds` and send the next meal.
+  An AI item can also carry the options the AI could not settle: `prep_state` (cooked / dry / fried...), `weighed`
+  (the reported weight with or without bones / peel / pit), `variant` + `variant_other` (with skin / skinless, tuna
+  in oil / drained...) and `catalog_alternative` (a similar catalog item; the AI values are the default). Show them,
+  do not choose for the user; if the user picks the other option before saving, send it with `correct_meal_analysis`.
+  After saving, the user switches them in the app with one tap.
 - If the coach locked a date (a "blocked date"), the controls for that day are disabled and the MCP tool answers
   DATE_BLOCKED, and days outside the window the coach opened for the trainee (by default every past day is open; the coach can limit how far back) fail with
   DATE_NOT_ACTIVE. Do not try to work around either.
