@@ -296,6 +296,42 @@ export interface PrepAlternative {
   gramsRatio: number;
 }
 
+/**
+ * The reported weight may include a part that is not eaten (bones, peel, pit, shell). `edibleFraction` = eaten
+ * share of that weight. While `included`, per100g/macros are for the weight AS WEIGHED (edible values x fraction);
+ * the UI toggles it with one tap, grams stay as reported. Only offered when the user gave the grams.
+ */
+export interface InediblePartBasis {
+  part: string;
+  edibleFraction: number;
+  included: boolean;
+}
+
+/**
+ * A composition the AI could not settle (with skin / skinless, tuna drained / in oil, fat trimmed / not, with
+ * the syrup / drained...). `per100g` is the OTHER option in the item's current serving state and weight basis;
+ * the UI swaps with one tap, grams unchanged. One per item.
+ */
+export interface VariantAlternative {
+  currentLabel: string;
+  otherLabel: string;
+  per100g: MacroTargets;
+}
+
+/**
+ * A generic catalog match whose values differ from the AI's. The AI values stay the default; the user can switch
+ * to the catalog's ("AI ומאגר") with one tap on the badge. Personal products and brand matches still apply the
+ * catalog directly (no toggle). Only the set NOT shown is stored (`otherPer100g`): the shown one is the item's
+ * per100g. While `applied`, the item shows the catalog values and `otherPer100g` holds the AI's; otherwise the
+ * reverse. Always on the item's current serving state, composition and weight basis.
+ */
+export interface CatalogValueRef {
+  id: string;
+  name: string;
+  otherPer100g: MacroTargets;
+  applied: boolean;
+}
+
 export interface LoggedFoodItem {
   /** Set while mapping the model answer (`grams_defaulted`, `per100g_clamped`); moved to the grounding decision, never persisted. */
   aiQualityFlags?: string[];
@@ -327,6 +363,12 @@ export interface LoggedFoodItem {
   prepState?: string;
   /** The same portion in the other state, offered when the state could not be told (UI button swaps). */
   prepAlternative?: PrepAlternative;
+  /** Weight that includes bones/peel/pit... and the one-tap toggle to the edible-only weight. */
+  inedible?: InediblePartBasis;
+  /** Composition alternative (skin / drained / fat trimmed) and its one-tap swap. */
+  variantAlternative?: VariantAlternative;
+  /** Generic catalog values offered next to the AI's (see CatalogValueRef). */
+  catalogRef?: CatalogValueRef;
   sourcePresetId?: string;
   recipeYieldGrams?: number;
   /** חיווי זמני לעריכת מאמן שטרם נצפתה ע"י המתאמן עצמו */
@@ -418,8 +460,18 @@ export interface MealHistoryItemChange {
   removedItem?: LoggedFoodItem;
 }
 
+/** The AI's own free-text explanation of one scan: its summary and why it chose each item (visualReason). */
+export interface AiScanExplanation {
+  summary?: string;
+  reasons?: { name: string; text: string }[];
+}
+
 export interface MealHistoryAiDetail {
   jobId?: string;
+  /** Shown on the meal page in a closable panel (once automatically after the scan, and from the AI notification). */
+  explanation?: AiScanExplanation;
+  /** Lite history only: this scan has an explanation (load the meal's full history to read it). */
+  hasExplanation?: boolean;
   mode: 'photo' | 'text' | 'adjust' | 'clarify';
   prompt?: string;
   chips?: string[];
@@ -453,6 +505,8 @@ export interface MealHistoryEntry {
   itemChanges?: MealHistoryItemChange[];
   aiDetail?: MealHistoryAiDetail;
   itemsSnapshot?: LoggedFoodItem[];
+  /** A lite copy from the windowed sync: snapshot / details left out (see mealHistoryLite.ts). Never stored. */
+  lite?: boolean;
   mealTimeSnapshot?: string;
 }
 
@@ -541,6 +595,8 @@ export interface OlderUnreadChatAlert {
 }
 
 export interface LoggedMealEntry {
+  /** Set by the windowed sync when `history` is the lite copy (see mealHistoryLite.ts). Never stored. */
+  historyLite?: boolean;
   mealSlotId: string;
   items: LoggedFoodItem[];
   aiSuggestedExtras?: LoggedFoodItem[];

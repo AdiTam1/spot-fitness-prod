@@ -612,6 +612,23 @@ function savedMealRoutingHint(t: TraineeProfile, itemName: string) {
   };
 }
 
+/**
+ * Soft steering after add_food_item with a free-text name: the name looks like SEVERAL foods merged into one item
+ * ("עוף ואורז", "יוגורט + גרנולה", "טוסט, ביצה"), so their grams and values were summed by the agent. The item is
+ * already added; the agent is told to keep every food as its own item. Never for a catalog item (its own name).
+ */
+export function mergedFoodsRoutingHint(itemName: string) {
+  const name = safeText(itemName, 80);
+  if (!name) return null;
+  const looksMerged = /\s\+|\+\s|,|\s&\s|\sעם\s|\sו(?=[\u05D0-\u05EA]{3,})/.test(` ${name} `);
+  if (!looksMerged) return null;
+  return {
+    code: 'SPLIT_FOODS',
+    message:
+      'This item name looks like several foods in one row. Every food must be its own item with its own grams, never a sum you computed: if the user gave amounts per food, remove this item (remove_food_item, after asking) and add each food separately (search_food + add_food_item), or send the full list to analyze_meal. A single product whose name contains "with" (e.g. a packaged yogurt with granola) is fine.',
+  };
+}
+
 export async function addFoodItemForAgent(
   traineeId: string,
   input: AddFoodInput,
@@ -741,7 +758,7 @@ export async function addFoodItemForAgent(
         });
         const meal: LoggedMealEntry = { ...(existing ?? { mealSlotId: slotId, items: [], updatedAt: '' }), mealSlotId: slotId, items: nextItems, history, updatedAt: now.toISOString() };
         const nextDay: DailyLog = { ...day, meals: { ...(day.meals || {}), [slotId]: meal } };
-        const savedMealHint = savedMealRoutingHint(t, name);
+        const savedMealHint = savedMealRoutingHint(t, name) ?? (catalogId ? null : mergedFoodsRoutingHint(name));
         return {
           next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } },
           result: {

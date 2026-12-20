@@ -1,5 +1,6 @@
 'use client';
 
+import { notifyAiCompleteness } from '@/lib/aiCompleteness';
 import { clearStepsHistoryCache } from '@/lib/stepsHistoryClient';
 import { applyWeighIn } from '@/lib/weightHistory';
 import { readDayStepsState, writeDayStepsState } from '@/lib/stepsOverride';
@@ -279,6 +280,9 @@ export default function HomePage() {
     openClarificationJobId?: string;
     focusChat?: boolean;
     highlightMessageId?: string;
+    /** Opened from an AI notification: show the AI explanation panel (of that scan when known). */
+    focusAiExplanation?: boolean;
+    aiJobId?: string;
     nonce: number;
   } | null>(null);
   const [coachPushSettings, setCoachPushSettings] =
@@ -1654,6 +1658,7 @@ export default function HomePage() {
             initialTab:
               target.kind === 'ai-meal' || target.focusChat ? 'meal-items' : undefined,
             ...(target.focusChat ? { focusChat: true } : {}),
+            ...(target.kind === 'ai-meal' ? { focusAiExplanation: true } : {}),
             nonce: Date.now(),
           });
         };
@@ -4266,6 +4271,11 @@ export default function HomePage() {
                 : j
             )
           );
+          notifyAiCompleteness(
+            data,
+            (n) => notifications.show({ ...n, color: 'orange', autoClose: 9000 }),
+            payload.mealSlotName
+          );
           await fetchAuthorizedData({ force: true });
         } else {
           const errMsg =
@@ -6824,6 +6834,7 @@ export default function HomePage() {
               openClarificationJobId:
                 job.status === 'awaiting_clarification' ? job.id : undefined,
               openAdjustWithDraft: job.status === 'failed' && job.mode === 'adjust',
+              ...(job.status === 'completed' ? { focusAiExplanation: true, aiJobId: job.id } : {}),
               nonce: Date.now(),
             });
           }}

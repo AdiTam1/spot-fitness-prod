@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import InlineGramsInput from './ui/InlineGramsInput';
 import StepButton from './ui/StepButton';
 import { Collapse, NumberInput, TextInput } from '@mantine/core';
@@ -19,6 +19,7 @@ import {
   RefreshCw,
   Trash2,
   Wand2,
+  Info,
 } from 'lucide-react';
 import { ItemTimePill } from './ui/ItemTimePill';
 import { LoggedFoodItem, MealChatQuotedTarget } from '@/types/nutrition';
@@ -26,7 +27,7 @@ import {
   clampGrams,
   hasCompositeComponents,
   recalculateParentDish,
-  resolveConfidenceLabelHe,
+  isAiInvolvedItem,
   applyManualMacroEdit,
   scaleCompositeDishByFactor,
   scaleLoggedItemToGrams,
@@ -35,7 +36,19 @@ import {
 } from '@/lib/compositeDishes';
 import { buildQuotedTargetFromItem } from '@/lib/mealChat';
 import { parseOptionalDecimal } from '@/lib/numericInput';
-import { hasPrepAlternative, swapPrepState } from '@/lib/prepState';
+import {
+  aiValuesLabel,
+  hasCatalogToggle,
+  hasInedibleToggle,
+  hasPrepAlternative,
+  hasVariantAlternative,
+  inedibleLabel,
+  shortOtherLabel,
+  swapCatalogValues,
+  swapPrepState,
+  swapVariant,
+  toggleInedible,
+} from '@/lib/prepState';
 import {
   anchorFromPointerEvent,
   WhatsAppContextMenu,
@@ -72,39 +85,198 @@ interface CompositeDishRowProps {
   onQuoteToChat?: (target: MealChatQuotedTarget) => void;
   onRequestEditWithAi?: (targetId: string) => void;
   onSaveAsSavedMeal?: (targetId: string) => void;
+  /** Present when the meal has an AI explanation: an (i) next to "הערכת AI" opens it for this item. */
+  onShowAiExplanation?: (itemName: string, item?: LoggedFoodItem) => void;
+  /**
+   * Whether this item / component has an AI explanation. Items without the "הערכת AI" badge (reported in text,
+   * composite dishes) then get a standalone (i) next to their name.
+   */
+  hasAiExplanation?: (item: LoggedFoodItem) => boolean;
 }
 
-/** Shows the serving state the AI chose and swaps to the other one (e.g. מבושל <-> יבש) with one tap. */
-function PrepStateToggle({ item, onSwap }: { item: LoggedFoodItem; onSwap: (next: LoggedFoodItem) => void }) {
-  if (!hasPrepAlternative(item)) return null;
+/**
+ * (i) inside the "הערכת AI" badge. The badge sits inside the row's expand button, so this is a span with
+ * button semantics that stops the click from also expanding / collapsing the row, stacked above the button's
+ * enlarged tap layer.
+ */
+function AiExplanationInfo({
+  name,
+  item,
+  onShow,
+  standalone = false,
+}: {
+  name: string;
+  item?: LoggedFoodItem;
+  onShow: (name: string, item?: LoggedFoodItem) => void;
+  standalone?: boolean;
+}) {
+  const open = (e: React.SyntheticEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    onShow(name, item);
+  };
+  return (
+    <span
+      role="button"
+      tabIndex={0}
+      aria-label={`הסבר ה-AI על ${name}`}
+      data-no-swipe="true"
+      onClick={open}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') open(e);
+      }}
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        marginInlineStart: 4,
+        verticalAlign: 'middle',
+        lineHeight: 0,
+        cursor: 'pointer',
+        position: 'relative',
+        // Without a badge around it: the neutral text colour, like the other row details.
+        ...(standalone ? { color: 'var(--text-2)' } : {}),
+        // Above the row button's enlarged tap layer (.hit-44-auto::after), which is painted over its children.
+        zIndex: 1,
+      }}
+    >
+      {/* A drawn icon: a text "i" sits on the font's baseline and never centres in the circle. */}
+      <Info size={14} strokeWidth={2.4} aria-hidden />
+      {/* Larger hit area than the 14px circle. */}
+      <span aria-hidden style={{ position: 'absolute', inset: -12 }} />
+    </span>
+  );
+}
+
+/**
+ * "הערכת AI" badge. When a generic catalog row differs from the AI values, the badge is a toggle:
+ * "הערכת AI ⇄" (AI values, the default) <-> "AI ומאגר ⇄" (the catalog row's). Same span-with-button-semantics
+ * trick as the (i): the badge sits inside the row's expand button.
+ */
+function AiValuesBadge({
+  item,
+  small = false,
+  onChange,
+}: {
+  item: LoggedFoodItem;
+  small?: boolean;
+  onChange: (next: LoggedFoodItem) => void;
+}) {
+  const toggle = hasCatalogToggle(item);
+  const label = aiValuesLabel(item);
+  const style: React.CSSProperties = {
+    verticalAlign: 'middle',
+    marginInlineStart: small ? 0 : 6,
+    whiteSpace: 'nowrap',
+    fontSize: small ? 10.5 : 11,
+    fontWeight: 700,
+    padding: '1px 6px',
+    borderRadius: 999,
+    background: item.catalogRef?.applied ? 'rgba(59, 130, 246, 0.14)' : 'rgba(245, 158, 11, 0.14)',
+    color: item.catalogRef?.applied ? 'var(--info-text, #2563eb)' : 'var(--warn-text)',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 3,
+    position: 'relative',
+    zIndex: 1,
+  };
+  if (!toggle) return <span style={style}>{label}</span>;
+  const swap = (e: React.SyntheticEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    onChange(swapCatalogValues(item));
+  };
+  return (
+    <span
+      role="button"
+      tabIndex={0}
+      data-no-swipe="true"
+      aria-label={
+        item.catalogRef!.applied
+          ? `${item.name}: מוצגים ערכי המאגר (${item.catalogRef!.name}). החלף להערכת AI`
+          : `${item.name}: מוצגת הערכת AI. החלף לערכי המאגר (${item.catalogRef!.name})`
+      }
+      onClick={swap}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') swap(e);
+      }}
+      style={{ ...style, cursor: 'pointer' }}
+    >
+      {label}
+      <span aria-hidden style={{ opacity: 0.7 }}>⇄</span>
+      {/* Larger hit area than the small badge. */}
+      <span aria-hidden style={{ position: 'absolute', inset: '-10px -4px' }} />
+    </span>
+  );
+}
+
+/**
+ * One-tap variants the AI could not settle: serving state (מבושל <-> יבש), when the user gave the grams whether
+ * that weight included bones/peel/pit (עם עצמות <-> בלי), and the composition (עם עור <-> בלי, מסוננת <-> בשמן). Each pill shows the current value strong and
+ * the other one faint, so two of them still fit one short row.
+ */
+function VariantPill({ current, other, ariaLabel, onTap }: { current: string; other: string; ariaLabel: string; onTap: () => void }) {
   return (
     <button
       type="button"
       data-no-swipe="true"
-      aria-label={`החלף מצב ${item.name} מ${item.prepState} ל${item.prepAlternative.stateLabel}`}
+      aria-label={ariaLabel}
       onClick={(e) => {
         e.stopPropagation();
-        onSwap(swapPrepState(item));
+        onTap();
       }}
       className="glass"
       style={{
-        height: 26,
-        padding: '0 9px',
+        height: 24,
+        padding: '0 8px',
         borderRadius: 999,
         fontSize: 11.5,
-        fontWeight: 700,
-        color: 'var(--accent)',
         display: 'inline-flex',
         alignItems: 'center',
         gap: 4,
         cursor: 'pointer',
+        whiteSpace: 'nowrap',
       }}
     >
-      <RefreshCw size={11} />
-      <span>
-        {item.prepState} · החלף ל{item.prepAlternative.stateLabel}
-      </span>
+      {/* No icon: the ⇄ already says "tap to swap", and two pills must fit one row next to the stepper. */}
+      <span style={{ fontWeight: 800, color: 'var(--accent)' }}>{current}</span>
+      <span aria-hidden style={{ color: 'var(--text-3)', fontWeight: 600 }}>⇄ {other}</span>
     </button>
+  );
+}
+
+function ItemVariantToggles({ item, onChange }: { item: LoggedFoodItem; onChange: (next: LoggedFoodItem) => void }) {
+  const prep = hasPrepAlternative(item);
+  const inedible = hasInedibleToggle(item);
+  const variant = hasVariantAlternative(item);
+  if (!prep && !inedible && !variant) return null;
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+      {prep && (
+        <VariantPill
+          current={item.prepState!}
+          other={item.prepAlternative!.stateLabel}
+          ariaLabel={`החלף מצב ${item.name} מ${item.prepState} ל${item.prepAlternative!.stateLabel}`}
+          onTap={() => onChange(swapPrepState(item))}
+        />
+      )}
+      {inedible && (
+        <VariantPill
+          current={inedibleLabel(item.inedible!)}
+          other={item.inedible!.included ? 'בלי' : 'עם'}
+          ariaLabel={`${item.name}: המשקל ${inedibleLabel(item.inedible!)}, החלף ל${inedibleLabel(item.inedible!, !item.inedible!.included)}`}
+          onTap={() => onChange(toggleInedible(item))}
+        />
+      )}
+      {variant && (
+        <VariantPill
+          current={item.variantAlternative!.currentLabel}
+          other={shortOtherLabel(item.variantAlternative!.currentLabel, item.variantAlternative!.otherLabel)}
+          ariaLabel={`${item.name}: ${item.variantAlternative!.currentLabel}, החלף ל${item.variantAlternative!.otherLabel}`}
+          onTap={() => onChange(swapVariant(item))}
+        />
+      )}
+    </div>
   );
 }
 
@@ -170,6 +342,8 @@ export function CompositeDishRow({
   onQuoteToChat,
   onRequestEditWithAi,
   onSaveAsSavedMeal,
+  onShowAiExplanation,
+  hasAiExplanation,
 }: CompositeDishRowProps) {
   const hideMenuDots = useIsNativeOrHomeScreenApp();
   const isComposite = hasCompositeComponents(item);
@@ -457,7 +631,8 @@ export function CompositeDishRow({
   const isParentIndeterminate =
     isComposite && !isParentFullySelected && selectedChildrenCount > 0;
 
-  const confidenceBadge = resolveConfidenceLabelHe(item.inputConfidence);
+  /** "הערכת AI" = the AI was involved in this entry (dish or single item), not where the grams came from. */
+  const showAiBadge = isAiInvolvedItem(item);
 
   const applyTopItemScale = (factor: number) => {
     onDraftChange?.(item.id, null);
@@ -538,6 +713,49 @@ export function CompositeDishRow({
     </div>
   );
 
+  const showMenuDots = !hideMenuDots && Boolean(onQuoteToChat || onRequestEditWithAi) && !selectionMode;
+  const infoCol = selectionMode ? 2 : 1;
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const titleRef = useRef<HTMLButtonElement | null>(null);
+  const detailsRef = useRef<HTMLDivElement | null>(null);
+  const stepperRef = useRef<HTMLSpanElement | null>(null);
+  const [rowWidth, setRowWidth] = useState(0);
+  const [stackedTitle, setStackedTitle] = useState(false);
+  /** Everything that changes how many lines the row takes; a change means measure again in the normal layout. */
+  const layoutSignature = [
+    rowWidth, item.name, showAiBadge, item.catalogRef?.applied, item.macros.calories, item.macros.protein, item.macros.carbs, item.macros.fat,
+    item.itemTime, item.coachBadge, item.coachPrevSummary, item.recipeYieldGrams, isComposite, selectionMode, item.isAiFallback,
+  ].join('|');
+  const measuredSignatureRef = useRef('');
+  useLayoutEffect(() => {
+    const el = rowRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(([entry]) => setRowWidth(Math.round(entry.contentRect.width)));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  useLayoutEffect(() => {
+    // Measured only in the normal layout (stacked gives the title more room, which would undo the decision).
+    // Runs before paint, so switching never flashes.
+    if (measuredSignatureRef.current === layoutSignature) return;
+    if (stackedTitle) {
+      setStackedTitle(false);
+      return;
+    }
+    measuredSignatureRef.current = layoutSignature;
+    const title = titleRef.current;
+    const details = detailsRef.current;
+    if (!title || !details || rowWidth === 0) return;
+    const lineH = parseFloat(getComputedStyle(title).lineHeight) || 23;
+    const titleLines = Math.max(1, Math.round(title.getBoundingClientRect().height / lineH));
+    // Rows of the details line: element tops more than 8px apart (a chip sits a pixel or two off the text).
+    const tops = Array.from(details.children)
+      .map((c) => (c as HTMLElement).getBoundingClientRect().top)
+      .sort((a, b) => a - b);
+    let detailRows = 1;
+    for (let i = 1; i < tops.length; i++) if (tops[i] - tops[i - 1] > 8) detailRows++;
+    if (titleLines + detailRows >= 4) setStackedTitle(true);
+  }, [layoutSignature, stackedTitle, rowWidth]);
   const topSwipeOffset = swipeOffsets[item.id] || 0;
   const isTopHighlighted = highlightedItemId === item.id;
 
@@ -572,12 +790,16 @@ export function CompositeDishRow({
       )}
       {/* שורה ראשית: כותרת מנה/פריט + סכום מאקרו + פס ג׳ */}
       <div
+        ref={rowRef}
         {...makeRowGestureProps(item.id, item)}
         style={{
-          display: 'flex',
-          justifyContent: 'space-between',
+          // Grid, so the title can either sit next to the stepper (normal) or span the whole row above it
+          // (stackedTitle: when the row would take 4+ lines, the stepper is centred on the two lines below).
+          display: 'grid',
+          gridTemplateColumns: `${selectionMode ? 'auto ' : ''}minmax(0, 1fr) auto${showMenuDots ? ' auto' : ''}`,
+          columnGap: 8,
+          rowGap: 4,
           alignItems: 'center',
-          gap: 8,
           transform: topSwipeOffset !== 0 ? `translateX(${topSwipeOffset}px)` : undefined,
           transition: topSwipeOffset !== 0 ? 'none' : 'transform 160ms ease',
           touchAction: 'pan-y',
@@ -586,19 +808,21 @@ export function CompositeDishRow({
         }}
       >
         {selectionMode && (
-          <CheckboxPill
-            checked={isParentFullySelected}
-            indeterminate={isParentIndeterminate}
-            ariaLabel={`בחר ${item.name}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleSelectTop(item);
-            }}
-          />
+          <span style={{ gridColumn: 1, gridRow: '1 / span 2', display: 'flex', alignItems: 'center' }}>
+            <CheckboxPill
+              checked={isParentFullySelected}
+              indeterminate={isParentIndeterminate}
+              ariaLabel={`בחר ${item.name}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleSelectTop(item);
+              }}
+            />
+          </span>
         )}
 
-        <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 4 }}>
           <button
+            ref={titleRef}
             type="button"
             aria-label={isExpanded ? `סגור ${item.name}` : `פתח ${item.name}`}
             aria-expanded={isExpanded}
@@ -615,37 +839,56 @@ export function CompositeDishRow({
               color: 'inherit',
               fontFamily: 'inherit',
               cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              flexWrap: 'wrap',
+              // Inline flow, not flex: a badge follows the LAST word of a long name (wrapping with it) instead of
+              // dropping to a line of its own under the whole name.
+              display: 'block',
+              lineHeight: 1.45,
+              gridColumn: stackedTitle ? `${infoCol} / -1` : infoCol,
+              gridRow: 1,
+              alignSelf: 'end',
             }}
           >
-            <span style={{ fontSize: 16, fontWeight: 700 }}>{item.name}</span>
-            {isComposite && (
-              <span
-                style={{
-                  fontSize: 11.5,
-                  fontWeight: 700,
-                  padding: '2px 7px',
-                  borderRadius: 999,
-                  background: 'var(--surface-2)',
-                  border: '1px solid var(--line)',
-                  color: 'var(--text-2)',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                }}
-              >
-                <Layers size={11} />
-                <span>{item.components!.length} מרכיבים</span>
-                {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-              </span>
-            )}
+            {(() => {
+              // The AI mark sticks to the LAST word of the name: a long name wraps as "פסטה ברוטב" /
+              // "עגבניות [הערכת AI]" instead of leaving the badge alone on a line of its own.
+              const words = item.name.trim().split(/\s+/);
+              const last = words.pop() || '';
+              const head = words.join(' ');
+              const info =
+                onShowAiExplanation && hasAiExplanation?.(item) ? (
+                  <AiExplanationInfo name={item.name} item={item} onShow={onShowAiExplanation} standalone />
+                ) : null;
+              const aiMark = showAiBadge ? (
+                <>
+                  <AiValuesBadge
+                    item={item}
+                    onChange={(next) => {
+                      onDraftChange?.(item.id, null);
+                      onUpdateItem(next);
+                    }}
+                  />
+                  {info}
+                </>
+              ) : (
+                info
+              );
+              return (
+                <span style={{ fontSize: 16, fontWeight: 700 }}>
+                  {head ? `${head} ` : ''}
+                  <span style={{ whiteSpace: 'nowrap' }}>
+                    {last}
+                    {aiMark}
+                  </span>
+                </span>
+              );
+            })()}
             {item.recipeYieldGrams && item.recipeYieldGrams > 0 && (
               <span
                 className="num-mono"
                 style={{
+                  verticalAlign: 'middle',
+                  marginInlineStart: 6,
+                  whiteSpace: 'nowrap',
                   fontSize: 11,
                   fontWeight: 700,
                   padding: '2px 7px',
@@ -660,6 +903,9 @@ export function CompositeDishRow({
             {item.coachBadge && (
               <span
                 style={{
+                  verticalAlign: 'middle',
+                  marginInlineStart: 6,
+                  whiteSpace: 'nowrap',
                   fontSize: 11,
                   fontWeight: 800,
                   padding: '2px 7px',
@@ -681,23 +927,11 @@ export function CompositeDishRow({
                 {item.coachBadge === 'new' ? 'חדש מהמאמן' : 'נערך ע״י המאמן'}
               </span>
             )}
-            {!isComposite && confidenceBadge === 'הערכת AI' && (
-              <span
-                style={{
-                  fontSize: 11,
-                  fontWeight: 700,
-                  padding: '1px 6px',
-                  borderRadius: 999,
-                  background: 'rgba(245, 158, 11, 0.14)',
-                  color: 'var(--warn-text)',
-                }}
-              >
-                הערכת AI
-              </span>
-            )}
           </button>
 
+          <div style={{ gridColumn: infoCol, gridRow: 2, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4, alignSelf: 'start' }}>
           <div
+            ref={detailsRef}
             onClick={() => {
               if (Date.now() < suppressNextTapUntilRef.current) return;
               onToggleExpand();
@@ -718,29 +952,56 @@ export function CompositeDishRow({
               </bdi>{' '}
               קק״ל
             </span>
+            {isComposite && (
+              <span
+                style={{
+                  // Same size as the "הערכת AI" badge, so the dish row keeps the rhythm of the other rows.
+                  fontSize: 11,
+                  fontWeight: 700,
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  background: 'var(--surface-2)',
+                  color: 'var(--text-2)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 3,
+                }}
+              >
+                <Layers size={11} />
+                <span>{item.components!.length} מרכיבים</span>
+                {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+              </span>
+            )}
             <span>· ח׳ {item.macros.protein}g · פ׳ {item.macros.carbs}g · ש׳ {item.macros.fat}g</span>
-            {item.isAiFallback ? ' · לא AI' : item.aiEngine && !isComposite ? ' · AI' : ''}
+            {item.isAiFallback ? ' · לא AI' : ''}
             {item.itemTime ? ` · ${item.itemTime}` : ''}
             {item.coachBadge === 'edited' && item.coachPrevSummary
               ? ` · קודם: ${item.coachPrevSummary}`
               : ''}
           </div>
-          {!isComposite && (
-            <div>
-              <PrepStateToggle
-                item={item}
-                onSwap={(next) => {
-                  onDraftChange?.(item.id, null);
-                  onUpdateItem(next);
-                }}
-              />
-            </div>
-          )}
-        </div>
+          </div>
+
+        {/* Variant toggles get their own full-width row: next to the stepper two pills would wrap into two lines. */}
+        {!isComposite && (hasPrepAlternative(item) || hasInedibleToggle(item) || hasVariantAlternative(item)) && (
+          <div style={{ gridColumn: `${infoCol} / -1`, gridRow: 3, minWidth: 0 }}>
+            <ItemVariantToggles
+              item={item}
+              onChange={(next) => {
+                onDraftChange?.(item.id, null);
+                onUpdateItem(next);
+              }}
+            />
+          </div>
+        )}
 
         {/* סטפר מהיר (- / +) שעובד גם על מנה שלמה בפרופורציה! */}
         <span
+          ref={stepperRef}
           style={{
+            gridColumn: infoCol + 1,
+            gridRow: stackedTitle ? 2 : '1 / span 2',
+            alignSelf: 'center',
+            justifySelf: 'end',
             display: 'inline-flex',
             alignItems: 'center',
             gap: 2,
@@ -784,7 +1045,7 @@ export function CompositeDishRow({
             <Plus size={15} strokeWidth={2.2} />
           </StepButton>
         </span>
-        {!hideMenuDots && (onQuoteToChat || onRequestEditWithAi) && !selectionMode && (
+        {showMenuDots && (
           <button
             type="button"
             data-no-swipe="true"
@@ -794,6 +1055,9 @@ export function CompositeDishRow({
               setContextTarget({ target: item, anchor: anchorFromPointerEvent(e) });
             }}
             style={{
+              gridColumn: infoCol + 2,
+              gridRow: stackedTitle ? 2 : '1 / span 2',
+              alignSelf: 'center',
               width: 30,
               height: 36,
               border: 0,
@@ -902,7 +1166,23 @@ export function CompositeDishRow({
                   isParentDirectSelected || selectedIds.has(comp.id);
                 const isCompEditing = compEditingId === comp.id;
                 const cDraft = compDrafts[comp.id];
-                const cConf = resolveConfidenceLabelHe(comp.inputConfidence);
+                // Inside an AI dish every component is AI: the dish's badge says it once. A component gets its own
+                // badge only in a dish the AI did not make (e.g. an AI item added to a hand-built dish).
+                // ...or when it is a toggle point: its catalog values can be switched on.
+                const compAiBadge = (!showAiBadge && isAiInvolvedItem(comp)) || Boolean(comp.catalogRef);
+                const updateComp = (next: LoggedFoodItem) => {
+                  setCompDrafts((prev) => {
+                    const rest = { ...prev };
+                    delete rest[comp.id];
+                    return rest;
+                  });
+                  onUpdateItem(
+                    recalculateParentDish({
+                      ...item,
+                      components: item.components!.map((c) => (c.id === comp.id ? stripNestedComponents(next) : c)),
+                    })
+                  );
+                };
                 const compSwipeOffset = swipeOffsets[comp.id] || 0;
                 const isCompHighlighted = highlightedItemId === comp.id;
 
@@ -981,6 +1261,11 @@ export function CompositeDishRow({
                           <span style={{ fontSize: 13.5, fontWeight: 700 }}>
                             {comp.name}
                           </span>
+                          {onShowAiExplanation &&
+                            !compAiBadge &&
+                            hasAiExplanation?.(comp) && (
+                              <AiExplanationInfo name={comp.name} item={comp} onShow={onShowAiExplanation} standalone />
+                            )}
                           {comp.componentRole === 'cooking-oil' && (
                             <span
                               style={{
@@ -1009,37 +1294,15 @@ export function CompositeDishRow({
                               תבלינים מאוחדים
                             </span>
                           )}
-                          {cConf === 'הערכת AI' && comp.componentRole !== 'cooking-oil' && (
-                            <span
-                              style={{
-                                fontSize: 10.5,
-                                padding: '1px 6px',
-                                borderRadius: 999,
-                                background: 'rgba(245, 158, 11, 0.12)',
-                                color: 'var(--warn-text)',
-                              }}
-                            >
-                              הערכת AI
-                            </span>
+                          {compAiBadge && (
+                            <>
+                              <AiValuesBadge item={comp} small onChange={updateComp} />
+                              {onShowAiExplanation && hasAiExplanation?.(comp) && (
+                                <AiExplanationInfo name={comp.name} item={comp} onShow={onShowAiExplanation} standalone />
+                              )}
+                            </>
                           )}
-                          <PrepStateToggle
-                            item={comp}
-                            onSwap={(next) => {
-                              setCompDrafts((prev) => {
-                                const rest = { ...prev };
-                                delete rest[comp.id];
-                                return rest;
-                              });
-                              onUpdateItem(
-                                recalculateParentDish({
-                                  ...item,
-                                  components: item.components!.map((c) =>
-                                    c.id === comp.id ? stripNestedComponents(next) : c
-                                  ),
-                                })
-                              );
-                            }}
-                          />
+                          <ItemVariantToggles item={comp} onChange={updateComp} />
                         </div>
                         {comp.spiceDetails && comp.spiceDetails.length > 0 && (
                           <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>

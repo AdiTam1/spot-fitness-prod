@@ -142,7 +142,8 @@ import { AdminApkUploadPanel } from './AdminApkUploadPanel';
 import { AdminAppVersionsAndPushPanel } from './AdminAppVersionsAndPushPanel';
 import { AdminMonitoringPanel } from './AdminMonitoringPanel';
 import { buildTraineeAiContextLines } from '@/lib/aiTraineeContext';
-import { hasCompositeComponents } from '@/lib/compositeDishes';
+import { hasCompositeComponents, isAiInvolvedItem } from '@/lib/compositeDishes';
+import { aiValuesLabel, itemStateSummary } from '@/lib/prepState';
 import {
   collectDayConsumedItems,
   computeNutritionTemplateConflictHash,
@@ -7948,6 +7949,17 @@ export function CoachDashboardView({
                               <span style={{ color: 'var(--text-muted)' }}>
                                 ({it.unitLabel})
                               </span>
+                              {/* How the trainee's weight is counted: cooked/raw, with bones, skinless... */}
+                              {itemStateSummary(it) && (
+                                <span data-testid="coach-item-state" style={{ color: 'var(--text-2)', fontSize: 11.5 }}>
+                                  · {itemStateSummary(it)}
+                                </span>
+                              )}
+                              {isAiInvolvedItem(it) && (
+                                <span style={{ color: 'var(--warn-text)', fontSize: 11.5, fontWeight: 700, marginInlineStart: 4 }}>
+                                  · {aiValuesLabel(it)}
+                                </span>
+                              )}
                               {isComposite && (
                                 <button
                                   type="button"
@@ -8028,7 +8040,10 @@ export function CoachDashboardView({
                                 <div key={comp.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                                   <span>
                                     {comp.name} ({comp.grams % 1 === 0 ? Math.round(comp.grams) : comp.grams}g)
-                                    {comp.inputConfidence === 'visual-estimate' ? ' · הערכת AI' : ''}
+                                    {itemStateSummary(comp) ? ` · ${itemStateSummary(comp)}` : ''}
+                                    {(isAiInvolvedItem(comp) && !isAiInvolvedItem(it)) || comp.catalogRef?.applied
+                                      ? ` · ${aiValuesLabel(comp)}`
+                                      : ''}
                                     {comp.spiceDetails && comp.spiceDetails.length > 0 ? ` · ${comp.spiceDetails.join(', ')}` : ''}
                                   </span>
                                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>

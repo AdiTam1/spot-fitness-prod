@@ -1,8 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { readJsonBounded } from '@/lib/boundedBody';
 import { MAX_AI_COMPONENTS, MAX_ITEM_GRAMS, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
+import { buildAiScanExplanation, stripItemReasons } from '@/lib/aiExplanation';
 import { createChargedCaller } from '@/lib/chargedCall';
-import { parsePrepFields } from '@/lib/prepState';
+import {
+  finalizeInedibleBasis,
+  parseInedibleField,
+  parsePrepFields,
+  parseVariantField,
+  toEdibleBasisForPrompt,
+} from '@/lib/prepState';
 import { waitUntil } from '@vercel/functions';
 import { ISRAELI_FOOD_CATALOG, calculateMacrosForGrams } from '@/data/israeliFoodCatalog';
 import { getBlockedCatalogIds } from '@/lib/catalogGroundingBlocks';
@@ -38,6 +45,7 @@ import {
   ServingToolKind,
   SubmittedMealPhotoMeta,
   TraineeCustomUnit,
+  TraineeProfile,
 } from '@/types/nutrition';
 import {
   buildSelectiveScopedPayload,
@@ -64,7 +72,7 @@ import { normalizeHhMmTime } from '@/lib/numericInput';
 import {
   authorizeTraineeAiTargetOnServer,
   canCoachAccessTrainee,
-  getSingleTraineeFromServer,
+  getTraineeAiContextFromServer,
   getTraineePendingAiJobsOnServer,
   updateTraineeAtomic,
 } from '@/lib/serverStore';
@@ -255,6 +263,52 @@ async function resolveValidatedImages(
   );
   return resolved.filter((x): x is ValidatedAiImage => Boolean(x));
 }
+
+/**
+ * Output budget for a meal analysis / correction. Without it the model's default decides, and a big meal with many
+ * components (JSON with per100g + macros per component) can be cut. Billing is per token actually produced, so a
+ * high ceiling costs nothing on normal meals. Thinking tokens count toward it (gemini-2.5-flash thinks dynamically,
+ * up to ~24k), which is why it is the models' maximum and not lower. 65,535: Vertex lists 2.5 Flash at 65,535, the
+ * Gemini API at 65,536 (as for 3 Flash); one below the larger value is valid for both. A model that still refuses it
+ * falls back to JSON mode without a ceiling (geminiClient), never to plain text.
+ */
+const AI_MEAL_MAX_OUTPUT_TOKENS = 65_535;
+
+/** Days of diary the photo-only analysis looks back on for food references (selectHistoryReferences default). */
+const HISTORY_REFERENCE_DAYS = 21;
+/** A window that matches no diary day: profile only. */
+const NO_DAYS_WINDOW = { from: '9999-12-31', to: '9999-12-31' } as const;
+
+function israelTodayKey(now: Date = new Date()): string {
+  return now.toLocaleDateString('en-CA', { timeZone: 'Asia/Jerusalem' });
+}
+
+/**
+ * The trainee as an AI call needs it: profile (preferences, coach access, name) + only the diary days used —
+ * the meal's own day (its history timeline) and, for a photo without text, the recent days the food references
+ * come from. Never the whole diary or the heavy profile parts (saved meals with photos, push data...): Vercel
+ * transfer, the full row can be megabytes for a long-time trainee. READ ONLY: the row is incomplete.
+ */
+function loadTraineeForAi(
+  traineeId: string,
+  opts: { mealDate?: string; historyDays?: number }
+): Promise<TraineeProfile | null> {
+  const dates: string[] = [];
+  if (opts.mealDate && /^\d{4}-\d{2}-\d{2}$/.test(opts.mealDate)) dates.push(opts.mealDate);
+  if (opts.historyDays) {
+    const today = israelTodayKey();
+    const from = new Date(Date.now() - opts.historyDays * 86_400_000).toISOString().slice(0, 10);
+    dates.push(from, today);
+  }
+  const win = dates.length
+    ? { from: dates.reduce((a, b) => (a < b ? a : b)), to: dates.reduce((a, b) => (a > b ? a : b)) }
+    : NO_DAYS_WINDOW;
+  return getTraineeAiContextFromServer(traineeId, win.from, win.to);
+}
+
+/** Appended to the meal prompts: indentation and line breaks are output tokens and time, with no value to us. */
+const COMPACT_JSON_RULE =
+  'פורמט הפלט: JSON דחוס בשורה אחת — בלי הזחה, בלי ירידות שורה ובלי רווחים מיותרים בין שדות. אל תוסיף טקסט, הסבר או ``` מסביב ל-JSON.';
 
 /** Request body cap (images arrive mostly as media URLs; inline base64 is bounded by this). */
 const MAX_ANALYZE_BODY_BYTES = 12 * 1024 * 1024;
@@ -492,11 +546,25 @@ function mapSingleRawGeminiItem(
     ...(aiValueBasis ? { aiValueBasis } : {}),
     ...(aiRefId ? { aiRefId } : {}),
     ...parsePrepFields(it, { sanitizeText, sanitizeNumber }),
+    ...parseInedibleField(it, { sanitizeText, sanitizeNumber }),
+    ...parseVariantField(it, { sanitizeText, sanitizeNumber }),
   };
 
   return rawComponents && rawComponents.length > 0
     ? recalculateParentDish(baseItem)
     : baseItem;
+}
+
+/** Names (parent > component) of items the model gave no grams for: they were set to 100 g and must be checked. */
+function collectGramsMissing(items: LoggedFoodItem[]): string[] {
+  const out: string[] = [];
+  for (const it of items) {
+    if (it.aiQualityFlags?.includes('grams_defaulted') && !it.components?.length) out.push(it.name);
+    for (const c of it.components || []) {
+      if (c.aiQualityFlags?.includes('grams_defaulted')) out.push(`${it.name} > ${c.name}`);
+    }
+  }
+  return out.slice(0, 20);
 }
 
 function mapRawGeminiItems(
@@ -671,6 +739,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       clarificationAnswers: incomingClarificationAnswers,
       dryRun: bodyDryRun,
       proposeOnly: bodyProposeOnly,
+      clientBudgetMs: bodyClientBudgetMs,
       backgroundJob,
     } = body as {
       mode?:
@@ -701,6 +770,8 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       dryRun?: boolean;
       /** Analyse with the meal's context (date + slot) but write nothing: the caller saves after the user agreed (MCP). */
       proposeOnly?: boolean;
+      /** How long the caller waits for the answer (MCP: ~50 s): a continuation call runs only if it fits. */
+      clientBudgetMs?: number;
       backgroundJob?: {
         jobId: string;
         traineeId: string;
@@ -814,6 +885,11 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
         'info'
       );
     };
+    /**
+     * The result may be incomplete: the model's answer was cut at the token limit even after one continuation call
+     * (`cut`, with how many items were kept), or a dish had more components than are kept (`componentsCutDish`).
+     */
+    const incomplete: { cut: boolean; kept: number; componentsCutDish: string } = { cut: false, kept: 0, componentsCutDish: '' };
     const recordGeminiCallOutcome = (res: {
       parsed: Record<string, unknown> | null;
       modelName?: string;
@@ -847,6 +923,115 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       );
       pushTraceStep('gemini_call', attemptStep.summary, attemptStep.status, attemptStep.details);
     };
+    /**
+     * A cut answer (token limit) holds only the items that were complete before the cut. Ask the model ONCE for the
+     * rest: same prompt + the names it already returned, "return only what is missing". Same request, so no extra
+     * quota charge (the per-request charge already happened). Then record what is still incomplete.
+     */
+    const completeCutAnswer = async <R extends { parsed: Record<string, unknown> | null; cancelled?: boolean }>(
+      res: R,
+      parts: GeminiPart[]
+    ): Promise<R> => {
+      const finish = (parsed: Record<string, unknown> | null) => {
+        const list = (key: string) => {
+          const v = parsed?.[key];
+          return Array.isArray(v) ? (v as Array<{ name?: unknown; components?: unknown }>) : [];
+        };
+        const items = list('items');
+        incomplete.cut = parsed?.truncated === true;
+        incomplete.kept = items.length;
+        const big = [...items, ...list('suggestedExtras')].find(
+          (it) => Array.isArray(it?.components) && it.components.length > MAX_AI_COMPONENTS
+        );
+        if (big) {
+          incomplete.componentsCutDish = sanitizeText(big.name, 60) || 'מנה';
+          pushTraceStep('components_cut', `במנה "${incomplete.componentsCutDish}" יותר מ-${MAX_AI_COMPONENTS} מרכיבים — נשמרו ${MAX_AI_COMPONENTS} הראשונים`, 'warn');
+        }
+      };
+      if (!apiKey || !res.parsed || res.cancelled || res.parsed.truncated !== true) {
+        finish(res.parsed);
+        return res;
+      }
+      // Never let the continuation cost the caller the whole answer: it runs only within the caller's time budget.
+      const callerBudget = Number(bodyClientBudgetMs);
+      const remainingMs =
+        Number.isFinite(callerBudget) && callerBudget > 0
+          ? Math.min(callerBudget, 280_000) - (Date.now() - aiStartedAt) - 3_000
+          : 280_000 - (Date.now() - aiStartedAt);
+      if (remainingMs < 12_000) {
+        pushTraceStep('gemini_continuation_skipped', `אין זמן להשלמה (${Math.round(remainingMs / 1000)} שניות נותרו)`, 'warn');
+        finish(res.parsed);
+        return res;
+      }
+      const got = Array.isArray(res.parsed.items) ? (res.parsed.items as Record<string, unknown>[]) : [];
+      const gotList = got
+        .map((it) => `${sanitizeText(it?.name, 60)} (${Math.round(Number(it?.grams) * 10) / 10 || '?'} גרם)`)
+        .join(', ');
+      pushTraceStep('gemini_continuation', `התשובה נקטעה אחרי ${got.length} פריטים — מבקש מהמודל את ההמשך`, 'info');
+      const cont = await callGeminiCharged(
+        apiKey,
+        [
+          ...parts,
+          {
+            text: `המשך תשובה שנקטעה: התשובה הקודמת שלך נקטעה באמצע בגלל מגבלת אורך. כבר התקבלו ${got.length} פריטים שלמים: ${gotList || 'אין'}.
+החזר JSON באותו מבנה בדיוק, אבל ב-"items" רק את הפריטים והמנות שעדיין חסרים (כולל מנה שנקטעה באמצע — שלמה, עם כל המרכיבים שלה). אל תחזיר שוב אף פריט מהרשימה שכבר התקבלה. אם לא חסר כלום — "items": []. "summary" קצר מאוד.`,
+          },
+        ],
+        {
+          perAttemptTimeoutMs: Math.min(25_000, remainingMs),
+          fallbackAttemptTimeoutMs: Math.min(20_000, remainingMs),
+          totalBudgetMs: Math.min(45_000, remainingMs),
+          maxOutputTokens: AI_MEAL_MAX_OUTPUT_TOKENS,
+          shouldCancel: checkBgJobCancelled,
+        }
+      );
+      traceForensics.geminiAttempts = [...(traceForensics.geminiAttempts || []), ...(cont.attempts || [])];
+      if (cont.cancelled) return { ...res, cancelled: true };
+      if (!cont.parsed || !Array.isArray(cont.parsed.items)) {
+        pushTraceStep('gemini_continuation_failed', cont.errorMsg || 'ההמשך לא התקבל', 'warn');
+        finish(res.parsed);
+        return res;
+      }
+      const key = (it: Record<string, unknown>) =>
+        `${String(it?.name ?? '').trim().toLowerCase()}|${Math.round(Number(it?.grams) * 10) / 10}`;
+      const seen = new Set(got.map(key));
+      const added = (cont.parsed.items as Record<string, unknown>[]).filter((it) => {
+        const k = key(it);
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+      const pick = (k: string) =>
+        Array.isArray(res.parsed![k]) && (res.parsed![k] as unknown[]).length > 0 ? res.parsed![k] : cont.parsed![k];
+      const merged: Record<string, unknown> = {
+        ...res.parsed,
+        items: [...got, ...added],
+        ...(pick('suggestedExtras') !== undefined ? { suggestedExtras: pick('suggestedExtras') } : {}),
+        ...(pick('clarificationQuestions') !== undefined ? { clarificationQuestions: pick('clarificationQuestions') } : {}),
+        truncated: cont.parsed.truncated === true,
+      };
+      pushTraceStep(
+        'gemini_continuation_done',
+        `ההמשך הוסיף ${added.length} פריטים${merged.truncated ? ' — אבל גם הוא נקטע' : ''}`,
+        merged.truncated ? 'warn' : 'ok'
+      );
+      traceForensics.rawGeminiParsedJson = merged;
+      finish(merged);
+      return { ...res, parsed: merged };
+    };
+    /** Response fields that say the result may be incomplete (the app and MCP show a notice). */
+    const incompleteFields = () =>
+      incomplete.cut || incomplete.componentsCutDish
+        ? {
+            truncated: true,
+            incomplete: {
+              ...(incomplete.cut ? { reason: 'cut' as const, kept: incomplete.kept } : {}),
+              ...(incomplete.componentsCutDish
+                ? { componentsCutDish: incomplete.componentsCutDish, componentsKept: MAX_AI_COMPONENTS }
+                : {}),
+            },
+          }
+        : {};
     const runGroundingWithForensics = async (
       rawItems: LoggedFoodItem[],
       priorityCatalog: FoodCatalogItem[],
@@ -882,7 +1067,17 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       for (const st of buildGroundingTraceSteps(combinedDecisions, combinedSanity)) {
         aiTraceSteps.push(st);
       }
-      return { items: itemsRes.items, suggestedExtras: extrasRes.items };
+      // per100g is for the edible part until here; scale the items whose reported weight includes bones/peel.
+      const userGaveMealGrams =
+        (Number(contextParams?.netFoodWeightGrams) || 0) > 0 ||
+        // A weight, not a count: "300 גרם" / "300g" / "0.5 ק"ג" — "2 שוקיים" leaves the AI's own edible estimate.
+        /\d\s*(?:גר|ג['׳]|g\b|gr\b|ק["״]?ג|kg\b)/i.test(contextParams?.portionOrGrams || '');
+      const withBasis = (list: LoggedFoodItem[]) =>
+        list.map((it) => {
+          const next = finalizeInedibleBasis(it, userGaveMealGrams);
+          return next.components && next.components.length > 0 && next !== it ? recalculateParentDish(next) : next;
+        });
+      return { items: withBasis(itemsRes.items), suggestedExtras: withBasis(extrasRes.items) };
     };
     pushTraceStep('request', `התקבלה בקשת ${mode}${isDryRun ? ' (Sandbox Replay)' : ''}`, 'ok');
 
@@ -1323,6 +1518,8 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       errorMsg?: string;
       errorStage?: 'client' | 'validation' | 'vision_api' | 'parser' | 'db_save';
       replaceItems?: boolean;
+      /** The AI's own summary of this scan; with the items' reasons it becomes the meal page explanation. */
+      summary?: unknown;
     }): Promise<PendingAiMealJob | undefined> => {
       const targetJobId = params.overrideJobId || authorizedBgJob?.id;
       const targetTid = authorizedBgJob?.targetTraineeId || telemetryTargetTraineeId;
@@ -1505,6 +1702,11 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
             : undefined,
           engine: params.engine,
           isFallback: params.isAiFallback,
+          ...(() => {
+            if (!succeeded || params.isAiFallback) return {};
+            const explanation = buildAiScanExplanation(params.summary, params.items);
+            return explanation ? { explanation } : {};
+          })(),
           errorMsg: params.errorMsg,
           errorStage: params.errorStage,
           retryDraftPayload:
@@ -1551,10 +1753,9 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
           .filter((u, i, arr) => arr.indexOf(u) === i)
           .slice(0, 16);
 
+        // The reasons were copied into the scan's explanation above; the stored items do not carry them.
         const nextItemsList = succeeded
-          ? isReplace
-            ? params.items!
-            : [...existingMeal.items, ...params.items!]
+          ? stripItemReasons(isReplace ? params.items! : [...existingMeal.items, ...params.items!])
           : existingMeal.items;
 
         const histKind =
@@ -1936,7 +2137,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       const [priorityCustomCatalog, targetTraineeClar] = await Promise.all([
         resolveVisibleCustomCatalogForActor(sessionUser, effTid),
         effTid
-          ? getSingleTraineeFromServer(effTid).catch(() => null)
+          ? loadTraineeForAi(effTid, { mealDate: resolvedDate }).catch(() => null)
           : Promise.resolve(null),
       ]);
       pushTraceStep(
@@ -2141,7 +2342,7 @@ ${nonSkippedPairs
       const [priorityCustomCatalog, targetTrainee] = await Promise.all([
         resolveVisibleCustomCatalogForActor(sessionUser, effectiveTraineeId),
         effectiveTraineeId
-          ? getSingleTraineeFromServer(effectiveTraineeId).catch(() => null)
+          ? loadTraineeForAi(effectiveTraineeId, { mealDate: resolvedDate }).catch(() => null)
           : Promise.resolve(null),
       ]);
       const traineeProfileContext =
@@ -2187,6 +2388,8 @@ ${nonSkippedPairs
             .filter((h) => h.prompt)
         : [];
 
+      // Stored items weighed with bones/peel carry per100g as weighed; the model works in edible per100g.
+      const promptBase = (list: LoggedFoodItem[]) => list.map(toEdibleBasisForPrompt);
       const isScoped = cleanSelectedIds.length > 0;
       const scopedPayload = isScoped
         ? buildSelectiveScopedPayload(cleanBaseItems, new Set(cleanSelectedIds))
@@ -2214,14 +2417,14 @@ ${nonSkippedPairs
           isScoped && scopedPayload
             ? `מצב תיקון ממוקד (Scoped Edit — המשתמש בחר ספציפית מה לתקן!):
 הארוחה המלאה עד כה (כולל המרכיבים והשינויים הקודמים):
-${JSON.stringify(cleanBaseItems)}
+${JSON.stringify(promptBase(cleanBaseItems))}
 ${historyBlock}
 
 חלקים נעולים לקריאה בלבד (אסור לשנות, להסיר או להחזיר אותם במערך התשובה!):
-${JSON.stringify(scopedPayload.lockedContextItems)}
+${JSON.stringify(promptBase(scopedPayload.lockedContextItems))}
 
 המטרה היחידה לתיקון ועדכון כעת (targetItems):
-${JSON.stringify(scopedPayload.targetItems)}
+${JSON.stringify(promptBase(scopedPayload.targetItems))}
 ${
   scopedPayload.partialParentMap.length > 0
     ? `\nהערת שיוך חשוב: המרכיבים שנבחרו שייכים למנת האב: ${scopedPayload.partialParentMap
@@ -2233,7 +2436,7 @@ ${
     : '\nהחזר במערך "items" אך ורק את הגרסה המתוקנת של targetItems (ללא הפריטים מהחלק הנעול!).'
 }`
             : `מרכיבי הבסיס הקיימים כרגע בארוחה (JSON):
-${JSON.stringify(cleanBaseItems)}
+${JSON.stringify(promptBase(cleanBaseItems))}
 ${historyBlock}`;
 
         const originalPhotoCount = validatedImages.length - newCorrectionPhotoCount;
@@ -2268,9 +2471,12 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
 2. **החלפה ("הסלק הוא בעצם כבד", "במקום X זה Y", "לא X אלא Y", "שנה שניצל מטוגן לאפוי"):** מחק לחלוטין את הפריט/מרכיב הישן (X) והחזר במקומו רק את המתוקן (Y).
 3. **הסרה ("בלי X", "תוריד X", "הסר X", "לא אכלתי X"):** מחק את X לחלוטין.
 4. **עדכון כמות ("האורז הוא 120 גרם", "רק חצי שניצל", "פחות שמן"):** עדכן רק את הגרמים, היחידה והמאקרו של הפריט הקיים — אל תיצור שורה חדשה נוספת!
-5. **שמירה על מבנה מנה ומרכיבים (\`components\`):** אם הפריט הוא מנה מורכבת ואיננו במצב בחירה חלקית, השב את המנה כולה עם \`components\` מעודכנים ומאוחדים; עדכן שמן/תבלינים בצורה מפורשת (\`componentRole\`: \`"cooking-oil"\` / \`"spice-group"\` עם \`spiceDetails\`).
+5. **שמירה על מבנה מנה ומרכיבים (\`components\`):** אם הפריט הוא מנה מורכבת ואיננו במצב בחירה חלקית, השב את המנה כולה עם \`components\` מעודכנים — כל מרכיב בשורה משלו (לעולם אל תאחד מרכיבים לשורה אחת ואל תחליף את הפירוט בסה״כ); עדכן שמן/תבלינים בצורה מפורשת (\`componentRole\`: \`"cooking-oil"\` / \`"spice-group"\` עם \`spiceDetails\`).
 6. אם המתאמן ציין שם מאכל מתוקן, שיטת הכנה (אפוי/מבושל/מטוגן) או משקל מפורש בגרמים — אלה נתוני אמת נעולים ו-\`inputConfidence: "reported"\`.
 7. לכל פריט/מרכיב חדש או מעודכן, ספק "per100g" לפי מצב ההכנה המוכן והמדויק בישראל (כגון אורז מבושל ~130 קק"ל, כבד עוף אפוי ~172 קק"ל, שניצל אפוי ~165 קק"ל), וחשב את "macros" לפי grams * per100g / 100. **מים, מים חמים/קרים, סודה, תה/חליטה ללא סוכר ואמריקנו/אספרסו נקי = 0 עד 2 קק"ל ל-100g ואפס שומן (בפירוק קפה/תה לעולם אל תיתן למים חמים ערכים קלוריים!).**
+7א. **חלק שלא נאכל בתוך משקל שדווח (עצמות, קליפה, גרעין, קונכייה, קלח):** שמור \`inedible\` של פריט קיים כמו שהוא; הוסף חדש רק כשהמשתמש נתן גרם ספציפי לפריט (בטקסט או בשדה המשקל) ולפריט יש חלק כזה שלא ברור אם נכלל בשקילה (כנפיים/שוקיים/צלעות עם עצם, דג שלם, בננה/תפוז/אבטיח עם קליפה, אבוקדו/מנגו/תמרים עם גרעין, שרימפס/פיסטוקים בקליפה, תירס בקלח) — החזר \`"inedible": { "part": "עצמות", "edibleFraction": 0.7, "included": true }\`: \`part\` = שם החלק בלבד, \`edibleFraction\` = החלק הנאכל מתוך המשקל כשהוא כולל את החלק הזה, \`included\` = האפשרות הסבירה יותר לפי הניסוח. \`per100g\` תמיד של החלק הנאכל בלבד (השרת מחשב את ההשפעה) ו-\`grams\` נשאר בדיוק המשקל שדווח. אל תחזיר \`inedible\` כשהמשתמש כתב במפורש ("נטו", "בלי עצם", "כולל קליפה"), כשהמשקל הוערך מהתמונה, או כשלפריט אין חלק שלא נאכל. זה בנוסף ל-\`prepState\`/\`prepAlternative\` — פריט יכול לקבל את שניהם.
+7ב. **הרכב שלא ברור (עם עור/בלי עור, טונה מסוננת/בשמן, שומן מוסר/לא, פירות בסירופ/מסוננים, גבינה/יוגורט לפי אחוז שומן כשלא צוין, חזה עוף/פרגית וכדומה):** שמור \`variantAlternative\` של פריט קיים כמו שהוא; הוסף חדש רק כשההבדל הקלורי משמעותי (מעל ~10%) ולא ניתן להכריע מהטקסט או מהתמונה — בחר את האפשרות הסבירה ב-\`per100g\` והחזר גם \`"variantAlternative": { "currentLabel": "עם עור", "otherLabel": "בלי עור", "per100g": {...} }\` — \`per100g\` של האפשרות השנייה באותו מצב הכנה ובאותו בסיס משקל (החלק הנאכל) כמו הפריט, ו-\`grams\` לא משתנה. תוויות קצרות (עד 3 מילים). לכל היותר אחת לפריט — את ההבדל הגדול ביותר. אל תחזיר כשהמשתמש ציין במפורש ("בלי עור", "מסוננת", "5%") או כשזה נראה בבירור. זה בנוסף ל-\`prepState\` ול-\`inedible\`.
+8א. **פירוט מלא:** כל פריט ומרכיב שלא נוגעים בהם בתיקון — החזר אותם בדיוק כמו שהם (שם, גרמים עד הנקודה העשרונית, ערכים). פריט חדש שהמתאמן הוסיף עם כמות — שורה משלו בכמות שכתב. לעולם אל תאחד פריטים או מרכיבים שונים לשורה אחת ואל תחזיר סה״כ במקום פירוט — חוץ מפריטים מתחת ל-10 קק״ל כל אחד (תבלינים, רטבים, ממרחים), שמותר לאחד לשורת \`"spice-group"\` אחת עם כל אחד וכמותו ב-\`spiceDetails\`.
 8. אם המשתמש ציין העדפה עקרונית שחוזרת על עצמה ("אני תמיד אופה שניצל בלי שמן", "הקפה שלי תמיד עם חלב סויה"), ציין אותה בקצרה בשדה האופציונלי "learnedRuleHint" (עד 70 תווים), אחרת null.
 
  החזר JSON תקני בלבד:
@@ -2290,7 +2496,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
     }
   ]
 }`;
-        const parts: GeminiPart[] = [{ text: adjustInstruction }];
+        const parts: GeminiPart[] = [{ text: adjustInstruction }, { text: COMPACT_JSON_RULE }];
         validatedImages.forEach((img, idx) => {
           const label = !marksNewPhotos
             ? 'תמונה מהארוחה'
@@ -2302,10 +2508,11 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
         });
         recordSentPrompt(parts, imageTraceCtx);
 
-        const res = await callGeminiCharged(apiKey, parts, {
+        const firstRes = await callGeminiCharged(apiKey, parts, {
           perAttemptTimeoutMs: 28_000,
           fallbackAttemptTimeoutMs: 23_500,
           totalBudgetMs: 120_000,
+          maxOutputTokens: AI_MEAL_MAX_OUTPUT_TOKENS,
           shouldCancel: checkBgJobCancelled,
           onAttemptModel: (m, _idx, meta) =>
             updateBgJobStage(
@@ -2314,7 +2521,8 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
                 : `מתקן את הארוחה מול מודל ${m}...`
             ),
         });
-        recordGeminiCallOutcome(res);
+        recordGeminiCallOutcome(firstRes);
+        const res = await completeCutAnswer(firstRes, parts);
         if (res.cancelled) {
           return NextResponse.json({ cancelled: true, items: [] });
         }
@@ -2326,6 +2534,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
               sourceType,
               res.modelName || GEMINI_VISION_MODELS[0]
             );
+            const adjGramsMissing = collectGramsMissing(rawMapped);
             const groundedAdj =
               rawMapped.length > 0
                 ? await runGroundingWithForensics(rawMapped, priorityCustomCatalog)
@@ -2390,6 +2599,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
               engine: res.modelName,
               isAiFallback: false,
               replaceItems: true,
+              summary: res.parsed.summary,
             });
             const adjSummary =
               sanitizeText(res.parsed.summary, 240) ||
@@ -2414,6 +2624,8 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
               items,
               summary: adjSummary,
               ...(learnedRuleHint ? { learnedRuleHint } : {}),
+              ...incompleteFields(),
+              ...(adjGramsMissing.length ? { gramsMissing: adjGramsMissing } : {}),
               engine: res.modelName,
               isAiFallback: false,
               syncedJob,
@@ -2530,7 +2742,12 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
     const [priorityCustomCatalog, targetTraineeC] = await Promise.all([
       resolveVisibleCustomCatalogForActor(sessionUser, effectiveTraineeIdC),
       effectiveTraineeIdC
-        ? getSingleTraineeFromServer(effectiveTraineeIdC).catch(() => null)
+        ? loadTraineeForAi(effectiveTraineeIdC, {
+            mealDate: resolvedDate,
+            // Photo-only: the food references come from what this trainee logged lately (see below).
+            historyDays:
+              isPromptReferencesEnabled() && !(textPrompt && textPrompt.trim()) ? HISTORY_REFERENCE_DAYS : undefined,
+          }).catch(() => null)
         : Promise.resolve(null),
     ]);
     const traineeProfileContextC =
@@ -2659,9 +2876,16 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
    - כאשר המנה בצלחת (בין אם ב-"items" ובין אם בהצעה ב-"suggestedExtras") היא **מנה מעורבת/מורכבת/מבושלת** (כגון מג׳דרה, שקשוקה, מוקפץ, פסטה ברוטב, שניצל מטוגן, סלט ירקות עם תוספות כמו תירס/אבוקדו/זיתים/גבינה/רוטב, כריך, קפה עם חלב) — **לעולם אל תאחד אותה לפריט שטוח בודד ללא פירוט**! החזר אותה כפריט אב אחד (למשל \`"מג׳דרה"\` או \`"סלט ירקות עם תוספות"\`) והכנס ל-\`"components"\` את המרכיבים השונים המרכיבים אותה (למשל אורז מבושל, עדשים ירוקות, בצל מטוגן, שמן בישול; או ירקות טריים, תירס, אבוקדו, זיתים, שמן/רוטב), כך שסכום המשקל והמאקרו של המרכיבים יהיה תואם לסך המנה.
    - פריט פשוט, שלם או ארוז (בננה, ביצה קשה, גביע קוטג׳, תפוח, פיתה ריקה) נשאר פריט שטוח **ללא \`components\`**. אסור לקנן \`components\` בתוך \`components\`.
    - **רוטב/נוזל משותף למנה** (רוטב עגבניות של קציצות, רוטב פסטה, מרק/ציר סביב העיקר, תבשיל ברוטב): הפרד תמיד למרכיבים נפרדים — העיקר (קציצות, עוף, ירק) עם גרמים ו-\`per100g\` משלו, והרוטב כמרכיב עם \`componentRole: "sauce"\`, גרמים ו-\`per100g\` של הרוטב עצמו (כולל השמן והסוכר שבו) — כדי שהמתאמן יוכל לשנות את היחס ביניהם. אם דווח משקל כולל למנה, חלק אותו ביניהם לפי הערכה חזותית (הסכום שווה למשקל שדווח) והסבר את החלוקה ב-\`visualReason\`; אם דווחו כמויות נפרדות — שמור אותן בדיוק.
-2. **איחוד תבלינים ושקיפות שמן בישול vs רטבים:**
-   - תבלינים זניחים (מלח, פלפל, מעט עשבי תיבול) שסכומם המצטבר מתחת ל־**10 קק״ל** במנה — **אל תוסיף שורה עבורם**.
-   - אם סך התבלינים במנה הוא **10 קק״ל ומעלה** — אחד את כולם לשורת מרכיב **אחת בלבד** עם \`name: "תבלינים"\`, \`componentRole: "spice-group"\`, ורשימת השמות במערך \`"spiceDetails": ["פפריקה", "כמון", ...]\`.
+1א. **פירוט מלא — לעולם לא סיכום (חובה!):**
+   - כל פריט או מרכיב שהמתאמן הזכיר — שורה משלו (פריט ב-"items" או מרכיב ב-"components") עם הגרמים שלו בדיוק כפי שנכתבו. החריג היחיד: פריטים קטנים **מתחת ל-10 קק״ל כל אחד** (תבלינים, רטבים, ממרחים) מותר לאחד לשורה אחת לפי כלל 2. **אל תחבר שני פריטים או מרכיבים לשורה אחת, אל תחזיר שורה של "סה״כ" במקום הפירוט, ואל תעגל גרמים שדווחו** (7.5 גרם נשאר 7.5; 2 כפות נשארות 2 כפות עם המשקל שלהן).
+   - מתכון או מנה שהמתאמן פירט לרכיבים עם כמויות (למשל "סלט: 100 גרם עגבנייה, 80 גרם מלפפון, 10 גרם שמן זית") — פריט אב אחד, וב-\`components\` כל רכיב בנפרד בכמות שדווחה. לעולם אל תחזיר רק את המשקל או המאקרו המאוחדים של המנה.
+   - המאקרו והגרמים של פריט אב הם **סכום** המרכיבים שלו (השרת מחשב אותם מחדש מהמרכיבים) — לכן כל המידע חייב להיות במרכיבים עצמם, כל אחד עם \`grams\`, \`per100g\` ו-\`macros\` משלו.
+   - כמה יחידות מאותו מאכל בדיוק (3 ביצים) — שורה אחת עם הכמות; מאכלים שונים — תמיד שורות נפרדות.
+   - אל תשמיט פריט קטן (שמן, רוטב, סוכר בקפה, חלב, טחינה, תיבול שנכתב עם כמות) רק כי הוא קטן: מתחת ל-10 קק״ל — לשורה המאוחדת של כלל 2; 10 קק״ל ומעלה — שורה משלו.
+2. **שורה מאוחדת רק לפריטים קטנים (מתחת ל-10 קק״ל) ושקיפות שמן בישול vs רטבים:**
+   - תבלינים, רטבים, ממרחים וכל פריט אחר ש**כל אחד מהם מתחת ל-10 קק״ל** במנה — מותר לאחד לשורת מרכיב **אחת** עם \`name: "תבלינים ורטבים"\`, \`componentRole: "spice-group"\`, ובמערך \`"spiceDetails"\` כל אחד עם הכמות שלו (למשל \`["שום 3 גרם", "רוטב סויה 5 גרם", "פפריקה"]\`). הגרמים והערכים של השורה = סכום הפריטים שבה.
+   - כל פריט של **10 קק״ל ומעלה** — גם אם הוא תבלין, רוטב, שמן או ממרח, וגם אם המתאמן לא הזכיר אותו — **תמיד שורה משלו** עם הגרמים שלו; לעולם לא בתוך השורה המאוחדת.
+   - מלח, פלפל ועשבי תיבול זניחים (כמעט 0 קק״ל) שהמתאמן לא הזכיר — אין צורך להוסיף. אם הזכיר אותם — הכנס לשורה המאוחדת.
    - **שמן בישול / טיגון נפרד מרטבים:** במנות שרואים בהן טיגון, השחמה או בישול משומן (בצל מטוגן במג׳דרה, שניצל מטוגן פריך, חביתה, מוקפץ), הצג במפורש מרכיב \`componentRole: "cooking-oil"\` ו-\`inputConfidence: "visual-estimate"\` (כדי שהמשתמש יראה וידייק את הגרמים או ימחק אם אפוי/ספריי) — אלא אם צוין מפורשות \`ללא שמן בכלל\` / \`אפוי בתנור\`.
 3. טקסט ומשקלים שכתב המתאמן גוברים על הראייה הממוחשבת (Text Overrides Pixels!):
    - כל שם מאכל, שיטת הכנה (אפוי / צלוי / מבושל / מטוגן) ומשקל מפורש בגרם/יחידות שהמתאמן כתב הם **עובדה מוחלטת** (\`fromUserText: true\`, \`inputConfidence: "reported"\`).
@@ -2676,13 +2900,15 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
 6. **מצב הגשה/הכנה קובע גם את הגרמים וגם את הערכים (חובה לוודא בכל פריט, כולל ערכים שהגיעו ממאגר/ייחוס/תווית):**
    - קבע לכל פריט באיזה מצב הוא נאכל בפועל: גולמי/יבש, מבושל/מאודה, אפוי/צלוי/גריל, מטוגן (שמן עמוק/מחבת), או מוכן/ארוז — לפי התמונה (צבע, השחמה, ברק שמן, מרקם) והטקסט. פריטים שנאכלים בשני מצבים (בשר, עוף, דג, ירקות כמו גזר/ברוקולי/בצל/עגבנייה/פטריות, ביצה) — הכרע לפי מה שנראה/נכתב; בכל פריט שמצבו (גולמי/יבש/מבושל/אפוי/מטוגן) משפיע על הקלוריות ציין \`"prepState"\` (המצב שבחרת). **אם לא ברור במצב איזה הוא נאכל — אל תכתוב "הנחתי"**: בחר את המצב הסביר יותר ב-\`prepState\` והחזר גם \`"prepAlternative": { "stateLabel", "per100g", "gramsRatio" }\` — אותה מנה במצב השני (\`gramsRatio\` = משקל במצב השני חלקי משקל במצב שבחרת, למשל אורז מבושל→יבש ≈0.4; אם המתאמן דיווח משקל בלי מצב — \`gramsRatio\` = 1, כי המשקל שדווח נשאר והערכים הם שמשתנים). המשתמש יראה כפתור להחלפה ביניהם. אל תחזיר \`prepAlternative\` כשהמצב ברור (דווח במפורש, כתוב בשם הפריט, או נראה בבירור) או כשאין הבדל קלורי משמעותי.
    - ה-"per100g" וה-"grams" חייבים להתייחס לאותו מצב. בישול משנה משקל: אורז/פסטה/קטניות/שיבולת שועל סופגים מים (פי 2–3, צפיפות קלורית יורדת), בשר/עוף/דג מאבדים מים (צפיפות קלורית עולה), ירקות מאבדים מעט מים, תפוח אדמה אפוי מתייבש. אם המתאמן דיווח משקל ומצב ("100 גרם אורז יבש", "150 גרם עוף לפני בישול") — השתמש ב-per100g של אותו מצב בדיוק; אם דיווח משקל בלי מצב — הנח את מצב ההגשה בצלחת והחזר \`prepAlternative\` כמתואר.
+   - **חלק שלא נאכל בתוך משקל שדווח (עצמות, קליפה, גרעין, קונכייה, קלח):** רק כשהמשתמש נתן גרם ספציפי לפריט (בטקסט או בשדה המשקל) ולפריט יש חלק כזה שלא ברור אם נכלל בשקילה (כנפיים/שוקיים/צלעות עם עצם, דג שלם, בננה/תפוז/אבטיח עם קליפה, אבוקדו/מנגו/תמרים עם גרעין, שרימפס/פיסטוקים בקליפה, תירס בקלח) — החזר \`"inedible": { "part": "עצמות", "edibleFraction": 0.7, "included": true }\`: \`part\` = שם החלק בלבד, \`edibleFraction\` = החלק הנאכל מתוך המשקל כשהוא כולל את החלק הזה, \`included\` = האפשרות הסבירה יותר לפי הניסוח. \`per100g\` תמיד של החלק הנאכל בלבד (השרת מחשב את ההשפעה) ו-\`grams\` נשאר בדיוק המשקל שדווח. אל תחזיר \`inedible\` כשהמשתמש כתב במפורש ("נטו", "בלי עצם", "כולל קליפה"), כשהמשקל הוערך מהתמונה, או כשלפריט אין חלק שלא נאכל. זה בנוסף ל-\`prepState\`/\`prepAlternative\` — פריט יכול לקבל את שניהם.
+   - **הרכב שלא ברור (עם עור/בלי עור, טונה מסוננת/בשמן, שומן מוסר/לא, פירות בסירופ/מסוננים, גבינה/יוגורט לפי אחוז שומן כשלא צוין, חזה עוף/פרגית וכדומה):** כשההבדל הקלורי משמעותי (מעל ~10%) ולא ניתן להכריע מהטקסט או מהתמונה — בחר את האפשרות הסבירה ב-\`per100g\` והחזר גם \`"variantAlternative": { "currentLabel": "עם עור", "otherLabel": "בלי עור", "per100g": {...} }\` — \`per100g\` של האפשרות השנייה באותו מצב הכנה ובאותו בסיס משקל (החלק הנאכל) כמו הפריט, ו-\`grams\` לא משתנה. תוויות קצרות (עד 3 מילים). לכל היותר אחת לפריט — את ההבדל הגדול ביותר. אל תחזיר כשהמשתמש ציין במפורש ("בלי עור", "מסוננת", "5%") או כשזה נראה בבירור. זה בנוסף ל-\`prepState\` ול-\`inedible\`.
    - **אימות ערכי מאגר/ייחוס/תווית:** לפני שאתה מאמץ ערך, בדוק שהוא של אותו מצב הגשה. ערך שנראה של מצב אחר (אורז ~360 קק"ל = יבש, פסטה ~350 = יבשה, חזה עוף ~110 = גולמי, ~165 = מבושל/צלוי, בשר בקר גולמי ~120-250 לעומת מבושל ~200-290, תפוח אדמה ~77 = גולמי/מבושל ללא שמן, ~190 = מטוגן) — אל תאמץ אותו כפי שהוא: המר לפי ידע או בחר ערך מתאים. טבלת ערכים שעל אריזת מוצר יבש (פסטה, אורז, קטניות, קוואקר) מתייחסת בדרך כלל למוצר **יבש**; המר למצב המבושל אם נאכל מבושל וציין זאת.
    - מטוגן/מוקפץ: הוסף את השמן שנספג כמרכיב נפרד (כלל 2) ולא בתוך ה-per100g של המאכל הבסיסי; אפוי/צלוי/מאודה ללא שמן — ללא שורת שמן.
    - ערכי עזר בקירוב ל-100 גרם **מוכן לאכילה** (קק"ל): אורז לבן מבושל ~130, פסטה מבושלת ~158, עדשים/חומוס מבושלים ~115-165, קוסקוס מבושל ~112, תפוח אדמה מבושל ~87 ואפוי ~93, בטטה אפויה ~90, חזה עוף צלוי/מבושל ~165, ירך עוף עם עור צלוי ~210, סטייק בקר צלוי ~250, דג סלמון אפוי ~200, ביצה קשה ~155, גזר מבושל ~35 ונא ~41, שיבולת שועל מבושלת במים ~70.
    - במשקאות אלכוהוליים (יין ~83-85 קק"ל/100g, בירה ~43 קק"ל/100g), שמור את הקלוריות הכוללות גם של האלכוהול (~7 קק"ל/גרם אלכוהול).
    - **משקאות מים/תה/קפה נקי:** מים, מים חמים, סודה = 0 קק"ל ו-0 שומן/חלבון/פחמימה; תה/חליטה ללא סוכר ואמריקנו/אספרסו נקי = 0 עד 2 קק"ל ל-100g ואפס שומן. בפירוק "קפה עם חלב" או "תה" אל תייחס למים חמים שום ערכים קלוריים!`;
 
-      const parts: GeminiPart[] = [{ text: systemInstruction }];
+      const parts: GeminiPart[] = [{ text: systemInstruction }, { text: COMPACT_JSON_RULE }];
 
       if (textPrompt && textPrompt.trim()) {
         parts.push({
@@ -2698,7 +2924,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
         // what this trainee already logged from products / the catalog.
         const history =
           !hasTypedText && canReadTrainee && targetTraineeC
-            ? selectHistoryReferences(targetTraineeC.logs, { max: 6 })
+            ? selectHistoryReferences(targetTraineeC.logs, { max: 6, days: HISTORY_REFERENCE_DAYS })
             : [];
         if (hasTypedText || history.length > 0) {
           const refs = await buildCatalogReferenceBlock(textPrompt || '', {
@@ -2778,10 +3004,11 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
       }
       recordSentPrompt(parts, prevImgCtx);
 
-      const res = await callGeminiCharged(apiKey, parts, {
+      const firstRes = await callGeminiCharged(apiKey, parts, {
         perAttemptTimeoutMs: 28_000,
         fallbackAttemptTimeoutMs: 23_500,
         totalBudgetMs: 120_000,
+        maxOutputTokens: AI_MEAL_MAX_OUTPUT_TOKENS,
         shouldCancel: checkBgJobCancelled,
         onAttemptModel: (m, _idx, meta) =>
           updateBgJobStage(
@@ -2790,7 +3017,8 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
               : `מפענח מרכיבים, תוויות וכמויות מול מודל ${m}...`
           ),
       });
-      recordGeminiCallOutcome(res);
+      recordGeminiCallOutcome(firstRes);
+      const res = await completeCutAnswer(firstRes, parts);
       if (res.cancelled) {
         return NextResponse.json({ cancelled: true, items: [] });
       }
@@ -2858,6 +3086,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
             )
           : [];
 
+        const gramsMissing = collectGramsMissing(rawItems);
         const existingNamesLower = rawItems.map((i) => i.name.toLowerCase());
         const rawExtras =
           !strictUserList &&
@@ -2890,6 +3119,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
             clarificationQuestions.length > 0 ? clarificationQuestions : undefined,
           engine: res.modelName,
           isAiFallback: false,
+          summary: res.parsed.summary,
         });
         const finalSummary =
           sanitizeText(res.parsed.summary, 240) ||
@@ -2935,6 +3165,8 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
           clarificationQuestions:
             clarificationQuestions.length > 0 ? clarificationQuestions : undefined,
           summary: finalSummary,
+          ...incompleteFields(),
+          ...(gramsMissing.length ? { gramsMissing } : {}),
           engine: res.modelName,
           isAiFallback: false,
           syncedJob,

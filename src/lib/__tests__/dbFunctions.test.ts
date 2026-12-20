@@ -284,3 +284,51 @@ describe('rollup_and_prune_telemetry', opts, () => {
     assert.deepEqual(again, { n: 2, t: 4 }, 're-running does not double-count');
   });
 });
+
+describe('get_trainee_ai_context (slim read for AI meal analysis)', opts, () => {
+  it('returns only the AI fields and the diary days in range; nothing heavy or secret', async () => {
+    const id = `t-aictx-${Date.now()}`;
+    const logs = {
+      '2026-12-10': { date: '2026-12-10', meals: { b: { items: [{ name: 'old' }] } } },
+      '2026-12-17': { date: '2026-12-17', meals: { b: { items: [{ name: 'in range' }] } } },
+      '2026-12-18': { date: '2026-12-18', meals: { b: { items: [{ name: 'meal day' }] } } },
+      __profile_meta: {
+        coachAiNotes: 'no pork',
+        aiLearnedPreferences: ['soy milk'],
+        sharedCoachIds: ['coach-2'],
+        savedMeals: [{ id: 's1', photoDataUrls: ['data:image/png;base64,AAAA'] }],
+        pushHistory: [{ at: 'x' }],
+        agentTokens: [{ id: 'tok', hash: 'secret-hash' }],
+        customFoods: [{ id: 'cf' }],
+      },
+    };
+    await q(
+      `insert into trainees (id,email,password,name,workout_template,rest_template,onboarding,logs,weight_history,current_weight,target_weight,goal)
+       values ($1,$2,'scrypt$secret','AI Trainee','{"meals":[1]}','{"meals":[2]}','{"dietaryPreferences":["vegan"]}',$3,'[{"date":"2026-12-01","weight":80}]',80,72,'cut')`,
+      [id, `${id}@test.local`, JSON.stringify(logs)]
+    );
+    try {
+      const row = (await q('select get_trainee_ai_context($1,$2,$3) as r', [id, '2026-12-17', '2026-12-18'])).rows[0].r;
+      assert.equal(row.name, 'AI Trainee');
+      assert.equal(row.goal, 'cut');
+      assert.deepEqual(row.onboarding, { dietaryPreferences: ['vegan'] });
+      assert.deepEqual(Object.keys(row.logs).sort(), ['2026-12-17', '2026-12-18', '__profile_meta']);
+      assert.deepEqual(row.logs.__profile_meta, { coachAiNotes: 'no pork', aiLearnedPreferences: ['soy milk'], sharedCoachIds: ['coach-2'] });
+      const text = JSON.stringify(row);
+      for (const absent of ['scrypt$secret', 'secret-hash', 'photoDataUrls', 'pushHistory', 'customFoods', 'workout_template', 'weight_history', '"email"']) {
+        assert.ok(!text.includes(absent), `must not return ${absent}`);
+      }
+      assert.equal((await q('select get_trainee_ai_context($1,$2,$3) as r', ['nobody', '2026-12-17', '2026-12-18'])).rows[0].r, null);
+    } finally {
+      await q('delete from trainees where id = $1', [id]);
+    }
+  });
+
+  it('is callable by service_role only', async () => {
+    const grants = (await q(
+      `select grantee from information_schema.routine_privileges where routine_name = 'get_trainee_ai_context' and privilege_type = 'EXECUTE'`
+    )).rows.map((r) => r.grantee);
+    assert.ok(grants.includes('service_role'));
+    assert.ok(!grants.includes('anon') && !grants.includes('authenticated') && !grants.includes('PUBLIC'), grants.join(','));
+  });
+});

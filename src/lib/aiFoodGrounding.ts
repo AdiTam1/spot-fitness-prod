@@ -964,12 +964,37 @@ async function groundSingleFlatItemWithAudit(
     matched = undefined;
   }
 
+  // A generic match (it merely agrees with the model, or two catalog rows agree with each other) is not more
+  // reliable than the model: keep the AI values and offer the catalog's as a one-tap alternative when they differ.
+  // Personal products and brand matches are facts and still apply directly.
+  let catalogRef: LoggedFoodItem['catalogRef'];
+  let aiKept = false;
+  // When the model itself said it used the catalog reference (basis "catalog"), the catalog values are its answer.
+  if (
+    matched &&
+    source !== 'sanity_clamp' &&
+    aiValueBasis !== 'catalog' &&
+    (acceptReason === 'agrees_with_model' || acceptReason === 'corroborated')
+  ) {
+    const cat = resolvedPer100g;
+    const ai = validAiPer100g;
+    if (Math.abs(cat.calories - ai.calories) > Math.max(5, 0.1 * Math.max(cat.calories, ai.calories))) {
+      catalogRef = { id: matched.item.id, name: String(matched.item.name || '').slice(0, 60), otherPer100g: cat, applied: false };
+    }
+    resolvedPer100g = ai;
+    aiKept = true;
+  }
+
+  const { catalogRef: _staleRef, ...itemWithoutRef } = item;
   const out: LoggedFoodItem = {
-    ...item,
+    ...itemWithoutRef,
     grams,
     per100g: resolvedPer100g,
     macros: calculateMacrosForGrams(resolvedPer100g, grams),
-    matchedCatalogId: matched?.item.id ?? (source === 'sanity_clamp' ? undefined : item.matchedCatalogId),
+    matchedCatalogId: aiKept
+      ? undefined
+      : matched?.item.id ?? (source === 'sanity_clamp' ? undefined : item.matchedCatalogId),
+    ...(catalogRef ? { catalogRef } : {}),
   };
 
   const calorieDeltaPer100g = resolvedPer100g.calories - validAiPer100g.calories;
@@ -983,7 +1008,8 @@ async function groundSingleFlatItemWithAudit(
       itemName: item.name,
       parentName,
       grams,
-      source,
+      // The AI values were kept: stats must not count this as a catalog replacement (the match stays listed).
+      source: aiKept ? 'gemini' : source,
       geminiPer100g: validAiPer100g,
       finalPer100g: resolvedPer100g,
       ...(matched
@@ -997,6 +1023,7 @@ async function groundSingleFlatItemWithAudit(
       isAnomalousDrift: anomalous,
       ...(clampReason ? { reason: clampReason } : {}),
       ...(acceptReason && matched ? { acceptReason } : {}),
+      ...(aiKept ? { reason: catalogRef ? 'ערכי AI נשמרו; ערך המאגר הוצע כחלופה' : 'ערכי AI נשמרו (המאגר כמעט זהה)' } : {}),
       ...(suspectSkipped > 0 ? { suspectCatalogSkipped: suspectSkipped } : {}),
       ...(blockedSkipped > 0 ? { blockedCatalogSkipped: blockedSkipped } : {}),
       ...(modelConsistencyIssues.length > 0 ? { modelConsistencyIssues } : {}),

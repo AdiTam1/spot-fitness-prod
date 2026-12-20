@@ -4,6 +4,7 @@
  * In-process against the local store; Gemini HTTP is stubbed and every request to it is captured,
  * images are served from an in-memory media backend.
  */
+import type { LoggedFoodItem } from '@/types/nutrition';
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -46,6 +47,14 @@ const realFetch = globalThis.fetch;
 /** Every Gemini request (its parts) and the answer the next ones get. */
 const geminiRequests: Part[][] = [];
 type StubItem = { name: string; grams: number; calories: number; protein?: number; carbs?: number; fat?: number; raw?: Record<string, unknown> };
+/** When set, Gemini answers with this exact text (e.g. a JSON cut in the middle). */
+let geminiRawText: string | null = null;
+/** One-shot answers, used in order before geminiRawText (null = the normal stub answer). */
+const geminiRawQueue: Array<string | null> = [];
+/** generationConfig of the last Gemini request. */
+let lastGenerationConfig: Record<string, unknown> | undefined;
+/** When true, a request that sets maxOutputTokens is refused like a model that does not accept the value. */
+let refuseOutputCeiling = false;
 let geminiItems: StubItem[] = [{ name: 'פסטה ברוטב עגבניות', grams: 200, calories: 300 }];
 
 function geminiAnswer() {
@@ -121,8 +130,16 @@ before(async () => {
     if (/generativelanguage|googleapis/.test(url)) {
       const body = JSON.parse(String(init?.body ?? (input instanceof Request ? await input.text() : '{}')));
       geminiRequests.push((body.contents?.[0]?.parts ?? []) as Part[]);
+      lastGenerationConfig = body.generationConfig;
+      if (refuseOutputCeiling && body.generationConfig?.maxOutputTokens) {
+        return new Response(JSON.stringify({ error: { code: 400, message: 'max_output_tokens is out of range', status: 'INVALID_ARGUMENT' } }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      const raw = geminiRawQueue.length > 0 ? geminiRawQueue.shift()! : geminiRawText;
       return new Response(
-        JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: JSON.stringify(geminiAnswer()) }] }, finishReason: 'STOP' }] }),
+        JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: raw ?? JSON.stringify(geminiAnswer()) }] }, finishReason: raw ? 'MAX_TOKENS' : 'STOP' }] }),
         { status: 200, headers: { 'content-type': 'application/json' } }
       );
     }
@@ -492,5 +509,423 @@ describe('MCP parity: per-item AI data, history kind, meal context (spec items 4
     assert.equal(JSON.stringify(t.logs[today()].meals[slotId]), before, 'the route did not write the proposal');
     assert.equal((t.pendingAiJobs || []).length, 0);
     assert.match((await call(user.token, 'analyze_meal', { text: 'x', meal_slot_id: slotId, date: '2026-13-40' })).text, /INVALID_INPUT/);
+  });
+});
+
+describe('proposal lifetime: 6 hours, with reminder times for the agent', () => {
+  it('analyze and correct answers carry the deadline and two reminders; commit works within it', async () => {
+    const { proposalExpiry, PROPOSAL_TTL_S } = await import('../mcpAi');
+    assert.equal(PROPOSAL_TTL_S, 6 * 3600);
+    const e = proposalExpiry(new Date('2026-12-18T10:00:00Z')); // 12:00 Israel time
+    assert.equal(e.expires_in_minutes, 360);
+    assert.equal(e.expires_at, '2026-12-18T16:00:00.000Z');
+    assert.equal(e.expires_at_israel, '2026-12-18 18:00');
+    assert.deepEqual(e.remind_user_at, [{ minutes_left: 120, at_israel: '2026-12-18 16:00' }, { minutes_left: 30, at_israel: '2026-12-18 17:30' }]);
+    assert.match(e.expiry_note, /2 hours before \(16:00\) and again 30 minutes before \(17:30\)/);
+
+    const user = await makeUser();
+    geminiItems = [{ name: 'בננה', grams: 120, calories: 105 }];
+    const an = await call(user.token, 'analyze_meal', { text: 'בננה' });
+    assert.equal(an.data!.expires_in_minutes, 360);
+    assert.equal((an.data!.remind_user_at as unknown[]).length, 2);
+    const cor = await call(user.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'בננה קטנה 90 גרם' });
+    assert.equal(cor.data!.expires_in_minutes, 360);
+    assert.ok(cor.data!.expiry_note);
+    const c = await call(user.token, 'commit_ai_analysis', { analysis_id: cor.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    assert.equal(c.isError, false, c.raw);
+  });
+});
+
+describe('itemization: every component with its own amount, nothing merged or lost silently', () => {
+  it('the analysis and correction prompts forbid merging and summing', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'סלט', grams: 190, calories: 120 }];
+    const an = await call(user.token, 'analyze_meal', { text: 'סלט: 100 גרם עגבנייה, 80 גרם מלפפון, 10 גרם שמן זית' });
+    assert.equal(an.isError, false, an.raw);
+    const p1 = textOf(lastRequest());
+    assert.match(p1, /פירוט מלא — לעולם לא סיכום/);
+    assert.match(p1, /אל תחבר שני פריטים או מרכיבים לשורה אחת/);
+    assert.match(p1, /כל אחד מהם מתחת ל-10 קק״ל/);
+    assert.match(p1, /כל פריט של \*\*10 קק״ל ומעלה\*\*[^\n]*תמיד שורה משלו/);
+    await call(user.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'המלפפון 60 גרם' });
+    const p2 = textOf(lastRequest());
+    assert.match(p2, /8א\. \*\*פירוט מלא/);
+    assert.doesNotMatch(p2, /ומאוחדים/);
+  });
+
+  it('decimal grams survive the proposal and the commit', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'שמן זית', grams: 7.5, calories: 66, protein: 0, carbs: 0, fat: 7.5 }];
+    const an = await call(user.token, 'analyze_meal', { text: '7.5 גרם שמן זית' });
+    assert.equal((an.data!.items as Array<{ grams: number }>)[0].grams, 7.5);
+    await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const item = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId].items[0];
+    assert.equal(item.grams, 7.5);
+  });
+
+  it('an item without grams from the AI is flagged instead of silently becoming 100 g', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'טחינה', grams: 30, calories: 180, raw: { grams: 0, macros: { calories: 0, protein: 0, carbs: 0, fat: 0 } } }];
+    const an = await call(user.token, 'analyze_meal', { text: 'טחינה' });
+    assert.deepEqual(an.data!.grams_warning?.items, ['טחינה']);
+    assert.match(String(an.data!.grams_warning?.message), /placeholder/);
+  });
+
+  it('a cut AI answer reaches the app (truncated) and the agent (incomplete_warning)', async () => {
+    const user = await makeUser();
+    // More components than the route keeps.
+    const comps = Array.from({ length: 24 }, (_, i) => ({ name: `רכיב ${i + 1}`, unitLabel: 'גרם', quantity: 5, grams: 5, per100g: { calories: 100, protein: 1, carbs: 1, fat: 1 }, macros: { calories: 5, protein: 0.1, carbs: 0.1, fat: 0.1 } }));
+    geminiItems = [{ name: 'סלט גדול', grams: 120, calories: 120, raw: { components: comps } }];
+    const an = await call(user.token, 'analyze_meal', { text: 'סלט גדול' });
+    assert.match(String(an.data!.incomplete_warning), /"סלט גדול" had more than 20 components; only the first 20 were kept/);
+
+    // A JSON answer cut in the middle: the complete items are kept and the cut is reported.
+    geminiItems = [];
+    geminiRawText =
+      '{"summary":"x","items":[{"name":"לחם","unitLabel":"גרם","quantity":60,"grams":60,"per100g":{"calories":250,"protein":9,"carbs":48,"fat":3},"macros":{"calories":150,"protein":5.4,"carbs":28.8,"fat":1.8}},{"name":"חומ';
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: 'לחם וחומוס' }));
+    const j = await res.json();
+    geminiRawText = null;
+    assert.equal(res.status, 200, JSON.stringify(j).slice(0, 200));
+    // The continuation was cut again (same stub answer): still incomplete, and the message says how many arrived.
+    assert.equal(j.truncated, true);
+    assert.deepEqual(j.incomplete, { reason: 'cut', kept: 1 });
+    assert.equal((j.items as Array<{ name: string }>).length, 1);
+    assert.match(textOf(lastRequest()), /המשך תשובה שנקטעה[\s\S]*לחם \(60 גרם\)/);
+  });
+
+  it('a cut answer is completed by one continuation call; the output ceiling is sent', async () => {
+    const user = await makeUser();
+    const cut =
+      '{"summary":"x","items":[{"name":"לחם","unitLabel":"גרם","quantity":60,"grams":60,"per100g":{"calories":250,"protein":9,"carbs":48,"fat":3},"macros":{"calories":150,"protein":5.4,"carbs":28.8,"fat":1.8}},{"name":"חומ';
+    geminiRawQueue.push(cut);
+    // The continuation answers with the missing item (and repeats the bread, which must not be duplicated).
+    geminiItems = [{ name: 'לחם', grams: 60, calories: 150 }, { name: 'חומוס', grams: 100, calories: 170 }];
+    const before = geminiRequests.length;
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: 'לחם וחומוס' }));
+    const j = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(j).slice(0, 200));
+    assert.equal(geminiRequests.length, before + 2, 'one continuation call');
+    assert.equal(j.truncated, undefined);
+    assert.deepEqual((j.items as Array<{ name: string }>).map((i) => i.name).sort(), ['חומוס', 'לחם'].sort());
+    assert.equal(lastGenerationConfig?.maxOutputTokens, 65535);
+  });
+
+  it('notice wording: how many items arrived, which dish lost components, which items had no grams', async () => {
+    const { aiCompletenessMessages } = await import('../aiCompleteness');
+    const m = aiCompletenessMessages({ truncated: true, incomplete: { reason: 'cut', kept: 7, componentsCutDish: 'סלט', componentsKept: 20 }, gramsMissing: ['טחינה'] }, 'ארוחת צהריים');
+    assert.equal(m.length, 3);
+    assert.match(m[0].message, /עבור ארוחת צהריים .*נשמרו 7 פריטים שלמים — ייתכן שהיו עוד אחריהם/);
+    assert.match(m[1].message, /במנה "סלט".*נשמרו רק 20 הראשונים/);
+    assert.match(m[2].message, /טחינה/);
+    assert.deepEqual(aiCompletenessMessages({}), []);
+    assert.match(aiCompletenessMessages({ truncated: true })[0].message, /נקטעה/, 'older server: generic wording');
+  });
+
+  it('add_food_item with several foods in one free-text name gets a SPLIT_FOODS hint', async () => {
+    const user = await makeUser();
+    const r = await call(user.token, 'add_food_item', { idempotency_key: key(), meal_slot_id: slotId, grams: 300, name: 'חזה עוף ואורז', per_100g: { calories: 150, protein: 15, carbs: 15, fat: 3 } });
+    assert.equal(r.isError, false, r.raw);
+    assert.equal(r.data!.routing_hint?.code, 'SPLIT_FOODS');
+    const ok = await call(user.token, 'add_food_item', { idempotency_key: key(), meal_slot_id: slotId, grams: 150, name: 'חזה עוף', per_100g: { calories: 165, protein: 31, carbs: 0, fat: 3.6 } });
+    assert.equal(ok.data!.routing_hint, undefined);
+  });
+});
+
+describe('output size: ceiling fallback, compact JSON, one meal per call', () => {
+  it('a model that refuses the output ceiling keeps JSON mode (never drops to plain text)', async () => {
+    const user = await makeUser();
+    refuseOutputCeiling = true;
+    geminiItems = [{ name: 'בננה', grams: 120, calories: 105 }];
+    try {
+      const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: 'בננה' }));
+      const j = await res.json();
+      assert.equal(res.status, 200, JSON.stringify(j).slice(0, 200));
+      assert.equal((j.items as unknown[]).length, 1);
+      assert.equal(j.isAiFallback, false, 'the AI answered; not the built-in fallback parser');
+      assert.equal(lastGenerationConfig?.responseMimeType, 'application/json');
+      assert.equal(lastGenerationConfig?.maxOutputTokens, undefined);
+    } finally {
+      refuseOutputCeiling = false;
+    }
+  });
+
+  it('the analysis and correction prompts ask for compact one-line JSON', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'בננה', grams: 120, calories: 105 }];
+    const an = await call(user.token, 'analyze_meal', { text: 'בננה' });
+    assert.match(textOf(lastRequest()), /JSON דחוס בשורה אחת/);
+    await call(user.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'בננה קטנה' });
+    assert.match(textOf(lastRequest()), /JSON דחוס בשורה אחת/);
+  });
+
+  it('hitting the per-minute AI limit tells the agent how long to wait', async () => {
+    const rl = await import('../roleRateLimit');
+    const saved = rl.ROLE_RATE_LIMIT_POLICIES.ai_analyze.byRole.trainee;
+    rl.ROLE_RATE_LIMIT_POLICIES.ai_analyze.byRole.trainee = { perMinute: 1, perHour: 1000, perDay: 1000 };
+    try {
+      const user = await makeUser();
+      geminiItems = [{ name: 'בננה', grams: 120, calories: 105 }];
+      assert.equal((await call(user.token, 'analyze_meal', { text: 'בננה' })).isError, false);
+      const r = await call(user.token, 'analyze_meal', { text: 'תפוח' });
+      assert.match(r.text, /^UNAVAILABLE: Per-minute AI limit reached\. Nothing was lost: wait \d+ seconds/);
+      assert.equal(r.data!.rate_limit?.window, 'minute');
+      assert.ok(Number(r.data!.rate_limit?.retry_after_seconds) >= 1);
+    } finally {
+      rl.ROLE_RATE_LIMIT_POLICIES.ai_analyze.byRole.trainee = saved;
+    }
+  });
+});
+
+describe('MCP proposals keep the spice/sauce group details, component roles and prep state', () => {
+  it('round trip keeps role, group items with amounts, prep state and the prep alternative', async () => {
+    const { proposalRoundTripForTests } = await import('../mcpAi');
+    const out = proposalRoundTripForTests({
+      id: 'p', name: 'מוקפץ', unitLabel: 'מנה', quantity: 1, grams: 300, source: 'ai-text',
+      macros: { calories: 420, protein: 30, carbs: 40, fat: 15 },
+      components: [
+        { id: 'a', name: 'אורז לבן', unitLabel: 'גרם', quantity: 150, grams: 150, source: 'ai-text', componentRole: 'ingredient', prepState: 'מבושל',
+          prepAlternative: { stateLabel: 'יבש', gramsRatio: 0.4, per100g: { calories: 360, protein: 7, carbs: 79, fat: 0.6 } },
+          macros: { calories: 195, protein: 4, carbs: 42, fat: 0.5 } },
+        { id: 'b', name: 'שמן קנולה', unitLabel: 'גרם', quantity: 10, grams: 10, source: 'ai-text', componentRole: 'cooking-oil', macros: { calories: 88, protein: 0, carbs: 0, fat: 10 } },
+        { id: 'c', name: 'תבלינים ורטבים', unitLabel: 'גרם', quantity: 11, grams: 11, source: 'ai-text', componentRole: 'spice-group', spiceDetails: ['שום 3 גרם', 'רוטב סויה 5 גרם', 'פפריקה 3 גרם'], macros: { calories: 9, protein: 0.5, carbs: 1.5, fat: 0.1 } },
+      ],
+    });
+    const [rice, oil, group] = out.components!;
+    assert.equal(rice.componentRole, 'ingredient');
+    assert.equal(rice.prepState, 'מבושל');
+    assert.deepEqual(rice.prepAlternative, { stateLabel: 'יבש', per100g: { calories: 360, protein: 7, carbs: 79, fat: 0.6 }, gramsRatio: 0.4 });
+    assert.equal(oil.componentRole, 'cooking-oil');
+    assert.equal(group.componentRole, 'spice-group');
+    assert.deepEqual(group.spiceDetails, ['שום 3 גרם', 'רוטב סויה 5 גרם', 'פפריקה 3 גרם']);
+  });
+
+  it('analyze -> commit stores them in the diary and shows the group items to the agent', async () => {
+    const user = await makeUser();
+    const comps = [
+      { name: 'עוף מוקפץ', unitLabel: 'גרם', quantity: 150, grams: 150, componentRole: 'ingredient', prepState: 'מטוגן', per100g: { calories: 190, protein: 27, carbs: 0, fat: 9 }, macros: { calories: 285, protein: 40.5, carbs: 0, fat: 13.5 } },
+      { name: 'תבלינים ורטבים', unitLabel: 'גרם', quantity: 8, grams: 8, componentRole: 'spice-group', spiceDetails: ['שום 3 גרם', 'רוטב סויה 5 גרם'], per100g: { calories: 90, protein: 5, carbs: 15, fat: 1 }, macros: { calories: 7, protein: 0.4, carbs: 1.2, fat: 0.1 } },
+    ];
+    geminiItems = [{ name: 'מוקפץ עוף', grams: 158, calories: 292, raw: { components: comps } }];
+    const an = await call(user.token, 'analyze_meal', { text: 'מוקפץ עוף עם שום ורוטב סויה' });
+    assert.equal(an.isError, false, an.raw);
+    const viewComps = (an.data!.items as Array<{ components: Array<{ name: string; includes?: string[]; prep_state?: string }> }>)[0].components;
+    assert.deepEqual(viewComps.find((x) => x.name === 'תבלינים ורטבים')?.includes, ['שום 3 גרם', 'רוטב סויה 5 גרם']);
+    assert.equal(viewComps.find((x) => x.name === 'עוף מוקפץ')?.prep_state, 'מטוגן');
+    await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const stored = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId].items[0].components!;
+    const group = stored.find((x) => x.componentRole === 'spice-group')!;
+    assert.deepEqual(group.spiceDetails, ['שום 3 גרם', 'רוטב סויה 5 גרם']);
+    assert.equal(stored.find((x) => x.name === 'עוף מוקפץ')?.prepState, 'מטוגן');
+  });
+});
+
+describe('AI explanation: stored per scan for the meal page panel', () => {
+  it('helpers: built from the summary and reasons, sanitized, listed oldest first', async () => {
+    const ex = await import('../aiExplanation');
+    const built = ex.buildAiScanExplanation(' זוהתה צלחת <b>פסטה</b> ', [
+      { id: 'a', name: 'פסטה', unitLabel: 'גרם', quantity: 1, grams: 200, source: 'ai-photo', macros: { calories: 1, protein: 0, carbs: 0, fat: 0 },
+        components: [{ id: 'b', name: 'רוטב', unitLabel: 'גרם', quantity: 1, grams: 50, source: 'ai-photo', visualReason: 'שכבה אדומה', macros: { calories: 1, protein: 0, carbs: 0, fat: 0 } }] },
+    ]);
+    assert.deepEqual(built, { summary: 'זוהתה צלחת b פסטה /b', reasons: [{ name: 'פסטה · רוטב', text: 'שכבה אדומה' }] });
+    assert.equal(ex.buildAiScanExplanation('', []), undefined);
+    const list = ex.listMealAiExplanations([
+      { id: 'n', timestamp: '2026-12-18T10:00:00Z', timeLabel: '12:00', kind: 'ai_adjust', actorId: 'x', actorName: 'x', actorRole: 'trainee', summary: '', aiDetail: { mode: 'adjust', explanation: { summary: 'new' } } },
+      { id: 'o', timestamp: '2026-12-18T08:00:00Z', timeLabel: '10:00', kind: 'ai_analyze', actorId: 'x', actorName: 'x', actorRole: 'trainee', summary: '', aiDetail: { mode: 'photo', explanation: { summary: 'old' } } },
+      { id: 'z', timestamp: '2026-12-18T09:00:00Z', timeLabel: '11:00', kind: 'manual_add', actorId: 'x', actorName: 'x', actorRole: 'trainee', summary: '' },
+    ]);
+    assert.deepEqual(list.map((e) => e.entryId), ['o', 'n']);
+  });
+
+  it('the app route stores the explanation on the scan history entry', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'שקשוקה', grams: 250, calories: 280, raw: { visualReason: 'מחבת עם שתי ביצים ברוטב' } }];
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: 'שקשוקה', traineeId: user.id, date: today(), mealSlotId: slotId }));
+    assert.equal(res.status, 200);
+    const ev = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId].history![0];
+    assert.equal(ev.aiDetail?.explanation?.summary, 'stub');
+    assert.deepEqual(ev.aiDetail?.explanation?.reasons, [{ name: 'שקשוקה', text: 'מחבת עם שתי ביצים ברוטב' }]);
+    const stored = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId];
+    assert.equal(stored.items[0].visualReason, undefined, 'the reason is kept once, in the explanation');
+  });
+
+  it('an agent commit stores the reasons in the explanation only (not repeated on the items / snapshots)', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'טוסט', grams: 120, calories: 300, raw: { visualReason: 'שתי פרוסות קלויות עם גבינה' } }];
+    const an = await call(user.token, 'analyze_meal', { text: 'טוסט' });
+    assert.equal((an.data!.items as Array<{ ai_reason?: string }>)[0].ai_reason, 'שתי פרוסות קלויות עם גבינה');
+    await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const meal = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId];
+    assert.equal(meal.items[0].visualReason, undefined);
+    assert.equal(meal.history![0].itemsSnapshot?.[0].visualReason, undefined);
+    assert.deepEqual(meal.history![0].aiDetail?.explanation, { summary: 'stub', reasons: [{ name: 'טוסט', text: 'שתי פרוסות קלויות עם גבינה' }] });
+    const hist = await call(user.token, 'get_meal_history', { meal_slot_id: slotId });
+    assert.deepEqual(hist.data!.events[0].ai_explanation, { summary: 'stub', reasons: [{ name: 'טוסט', text: 'שתי פרוסות קלויות עם גבינה' }] });
+  });
+});
+
+describe('"הערכת AI" badge = the AI was involved, not where the grams came from', () => {
+  it('isAiInvolvedItem', async () => {
+    const { isAiInvolvedItem } = await import('../compositeDishes');
+    assert.equal(isAiInvolvedItem({ source: 'ai-text' }), true, 'text analysis with reported grams is still AI');
+    assert.equal(isAiInvolvedItem({ source: 'ai-photo' }), true);
+    assert.equal(isAiInvolvedItem({ source: 'catalog', aiEngine: 'gemini-3.8-flash' }), true);
+    assert.equal(isAiInvolvedItem({ source: 'catalog' }), false);
+    assert.equal(isAiInvolvedItem({ source: 'manual' }), false);
+    assert.equal(isAiInvolvedItem(null), false);
+  });
+});
+
+describe('AI routes load only the diary days they use', () => {
+  it('photo-only analysis: recent history references are kept, older days are not loaded; the meal day is', async () => {
+    const user = await makeUser();
+    const day = (n: number) => new Date(Date.now() - n * 86_400_000).toLocaleDateString('en-CA', { timeZone: 'Asia/Jerusalem' });
+    const item = (id: string, name: string) => ({ id, name, unitLabel: 'גרם', quantity: 100, grams: 100, source: 'catalog' as const, per100g: { calories: 120, protein: 10, carbs: 10, fat: 4 }, macros: { calories: 120, protein: 10, carbs: 10, fat: 4 } });
+    await store.updateTraineeAtomic(user.id, (t) => ({
+      ...t,
+      logs: {
+        ...t.logs,
+        [day(5)]: { date: day(5), dayType: 'workout', waterCups: 0, waterGoal: 12, meals: { [slotId]: { mealSlotId: slotId, updatedAt: '', items: [item('r1', 'גבינת קוטג׳ טרייה')] } } } as any,
+        [day(40)]: { date: day(40), dayType: 'workout', waterCups: 0, waterGoal: 12, meals: { [slotId]: { mealSlotId: slotId, updatedAt: '', items: [item('o1', 'חומוס ישן מאוד')] } } } as any,
+      },
+    }));
+    geminiItems = [{ name: 'קוטג׳', grams: 100, calories: 95 }];
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', imageDataUrls: [`data:image/png;base64,${png}`] }));
+    assert.equal(res.status, 200);
+    const prompt = textOf(lastRequest());
+    assert.match(prompt, /גבינת קוטג׳ טרייה/, 'a food logged 5 days ago is offered as a reference');
+    assert.doesNotMatch(prompt, /חומוס ישן מאוד/, 'a day outside the 21-day window is not loaded');
+  });
+});
+
+describe('slim AI context row (get_trainee_ai_context) maps to what the AI route needs', () => {
+  it('prompt context, coach access and the meal day survive; nothing else is invented', async () => {
+    const { mapRowToTrainee } = await import('../supabase');
+    const { buildCompactAnalyzeContext } = await import('../aiTraineeContext');
+    const { canCoachAccessTrainee } = await import('../serverStore');
+    // Exactly the shape the SQL function returns (see dbFunctions.test.ts).
+    const t = mapRowToTrainee({
+      id: 't1', name: 'AI Trainee', status: 'active', goal: 'cut', current_weight: 80, target_weight: 72,
+      onboarding: { dietaryPreferences: ['טבעוני'] }, coach_ai_notes: '', ai_learned_preferences: [],
+      primary_coach_id: 'coach-1', shared_coach_ids: [], group_id: null,
+      logs: {
+        '2026-12-18': { date: '2026-12-18', meals: { b: { mealSlotId: 'b', items: [{ id: 'x', name: 'ביצה' }], updatedAt: '' } } },
+        __profile_meta: { coachAiNotes: 'בלי חזיר', aiLearnedPreferences: ['חלב סויה'], sharedCoachIds: ['coach-2'] },
+      },
+    });
+    const ctx = buildCompactAnalyzeContext(t);
+    assert.match(ctx, /טבעוני/);
+    assert.match(ctx, /בלי חזיר/);
+    assert.match(ctx, /חלב סויה/);
+    assert.equal(canCoachAccessTrainee({ id: 'coach-2', role: 'coach' } as never, t), true);
+    assert.equal(canCoachAccessTrainee({ id: 'coach-9', role: 'coach' } as never, t), false);
+    assert.equal(t.logs['2026-12-18'].meals.b.items[0].name, 'ביצה');
+    assert.equal(t.password, '');
+    assert.deepEqual(t.savedMeals ?? [], []);
+  });
+});
+
+describe('weight with bones / peel: one-tap toggle, only when the user gave the grams', () => {
+  const bone = { inedible: { part: 'עצמות', edibleFraction: 0.6, included: true } };
+  it('app route: reported grams with bones are scaled and keep the toggle; an estimated weight loses it', async () => {
+    const user = await makeUser();
+    geminiItems = [
+      { name: 'כנפיים ברוטב הבית', grams: 300, calories: 600, protein: 60, carbs: 0, fat: 39, raw: bone },
+      { name: 'שוקיים בתנור', grams: 200, calories: 400, protein: 40, carbs: 0, fat: 26, raw: { ...bone, inputConfidence: 'visual-estimate', fromUserText: false } },
+    ];
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: '300 גרם כנפיים ושוקיים' }));
+    assert.equal(res.status, 200);
+    const items = ((await res.json()) as { items: LoggedFoodItem[] }).items;
+    const w = items.find((x) => x.name === 'כנפיים ברוטב הבית')!;
+    assert.equal(w.grams, 300);
+    assert.deepEqual(w.inedible, { part: 'עצמות', edibleFraction: 0.6, included: true });
+    assert.equal(w.macros.calories, 360, 'counted as weighed with bones');
+    const d = items.find((x) => x.name === 'שוקיים בתנור')!;
+    assert.equal(d.inedible, undefined);
+    assert.equal(d.macros.calories, 400);
+  });
+
+  it('the correction prompt shows edible per100g, so an echoed item is not scaled twice', async () => {
+    const user = await makeUser();
+    const base: LoggedFoodItem = {
+      id: 'b1', name: 'כנפיים ברוטב הבית', unitLabel: '300 גרם', quantity: 1, grams: 300, source: 'ai-text', inputConfidence: 'reported',
+      per100g: { calories: 120, protein: 12, carbs: 0, fat: 7.8 }, macros: { calories: 360, protein: 36, carbs: 0, fat: 23.4 },
+      inedible: { part: 'עצמות', edibleFraction: 0.6, included: true },
+    };
+    geminiItems = [{ name: 'כנפיים ברוטב הבית', grams: 300, calories: 600, protein: 60, carbs: 0, fat: 39, raw: bone }];
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'adjust-meal', adjustmentPrompt: 'הרוטב היה חריף', baseItems: [base] }));
+    assert.equal(res.status, 200);
+    const prompt = lastRequest().map((p) => ('text' in p ? p.text : '')).join('\n');
+    assert.match(prompt, /"per100g":\{"calories":200/);
+    assert.match(prompt, /inedible/);
+    const items = ((await res.json()) as { items: LoggedFoodItem[] }).items;
+    assert.equal(items[0].macros.calories, 360);
+  });
+
+  it('agent: analyze shows the weight basis, commit stores the toggle', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'כנפיים ברוטב הבית', grams: 300, calories: 600, protein: 60, carbs: 0, fat: 39, raw: bone }];
+    const an = await call(user.token, 'analyze_meal', { text: '300 גרם כנפיים' });
+    assert.equal(an.isError, false, an.raw);
+    const v = (an.data!.items as Array<{ weighed?: string; calories: number }>)[0];
+    assert.equal(v.weighed, 'עם עצמות');
+    assert.equal(v.calories, 360);
+    await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const stored = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId].items[0];
+    assert.deepEqual(stored.inedible, { part: 'עצמות', edibleFraction: 0.6, included: true });
+    assert.equal(stored.macros.calories, 360);
+  });
+});
+
+describe('composition variant (skin / drained) reaches the app, the agent and the diary', () => {
+  const skin = { variantAlternative: { currentLabel: 'עם עור', otherLabel: 'בלי עור', per100g: { calories: 180, protein: 26, carbs: 0, fat: 8.5 } } };
+  it('app route keeps it; with bones it is scaled to the weight as weighed like the item', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'פרגיות על האש מיוחדות', grams: 200, calories: 460, protein: 48, carbs: 0, fat: 30,
+      raw: { ...skin, inedible: { part: 'עצמות', edibleFraction: 0.75, included: true } } }];
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: '200 גרם פרגיות' }));
+    assert.equal(res.status, 200);
+    const it0 = ((await res.json()) as { items: LoggedFoodItem[] }).items[0];
+    assert.equal(it0.macros.calories, 346, '230 x 0.75 = 173 per 100 g as weighed');
+    assert.deepEqual(it0.variantAlternative?.per100g.calories, 135);
+    assert.equal(it0.variantAlternative?.currentLabel, 'עם עור');
+  });
+
+  it('agent sees the variant and the commit stores it', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'טונה בקופסה', grams: 100, calories: 190, protein: 27, carbs: 0, fat: 9,
+      raw: { variantAlternative: { currentLabel: 'בשמן', otherLabel: 'מסוננת', per100g: { calories: 130, protein: 28, carbs: 0, fat: 2 } } } }];
+    const an = await call(user.token, 'analyze_meal', { text: 'קופסת טונה' });
+    assert.equal(an.isError, false, an.raw);
+    const v = (an.data!.items as Array<{ variant?: string; variant_other?: string }>)[0];
+    assert.equal(v.variant, 'בשמן');
+    assert.equal(v.variant_other, 'מסוננת');
+    await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const stored = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId].items[0];
+    assert.equal(stored.variantAlternative?.otherLabel, 'מסוננת');
+  });
+});
+
+describe('proposal tokens: compressed, old tokens still valid, length checked before handing one out', () => {
+  it('a compressed token round-trips, an uncompressed (older) one still verifies, a tampered one does not', async () => {
+    const { signScopedBlob, verifyScopedBlob } = await import('@/lib/serverAuth');
+    const data = { items: Array.from({ length: 30 }, (_, i) => ({ n: `אורז לבן מבושל ${i}`, vr: 'נראית מנה בגודל בינוני על צלחת לבנה' })) };
+    const z = signScopedBlob('t-scope', data, 60, { compress: true });
+    const plain = signScopedBlob('t-scope', data, 60);
+    assert.ok(z.startsWith('z~'));
+    assert.ok(z.length * 3 < plain.length, `compressed ${z.length} vs plain ${plain.length}`);
+    assert.deepEqual(verifyScopedBlob('t-scope', z), data);
+    assert.deepEqual(verifyScopedBlob('t-scope', plain), data);
+    assert.equal(verifyScopedBlob('other-scope', z), null);
+    assert.equal(verifyScopedBlob('t-scope', `${z.slice(0, -3)}abc`), null);
+  });
+
+  it('analyze_meal answers with a compressed analysis_id that commit accepts', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'סלט ירקות', grams: 200, calories: 120, raw: { visualReason: 'קערה גדולה של ירקות חתוכים' } }];
+    const an = await call(user.token, 'analyze_meal', { text: 'סלט' });
+    assert.ok(String(an.data!.analysis_id).startsWith('z~'));
+    const c = await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    assert.equal(c.isError, false, c.raw);
   });
 });

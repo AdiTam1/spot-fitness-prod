@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { rehydrateLiteHistories } from '@/lib/mealHistoryLite';
 import {
   DEFAULT_TEMPLATES,
   stripLegacySeededRecommendedOptionsFromTemplate,
@@ -72,6 +73,7 @@ import {
   loadSingleTraineeFromSupabase,
   loadSingleTraineeOutcomeFromSupabase,
   loadSingleTraineeWindowOutcomeFromSupabase,
+  loadTraineeAiContextOutcomeFromSupabase,
   loadSingleTraineeWithVersionFromSupabase,
   loadStateFromSupabase,
   loadTraineeAccessStateFromSupabase,
@@ -736,6 +738,23 @@ export async function getSingleTraineeWindowFromServer(
   return full ? { ...full, logs: filterLogsToRange(full.logs, from, to) } : null;
 }
 
+/**
+ * The trainee as an AI meal analysis needs it: profile fields for the prompt and the access check, plus the diary
+ * days in [from, to]. READ ONLY: the row is incomplete (no password, templates, histories, saved meals...).
+ */
+export async function getTraineeAiContextFromServer(
+  traineeId: string,
+  from: string,
+  to: string
+): Promise<TraineeProfile | null> {
+  if (isSupabaseConfigured) {
+    const res = await loadTraineeAiContextOutcomeFromSupabase(traineeId, from, to);
+    if (res.dbUnavailable) throw new Error(res.dbError || 'DB unavailable');
+    return res.trainee;
+  }
+  return getSingleTraineeWindowFromServer(traineeId, from, to);
+}
+
 /** Texts of a trainee's saved meals for the semantic saved-meal search (see loadTraineeSavedMealTextsFromSupabase). */
 export async function getTraineeSavedMealTexts(traineeId: string): Promise<SavedMealText[] | null> {
   if (isSupabaseConfigured) return loadTraineeSavedMealTextsFromSupabase(traineeId);
@@ -1044,10 +1063,13 @@ async function persistUpdatedStateDiff(
     }
     if (!options.skipTrainees && next.trainees !== current.trainees) {
       // שליחת עדכון אך ורק לשורות המתאמנים שהשתנו בפועל (מונע דריסות צולבות ועומס מיותר)
-      const changedTrainees = next.trainees.filter((nt) => {
-        const ct = current.trainees.find((x) => x.id === nt.id);
-        return ct !== nt;
-      });
+      const changedTrainees = next.trainees
+        .filter((nt) => {
+          const ct = current.trainees.find((x) => x.id === nt.id);
+          return ct !== nt;
+        })
+        // same safety net as updateTraineeAtomic: a lite history never replaces the stored events
+        .map((nt) => rehydrateLiteHistories(current.trainees.find((x) => x.id === nt.id), nt));
       if (changedTrainees.length > 0) {
         tasks.push(saveTraineesToSupabase(changedTrainees));
       }
@@ -1171,10 +1193,12 @@ export async function updateTraineeAtomic(
       for (let attempt = 0; attempt < maxCasAttempts; attempt++) {
         const loaded = await loadSingleTraineeWithVersionFromSupabase(traineeId);
         if (!loaded) return { prev: null, next: null };
-        const updated = updater(loaded.trainee);
-        if (!updated || updated === loaded.trainee) {
+        const raw = updater(loaded.trainee);
+        if (!raw || raw === loaded.trainee) {
           return { prev: loaded.trainee, next: loaded.trainee };
         }
+        // A client may send back the lite history the sync gave it: never store that over the full events.
+        const updated = rehydrateLiteHistories(loaded.trainee, raw);
         const { conflicted, dbError } = await saveSingleTraineeCasToSupabase(
           updated,
           loaded.updatedAt
@@ -1197,10 +1221,11 @@ export async function updateTraineeAtomic(
       const current = await getServerDbState();
       const existing = current.trainees.find((t) => t.id === traineeId);
       if (!existing) return { prev: null, next: null };
-      const updated = updater(existing);
-      if (!updated || updated === existing) {
+      const raw = updater(existing);
+      if (!raw || raw === existing) {
         return { prev: existing, next: existing };
       }
+      const updated = rehydrateLiteHistories(existing, raw);
       const nextState: ServerDatabaseState = {
         ...current,
         trainees: current.trainees.map((t) => (t.id === traineeId ? updated : t)),
