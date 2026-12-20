@@ -1,5 +1,5 @@
 import { calculateMacrosForGrams, sumMacros } from '../data/israeliFoodCatalog';
-import { MAX_RECIPE_COMPONENT_GRAMS } from './itemLimits';
+import { MAX_RECIPE_COMPONENT_GRAMS, MAX_RECIPE_YIELD_GRAMS } from './itemLimits';
 import {
   FoodInputConfidence,
   LoggedFoodItem,
@@ -18,6 +18,16 @@ export function clampGrams(val: unknown, fallback = 100): number {
   const num = Number(val);
   if (!Number.isFinite(num) || num <= 0) return fallback;
   return Math.min(MAX_RECIPE_COMPONENT_GRAMS, Math.max(0.1, round1(num)));
+}
+
+/**
+ * The cooked weight of a whole home pot. Bounded by MAX_RECIPE_YIELD_GRAMS (the server's limit), not by the
+ * per-component limit of `clampGrams`: a 15 kg pot clamped to 10 kg made every plate 1.5x too high.
+ */
+export function clampYieldGrams(val: unknown, fallback = 100): number {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.min(MAX_RECIPE_YIELD_GRAMS, Math.max(0.1, round1(num)));
 }
 
 export function hasCompositeComponents(
@@ -242,7 +252,7 @@ export function computeYieldPortionDish(params: {
   source?: LoggedFoodItem['source'];
   sourcePresetId?: string;
 }): LoggedFoodItem {
-  const yieldG = clampGrams(params.cookedYieldGrams, 100);
+  const yieldG = clampYieldGrams(params.cookedYieldGrams, 100);
   const serveG = clampGrams(params.servingGrams, yieldG);
   const ratio = serveG / yieldG;
 

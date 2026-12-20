@@ -1030,6 +1030,61 @@ describe('MCP / app parity round (docs/MCP_UI_PARITY_SPEC.md)', () => {
     assert.equal(t.logs[back(1)].meals['slot-l'].photoDataUrl, undefined, 'base64 is never copied into the row');
   });
 
+  it('A1: a home-pot saved meal is logged as one plate of serving_grams, never as the whole pot', async () => {
+    const potDish = {
+      id: 'pot-d1', name: 'קציצות בסיר', unitLabel: 'מנה', quantity: 1, grams: 2200, source: 'manual',
+      macros: { calories: 3000, protein: 200, carbs: 100, fat: 180 },
+      components: [
+        { id: 'pot-r1', name: 'בשר טחון', unitLabel: 'גרם', quantity: 1, grams: 1500, source: 'manual', macros: { calories: 2500, protein: 180, carbs: 0, fat: 170 } },
+        { id: 'pot-r2', name: 'רוטב עגבניות', unitLabel: 'גרם', quantity: 1, grams: 700, source: 'manual', macros: { calories: 500, protein: 20, carbs: 100, fat: 10 } },
+      ],
+    };
+    await store.updateTraineeAtomic(traineeId, (t) => {
+      const logs = { ...t.logs };
+      if (logs[back(1)]) logs[back(1)] = { ...logs[back(1)], meals: {} };
+      return {
+        ...t,
+        logs,
+        savedMeals: [
+          { id: 'sm-pot', title: 'קציצות בסיר', presetKind: 'dish', recipeYieldGrams: 2000, items: [potDish] },
+          { id: 'sm-plain', title: 'ביצה קשה', items: [{ id: 'e1', name: 'ביצה', grams: 60, quantity: 60, unitLabel: 'גרם', source: 'manual', macros: { calories: 90, protein: 7, carbs: 1, fat: 6 } }] },
+        ],
+      } as never;
+    });
+
+    const found = await call(T.token, 'search_food', { query: 'קציצות' });
+    const sm = (found.data!.saved_meals as Record<string, any>[]).find((m) => m.saved_meal_id === 'sm-pot');
+    assert.ok(sm, found.raw.slice(0, 400));
+    assert.equal(sm.recipe_yield_grams, 2000);
+    assert.equal(sm.per_100g_cooked.calories, 150, 'whole pot 3000 kcal / 2000 g cooked');
+
+    const base = { saved_meal_id: 'sm-pot', date: back(1), meal_slot_id: 'slot-b' };
+    const missing = await call(T.token, 'log_saved_meal', { ...base, idempotency_key: key() });
+    assert.match(missing.text, /POT_NEEDS_SERVING_GRAMS/, missing.raw);
+    assert.match((await call(T.token, 'log_saved_meal', { ...base, servings: 2, idempotency_key: key() })).text, /INVALID_INPUT/);
+    assert.equal((await store.getSingleTraineeFromServer(traineeId))!.logs[back(1)]?.meals?.['slot-b'], undefined, 'nothing written');
+
+    const k1 = key();
+    const ok = await call(T.token, 'log_saved_meal', { ...base, serving_grams: 200, idempotency_key: k1 });
+    assert.equal(ok.isError, false, ok.raw);
+    const again = await call(T.token, 'log_saved_meal', { ...base, serving_grams: 200, idempotency_key: k1 });
+    assert.equal(again.data!.replayed, true);
+    const meal = (await store.getSingleTraineeFromServer(traineeId))!.logs[back(1)].meals['slot-b'];
+    assert.equal(meal.items.length, 1, 'one plate, the retry added nothing');
+    const plate = meal.items[0];
+    assert.equal(plate.grams, 200);
+    assert.equal(plate.macros.calories, 300, '200 / 2000 of the pot');
+    assert.equal(plate.sourcePresetId, 'sm-pot');
+    assert.equal(plate.components!.length, 2);
+    assert.ok(plate.components!.every((c) => c.id !== 'pot-r1' && c.id !== 'pot-r2'), 'fresh component ids');
+    assert.match(meal.history!.at(-1)!.summary || meal.history![0].summary || '', /מנת צלחת \(200g\)/);
+
+    assert.match((await call(T.token, 'log_saved_meal', { saved_meal_id: 'sm-plain', date: back(1), meal_slot_id: 'slot-l', serving_grams: 100, idempotency_key: key() })).text, /INVALID_INPUT/);
+    const plain = await call(T.token, 'log_saved_meal', { saved_meal_id: 'sm-plain', date: back(1), meal_slot_id: 'slot-l', servings: 2, idempotency_key: key() });
+    assert.equal(plain.isError, false, plain.raw);
+    assert.equal((await store.getSingleTraineeFromServer(traineeId))!.logs[back(1)].meals['slot-l'].items[0].grams, 120);
+  });
+
   it('9: log_water follows the coach window and can fix a past day with mode set', async () => {
     await reset({ blockedDates: [back(2)] });
     const set = await call(T.token, 'log_water', { idempotency_key: key(), date: back(1), mode: 'set', amount_ml: 1500 });

@@ -52,6 +52,7 @@ import { computePer100gFromServing } from '@/lib/customFoods';
 import {
   clampGrams,
   cloneFoodItemWithFreshIds,
+  clampYieldGrams,
   computeYieldPortionDish,
   groupItemsAsCompositeDish,
   hasCompositeComponents,
@@ -59,6 +60,8 @@ import {
   scaleSimpleFoodItemGrams,
   stripNestedComponents,
 } from '@/lib/compositeDishes';
+import { buildItemsFromSavedMeal, isPotPreset, potPlateSummaryHe, potRawIngredients } from '@/lib/savedMealLog';
+import { PotPortionModal } from './PotPortionModal';
 import {
   buildQuotedTargetsFromSelectedIds,
   countUnreadChatMessages,
@@ -233,6 +236,8 @@ export function SavedMealsLibraryTab({
 
   // מצבי פעולה פר-מנה
   const [adjustingPresetId, setAdjustingPresetId] = useState<string | null>(null);
+  /** home pot waiting for its plate weight (PotPortionModal) */
+  const [potPromptPreset, setPotPromptPreset] = useState<SavedMealPreset | null>(null);
   const [adjustPrompt, setAdjustPrompt] = useState('');
   const [adjustLoading, setAdjustLoading] = useState(false);
   const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
@@ -387,22 +392,12 @@ export function SavedMealsLibraryTab({
     items: LoggedFoodItem[],
     preset?: SavedMealPreset
   ): LoggedFoodItem[] => {
-    const baseList =
-      preset?.presetKind === 'dish' && items.length > 1
-        ? [
-            groupItemsAsCompositeDish(items, preset.title, {
-              sourcePresetId: preset.id,
-            }),
-          ]
-        : items;
-    return baseList.map((it) =>
-      cloneFoodItemWithFreshIds(it, 'preset', {
-        ...(preset?.id ? { sourcePresetId: preset.id } : {}),
-        ...(preset?.recipeYieldGrams && hasCompositeComponents(it)
-          ? { recipeYieldGrams: preset.recipeYieldGrams }
-          : {}),
-      })
-    );
+    if (preset) {
+      // A home pot never goes through here: its callers open the plate-weight prompt (PotPortionModal) first.
+      const res = buildItemsFromSavedMeal({ ...preset, items }, { idPrefix: 'preset' });
+      return res.ok ? res.items : [];
+    }
+    return items.map((it) => cloneFoodItemWithFreshIds(it, 'preset'));
   };
 
   const getSelectedIdsForPreset = (preset: SavedMealPreset): Set<string> => {
@@ -477,6 +472,11 @@ export function SavedMealsLibraryTab({
   };
 
   const handleUsePresetExact = async (preset: SavedMealPreset) => {
+    if (isPotPreset(preset)) {
+      // Adding a home pot as is would log the whole raw pot: ask for the plate weight instead.
+      setPotPromptPreset(preset);
+      return;
+    }
     onAddItemsToMeal(
       cloneItemsForLog(preset.items, preset),
       preset.photoDataUrl || preset.photoDataUrls?.[0]
@@ -520,25 +520,11 @@ export function SavedMealsLibraryTab({
     preset: SavedMealPreset,
     servingGrams: number
   ) => {
-    if (!preset.recipeYieldGrams || preset.recipeYieldGrams <= 0) return;
-    const rawIngredients = preset.items.flatMap((it) =>
-      hasCompositeComponents(it)
-        ? it.components!.map(stripNestedComponents)
-        : [stripNestedComponents(it)]
-    );
-    if (rawIngredients.length === 0) return;
-
-    const dish = computeYieldPortionDish({
-      title: preset.title,
-      rawIngredients,
-      cookedYieldGrams: preset.recipeYieldGrams,
-      servingGrams,
-      source: 'manual',
-      sourcePresetId: preset.id,
-    });
-    onAddItemsToMeal([dish], preset.photoDataUrl || preset.photoDataUrls?.[0]);
+    const res = buildItemsFromSavedMeal(preset, { idPrefix: 'pot', servingGrams });
+    if (!res.ok) return;
+    onAddItemsToMeal(res.items, preset.photoDataUrl || preset.photoDataUrls?.[0]);
     setFeedbackBanner({
-      msg: `נוספה מנת צלחת (${Math.round(servingGrams)}g) מתוך הסיר "${preset.title}"`,
+      msg: potPlateSummaryHe(preset.title, res.potPlateGrams ?? servingGrams),
     });
     if (onSavedMealAction) {
       await onSavedMealAction({ op: 'increment-use', presetId: preset.id });
@@ -635,7 +621,7 @@ export function SavedMealsLibraryTab({
       newDishTitle.trim()
     );
     if (yieldParsed) {
-      compositeDish.recipeYieldGrams = clampGrams(yieldParsed, 900);
+      compositeDish.recipeYieldGrams = clampYieldGrams(yieldParsed, 900);
     }
 
     setBusyId('new-dish');
@@ -645,7 +631,7 @@ export function SavedMealsLibraryTab({
         preset: {
           title: newDishTitle.trim(),
           presetKind: 'dish',
-          ...(yieldParsed ? { recipeYieldGrams: clampGrams(yieldParsed, 900) } : {}),
+          ...(yieldParsed ? { recipeYieldGrams: clampYieldGrams(yieldParsed, 900) } : {}),
           items: [compositeDish],
           isFavorite: false,
           isPinned: false,
@@ -2220,11 +2206,7 @@ export function SavedMealsLibraryTab({
                     const plateGrams = clampGrams(parseOptionalDecimal(plateGramsRaw) ?? 200, 200);
                     const previewPlate = computeYieldPortionDish({
                       title: preset.title,
-                      rawIngredients: preset.items.flatMap((it) =>
-                        hasCompositeComponents(it)
-                          ? it.components!.map(stripNestedComponents)
-                          : [stripNestedComponents(it)]
-                      ),
+                      rawIngredients: potRawIngredients(preset),
                       cookedYieldGrams: preset.recipeYieldGrams,
                       servingGrams: plateGrams,
                     });
@@ -2288,9 +2270,11 @@ export function SavedMealsLibraryTab({
                       }}
                     >
                       <Plus size={12} />
-                      <span>הוסף הכל</span>
+                      <span>{isPotPreset(preset) ? 'הוסף מנת צלחת' : 'הוסף הכל'}</span>
                     </button>
 
+                    {/* Picking some raw ingredients of a home pot has no meaning: a pot is logged by plate weight. */}
+                    {!isPotPreset(preset) && (
                     <button
                       type="button"
                       onClick={() => void handleUsePickedFromPreset(preset)}
@@ -2309,6 +2293,7 @@ export function SavedMealsLibraryTab({
                       <Check size={12} />
                       <span>הוסף נבחרים ({countSelectedTopForPreset(preset)})</span>
                     </button>
+                    )}
 
                     <button
                       type="button"
@@ -3019,6 +3004,16 @@ export function SavedMealsLibraryTab({
         }}
         zIndex={360}
         alt="תמונה מצ׳אט מנה שמורה"
+      />
+
+      <PotPortionModal
+        preset={potPromptPreset}
+        onClose={() => setPotPromptPreset(null)}
+        onConfirm={(_, grams) => {
+          const p = potPromptPreset;
+          setPotPromptPreset(null);
+          if (p) void handleUsePotYieldPortion(p, grams);
+        }}
       />
     </div>
   );

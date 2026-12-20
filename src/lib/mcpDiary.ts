@@ -29,7 +29,7 @@ import { getCardioSessions } from '@/lib/cardio';
 import { applyWeighIn, getWeightForDate } from '@/lib/weightHistory';
 import { stepsDayForAgent } from '@/lib/mcpSteps';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
-import { cloneFoodItemWithFreshIds, groupItemsAsCompositeDish, scaleCompositeDishByFactor } from '@/lib/compositeDishes';
+import { buildItemsFromSavedMeal, isPotPreset, potPlateSummaryHe } from '@/lib/savedMealLog';
 import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL } from '@/lib/itemLimits';
 import { fetchFoodCatalogItemByIdSql, recordUserFoodHistorySql } from '@/lib/supabase';
 import { getDisplayBrandForFood } from '@/lib/foodBrands';
@@ -75,6 +75,7 @@ export type DiaryErrorCode =
   | 'NOT_OPEN'
   | 'NOT_ENABLED_ON_DEVICE'
   | 'MEAL_FULL'
+  | 'POT_NEEDS_SERVING_GRAMS'
   | 'IDEMPOTENCY_CONFLICT'
   | 'MEAL_CHANGED'
   | 'UNAVAILABLE';
@@ -321,6 +322,14 @@ export async function getRangeSummaryForAgent(
   };
 }
 
+/** Per 100 g of the cooked pot: whole-pot totals / cooked yield. */
+function per100CookedOf(p: SavedMealPreset): MacroTargets {
+  const t = totalsOf(p.items);
+  const f = 100 / Math.max(1, Number(p.recipeYieldGrams) || 1);
+  const r1 = (v: number) => Math.round(v * f * 10) / 10;
+  return { calories: Math.round(t.calories * f), protein: r1(t.protein), carbs: r1(t.carbs), fat: r1(t.fat) };
+}
+
 /** A saved meal (the trainee's own preset) as search_food returns it; log it with log_saved_meal. */
 function projectSavedMeal(p: SavedMealPreset, score: number, match: string) {
   return {
@@ -330,6 +339,10 @@ function projectSavedMeal(p: SavedMealPreset, score: number, match: string) {
     items: p.items.slice(0, 12).map((i) => ({ name: safeText(i.name, 60), grams: Math.round(Number(i.grams) || 0) })),
     items_count: p.items.length,
     totals: totalsOf(p.items),
+    // A home pot: items/totals are the RAW ingredients of the WHOLE pot; log a plate with serving_grams.
+    ...(isPotPreset(p)
+      ? { recipe_yield_grams: Math.round(Number(p.recipeYieldGrams)), per_100g_cooked: per100CookedOf(p) }
+      : {}),
     score: Math.round(score * 100) / 100,
     match,
   };
@@ -505,7 +518,7 @@ export async function searchFoodForAgent(
       : presets
           .filter((p) => !shown.has(p.id))
           .slice(0, MAX_OTHER_SAVED_MEALS)
-          .map((p) => ({ saved_meal_id: p.id, title: safeText(p.title, 70) }));
+          .map((p) => ({ saved_meal_id: p.id, title: safeText(p.title, 70), ...(isPotPreset(p) ? { recipe_yield_grams: Math.round(Number(p.recipeYieldGrams)) } : {}) }));
     return {
       ok: true as const,
       results: [...customOut, ...catalogItems.map(projectCatalogItem)].slice(0, limit),
@@ -882,11 +895,12 @@ export async function addFoodItemForAgent(
 /**
  * Logs one of the trainee's saved meals (presets) into a meal, the way the app's "add saved meal" button does: a dish
  * preset with several items becomes one composite dish, a meal preset adds its items; every item gets fresh ids and keeps
- * `sourcePresetId`. `servings` scales the whole preset (0.25-5).
+ * `sourcePresetId`. `servings` scales the whole preset (0.25-5). A home pot (`recipeYieldGrams`) is logged as one plate
+ * of `serving_grams` (required; `servings` refused), like the app's plate-weight prompt (src/lib/savedMealLog.ts).
  */
 export async function logSavedMealForAgent(
   traineeId: string,
-  input: { saved_meal_id: string; date?: string; meal_slot_id: string; servings?: number; meal_time?: string; idempotency_key: string },
+  input: { saved_meal_id: string; date?: string; meal_slot_id: string; servings?: number; serving_grams?: number; meal_time?: string; idempotency_key: string },
   ctx: AgentCallContext,
   now: Date = new Date()
 ) {
@@ -896,8 +910,12 @@ export async function logSavedMealForAgent(
   if (!slotId || !presetId) return fail('INVALID_INPUT', 'saved_meal_id (from search_food.saved_meals) and meal_slot_id (from get_day.slots) are required');
   const servings = input.servings === undefined ? 1 : Number(input.servings);
   if (!Number.isFinite(servings) || servings < 0.25 || servings > 5) return fail('INVALID_INPUT', 'servings must be between 0.25 and 5');
+  const servingGrams = input.serving_grams === undefined ? undefined : Number(input.serving_grams);
+  if (servingGrams !== undefined && (!Number.isFinite(servingGrams) || servingGrams < 1 || servingGrams > MAX_ITEM_GRAMS)) {
+    return fail('INVALID_INPUT', `serving_grams must be between 1 and ${MAX_ITEM_GRAMS}`);
+  }
   if (input.meal_time !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(input.meal_time)) return fail('INVALID_INPUT', 'meal_time must be HH:MM');
-  const action = `mcp.log_saved_meal:${fingerprint([date, slotId, presetId, servings, input.meal_time ?? ''])}`;
+  const action = `mcp.log_saved_meal:${fingerprint([date, slotId, presetId, servings, servingGrams ?? '', input.meal_time ?? ''])}`;
   return agentWrite<{ date: string; meal_slot_id: string; saved_meal_id: string; added: ReturnType<typeof projectItem>[]; slot_totals: MacroTargets; day_consumed: MacroTargets; photo_copied?: boolean; replayed: boolean }>(
     traineeId,
     ctx,
@@ -923,15 +941,26 @@ export async function logSavedMealForAgent(
         const existing = day.meals?.[slotId];
         const { isOrphan } = resolveTraineeMealSlotForEditing(t, slotId, { date, dayType: day.dayType });
         if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee on that date (see get_day.slots for the same date)');
-        const source =
-          preset.presetKind === 'dish' && preset.items.length > 1
-            ? [groupItemsAsCompositeDish(preset.items, preset.title, { sourcePresetId: preset.id })]
-            : preset.items;
-        const added = source.map((it) => {
-          const cloned = cloneFoodItemWithFreshIds(it, 'mcp-pre', { sourcePresetId: preset.id });
-          const scaled = servings === 1 ? cloned : scaleCompositeDishByFactor(cloned, servings);
-          return { ...scaled, ...(input.meal_time ? { itemTime: input.meal_time } : {}) } as LoggedFoodItem;
+        const built = buildItemsFromSavedMeal(preset, {
+          idPrefix: 'mcp-pre',
+          ...(input.servings !== undefined ? { servings } : {}),
+          ...(servingGrams !== undefined ? { servingGrams } : {}),
         });
+        if (!built.ok) {
+          const yieldG = Math.round(Number(preset.recipeYieldGrams) || 0);
+          const title = safeText(preset.title, 60);
+          if (built.error === 'POT_NEEDS_SERVING_GRAMS') {
+            return fail('POT_NEEDS_SERVING_GRAMS', `"${title}" is a home pot (whole cooked pot ${yieldG} g; its items are the raw ingredients of the whole pot). Ask the user how many grams were on the plate and pass serving_grams. Nothing was logged.`, { recipe_yield_grams: yieldG });
+          }
+          if (built.error === 'SERVINGS_NOT_FOR_POT') {
+            return fail('INVALID_INPUT', `"${title}" is a home pot: log a plate with serving_grams (grams on the plate), not servings`);
+          }
+          if (built.error === 'SERVING_GRAMS_NOT_FOR_POT') {
+            return fail('INVALID_INPUT', 'serving_grams is only for a home-pot saved meal (search_food shows recipe_yield_grams); use servings for this one');
+          }
+          return fail('NOT_FOUND', 'No such saved meal (use search_food and its saved_meals)');
+        }
+        const added = built.items.map((it) => ({ ...it, ...(input.meal_time ? { itemTime: input.meal_time } : {}) }) as LoggedFoodItem);
         const prevItems = existing?.items || [];
         if (prevItems.length + added.length > MAX_ITEMS_PER_MEAL) return fail('MEAL_FULL', 'This meal would exceed the maximum number of items');
         const nextItems = clampLoggedItems([...prevItems, ...added]);
@@ -940,7 +969,10 @@ export async function logSavedMealForAgent(
           actorId: t.id,
           actorName: t.name,
           actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
-          summary: `נוספה ארוחה שמורה דרך סוכן AI: ${safeText(preset.title, 60)}${servings !== 1 ? ` x${servings}` : ''}`,
+          summary:
+            built.potPlateGrams !== undefined
+              ? `${potPlateSummaryHe(safeText(preset.title, 60), built.potPlateGrams)} (דרך סוכן AI)`
+              : `נוספה ארוחה שמורה דרך סוכן AI: ${safeText(preset.title, 60)}${servings !== 1 ? ` x${servings}` : ''}`,
         });
         // Like the app: the saved meal's photo goes to a meal that has none. Only a stored-media URL:
         // an old inline (data:) photo would copy base64 into the trainee row and cost FOT on every read.

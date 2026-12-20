@@ -1,6 +1,6 @@
 # Dishes: grouping, ungrouping, home-pot recipes, saved meals (app + MCP)
 
-Status: spec, not implemented. Written 2026-12-20 from a code read of the current branch (file:line references are
+Status: A1 and A2 implemented (2026-12-20, see GAPS H59); the rest not implemented. Written 2026-12-20 from a code read of the current branch (file:line references are
 from that read; re-check them before editing). Owner decisions are marked **DECISION**.
 
 Question that started it: "Can I pick items (challah, ketchup, cheese) and combine them into one dish (toast), in the
@@ -38,7 +38,13 @@ Same as docs/MCP_UI_PARITY_SPEC.md "Ground rules for every item", in short:
 
 ## A. Bugs (data correctness first)
 
-### A1. A home-pot saved meal is logged as the WHOLE pot (HIGH, silent over-count)
+### A1. A home-pot saved meal is logged as the WHOLE pot (HIGH, silent over-count) — DONE
+
+Implemented as below with these choices: the plate-weight prompt has no pre-filled number (owner decision 1:
+"always ask"; the drawer has no diary history to pre-fill the last plate weight from); in the library "הוסף הכל"
+becomes "הוסף מנת צלחת" for a pot and "הוסף נבחרים" is hidden (picking raw ingredients of a pot has no meaning);
+"sync back to saved meal" is refused for a pot plate (it overwrote the recipe with one plate). The `pickedIds` option
+was not needed.
 
 **Now.** Only one path asks for the plate weight: the pot widget in the saved-meals library
 (`handleUsePotYieldPortion`, src/components/SavedMealsLibraryTab.tsx:519). Every other path logs the preset's items
@@ -75,7 +81,7 @@ the preset is a pot (`projectSavedMeal`, mcpDiary.ts:325, has no yield field).
 `serving_grams` → error and nothing written; with it → one dish whose grams = serving_grams and macros =
 pot macros × serving/yield. Replay with the same key adds nothing.
 
-### A2. Pot yield silently capped at 10 kg in the math (LOW, rare)
+### A2. Pot yield silently capped at 10 kg in the math (LOW, rare) — DONE
 
 **Now.** `clampGrams` caps at `MAX_RECIPE_COMPONENT_GRAMS` (10,000; src/lib/itemLimits.ts:26). It is used for the
 pot's cooked yield in `computeYieldPortionDish` (compositeDishes.ts:245) and when creating a pot dish

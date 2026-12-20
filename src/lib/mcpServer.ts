@@ -541,13 +541,14 @@ function registerDiaryTools(
       {
         title: 'Log one of the user\'s saved meals',
         description:
-          'Add one of the user\'s saved meals (saved_meal_id from search_food.saved_meals or other_saved_meals) to a meal slot, like the app\'s "add saved meal" button: a saved dish becomes one composite item, a saved meal adds all its items. servings scales it (0.5 = half). Prefer this over add_food_item and analyze_meal whenever a saved meal fits: it has the user\'s own foods and portions. Confirm the saved meal, portion and meal with the user first; the change is added to the meal history.',
+          'Add one of the user\'s saved meals (saved_meal_id from search_food.saved_meals or other_saved_meals) to a meal slot, like the app\'s "add saved meal" button: a saved dish becomes one composite item, a saved meal adds all its items. servings scales it (0.5 = half). A home pot (search_food shows recipe_yield_grams: its items are the raw ingredients of the WHOLE pot) is logged as one plate: ask how many grams were on the plate and pass serving_grams (servings is refused); without it nothing is logged (POT_NEEDS_SERVING_GRAMS). Prefer this over add_food_item and analyze_meal whenever a saved meal fits: it has the user\'s own foods and portions. Confirm the saved meal, portion and meal with the user first; the change is added to the meal history.',
         inputSchema: {
           saved_meal_id: z.string().min(1).max(60).describe('saved_meal_id from search_food.saved_meals or other_saved_meals'),
           meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots'),
           idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC), old_date_confirm_token: OLD_DATE_TOKEN,
           date: z.string().optional().describe(DATE_DESC),
-          servings: z.number().min(0.25).max(5).optional().describe('Portion of the saved meal (default 1)'),
+          servings: z.number().min(0.25).max(5).optional().describe('Portion of the saved meal (default 1). Not for a home pot'),
+          serving_grams: z.number().min(1).max(MAX_ITEM_GRAMS).optional().describe('Home pot only (recipe_yield_grams in search_food): grams on the plate, as eaten'),
           meal_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional().describe('HH:MM it was eaten'),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
