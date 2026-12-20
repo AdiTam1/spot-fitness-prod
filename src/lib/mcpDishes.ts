@@ -4,12 +4,12 @@
  * one meal-history entry. The item-list logic is the app's own (src/lib/compositeDishes.ts), not a second copy.
  */
 import type { AgentCallContext } from '@/lib/mcpGuard';
-import { agentWrite, dayTotalsAll, fail, fingerprint, projectItem, safeText, totalsOf, type DiaryFail } from '@/lib/mcpDiary';
+import { agentWrite, dayTotalsAll, dishEditFail, fail, fingerprint, projectItem, safeText, totalsOf } from '@/lib/mcpDiary';
 import { israelDateKey } from '@/lib/mcpWater';
 import { AGENT_DEVICE_ID, appendMealHistoryEntry, dismissCoachMealAlerts } from '@/lib/mealHistory';
 import { acknowledgeCoachEdits, coachEditGate, unseenCoachEdits } from '@/lib/mcpCoachEdits';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
-import { groupSelectedInMeal, ungroupDishInMeal, type DishEditError, type DishEditResult } from '@/lib/compositeDishes';
+import { groupSelectedInMeal, ungroupDishInMeal, type DishEditResult } from '@/lib/compositeDishes';
 import type { DailyLog, LoggedFoodItem, LoggedMealEntry, MacroTargets, TraineeProfile } from '@/types/nutrition';
 
 export const MAX_GROUP_ITEMS = 20;
@@ -22,25 +22,6 @@ export function projectDish(it: LoggedFoodItem) {
   };
 }
 
-export function dishEditFail(error: DishEditError, id?: string): DiaryFail {
-  const ref = id ? ` (${safeText(id, 80)})` : '';
-  switch (error) {
-    case 'NOT_FOUND':
-      return fail('NOT_FOUND', `Item not in this meal${ref}: use the ids from get_day for the same date and meal`);
-    case 'NOT_TOP_LEVEL':
-      return fail('INVALID_INPUT', `That id is a component inside a dish${ref}, not a top-level item of the meal. Split the dish first (ungroup_food_item) or use component_path`);
-    case 'NOT_A_DISH':
-      return fail('INVALID_INPUT', `That item is not a dish${ref}: it has no components`);
-    case 'TOO_FEW':
-      return fail('INVALID_INPUT', 'Give at least two different items');
-    case 'DUPLICATE':
-      return fail('INVALID_INPUT', 'An id is given twice');
-    case 'POT_PLATE':
-      return fail('INVALID_INPUT', `That dish is a plate from a home pot${ref}: its parts are raw-pot proportions, so it cannot be split or added to. Edit the plate's grams instead`);
-    case 'DISH_NOT_ALLOWED':
-      return fail('INVALID_INPUT', `That item is itself a dish${ref}: only plain items can be added into a dish`);
-  }
-}
 
 type DishWriteResult = {
   date: string;

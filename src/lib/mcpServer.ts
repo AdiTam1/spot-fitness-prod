@@ -513,7 +513,7 @@ function registerDiaryTools(
       {
         title: 'Add a food item to a meal',
         description:
-          'Add ONE food item to a meal slot (today or a past date; more than 14 days back needs the user\'s confirmation: OLD_DATE_CONFIRM). One food per call: never merge several foods into one item or sum their grams or values yourself; a meal of several foods is several calls, or analyze_meal. Which tool: a saved meal of the user fits (search_food.saved_meals or other_saved_meals) -> log_saved_meal, not this; a whole meal described in free text or a photo, or a dish without known grams -> analyze_meal then commit_ai_analysis; one known food with grams -> this tool, with catalog_id from search_food (the server computes the macros); name + per_100g only when nothing in search_food fits. To change an item already logged use update_food_item, not remove + add. Confirm the food, grams and meal with the user first. Undo-able from the meal history. A routing_hint in the result means a better tool fitted: follow its message.',
+          'Add ONE food item to a meal slot (today or a past date; more than 14 days back needs the user\'s confirmation: OLD_DATE_CONFIRM). One food per call: never merge several foods into one item or sum their grams or values yourself; a meal of several foods is several calls, or analyze_meal. Which tool: a saved meal of the user fits (search_food.saved_meals or other_saved_meals) -> log_saved_meal, not this; a whole meal described in free text or a photo, or a dish without known grams -> analyze_meal then commit_ai_analysis; one known food with grams -> this tool, with catalog_id from search_food (the server computes the macros); name + per_100g only when nothing in search_food fits. To change an item already logged use update_food_item, not remove + add. A part of a dish already logged (e.g. butter in the toast): into_dish_item_id = the dish id. Several logged foods that are one dish: group_food_items. Confirm the food, grams and meal with the user first. Undo-able from the meal history. A routing_hint in the result means a better tool fitted: follow its message.',
         inputSchema: {
           meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots'),
           grams: z.number().min(1).max(MAX_ITEM_GRAMS).describe('Weight of the portion in grams, as eaten'),
@@ -529,6 +529,8 @@ function registerDiaryTools(
           unit_name: z.string().max(60).optional().describe('Optional, with catalog_id: the unit the user said (a label from search_food units[]); grams must equal unit grams x quantity'),
           quantity: z.number().gt(0).max(50).optional().describe('How many of unit_name (default 1)'),
           via_barcode: z.boolean().optional().describe('true when the product came from a barcode search'),
+          into_dish_item_id: z.string().max(80).optional().describe('Optional: add the food as a part of this dish (an item with components in get_day)'),
+          coach_edit_decision_token: z.string().max(600).optional().describe('Only with into_dish_item_id, after the user decided on a COACH_EDIT_UNSEEN dilemma'),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       },
@@ -567,10 +569,11 @@ function registerDiaryTools(
       'remove_food_item',
       {
         title: 'Remove a food item from a meal',
-        description: 'Remove one item (by item_id from get_day) from a meal. To change grams or values use update_food_item instead. Confirm with the user first. The removal stays in the meal history, so the user can restore it in the app.',
+        description: 'Remove one item (by item_id from get_day) from a meal, or one part of a dish (item_id = the dish, component_path = [the part id]; the dish is re-summed, and removing its last part removes it). To change grams or values use update_food_item instead. To keep a part but take it out of its dish, use ungroup_food_item. Confirm with the user first. The removal stays in the meal history, so the user can restore it in the app.',
         inputSchema: {
           meal_slot_id: z.string().min(1).max(60),
           item_id: z.string().min(1).max(80),
+          component_path: z.array(z.string().max(80)).max(1).optional().describe('One component id of the dish item_id, to remove only that part'),
           idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC), old_date_confirm_token: OLD_DATE_TOKEN,
           date: z.string().optional().describe(DATE_DESC),
           coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error'),

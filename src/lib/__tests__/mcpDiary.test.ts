@@ -1147,6 +1147,45 @@ describe('MCP / app parity round (docs/MCP_UI_PARITY_SPEC.md)', () => {
     assert.match((await call(D.token, 'ungroup_food_item', { ...base, item_id: egg, idempotency_key: key() })).text, /not a dish/);
   });
 
+  it('C3: add_food_item into a dish and remove_food_item of one part', async () => {
+    // its own token: the MCP route allows 30 calls a minute per token
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, agentTokens: [] }));
+    const D = await newToken('full_access');
+    T = D;
+    await store.updateTraineeAtomic(traineeId, (t) => {
+      const logs = { ...t.logs };
+      if (logs[back(1)]) logs[back(1)] = { ...logs[back(1)], meals: {} };
+      return { ...t, logs };
+    });
+    const base = { date: back(1), meal_slot_id: 'slot-l' };
+    const p100 = { calories: 200, protein: 5, carbs: 30, fat: 5 };
+    const a = (await call(D.token, 'add_food_item', { ...base, idempotency_key: key(), grams: 60, name: 'לחם', per_100g: p100 })).data!.item_id as string;
+    const b = (await call(D.token, 'add_food_item', { ...base, idempotency_key: key(), grams: 40, name: 'גבינה', per_100g: p100 })).data!.item_id as string;
+    const g = await call(D.token, 'group_food_items', { ...base, item_ids: [a, b], title: 'כריך', idempotency_key: key() });
+    const dishId = g.data!.dish.id as string;
+
+    const into = await call(D.token, 'add_food_item', { ...base, idempotency_key: key(), grams: 10, name: 'חמאה', per_100g: { calories: 700, protein: 1, carbs: 1, fat: 80 }, into_dish_item_id: dishId });
+    assert.equal(into.isError, false, into.raw);
+    assert.equal(into.data!.dish.calories, 120 + 80 + 70);
+    let meal = (await store.getSingleTraineeFromServer(traineeId))!.logs[back(1)].meals['slot-l'];
+    assert.equal(meal.items.length, 1, 'added inside the dish, not next to it');
+    assert.equal(meal.items[0].components!.length, 3);
+    assert.match((await call(D.token, 'add_food_item', { ...base, idempotency_key: key(), grams: 10, name: 'x', per_100g: p100, into_dish_item_id: a })).text, /component inside a dish/);
+
+    const rm = await call(D.token, 'remove_food_item', { ...base, item_id: dishId, component_path: [b], idempotency_key: key() });
+    assert.equal(rm.isError, false, rm.raw);
+    assert.equal(rm.data!.dish_removed, false);
+    meal = (await store.getSingleTraineeFromServer(traineeId))!.logs[back(1)].meals['slot-l'];
+    assert.deepEqual(meal.items[0].components!.map((c) => c.name), ['לחם', 'חמאה']);
+    assert.equal(meal.items[0].macros.calories, 190);
+    assert.match((await call(D.token, 'remove_food_item', { ...base, item_id: dishId, component_path: ['nope'], idempotency_key: key() })).text, /NOT_FOUND/);
+    const comps = meal.items[0].components!.map((c) => c.id);
+    await call(D.token, 'remove_food_item', { ...base, item_id: dishId, component_path: [comps[0]], idempotency_key: key() });
+    const last = await call(D.token, 'remove_food_item', { ...base, item_id: dishId, component_path: [comps[1]], idempotency_key: key() });
+    assert.equal(last.data!.dish_removed, true);
+    assert.equal((await store.getSingleTraineeFromServer(traineeId))!.logs[back(1)].meals['slot-l'].items.length, 0);
+  });
+
   it('9: log_water follows the coach window and can fix a past day with mode set', async () => {
     await reset({ blockedDates: [back(2)] });
     const set = await call(T.token, 'log_water', { idempotency_key: key(), date: back(1), mode: 'set', amount_ml: 1500 });
