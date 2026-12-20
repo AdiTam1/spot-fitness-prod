@@ -395,6 +395,8 @@ describe('Architecture guards: one definition of the default workout types', () 
     assert.ok(/clientProfile\s*=\s*liteTraineeHistories\(clientProfile\)/.test(route), 'trainee sync: liteTraineeHistories(clientProfile)');
     assert.ok(/liteTraineeHistories\(sanitizeTraineeForClient\(singleTrainee\)\)/.test(route), 'coach preview: lite histories');
     assert.ok(/searchParams\.get\('mealHistory'\)/.test(route), 'one-meal full history endpoint');
+    // month range and single-day loads send days too: same lite histories
+    assert.ok((route.match(/liteLogs\(/g) || []).length >= 2, 'month range + dayOnly use liteLogs');
     const store = stripComments(readRepoFile('src/lib/serverStore.ts'));
     // Without this a client saving back what the sync gave it would replace snapshots / explanations with lite copies.
     assert.ok((store.match(/rehydrateLiteHistories\(/g) || []).length >= 3, 'updateTraineeAtomic (both stores) + persistUpdatedStateDiff rehydrate');
