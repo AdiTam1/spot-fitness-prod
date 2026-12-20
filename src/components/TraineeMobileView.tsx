@@ -315,6 +315,8 @@ interface TraineeMobileViewProps {
   onMarkSingleNotificationRead?: (item: NormalizedTraineeNotification) => Promise<void> | void;
   /** Loads one day outside the 14-day window (windowed fetch + that date). Resolves true when the fetch succeeded. */
   onLoadSpecificDate?: (dateIso: string) => Promise<boolean | void>;
+  /** Trainee calendar: load the stored days of one month (from..to) instead of the whole diary. */
+  onLoadDateRange?: (from: string, to: string) => Promise<boolean>;
   externalOpenMealRequest?: {
     traineeId: string;
     date: string;
@@ -443,6 +445,7 @@ export function TraineeMobileView({
   onMarkAllNotificationsRead,
   onMarkSingleNotificationRead,
   onLoadSpecificDate,
+  onLoadDateRange,
   externalOpenMealRequest,
   externalSectionRequest,
   onConsumeExternalOpenMealRequest,
@@ -547,6 +550,64 @@ export function TraineeMobileView({
     const [y, m] = todayIso.split('-').map(Number);
     return { year: y, month: m - 1 };
   });
+  // Calendar months before the sync window are loaded one at a time (onLoadDateRange), never the whole diary.
+  const [loadedMonths, setLoadedMonths] = useState<Set<string>>(() => new Set());
+  const [monthLoad, setMonthLoad] = useState<{ month: string; state: 'loading' | 'failed' } | null>(null);
+  const monthLoadingRef = useRef<string | null>(null);
+  const olderCutoff = !isCoachPreview && olderLogsInfo?.hasOlderLogs ? olderLogsInfo.cutoffDateIso || '' : '';
+  /** A month with days before the window whose stored days this client has not loaded yet. */
+  const isMonthPending = useCallback(
+    (year: number, month: number) => {
+      const prefix = `${year}-${String(month + 1).padStart(2, '0')}`;
+      return Boolean(olderCutoff) && `${prefix}-01` < olderCutoff && !loadedMonths.has(prefix);
+    },
+    [olderCutoff, loadedMonths]
+  );
+  const loadCalendarMonth = useCallback(
+    async (year: number, month: number) => {
+      if (!onLoadDateRange || !isMonthPending(year, month)) return;
+      const prefix = `${year}-${String(month + 1).padStart(2, '0')}`;
+      if (monthLoadingRef.current === prefix) return;
+      monthLoadingRef.current = prefix;
+      const from = `${prefix}-01`;
+      const last = `${prefix}-${String(new Date(year, month + 1, 0).getDate()).padStart(2, '0')}`;
+      // days from the window cutoff on are already in the sync
+      const dayBeforeCutoff = (() => {
+        const d = new Date(`${olderCutoff}T12:00:00Z`);
+        d.setUTCDate(d.getUTCDate() - 1);
+        return d.toISOString().slice(0, 10);
+      })();
+      const to = last < olderCutoff ? last : dayBeforeCutoff;
+      setMonthLoad({ month: prefix, state: 'loading' });
+      try {
+        const ok = await onLoadDateRange(from, to);
+        if (ok) {
+          setLoadedMonths((prev) => new Set(prev).add(prefix));
+          // every day of the month is now known (stored or empty): no per-day fetch for them
+          setCheckedOldDates((prev) => {
+            const next = new Set(prev);
+            const cur = new Date(`${from}T12:00:00Z`);
+            for (let i = 0; i < 62; i++) {
+              const k = cur.toISOString().slice(0, 10);
+              if (k > to) break;
+              next.add(k);
+              attemptedOldDatesRef.current.add(k);
+              cur.setUTCDate(cur.getUTCDate() + 1);
+            }
+            return next;
+          });
+          setMonthLoad((cur) => (cur?.month === prefix ? null : cur));
+        } else {
+          setMonthLoad({ month: prefix, state: 'failed' });
+        }
+      } catch {
+        setMonthLoad({ month: prefix, state: 'failed' });
+      } finally {
+        if (monthLoadingRef.current === prefix) monthLoadingRef.current = null;
+      }
+    },
+    [onLoadDateRange, isMonthPending, olderCutoff]
+  );
   const [mobileSection, setMobileSection] = useState<
     'journal' | 'metrics' | 'profile'
   >(restoredView?.section ?? 'journal');
@@ -3826,6 +3887,18 @@ export function TraineeMobileView({
         olderLogsInfo={olderLogsInfo}
         loadingOlderLogs={loadingOlderLogs}
         onLoadOlderLogs={onLoadOlderLogs}
+        {...(onLoadDateRange && !isCoachPreview
+          ? {
+              monthLoader: {
+                isMonthPending,
+                onLoadMonth: (y: number, m: number) => void loadCalendarMonth(y, m),
+                state:
+                  monthLoad && monthLoad.month === `${calendarCursor.year}-${String(calendarCursor.month + 1).padStart(2, '0')}`
+                    ? monthLoad.state
+                    : null,
+              },
+            }
+          : {})}
       />
 
       <WaterAmountSheet

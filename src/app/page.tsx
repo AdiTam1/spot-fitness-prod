@@ -4033,6 +4033,61 @@ export default function HomePage() {
     [fetchAuthorizedData, refreshTraineeTargetHistory]
   );
 
+  /**
+   * Trainee calendar: the stored days of ONE month (`?rangeFrom&rangeTo`), instead of the whole diary. The days are
+   * kept across polls like single old days (loadedIncludeDatesRef), with the plan versions in force over the month.
+   * Resolves to false when the month could not be loaded (the calendar offers a retry).
+   */
+  const handleLoadTraineeDateRange = useCallback(
+    async (from: string, to: string): Promise<boolean> => {
+      const me = currentUserRef.current;
+      if (me?.role !== 'trainee' || !/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) return false;
+      try {
+        const res = await fetch(
+          `/api/data?rangeFrom=${encodeURIComponent(from)}&rangeTo=${encodeURIComponent(to)}&t=${Date.now()}`,
+          { cache: 'no-store', headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' } }
+        );
+        if (res.status === 401 || res.status === 403) {
+          await fetchAuthorizedData({ force: true });
+          return false;
+        }
+        if (!res.ok) return false;
+        const json = (await res.json()) as {
+          from?: string;
+          to?: string;
+          logs?: TraineeProfile['logs'];
+          targetVersions?: TargetVersion[];
+          targetHistorySig?: string;
+        };
+        if (json.from !== from || json.to !== to) return false;
+        const logs = json.logs && typeof json.logs === 'object' ? json.logs : {};
+        for (const d of Object.keys(logs)) loadedIncludeDatesRef.current.add(d);
+        const heldSig = traineesRef.current.find((t) => t.id === me.id)?.targetHistorySig || '';
+        const sameHistory = (json.targetHistorySig || '') === heldSig;
+        const versions = Array.isArray(json.targetVersions) ? json.targetVersions : [];
+        setTrainees((prev) =>
+          prev.map((t) => {
+            if (t.id !== me.id) return t;
+            let nextLogs = t.logs;
+            for (const [d, dayLog] of Object.entries(logs)) {
+              if (dayLog && !nextLogs?.[d]) nextLogs = { ...(nextLogs || {}), [d]: dayLog };
+            }
+            const withVersions =
+              sameHistory && versions.length > 0
+                ? { targetHistory: mergeKnownTargetVersions(versions, t.targetHistory, true) }
+                : {};
+            return nextLogs === t.logs && !('targetHistory' in withVersions) ? t : { ...t, logs: nextLogs, ...withVersions };
+          })
+        );
+        if (!sameHistory) void refreshTraineeTargetHistory(me.id);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [fetchAuthorizedData, refreshTraineeTargetHistory]
+  );
+
   // סנכרון משימות AI פתוחות ב-localStorage וניקוי אוטומטי כשמשימות הסתיימו בשרת
   useEffect(() => {
     if (typeof window === 'undefined' || !currentUser) return;
@@ -6706,6 +6761,7 @@ export default function HomePage() {
             onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
             onMarkSingleNotificationRead={handleMarkSingleNotificationRead}
             onLoadSpecificDate={handleLoadSpecificDate}
+            onLoadDateRange={handleLoadTraineeDateRange}
           />
         ) : (currentUser.role === 'admin' || currentUser.role === 'coach') &&
           coachPreviewTraineeId &&

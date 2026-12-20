@@ -516,6 +516,23 @@ describe('old days get the targets that were in force on them', () => {
     assert.equal(after.targetHistory?.length, 2);
     assert.equal((after as { targetHistorySig?: string }).targetHistorySig, undefined, 'the signature is never stored');
 
+    // the calendar month read: only the days in the range, with the versions in force over it
+    const range = await getData(A.cookie, `?rangeFrom=${back(50)}&rangeTo=${back(20)}`);
+    assert.equal(range.status, 200);
+    const rangeText = await range.text();
+    const rj = JSON.parse(rangeText);
+    assert.deepEqual(Object.keys(rj).sort(), ['from', 'logs', 'targetHistorySig', 'targetVersions', 'to']);
+    assert.ok(Object.keys(rj.logs).every((d) => d >= back(50) && d <= back(20)), Object.keys(rj.logs).join(','));
+    assert.equal(rj.logs[back(45)].meals.s1.items[0].name, 'ישן מאוד');
+    assert.deepEqual(rj.targetVersions.map((v: { until: string }) => v.until), [back(43), back(6)]);
+    assert.ok(!rangeText.includes(A.email) && !rangeText.includes('scrypt$'), 'no profile fields');
+    const bRange = await (await getData(B.cookie, `?rangeFrom=${back(50)}&rangeTo=${back(20)}`)).json();
+    assert.equal(bRange.logs[back(45)], undefined, "B never gets A's days");
+    assert.equal((await getData(A.cookie, `?rangeFrom=${back(100)}&rangeTo=${back(20)}`)).status, 400, 'at most 62 days');
+    assert.equal((await getData(A.cookie, `?rangeFrom=${back(20)}&rangeTo=${back(50)}`)).status, 400);
+    assert.equal((await getData(A.cookie, '?rangeFrom=x&rangeTo=y')).status, 400);
+    assert.equal((await getData('', `?rangeFrom=${back(50)}&rangeTo=${back(20)}`)).status, 401);
+
     await store.updateTraineeAtomic(A.id, (t) => ({ ...t, workoutTemplate: original.workoutTemplate }), 6, { targetsEffectiveFrom: 'all' });
   });
 });

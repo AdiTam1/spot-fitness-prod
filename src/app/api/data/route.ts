@@ -63,7 +63,7 @@ import {
   updateServerMetaState,
   updateTraineeAtomic,
 } from '@/lib/serverStore';
-import { israelTodayKey, normalizeTargetEffectiveFrom, targetHistorySignature, targetVersionForDate } from '@/lib/targetHistory';
+import { israelTodayKey, normalizeTargetEffectiveFrom, targetHistorySignature, targetVersionForDate, type TargetVersion } from '@/lib/targetHistory';
 import {
   applyPromotedOptionToTraineeTemplates,
   computeNutritionTemplateConflictHash,
@@ -989,6 +989,55 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
         { targetHistory: history, targetHistorySig: targetHistorySignature(history) },
         { headers: { 'Cache-Control': 'no-store, max-age=0' } }
       );
+    }
+    // `?rangeFrom=YYYY-MM-DD&rangeTo=YYYY-MM-DD`: the stored days of one calendar month (at most 62 days), nothing else.
+    // The calendar asks for the month on screen instead of the whole diary (Vercel FOT). Reads only those days.
+    if (searchParams.has('rangeFrom') || searchParams.has('rangeTo')) {
+      ctx.setActionName('trainee_day_range');
+      const from = sanitizeText(searchParams.get('rangeFrom') || '', 12);
+      const to = sanitizeText(searchParams.get('rangeTo') || '', 12);
+      const isKey = (k: string) => /^\d{4}-\d{2}-\d{2}$/.test(k);
+      const spanDays = isKey(from) && isKey(to) ? (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000 : NaN;
+      if (!Number.isFinite(spanDays) || spanDays < 0 || spanDays > 61) {
+        return NextResponse.json({ error: 'טווח תאריכים לא תקין' }, { status: 400 });
+      }
+      let rangeProfile: TraineeProfile | null = null;
+      try {
+        rangeProfile = await getSingleTraineeWindowFromServer(session.id, from, to);
+      } catch {
+        rangeProfile = null;
+      }
+      if (!rangeProfile) {
+        ctx.setErrorCode('PROFILE_LOAD_FAILED', 'טעינת החודש מהשרת נכשלה זמנית');
+        return NextResponse.json(
+          { error: 'תקלה זמנית בטעינת החודש — נסה שוב בעוד רגע', transient: true },
+          { status: 503, headers: { 'Cache-Control': 'no-store, max-age=0' } }
+        );
+      }
+      if (rangeProfile.status !== 'active') {
+        ctx.setErrorCode('ACCOUNT_BLOCKED', 'החשבון אינו פעיל');
+        const res = NextResponse.json(
+          { error: 'החשבון אינו פעיל', code: 'ACCOUNT_BLOCKED' },
+          { status: 403, headers: { 'Cache-Control': 'no-store, max-age=0' } }
+        );
+        return clearSessionCookie(res);
+      }
+      const clean = sanitizeTraineeForClient(rangeProfile);
+      const logs: TraineeProfile['logs'] = {};
+      for (const [k, v] of Object.entries(clean.logs || {})) if (isKey(k) && k >= from && k <= to && v) logs[k] = v;
+      // the plan versions in force over the range (an empty list = the live plan everywhere in it)
+      const versions: TargetVersion[] = [];
+      for (const v of rangeProfile.targetHistory || []) {
+        if (v.until < from) continue;
+        versions.push(v);
+        if (v.until >= to) break;
+      }
+      const body = JSON.stringify({ from, to, logs, targetVersions: versions, targetHistorySig: targetHistorySignature(rangeProfile.targetHistory) });
+      const payloadKB = Math.round((Buffer.byteLength(body) / 1024) * 10) / 10;
+      ctx.setAiUsage({ diag: { authMs, payloadKB, windowScope: `range:${from}:${to}` } });
+      return new NextResponse(body, {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store, max-age=0', 'x-spot-payload-kb': String(payloadKB) },
+      });
     }
     const dayOnly = sanitizeText(searchParams.get('dayOnly') || '', 12);
     if (searchParams.has('dayOnly')) {

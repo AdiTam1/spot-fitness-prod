@@ -27,6 +27,15 @@ interface CalendarSheetProps {
   loadingOlderLogs?: boolean;
   onLoadOlderLogs?: () => Promise<void> | void;
   /**
+   * Trainee: months before the sync window are loaded one at a time, when shown (not the whole diary). When set, it
+   * replaces the "load older days" action of the calendar.
+   */
+  monthLoader?: {
+    isMonthPending: (year: number, month: number) => boolean;
+    onLoadMonth: (year: number, month: number) => void;
+    state: 'loading' | 'failed' | null;
+  };
+  /**
    * Coach mode: pick one date, several dates or a range, then act on the selection.
    * When set, tapping a day toggles it in `selectedDates` instead of navigating,
    * every date is selectable (the active window does not apply) and the sheet stays open.
@@ -66,6 +75,7 @@ export function CalendarSheet({
   olderLogsInfo,
   loadingOlderLogs,
   onLoadOlderLogs,
+  monthLoader,
   multiSelect,
   title = 'בחר תאריך',
   subtitle = 'ימים פעילים נקבעים ע״י המאמן',
@@ -116,8 +126,16 @@ export function CalendarSheet({
   const cursorMonthPrefix = `${year}-${pad(month + 1)}`;
   const cutoffMonthPrefix = olderLogsInfo?.cutoffDateIso?.slice(0, 7) || '';
 
+  // the month on screen, when its days are not loaded yet
+  const monthPending = Boolean(monthLoader?.isMonthPending(year, month));
+  const onLoadMonth = monthLoader?.onLoadMonth;
+  const monthLoadState = monthLoader?.state ?? null;
+  useEffect(() => {
+    if (opened && monthPending && monthLoadState !== 'failed') onLoadMonth?.(year, month);
+  }, [opened, monthPending, monthLoadState, onLoadMonth, year, month]);
   useEffect(() => {
     if (
+      !monthLoader &&
       opened &&
       olderLogsInfo?.hasOlderLogs &&
       !loadingOlderLogs &&
@@ -133,11 +151,14 @@ export function CalendarSheet({
     cutoffMonthPrefix,
     cursorMonthPrefix,
     onLoadOlderLogs,
+    monthLoader,
   ]);
   const isDays = view === 'days';
 
   const monthHasActiveDays = (y: number, m: number) => {
     if (multi) return true;
+    // not loaded yet: it may hold logged days (they stay open), so it stays reachable
+    if (monthLoader?.isMonthPending(y, m)) return true;
     const dim = new Date(y, m + 1, 0).getDate();
     for (let d = 1; d <= dim; d++) if (isDateActive(toIso(y, m, d))) return true;
     return false;
@@ -210,7 +231,29 @@ export function CalendarSheet({
         </GlassButton>
       </div>
 
-      {(olderLogsInfo?.hasOlderLogs || loadingOlderLogs) && onLoadOlderLogs && (
+      {monthLoader && isDays && monthPending && (
+        <div
+          role="status"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, fontSize: 12, fontWeight: 700, color: 'var(--text-2)' }}
+        >
+          {monthLoadState === 'failed' ? (
+            <>
+              <span>טעינת החודש נכשלה</span>
+              <button
+                type="button"
+                onClick={() => onLoadMonth?.(year, month)}
+                style={{ border: '1px solid var(--line-2)', background: 'var(--surface-2)', color: 'var(--text-2)', borderRadius: 12, padding: '4px 10px', fontSize: 12, fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer' }}
+              >
+                נסה שוב
+              </button>
+            </>
+          ) : (
+            <span>טוען את ימי החודש...</span>
+          )}
+        </div>
+      )}
+
+      {!monthLoader && (olderLogsInfo?.hasOlderLogs || loadingOlderLogs) && onLoadOlderLogs && (
         <button
           type="button"
           disabled={Boolean(loadingOlderLogs)}
