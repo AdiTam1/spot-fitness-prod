@@ -925,6 +925,8 @@ export function AddMealDrawer({
   const [customFoodInitialName, setCustomFoodInitialName] = useState('');
   const [customFoodInitialBarcode, setCustomFoodInitialBarcode] = useState('');
   const [editingCustomFood, setEditingCustomFood] = useState<CustomFoodItem | null>(null);
+  // "Fix values": a catalog/AI product copied into a NEW personal product (the original is never changed).
+  const [customFoodPrefill, setCustomFoodPrefill] = useState<FoodCatalogItem | null>(null);
   const [customFoodsManagerOpen, setCustomFoodsManagerOpen] = useState(false);
   const [savedMealsInitialFilter, setSavedMealsInitialFilter] = useState<'all' | 'history' | 'questions'>('all');
   const [correctionOpen, setCorrectionOpen] = useState(false);
@@ -10484,6 +10486,40 @@ export function AddMealDrawer({
 
               {(() => {
                 const matchedCustom = customFoodById.get(selectedFood.id);
+                if (!matchedCustom && selectedFood.source !== 'custom') {
+                  // Catalog / AI product: nobody can edit it here, but anyone can save a corrected personal copy.
+                  return (
+                    <button
+                      type="button"
+                      aria-label="תקן ערכים של המוצר"
+                      title="הערכים לא נכונים? שמור עותק מתוקן כמוצר אישי"
+                      data-agent-action="food.fix-values"
+                      onClick={() => {
+                        setEditingCustomFood(null);
+                        setCustomFoodInitialName('');
+                        setCustomFoodInitialBarcode('');
+                        setCustomFoodPrefill(selectedFood);
+                        setCustomFoodModalOpen(true);
+                      }}
+                      className="btn-surface"
+                      style={{
+                        height: 32,
+                        padding: '0 10px',
+                        borderRadius: 999,
+                        fontSize: 12,
+                        fontWeight: 700,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        cursor: 'pointer',
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Edit3 size={13} />
+                      <span>תקן ערכים</span>
+                    </button>
+                  );
+                }
                 if (!matchedCustom || !canEditCustomFood(matchedCustom)) return null;
                 return (
                   <button
@@ -11117,6 +11153,7 @@ export function AddMealDrawer({
         onClose={() => {
           setCustomFoodModalOpen(false);
           setEditingCustomFood(null);
+          setCustomFoodPrefill(null);
         }}
         actorRole={actorRole}
         traineeId={traineeId}
@@ -11124,6 +11161,7 @@ export function AddMealDrawer({
         initialFood={editingCustomFood}
         initialName={customFoodInitialName}
         initialBarcode={customFoodInitialBarcode}
+        prefillFrom={customFoodPrefill}
         defaultScope="trainee"
         zIndex={280}
         onSaved={(res) => {
@@ -11131,7 +11169,9 @@ export function AddMealDrawer({
           if (res.item) {
             const catItem = customFoodToCatalogItem(res.item);
             const wasEdit = Boolean(editingCustomFood && editingCustomFood.id === res.item.id);
+            const wasFix = !wasEdit && Boolean(customFoodPrefill);
             setEditingCustomFood(null);
+            setCustomFoodPrefill(null);
             if (wasEdit) {
               if (selectedFood?.id === res.item.id) {
                 setSelectedFood(catItem);
@@ -11140,6 +11180,24 @@ export function AddMealDrawer({
                 color: 'teal',
                 title: 'המוצר האישי עודכן',
                 message: `השינויים ב-"${res.item.name}" נשמרו!`,
+              });
+            } else if (wasFix) {
+              // Continue with the corrected copy: the portion sheet now shows the fixed values.
+              void handleSelectCatalogFood(catItem);
+              notifications.show({
+                color: 'teal',
+                title: 'התיקון נשמר',
+                message: `"${res.item.name}" נשמר עם הערכים המתוקנים. ${
+                  actorRole === 'trainee'
+                    ? 'רק אתה רואה אותו'
+                    : res.item.scope === 'trainee'
+                    ? `רק ${traineeName ? `המתאמן ${traineeName}` : 'המתאמן'} רואה אותו`
+                    : res.item.scope === 'coach-trainees'
+                    ? 'כל המתאמנים שלך רואים אותו'
+                    : res.item.scope === 'global'
+                    ? 'כל המשתמשים באפליקציה רואים אותו'
+                    : 'רק אתה רואה אותו'
+                }; המוצר במאגר לא השתנה.`,
               });
             } else {
               void handleSelectCatalogFood(catItem);
