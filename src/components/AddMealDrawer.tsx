@@ -1,6 +1,10 @@
 'use client';
 
+import { catalogValueSets } from '@/lib/prepState';
+import { mergeHistoryLists } from '@/lib/mealHistoryMerge';
 import { ResilientImage } from './ui/ResilientImage';
+import { notifyAiCompleteness, type AiCompletenessData } from '@/lib/aiCompleteness';
+import { buildAiScanExplanation, listMealAiExplanations, type MealAiExplanationEntry } from '@/lib/aiExplanation';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL, MAX_ITEM_MACRO_GRAMS, MAX_ITEM_QUANTITY, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import {
@@ -478,6 +482,8 @@ interface AddMealDrawerProps {
   onCancelAiJob?: (jobId: string, traineeId?: string) => void | Promise<void>;
   currentUserId?: string;
   focusChat?: boolean;
+  /** Opened from an AI notification: show the AI explanation panel (of that job's scan when found). */
+  focusAiExplanation?: { jobId?: string; nonce: number } | null;
   focusCoachEdits?: boolean;
   /**
    * The day may not be edited (coach-blocked, outside the coach's window, or its data still loading): the drawer shows
@@ -602,6 +608,7 @@ export function AddMealDrawer({
   onCancelAiJob,
   currentUserId = traineeId || '',
   focusChat = false,
+  focusAiExplanation = null,
   focusCoachEdits = false,
   readOnlyReason = null,
   highlightMessageId = null,
@@ -927,6 +934,141 @@ export function AddMealDrawer({
   /** Photos the user added from inside the correction dialog (they join the meal like any added photo). */
   const [correctionPhotoUrls, setCorrectionPhotoUrls] = useState<string[]>([]);
   const [correctionPhotoPickerOpen, setCorrectionPhotoPickerOpen] = useState(false);
+  /**
+   * The AI's explanation of each scan of this meal (stored on its history entry), oldest first, plus the result of
+   * an analysis that just finished in this drawer while its history entry has not arrived yet. The panel opens by
+   * itself only when the user asked to see an AI result: from an AI notification, from "צפה" in the AI-finished
+   * banner, or from "צפה וערוך" after an analysis here. Otherwise it opens from the (i) next to "הערכת AI".
+   */
+  /**
+   * The sync sends lite meal histories (no snapshots / explanations). While this meal is open its full history is
+   * loaded once (again when a new event arrives) and merged over the lite one: explanations, history tab, rollback
+   * and retry all read `historyEntry`.
+   */
+  const [fullHistory, setFullHistory] = useState<{ key: string; history: MealHistoryEntry[] } | null>(null);
+  const liteHistory = existingEntry?.historyLite ? existingEntry.history : undefined;
+  const historyPrefix = `${traineeId || ''}|${selectedDate || ''}|${mealSlot?.id || ''}|`;
+  const historyKey =
+    opened && liteHistory && liteHistory.length > 0 && selectedDate && mealSlot?.id
+      ? `${historyPrefix}${liteHistory.map((e) => e.id).sort().join(',').slice(-400)}|${liteHistory.length}`
+      : '';
+  useEffect(() => {
+    if (!historyKey || fullHistory?.key === historyKey) return;
+    const ctrl = new AbortController();
+    const qs = new URLSearchParams({ mealHistory: '1', date: selectedDate!, slot: mealSlot!.id });
+    if (traineeId) qs.set('traineeId', traineeId);
+    fetch(`/api/data?${qs.toString()}`, { signal: ctrl.signal, cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j: { history?: MealHistoryEntry[] } | null) => {
+        if (j && Array.isArray(j.history)) setFullHistory({ key: historyKey, history: j.history });
+      })
+      .catch(() => {
+        /* offline / aborted: the lite history stays */
+      });
+    return () => ctrl.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [historyKey]);
+  const historyEntry = useMemo(() => {
+    if (!existingEntry?.historyLite || !fullHistory || !fullHistory.key.startsWith(historyPrefix)) return existingEntry;
+    // full copies win; events newer than the loaded copy stay (lite) until the next load
+    return { ...existingEntry, history: mergeHistoryLists(fullHistory.history, existingEntry.history) };
+  }, [existingEntry, fullHistory, historyPrefix]);
+
+  const [localAiExplanation, setLocalAiExplanation] = useState<MealAiExplanationEntry | null>(null);
+  const aiExplanations = useMemo(() => {
+    const stored = listMealAiExplanations(historyEntry?.history);
+    // The stored entry of the same scan replaces the local copy as soon as it is loaded.
+    const hasStoredCopy = localAiExplanation && stored.some((e) => e.timestamp >= localAiExplanation.timestamp);
+    return localAiExplanation && !hasStoredCopy ? [...stored, localAiExplanation] : stored;
+  }, [historyEntry?.history, localAiExplanation]);
+  const [aiExplIdx, setAiExplIdx] = useState<number | null>(null);
+  const lastAiScanStartedRef = useRef<string | null>(null);
+  /** A pending "show the explanation" request: a job's scan, the newest scan since a time, or just the newest. */
+  const [aiExplRequest, setAiExplRequest] = useState<{ jobId?: string; since?: string; nonce: number } | null>(null);
+  const handledAiExplFocusRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (focusAiExplanation && handledAiExplFocusRef.current !== focusAiExplanation.nonce) {
+      handledAiExplFocusRef.current = focusAiExplanation.nonce;
+      setAiExplRequest({ jobId: focusAiExplanation.jobId, nonce: focusAiExplanation.nonce });
+    }
+  }, [focusAiExplanation]);
+  useEffect(() => {
+    if (!opened) {
+      setAiExplIdx(null);
+      setAiExplFocusId(null);
+      setAiExplRequest(null);
+      setLocalAiExplanation(null);
+      return;
+    }
+    if (!aiExplRequest || aiExplanations.length === 0) return;
+    let target = -1;
+    if (aiExplRequest.jobId) target = aiExplanations.findIndex((e) => e.jobId === aiExplRequest.jobId);
+    if (target < 0 && aiExplRequest.since) {
+      for (let i = aiExplanations.length - 1; i >= 0; i--) {
+        if (aiExplanations[i].timestamp >= aiExplRequest.since) {
+          target = i;
+          break;
+        }
+      }
+    }
+    if (target < 0) {
+      // That scan is not loaded yet (data refresh in progress): show the newest now, move to it when it arrives.
+      target = aiExplanations.length - 1;
+      if (aiExplRequest.jobId || aiExplRequest.since) {
+        setAiExplIdx(target);
+        return;
+      }
+    }
+    setAiExplIdx(target);
+    setAiExplRequest(null);
+  }, [opened, aiExplRequest, aiExplanations]);
+  /**
+   * An item has an explanation when a scan names it, or when it came from the AI at all (a text analysis may have
+   * only a summary, no per-item reasons): then its (i) opens the newest scan.
+   */
+  const aiExplainedNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const e of aiExplanations) {
+      for (const r of e.explanation.reasons || []) {
+        names.add(r.name);
+        const tail = r.name.split(' · ').pop();
+        if (tail) names.add(tail);
+      }
+    }
+    return names;
+  }, [aiExplanations]);
+  const itemHasAiExplanation = (it: LoggedFoodItem): boolean =>
+    // A catalog alternative is explained in the same panel ("which catalog row, with what values").
+    Boolean(it.catalogRef) ||
+    (aiExplanations.length > 0 &&
+      (aiExplainedNames.has(it.name.trim()) ||
+        it.source === 'ai-photo' ||
+        it.source === 'ai-text' ||
+        Boolean(it.components?.some((c) => aiExplainedNames.has(c.name.trim())))));
+  /** The item whose (i) opened the panel: its catalog row (if any) is shown under the scan's explanation. */
+  const [aiExplFocusId, setAiExplFocusId] = useState<string | null>(null);
+  /** (i) next to "הערכת AI": the newest scan that explains this item, else the newest scan. */
+  const openAiExplanationForItem = (itemName: string, item?: LoggedFoodItem) => {
+    setAiExplFocusId(item?.id ?? null);
+    if (aiExplanations.length === 0) {
+      // No stored scan text (older meal): the panel still shows the catalog row.
+      if (item?.catalogRef) setAiExplIdx(0);
+      return;
+    }
+    const name = itemName.trim();
+    let target = aiExplanations.length - 1;
+    for (let i = aiExplanations.length - 1; i >= 0; i--) {
+      if (
+        (aiExplanations[i].explanation.reasons || []).some(
+          (r) => r.name === name || r.name.endsWith(` · ${name}`) || r.name.startsWith(`${name} · `)
+        )
+      ) {
+        target = i;
+        break;
+      }
+    }
+    if (target >= 0) setAiExplIdx(target);
+  };
   const [suggestedExtras, setSuggestedExtras] = useState<LoggedFoodItem[]>([]);
   const [preCorrectionItems, setPreCorrectionItems] = useState<LoggedFoodItem[] | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
@@ -3224,6 +3366,8 @@ export function AddMealDrawer({
     optionIndex?: number
   ) => {
     if (aiLockRef.current) return;
+    // Before the request: the server's history entry of this scan is written later, so it sorts at/after this time.
+    const scanStartedIso = new Date().toISOString();
     const rawPrompt = customTextOverride ?? (mode === 'photo' ? photoNote : freeTextPrompt);
     const activeImages = photoItems.length > 0 ? photoItems : [];
 
@@ -3391,6 +3535,7 @@ export function AddMealDrawer({
         });
         return;
       }
+      showAiCompletenessWarnings(data);
       if (fgDraft && traineeId && selectedDate && mealSlot) {
         void clearFailedAiDraft(traineeId, selectedDate, mealSlot.id, mode);
       }
@@ -3407,6 +3552,19 @@ export function AddMealDrawer({
           setCoachOptionCacheTick((n) => n + 1);
         }
         appendItemsSmart(data.items);
+        const fgExplanation = isFallback ? undefined : buildAiScanExplanation(data.summary, data.items);
+        lastAiScanStartedRef.current = scanStartedIso;
+        setLocalAiExplanation(
+          fgExplanation
+            ? {
+                entryId: `local-${scanStartedIso}`,
+                timestamp: scanStartedIso,
+                timeLabel: new Date().toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Jerusalem' }),
+                mode,
+                explanation: fgExplanation,
+              }
+            : null
+        );
         if (Array.isArray(data.suggestedExtras) && data.suggestedExtras.length > 0) {
           setSuggestedExtras((prev) =>
             filterUnacceptedSuggestedExtras(
@@ -4218,6 +4376,10 @@ export function AddMealDrawer({
     ...buildCorrectionPhotoContext(newPhotoUrls),
   });
 
+  /** The AI answer was cut, or gave no grams for some items (set to 100 g): say so instead of saving silently. */
+  const showAiCompletenessWarnings = (data: AiCompletenessData | null | undefined) =>
+    notifyAiCompleteness(data, (n) => notifications.show({ ...n, color: 'orange', autoClose: 9000 }));
+
   const handleRunAiCorrection = async () => {
     const cleanPrompt = correctionText.trim();
     const newCorrectionPhotos = activeCorrectionPhotoUrls;
@@ -4364,6 +4526,7 @@ export function AddMealDrawer({
       setSuggestedExtras((prev) =>
         prev.filter((ex) => !nextNames.has(ex.name.trim().toLowerCase()))
       );
+      showAiCompletenessWarnings(data);
       setAiSummary({
         msg: data.summary || 'הארוחה עודכנה בהצלחה באמצעות AI',
         engine: data.engine,
@@ -4501,6 +4664,184 @@ export function AddMealDrawer({
     }
 
     return null;
+  };
+
+  /**
+   * The AI's explanation of a scan, in the same glass card as the AI status banner, pinned right above the meal
+   * page's bottom bar (it takes room instead of covering the buttons). Several scans: previous / next and "x of N".
+   */
+  const renderAiExplanationPanel = () => {
+    if (aiExplIdx === null) return null;
+    const focusItem = aiExplFocusId
+      ? items.flatMap((it) => [it, ...(it.components || [])]).find((it) => it.id === aiExplFocusId)
+      : undefined;
+    const sets = focusItem ? catalogValueSets(focusItem) : null;
+    const catalogRef = sets ? focusItem?.catalogRef : undefined;
+    if (aiExplanations.length === 0 && !catalogRef) return null;
+    const idx = Math.min(Math.max(0, aiExplIdx), Math.max(0, aiExplanations.length - 1));
+    const entry = aiExplanations.length > 0 ? aiExplanations[idx] : null;
+    const total = aiExplanations.length;
+    const modeLabel = !entry
+      ? 'ערכי המאגר'
+      : entry.mode === 'adjust'
+        ? 'תיקון AI'
+        : entry.mode === 'photo'
+        ? 'ניתוח תמונה'
+        : entry.mode === 'clarify'
+        ? 'הבהרת תווית'
+        : 'ניתוח טקסט';
+    const navBtn = (disabled: boolean): React.CSSProperties => ({
+      width: 30,
+      height: 30,
+      border: 0,
+      borderRadius: 999,
+      background: 'var(--surface-2)',
+      color: disabled ? 'var(--text-3, var(--text-2))' : 'var(--text)',
+      opacity: disabled ? 0.45 : 1,
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      flexShrink: 0,
+      cursor: disabled ? 'default' : 'pointer',
+    });
+    return (
+      <div
+        className="glass"
+        role="region"
+        aria-label="הסבר ה-AI לניתוח הארוחה"
+        data-testid="ai-explanation-panel"
+        style={{
+          flexShrink: 0,
+          margin: '8px 12px 8px',
+          borderRadius: 22,
+          padding: '11px 13px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 8,
+          maxHeight: '38dvh',
+          borderColor: 'var(--line-2)',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span
+            aria-hidden
+            style={{
+              width: 34,
+              height: 34,
+              borderRadius: '50%',
+              background: 'rgba(16, 185, 129, 0.16)',
+              color: 'var(--accent-volt, var(--accent))',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <Sparkles size={16} />
+          </span>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--text)', lineHeight: 1.3 }}>הסבר ה-AI</div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+              {modeLabel}
+              {entry && (
+                <>
+                  {' · '}
+                  <bdi className="ltr-num">{entry.timeLabel}</bdi>
+                </>
+              )}
+            </div>
+          </div>
+          {total > 1 && (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                aria-label="ההסבר הקודם"
+                disabled={idx === 0}
+                onClick={() => setAiExplIdx(Math.max(0, idx - 1))}
+                className="hit-44"
+                style={navBtn(idx === 0)}
+              >
+                <ChevronRight size={15} />
+              </button>
+              <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-2)', whiteSpace: 'nowrap' }}>
+                <bdi className="ltr-num">{idx + 1}</bdi> מתוך <bdi className="ltr-num">{total}</bdi>
+              </span>
+              <button
+                type="button"
+                aria-label="ההסבר הבא"
+                disabled={idx === total - 1}
+                onClick={() => setAiExplIdx(Math.min(total - 1, idx + 1))}
+                className="hit-44"
+                style={navBtn(idx === total - 1)}
+              >
+                <ChevronLeft size={15} />
+              </button>
+            </div>
+          )}
+          <button
+            type="button"
+            aria-label="סגור את הסבר ה-AI"
+            onClick={() => {
+              setAiExplIdx(null);
+              setAiExplFocusId(null);
+              setAiExplRequest(null);
+            }}
+            className="hit-44"
+            style={navBtn(false)}
+          >
+            <X size={14} />
+          </button>
+        </div>
+        <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, paddingInlineStart: 2 }}>
+          {catalogRef && focusItem && (
+            <div
+              data-testid="ai-explanation-catalog"
+              style={{
+                borderRadius: 14,
+                padding: '8px 10px',
+                background: 'var(--surface-2)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 3,
+                fontSize: 12.5,
+                lineHeight: 1.45,
+              }}
+            >
+              <div style={{ fontWeight: 700, color: 'var(--text)' }}>
+                {catalogRef.applied ? 'מוצגים ערכי המאגר' : 'פריט דומה במאגר'} · {focusItem.name}
+              </div>
+              <div style={{ color: 'var(--text)' }}>
+                <bdi>{catalogRef.name}</bdi>
+              </div>
+              <div className="num-mono" style={{ color: 'var(--text-2)' }}>
+                ל-100 גרם: {sets!.catalog.calories} קק״ל · ח׳ {sets!.catalog.protein}g · פ׳ {sets!.catalog.carbs}g · ש׳{' '}
+                {sets!.catalog.fat}g
+              </div>
+              <div className="num-mono" style={{ color: 'var(--text-2)' }}>
+                הערכת AI ל-100 גרם: {sets!.ai.calories} קק״ל · ח׳ {sets!.ai.protein}g · פ׳ {sets!.ai.carbs}g · ש׳ {sets!.ai.fat}g
+              </div>
+              <div style={{ color: 'var(--text-2)', fontSize: 11.5 }}>
+                {catalogRef.applied
+                  ? 'לחיצה על "AI ומאגר" מחזירה להערכת ה-AI.'
+                  : 'לחיצה על "הערכת AI" מחליפה לערכי המאגר.'}
+              </div>
+            </div>
+          )}
+          {entry?.explanation.summary && (
+            <div style={{ fontSize: 13, color: 'var(--text)', lineHeight: 1.5 }}>{entry.explanation.summary}</div>
+          )}
+          {entry && (entry.explanation.reasons || []).length > 0 && (
+            <ul style={{ margin: 0, paddingInlineStart: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {(entry.explanation.reasons || []).map((r, i) => (
+                <li key={`${entry.entryId}-${i}`} style={{ fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.45 }}>
+                  <span style={{ fontWeight: 700, color: 'var(--text)' }}>{r.name}:</span> {r.text}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </div>
+    );
   };
 
   /**
@@ -7798,7 +8139,13 @@ export function AddMealDrawer({
                 {items.length > 0 && photoItems.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => navigateTab('meal-items')}
+                    onClick={() => {
+                      navigateTab('meal-items');
+                      // "View" after an AI analysis here: show its explanation (the local copy, or the stored entry).
+                      if (lastAiScanStartedRef.current) {
+                        setAiExplRequest({ since: lastAiScanStartedRef.current, nonce: Date.now() });
+                      }
+                    }}
                     className="glass"
                     style={{
                       minHeight: 48,
@@ -9282,6 +9629,8 @@ export function AddMealDrawer({
                           })
                         }
                         highlightedItemId={highlightedMealItemId}
+                        onShowAiExplanation={openAiExplanationForItem}
+                        hasAiExplanation={itemHasAiExplanation}
                         onQuoteToChat={handleQuoteItemToChat}
                         onRequestEditWithAi={(targetId) => {
                           setSelectionMode(true);
@@ -9585,7 +9934,7 @@ export function AddMealDrawer({
 
             {activeTab === 'meal-history' && (
               <MealHistoryPanel
-                meal={existingEntry}
+                meal={historyEntry}
                 highlightedEventId={highlightedHistoryEventId}
                 onRetryFailed={(draft, histEvent) => {
                   void handleDirectRetryFailedJob(undefined, draft, histEvent);
@@ -9657,6 +10006,7 @@ export function AddMealDrawer({
           </div>
         )}
 
+        {activeTab === 'meal-items' && renderAiExplanationPanel()}
         {activeTab === 'meal-items' && readOnly && (
           <div
             role="status"

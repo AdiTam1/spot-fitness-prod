@@ -58,6 +58,7 @@ FILES=(
   supabase/migrations/20261208_trainee_logs_window.sql
   supabase/migrations/20261209_coach_alert_queue.sql
   supabase/migrations/20261210_trainee_saved_meal_texts.sql
+  supabase/migrations/20261218_trainee_ai_context.sql
   supabase/migrations/20261218_trainee_logged_foods.sql
   supabase/migrations/20261219_logged_foods_delta.sql
 )

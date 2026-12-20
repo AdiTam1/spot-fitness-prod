@@ -3,6 +3,7 @@
  * cardio, steps (read only), body metrics (weight history / measurements / weekly check-in), goals, meal export.
  * Same frame as mcpDiary.ts: live guard on every call, CAS writes, idempotency, locked dates, bounded values.
  */
+import { sanitizeAiScanExplanation } from '@/lib/aiExplanation';
 import crypto from 'node:crypto';
 import type { AgentCallContext } from '@/lib/mcpGuard';
 import {
@@ -36,6 +37,7 @@ import { isMetricScheduledForDate } from '@/lib/dateUtils';
 import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL } from '@/lib/itemLimits';
 import { sanitizeMeasurementsHistory, sanitizeWeeklyCheckIns, sanitizeWeightHistory } from '@/lib/traineeHistorySanitize';
 import { applyWeighIn, getWeightForDate } from '@/lib/weightHistory';
+import { STEPS_ADJUSTMENT_NOTE, stepsDayForAgent } from '@/lib/mcpSteps';
 import type {
   BodyMeasurementEntry,
   DailyLog,
@@ -322,6 +324,10 @@ export async function getMealHistoryForAgent(
       total_calories_after: h.totalCaloriesAfter ?? null,
       restorable: Array.isArray(h.itemsSnapshot),
       items_in_snapshot: Array.isArray(h.itemsSnapshot) ? h.itemsSnapshot.length : null,
+      ...(() => {
+        const ex = sanitizeAiScanExplanation(h.aiDetail?.explanation);
+        return ex ? { ai_explanation: { ...(ex.summary ? { summary: ex.summary } : {}), ...(ex.reasons ? { reasons: ex.reasons } : {}) } } : {};
+      })(),
     })),
   };
 }
@@ -441,7 +447,7 @@ export function cardioView(day: DailyLog | undefined) {
 // ───────────────────────── steps (read only) ─────────────────────────
 
 export const STEPS_NOTE =
-  'Steps come only from the user\'s device (phone or watch) and are copied to the account when the user opens the SPOT app. If the app was not opened, today (and recent days) can be missing or out of date. Agents cannot set steps.';
+  'Steps come from the user\'s device (phone or watch) and are copied to the account when the user opens the SPOT app. If the app was not opened, today (and recent days) can be missing or out of date. The coach can adjust a day\'s count (see adjustment_note). Agents cannot set steps.';
 
 export async function getStepsForAgent(
   traineeId: string,
@@ -460,9 +466,15 @@ export async function getStepsForAgent(
   const days = Array.from({ length: span }, (_, i) => {
     const date = addDays(from, i);
     const d = t.logs?.[date];
-    return { date, steps: d?.steps ?? null, source: d?.stepsSource ?? null, synced_at: d?.stepsSyncedAt ?? null };
+    return { date, ...stepsDayForAgent(d), source: d?.stepsSource ?? null, synced_at: d?.stepsSyncedAt ?? null };
   });
-  return { ok: true as const, note: STEPS_NOTE, daily_steps_goal: t.activityTargets?.dailyStepsTarget ?? 8000, days };
+  return {
+    ok: true as const,
+    note: STEPS_NOTE,
+    adjustment_note: STEPS_ADJUSTMENT_NOTE,
+    daily_steps_goal: t.activityTargets?.dailyStepsTarget ?? 8000,
+    days,
+  };
 }
 
 // ───────────────────────── body: goals, weight history, measurements, check-in ─────────────────────────

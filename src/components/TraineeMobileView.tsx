@@ -59,6 +59,7 @@ import {
   QuickContextChip,
   SavedMealPreset,
   StepsSyncSource,
+  StepsOverride,
   TraineeCustomUnit,
   TraineeOnboardingData,
   TraineeProfile,
@@ -113,6 +114,7 @@ import { ItemTimePill } from './ui/ItemTimePill';
 import { TraineeOnboardingWizard } from './TraineeOnboardingWizard';
 import { BodyMeasurementGuide } from './BodyMeasurementGuide';
 import { DailyStepsCard } from './DailyStepsCard';
+import { getDeviceSteps, getEffectiveStepsOverride } from '@/lib/stepsOverride';
 import { TraineeProfileView } from './TraineeProfileView';
 import { CalendarSheet } from './journal/CalendarSheet';
 import { WeightChart } from './journal/WeightChart';
@@ -170,6 +172,12 @@ interface TraineeMobileViewProps {
     traineeId: string,
     measurement: BodyMeasurementEntry
   ) => void | Promise<void>;
+  /** Coach preview: set (or clear with null) a day's step override. */
+  onSetStepsOverride?: (
+    traineeId: string,
+    date: string,
+    override: Pick<StepsOverride, 'mode' | 'value'> | null
+  ) => Promise<{ error?: string }>;
   onUpdateDailyActivity: (
     traineeId: string,
     date: string,
@@ -328,6 +336,8 @@ interface TraineeMobileViewProps {
     focusChat?: boolean;
     focusCoachEdits?: boolean;
     highlightMessageId?: string;
+    focusAiExplanation?: boolean;
+    aiJobId?: string;
     nonce: number;
   } | null;
   externalSectionRequest?: {
@@ -423,6 +433,7 @@ export function TraineeMobileView({
   onCompleteOnboarding,
   onSaveBodyMeasurement,
   onUpdateDailyActivity,
+  onSetStepsOverride,
   onSaveWeeklyCheckIn,
   onPreferenceLearned,
   globalQuickChips = [],
@@ -548,6 +559,7 @@ export function TraineeMobileView({
     }
   }, [externalOpenNotificationsNonce]);
   const [drawerFocusChat, setDrawerFocusChat] = useState(false);
+  const [drawerAiExplanationFocus, setDrawerAiExplanationFocus] = useState<{ jobId?: string; nonce: number } | null>(null);
   const [drawerFocusCoachEdits, setDrawerFocusCoachEdits] = useState(false);
   const [drawerHighlightMsgId, setDrawerHighlightMsgId] = useState<string | null>(null);
   const [externalSavedPresetId, setExternalSavedPresetId] = useState<string | null>(null);
@@ -791,6 +803,11 @@ export function TraineeMobileView({
     setExternalSavedPresetId(null);
     setExternalFocusSavedPresetChat(false);
     setDrawerFocusChat(Boolean(req.focusChat));
+    setDrawerAiExplanationFocus(
+      req.focusAiExplanation
+        ? { jobId: req.aiJobId, nonce: req.nonce }
+        : null
+    );
     setDrawerFocusCoachEdits(Boolean(req.focusCoachEdits));
     setDrawerHighlightMsgId(req.highlightMessageId || null);
     setActiveMealSlot(targetSlot);
@@ -993,8 +1010,10 @@ export function TraineeMobileView({
       .filter((v): v is number => typeof v === 'number' && v > 0);
     const avgSleep = sleepDays.length > 0 ? (sleepDays.reduce((a, b) => a + b, 0) / sleepDays.length).toFixed(1) : '—';
     const hasAutoSyncedWeek = weekDays.some((wd) => {
-      const src = trainee.logs[wd.iso]?.stepsSource;
-      return Boolean(src && src !== 'manual');
+      const day = trainee.logs[wd.iso];
+      const src = day?.stepsSource;
+      // a coach override sets stepsSource 'manual', but the device reading is still there
+      return Boolean((src && src !== 'manual') || typeof day?.deviceSteps === 'number');
     });
     const stepDays = weekDays
       .map((wd) => trainee.logs[wd.iso]?.steps)
@@ -1161,6 +1180,7 @@ export function TraineeMobileView({
     if (isBlockedDay && !opts?.focusChat && !opts?.focusCoachEdits) return;
     setDrawerReturnTarget(null);
     setDrawerFocusChat(Boolean(opts?.focusChat));
+    setDrawerAiExplanationFocus(null);
     setDrawerFocusCoachEdits(Boolean(opts?.focusCoachEdits));
     setDrawerHighlightMsgId(opts?.highlightMessageId || null);
     setExternalSavedPresetId(opts?.savedPresetId ?? null);
@@ -2179,7 +2199,9 @@ export function TraineeMobileView({
               const todaySleep = dailyLog.sleepHours;
               const dailyStepsTarget = actTargets.dailyStepsTarget ?? 8000;
               const hasSyncedSteps =
-                isNativeAndroidApp() || Boolean(dailyLog.stepsSource && dailyLog.stepsSource !== 'manual');
+                isNativeAndroidApp() ||
+                Boolean(dailyLog.stepsSource && dailyLog.stepsSource !== 'manual') ||
+                typeof dailyLog.deviceSteps === 'number';
               const currentSteps = dailyLog.steps ?? 0;
 
               const rings: { key: string; label: string; value: string; current: number; target: number }[] = [
@@ -4016,13 +4038,14 @@ export function TraineeMobileView({
           dailyStepsTarget={(trainee.activityTargets?.dailyStepsTarget) ?? 8000}
           isCoachPreview={isCoachPreview}
           isBlockedDay={isBlockedDay}
-          onSaveManualSteps={async (steps) => {
-            await onUpdateDailyActivity(trainee.id, selectedDate, {
-              steps,
-              stepsSource: 'manual',
-              stepsSyncedAt: new Date().toISOString(),
-            });
-          }}
+          deviceSteps={getDeviceSteps(dailyLog)}
+          stepsOverride={dailyLog.stepsOverride}
+          coachEditorOverride={getEffectiveStepsOverride(dailyLog)}
+          onSetStepsOverride={
+            isCoachPreview && onSetStepsOverride
+              ? (override) => onSetStepsOverride(trainee.id, selectedDate, override)
+              : undefined
+          }
           onSyncNativeStepsNow={onSyncNativeStepsNow}
         />
       </Modal>
@@ -4361,6 +4384,7 @@ export function TraineeMobileView({
         onCancelAiJob={onCancelAiJob}
         currentUserId={currentUserId || trainee.id}
         focusChat={drawerFocusChat}
+        focusAiExplanation={drawerAiExplanationFocus}
         focusCoachEdits={drawerFocusCoachEdits}
         highlightMessageId={drawerHighlightMsgId}
         externalSavedPresetId={externalSavedPresetId}

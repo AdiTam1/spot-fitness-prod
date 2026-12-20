@@ -1,4 +1,4 @@
-import { parsePrepFields } from '@/lib/prepState';
+import { parseCatalogRefField, parseInedibleField, parsePrepFields, parseVariantField } from '@/lib/prepState';
 import { NextRequest, NextResponse } from 'next/server';
 import { waitUntil } from '@vercel/functions';
 import {
@@ -62,8 +62,10 @@ import {
   trimTraineeLogsToWindow,
   updateServerMetaState,
   updateTraineeAtomic,
+  getTraineeAiContextFromServer,
 } from '@/lib/serverStore';
 import { israelTodayKey, normalizeTargetEffectiveFrom, targetHistorySignature, targetVersionForDate, type TargetVersion } from '@/lib/targetHistory';
+import { liteTraineeHistories } from '@/lib/mealHistoryLite';
 import {
   applyPromotedOptionToTraineeTemplates,
   computeNutritionTemplateConflictHash,
@@ -78,6 +80,7 @@ import {
 } from '@/lib/coachAlertEngine';
 import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
 import { DEFAULT_WORKOUT_TYPES, catalogFor, dedupeWorkoutTypes, mergeWorkoutCatalog, stampRenamedWorkoutLogs, stampWorkoutLog } from '@/lib/workoutTypes';
+import { applyStepsPatch, mergeDayStepsForFullSave, STEPS_FIELDS } from '@/lib/stepsOverride';
 import { guardMeasurementsHistory, guardWeeklyCheckIns, guardWeightHistory, revertDisallowedTraineeLogChanges, stampWorkoutTypeIds, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
 import {
   buildPlanMealChangeSummary,
@@ -581,7 +584,9 @@ function mergeLogsPreservingPendingAi(
     }
   }
 
-  // 1. הגנה מפני דריסת סנכרון צעדים אוטומטי מ-APK/WorkManager ברקע כאשר הדפדפן שומר ארוחה עם מצב ישן יותר
+  // 1. Steps (stale full-save copies vs. background device sync and coach overrides): the server's override always
+  //    survives, and a device reading only replaces the server's when it is at least as new and as high.
+  //    Days the client omitted (outside its window) keep the server copy as is.
   for (const [dateKey, serverDay] of Object.entries(existing.logs || {})) {
     if (!serverDay || dateKey === '__profile_meta') continue;
     const clientDay = merged[dateKey];
@@ -589,26 +594,14 @@ function mergeLogsPreservingPendingAi(
       merged[dateKey] = serverDay;
       continue;
     }
-    const serverSteps = serverDay.steps ?? 0;
-    const clientSteps = clientDay.steps ?? 0;
-    const serverTs = serverDay.stepsSyncedAt ? Date.parse(serverDay.stepsSyncedAt) : 0;
-    const clientTs = clientDay.stepsSyncedAt ? Date.parse(clientDay.stepsSyncedAt) : 0;
-    const shouldKeepServerSteps =
-      serverDay.steps !== undefined &&
-      (clientDay.steps === undefined ||
-        (serverTs > clientTs && clientDay.stepsSource !== 'manual') ||
-        (serverSteps > clientSteps &&
-          serverDay.stepsSource !== 'manual' &&
-          clientDay.stepsSource !== 'manual'));
-
-    if (shouldKeepServerSteps) {
-      merged[dateKey] = {
-        ...clientDay,
-        steps: serverDay.steps,
-        stepsSource: serverDay.stepsSource,
-        stepsSyncedAt: serverDay.stepsSyncedAt,
-      };
-    }
+    const mergedDay = mergeDayStepsForFullSave(serverDay, clientDay);
+    if (mergedDay !== clientDay) merged[dateKey] = mergedDay;
+  }
+  //    New days (no server copy): the client cannot bring an override or manual steps of its own.
+  for (const [dateKey, clientDay] of Object.entries(merged)) {
+    if (!clientDay || dateKey === '__profile_meta' || existing.logs?.[dateKey]) continue;
+    const mergedDay = mergeDayStepsForFullSave(undefined, clientDay);
+    if (mergedDay !== clientDay) merged[dateKey] = mergedDay;
   }
 
   // 2. שמירת ארוחות שפוענחו ע"י AI ברקע (הושלמו או ממתינות להבהרה) ואיחוד שדות היסטוריה/מדיה
@@ -846,11 +839,12 @@ function sanitizeSingleLoggedItem(
     ...(obj.matchedCatalogId
       ? { matchedCatalogId: sanitizeText(obj.matchedCatalogId, 60) }
       : {}),
-    ...(obj.visualReason
-      ? { visualReason: sanitizeText(obj.visualReason, 160) }
-      : {}),
+    // visualReason is not stored: the scan's explanation (meal history) keeps the AI's reasons.
     ...(componentRole ? { componentRole } : {}),
     ...parsePrepFields(obj as Record<string, unknown>, { sanitizeText, sanitizeNumber }),
+    ...parseInedibleField(obj as Record<string, unknown>, { sanitizeText, sanitizeNumber }),
+    ...parseVariantField(obj as Record<string, unknown>, { sanitizeText, sanitizeNumber }),
+    ...parseCatalogRefField(obj as Record<string, unknown>, { sanitizeText, sanitizeNumber }),
     ...(spiceDetails && spiceDetails.length > 0 ? { spiceDetails } : {}),
     ...(inputConfidence ? { inputConfidence } : {}),
     ...(obj.sourcePresetId
@@ -976,6 +970,29 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
 
   const { searchParams } = new URL(request.url);
   const since = sanitizeText(searchParams.get('since') || '', 160);
+
+  // The full history of ONE meal (the windowed sync sends lite histories): loaded when its page opens.
+  // Reads only that day and the access fields (slim RPC), never the whole trainee.
+  if (searchParams.get('mealHistory') === '1') {
+    const date = sanitizeText(searchParams.get('date') || '', 12);
+    const slotId = sanitizeText(searchParams.get('slot') || '', 80);
+    const targetId =
+      session.role === 'trainee' ? session.id : sanitizeText(searchParams.get('traineeId') || '', 120);
+    ctx.setActionName('meal_history');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !slotId || !targetId) {
+      return NextResponse.json({ error: 'בקשה לא תקינה' }, { status: 400 });
+    }
+    const t = await getTraineeAiContextFromServer(targetId, date, date).catch(() => null);
+    if (!t) return NextResponse.json({ error: 'מתאמן לא נמצא' }, { status: 404 });
+    if (session.role !== 'trainee' && !canCoachAccessTrainee(session, t)) {
+      return NextResponse.json({ error: 'אין הרשאה לצפות במתאמן זה' }, { status: 403 });
+    }
+    const history = t.logs?.[date]?.meals?.[slotId]?.history || [];
+    return NextResponse.json(
+      { history },
+      { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+    );
+  }
 
   // 1. מתאמן מחובר: מקבל אך ורק את הפרופיל של עצמו + צ'יפים קבוצתיים/כלליים לקונטקסט AI
   if (session.role === 'trainee') {
@@ -1237,6 +1254,8 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
         : trimmed.trainee;
       olderLogsInfo = trimmed.olderLogsInfo;
     }
+    // Meal histories go lite: the meal page loads one meal's full history when it opens (?mealHistory=1).
+    clientProfile = liteTraineeHistories(clientProfile);
 
     const sentLogEntries = Object.values(clientProfile.logs || {});
     let approxPhotosCount = 0;
@@ -1340,7 +1359,7 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       scheduleTraineeBase64OffloadToR2(singleTrainee.id, 15);
     }
     const singleBody = JSON.stringify({
-      trainee: sanitizeTraineeForClient(singleTrainee),
+      trainee: liteTraineeHistories(sanitizeTraineeForClient(singleTrainee)),
     });
     const payloadKB = Math.round(Buffer.byteLength(singleBody, 'utf8') / 1024);
     ctx.setActionName('coach_preview_trainee');
@@ -1442,7 +1461,7 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
 
   const sanitizeForRoster = (t: TraineeProfile) =>
     previewTraineeId && t.id === previewTraineeId
-      ? sanitizeTraineeForClient(t)
+      ? liteTraineeHistories(sanitizeTraineeForClient(t))
       : sanitizeTraineeForRosterList(t);
 
   // 2. מאמן רגיל מחובר: מקבל אך ורק מתאמנים שלו או ששותפו איתו + טמפלייטים מותרים לו
@@ -3040,38 +3059,17 @@ async function handleDataPost(
               Math.round(sanitizeNumber(rawPatch.sleepHours, 0, 24, 0) * 10) / 10;
           }
         }
-        // Trainees cannot enter steps by hand: only device-sourced values are accepted from them.
-        const stepsAllowedForCaller =
-          session.role !== 'trainee' ||
-          rawPatch.stepsSource === 'health-connect' ||
-          rawPatch.stepsSource === 'play-services-local' ||
-          rawPatch.stepsSource === 'device-sensor';
-        if (stepsAllowedForCaller && 'steps' in rawPatch && typeof rawPatch.steps === 'number') {
-          const incomingSteps = Math.round(sanitizeNumber(rawPatch.steps, 0, 200_000, 0));
-          const curSynced = curDay.stepsSyncedAt || '';
-          const incSynced =
-            typeof rawPatch.stepsSyncedAt === 'string'
-              ? sanitizeText(rawPatch.stepsSyncedAt, 40)
-              : '';
-          if (
-            !(
-              typeof curDay.steps === 'number' &&
-              curDay.steps > incomingSteps &&
-              curSynced > incSynced
-            )
-          ) {
-            nextDay.steps = incomingSteps;
-            if (
-              rawPatch.stepsSource === 'health-connect' ||
-              rawPatch.stepsSource === 'play-services-local' ||
-              rawPatch.stepsSource === 'device-sensor' ||
-              rawPatch.stepsSource === 'manual'
-            ) {
-              nextDay.stepsSource = rawPatch.stepsSource;
-            }
-            if (incSynced) {
-              nextDay.stepsSyncedAt = incSynced;
-            }
+        // Steps: device readings go to deviceSteps*, the coach override (non-trainee roles only) to stepsOverride,
+        // and `steps` is recomputed from both. Trainees cannot enter manual steps or touch the override.
+        {
+          const stepsDay = applyStepsPatch(nextDay, rawPatch, {
+            role: session.role,
+            actorId: session.id,
+            nowIso: new Date().toISOString(),
+          });
+          if (stepsDay) {
+            for (const k of STEPS_FIELDS) delete (nextDay as Partial<DailyLog>)[k];
+            Object.assign(nextDay, stepsDay);
           }
         }
         if ('workoutLog' in rawPatch) {

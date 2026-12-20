@@ -106,7 +106,9 @@ describe('same trainee, two devices (412 MEAL_EDITED_ON_OTHER_DEVICE)', () => {
     assert.equal((await bStale({ overrideConcurrentEdit: true })).status, 200);
     const afterOverride = await readMeal('m1');
     assert.deepEqual(afterOverride.items.map((i: any) => i.name), ['אורז', 'יוגורט']);
-    const kept = afterOverride.history.find((h: any) => h.kind === 'conflict_override');
+    // the sync carries a lite history; the meal page loads the full one (snapshots included)
+    const full = await (await data.GET(mk(`/api/data?mealHistory=1&date=${DATE}&slot=m1`, 'GET', tc))).json();
+    const kept = (full.history || []).find((h: any) => h.kind === 'conflict_override');
     assert.ok(kept, 'the replaced version is restorable from history');
     assert.deepEqual(kept.itemsSnapshot.map((i: any) => i.name), ['אורז', 'בננה']);
   });

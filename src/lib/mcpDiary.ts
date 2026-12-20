@@ -27,6 +27,7 @@ import { extractMediaPathFromUrl } from '@/lib/mediaServer';
 import { agentDateDenial, agentDateInputError, agentOldDateGate } from '@/lib/mcpDateGuard';
 import { getCardioSessions } from '@/lib/cardio';
 import { applyWeighIn, getWeightForDate } from '@/lib/weightHistory';
+import { stepsDayForAgent } from '@/lib/mcpSteps';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
 import { cloneFoodItemWithFreshIds, groupItemsAsCompositeDish, scaleCompositeDishByFactor } from '@/lib/compositeDishes';
 import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL } from '@/lib/itemLimits';
@@ -235,6 +236,7 @@ export async function getDayForAgent(
     }),
     { calories: 0, protein: 0, carbs: 0, fat: 0 }
   );
+  const stepsView = stepsDayForAgent(day);
   return {
     ok: true as const,
     date,
@@ -245,6 +247,8 @@ export async function getDayForAgent(
     weight_kg: weightOfDate(t, date, day),
     sleep_hours: day?.sleepHours ?? null,
     steps: day?.steps ?? null,
+    steps_device: stepsView.device_steps,
+    steps_coach_adjustment: stepsView.coach_adjustment,
     workout: day?.workoutLog
       ? {
           completed: Boolean(day.workoutLog.completed),
@@ -257,7 +261,10 @@ export async function getDayForAgent(
       sessions: getCardioSessions(day?.cardioLog).map((x) => ({ id: x.id, intensity: x.intensity, duration_minutes: x.durationMinutes, ...(x.distanceKm ? { distance_km: x.distanceKm } : {}) })),
     },
     steps_synced_at: day?.stepsSyncedAt ?? null,
-    steps_note: 'Steps are copied from the device (phone or watch) only when the user opens the SPOT app; they can be missing or outdated. Agents cannot set them.',
+    steps_note:
+      'Steps are copied from the device (phone or watch) only when the user opens the SPOT app; they can be missing or outdated. ' +
+      '`steps` is what the app shows; `steps_device` is the raw phone/watch count. When `steps_coach_adjustment` is set the coach adjusted the day ' +
+      "(fixed: replaces the device count; at_least: the higher of the two; add: added to the device count). Agents cannot set steps or change the coach's adjustment.",
     consumed: dayTotalsAll(day),
     daily_targets: { calories: Math.round(dayTargets.calories), protein: r1(dayTargets.protein), carbs: r1(dayTargets.carbs), fat: r1(dayTargets.fat) },
     slots,
@@ -298,6 +305,7 @@ export async function getRangeSummaryForAgent(
       water_ml: Math.round((day?.waterCups || 0) * WATER_CUP_ML),
       weight_kg: weightOfDate(t, date, day),
       steps: day?.steps ?? null,
+      ...(day?.stepsOverride ? { steps_coach_adjusted: true } : {}),
       workout_done: Boolean(day?.workoutLog?.completed),
     });
   }
@@ -699,6 +707,23 @@ function savedMealRoutingHint(t: TraineeProfile, itemName: string) {
   };
 }
 
+/**
+ * Soft steering after add_food_item with a free-text name: the name looks like SEVERAL foods merged into one item
+ * ("עוף ואורז", "יוגורט + גרנולה", "טוסט, ביצה"), so their grams and values were summed by the agent. The item is
+ * already added; the agent is told to keep every food as its own item. Never for a catalog item (its own name).
+ */
+export function mergedFoodsRoutingHint(itemName: string) {
+  const name = safeText(itemName, 80);
+  if (!name) return null;
+  const looksMerged = /\s\+|\+\s|,|\s&\s|\sעם\s|\sו(?=[\u05D0-\u05EA]{3,})/.test(` ${name} `);
+  if (!looksMerged) return null;
+  return {
+    code: 'SPLIT_FOODS',
+    message:
+      'This item name looks like several foods in one row. Every food must be its own item with its own grams, never a sum you computed: if the user gave amounts per food, remove this item (remove_food_item, after asking) and add each food separately (search_food + add_food_item), or send the full list to analyze_meal. A single product whose name contains "with" (e.g. a packaged yogurt with granola) is fine.',
+  };
+}
+
 export async function addFoodItemForAgent(
   traineeId: string,
   input: AddFoodInput,
@@ -828,7 +853,7 @@ export async function addFoodItemForAgent(
         });
         const meal: LoggedMealEntry = { ...(existing ?? { mealSlotId: slotId, items: [], updatedAt: '' }), mealSlotId: slotId, items: nextItems, history, updatedAt: now.toISOString() };
         const nextDay: DailyLog = { ...day, meals: { ...(day.meals || {}), [slotId]: meal } };
-        const savedMealHint = savedMealRoutingHint(t, name);
+        const savedMealHint = savedMealRoutingHint(t, name) ?? (catalogId ? null : mergedFoodsRoutingHint(name));
         return {
           next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } },
           result: {

@@ -522,6 +522,16 @@ export function cloneFoodItemWithFreshIds(
   return hasCompositeComponents(nextItem) ? recalculateParentDish(nextItem) : nextItem;
 }
 
+/**
+ * The "הערכת AI" badge means the AI was involved in this entry (it came from an AI analysis / correction /
+ * recommendation), whatever the origin of its amount: grams the user typed are still turned into values by the AI.
+ * Not by `inputConfidence`, which only says where the AMOUNT came from (reported vs estimated).
+ */
+export function isAiInvolvedItem(item?: Pick<LoggedFoodItem, 'source' | 'aiEngine'> | null): boolean {
+  if (!item) return false;
+  return item.source === 'ai-photo' || item.source === 'ai-text' || Boolean(item.aiEngine);
+}
+
 export function resolveConfidenceLabelHe(confidence?: FoodInputConfidence): string | null {
   if (confidence === 'visual-estimate') return 'הערכת AI';
   if (confidence === 'reported') return 'מדווח';

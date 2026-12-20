@@ -679,6 +679,52 @@ describe('editing, history, cardio, steps, body, export', () => {
     assert.ok(!(await toolNames(F.token)).some((n) => /set_steps|log_steps/.test(n)));
   });
 
+  it('get_steps / get_day / get_range_summary show the coach steps adjustment and the raw device count', async () => {
+    const d = today();
+    await store.updateTraineeAtomic(traineeId, (t) => {
+      const day = t.logs?.[d] ?? { date: d, dayType: 'workout' as const, waterCups: 0, waterGoal: 12, meals: {} };
+      return {
+        ...t,
+        logs: {
+          ...(t.logs || {}),
+          [d]: {
+            ...day,
+            deviceSteps: 4000,
+            deviceStepsSource: 'health-connect' as const,
+            deviceStepsSyncedAt: new Date().toISOString(),
+            stepsOverride: { mode: 'add' as const, value: 3000, setAt: '2026-12-01T10:00:00.000Z', setBy: 'coach-x' },
+            steps: 7000,
+            stepsSource: 'manual' as const,
+            stepsSyncedAt: new Date().toISOString(),
+          },
+        },
+      };
+    });
+    const FS = await newToken('food_diary'); // per-token rate limit: use a fresh token
+    const s = await call(FS.token, 'get_steps', {});
+    assert.equal(s.isError, false, s.raw);
+    const last = s.data!.days.at(-1);
+    assert.equal(last.steps, 7000);
+    assert.equal(last.device_steps, 4000);
+    assert.equal(last.device_source, 'health-connect');
+    assert.deepEqual(last.coach_adjustment, { mode: 'add', value: 3000, set_at: '2026-12-01T10:00:00.000Z' });
+    assert.ok(!JSON.stringify(last).includes('coach-x'), 'the coach id is not sent to the agent');
+    assert.match(s.data!.adjustment_note, /at_least/);
+    const plainDay = s.data!.days.find((x: any) => x.date !== d);
+    assert.equal(plainDay.coach_adjustment, null);
+
+    const day = await call(FS.token, 'get_day', {});
+    assert.equal(day.isError, false, day.raw);
+    assert.equal(day.data!.steps, 7000);
+    assert.equal(day.data!.steps_device, 4000);
+    assert.equal(day.data!.steps_coach_adjustment.mode, 'add');
+
+    const range = await call(FS.token, 'get_range_summary', { from: diary.addDays(d, -1), to: d });
+    assert.equal(range.isError, false, range.raw);
+    assert.equal(range.data!.days.at(-1).steps_coach_adjusted, true);
+    assert.equal(range.data!.days[0].steps_coach_adjusted, undefined);
+  });
+
   it('log_body honours the coach schedule, replaces a date, and updates weight history', async () => {
     const d = today();
     const FB = await newToken('food_diary'); // per-token rate limit: use a fresh token

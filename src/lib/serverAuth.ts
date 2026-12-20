@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import zlib from 'zlib';
 import { NextRequest, NextResponse } from 'next/server';
 import { AuthSessionUser } from '@/types/nutrition';
 
@@ -491,16 +492,29 @@ export function generateSecureId(prefix: string): string {
 
 
 /** Short-lived signed blob for a named purpose (e.g. an AI analysis proposal). Stateless: nothing is stored server-side. */
-export function signScopedBlob(scope: string, data: unknown, ttlSeconds: number): string {
-  const payloadBase64 = Buffer.from(
-    JSON.stringify({ s: scope, d: data, exp: Math.floor(Date.now() / 1000) + ttlSeconds })
-  ).toString('base64url');
+/** Longest token verifyScopedBlob accepts; signScopedBlob callers can check against it before handing a token out. */
+export const MAX_SCOPED_BLOB_LENGTH = 60_000;
+/** Compressed payloads start with this marker ('~' is not in the base64url alphabet, so old tokens never match). */
+const COMPRESSED_PREFIX = 'z~';
+/** Inflated payload cap: a forged-but-unsigned token never reaches inflate, this only bounds our own tokens. */
+const MAX_INFLATED_BYTES = 400_000;
+
+/**
+ * Signed, expiring blob for stateless round trips (an agent gets it and sends it back).
+ * `compress` deflates the JSON first: AI proposals are mostly repeated keys and Hebrew text (2 bytes per letter,
+ * x4/3 again in base64), so they shrink several times — less transfer both ways and far from the length cap.
+ */
+export function signScopedBlob(scope: string, data: unknown, ttlSeconds: number, opts?: { compress?: boolean }): string {
+  const json = Buffer.from(JSON.stringify({ s: scope, d: data, exp: Math.floor(Date.now() / 1000) + ttlSeconds }));
+  const payloadBase64 = opts?.compress
+    ? `${COMPRESSED_PREFIX}${zlib.deflateRawSync(json).toString('base64url')}`
+    : json.toString('base64url');
   const signature = crypto.createHmac('sha256', getServerSecret()).update(payloadBase64).digest('base64url');
   return `${payloadBase64}.${signature}`;
 }
 
 export function verifyScopedBlob<T>(scope: string, token: unknown): T | null {
-  if (typeof token !== 'string' || token.length > 60_000 || !token.includes('.')) return null;
+  if (typeof token !== 'string' || token.length > MAX_SCOPED_BLOB_LENGTH || !token.includes('.')) return null;
   try {
     const [payloadBase64, providedSig] = token.split('.');
     if (!payloadBase64 || !providedSig) return null;
@@ -508,7 +522,12 @@ export function verifyScopedBlob<T>(scope: string, token: unknown): T | null {
     const a = Buffer.from(providedSig);
     const b = Buffer.from(expected);
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-    const decoded = JSON.parse(Buffer.from(payloadBase64, 'base64url').toString('utf-8')) as { s?: string; d?: T; exp?: number };
+    const raw = payloadBase64.startsWith(COMPRESSED_PREFIX)
+      ? zlib.inflateRawSync(Buffer.from(payloadBase64.slice(COMPRESSED_PREFIX.length), 'base64url'), {
+          maxOutputLength: MAX_INFLATED_BYTES,
+        })
+      : Buffer.from(payloadBase64, 'base64url');
+    const decoded = JSON.parse(raw.toString('utf-8')) as { s?: string; d?: T; exp?: number };
     if (decoded.s !== scope || !decoded.exp || decoded.exp < Math.floor(Date.now() / 1000)) return null;
     return (decoded.d ?? null) as T | null;
   } catch {

@@ -1428,6 +1428,35 @@ export async function loadSingleTraineeWindowOutcomeFromSupabase(
   }
 }
 
+let aiContextRpcMissingUntil = 0;
+/**
+ * Slim trainee read for AI meal analysis (RPC `get_trainee_ai_context`, migration 20261218): the profile fields the AI
+ * prompt and the access check use, plus the diary days in [from, to]. No password, templates, histories, saved
+ * meals or push data. READ ONLY (an incomplete row: never write it back). Missing function (migration not run) or
+ * an error: falls back to the windowed read, which falls back to the full row.
+ */
+export async function loadTraineeAiContextOutcomeFromSupabase(
+  traineeId: string,
+  fromDate: string,
+  toDate: string
+): Promise<{ trainee: TraineeProfile | null; dbUnavailable?: boolean; dbError?: string }> {
+  if (!supabase) return { trainee: null };
+  if (Date.now() >= aiContextRpcMissingUntil) {
+    try {
+      const { data, error } = await supabase.rpc('get_trainee_ai_context', { p_id: traineeId, p_from: fromDate, p_to: toDate });
+      if (!error) {
+        const row = Array.isArray(data) ? data[0] : data;
+        return { trainee: row && typeof row === 'object' ? mapRowToTrainee(row as Record<string, unknown>) : null };
+      }
+      if (error.code === 'PGRST202' || error.code === '42883') aiContextRpcMissingUntil = Date.now() + 10 * 60 * 1000;
+      console.warn(`[loadTraineeAiContext] RPC failed for ${traineeId}, using the windowed read: ${error.message || error.code}`);
+    } catch (err) {
+      console.warn(`[loadTraineeAiContext] exception for ${traineeId}, using the windowed read: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return loadSingleTraineeWindowOutcomeFromSupabase(traineeId, fromDate, toDate);
+}
+
 export type SavedMealText = { id: string; title: string; itemNames: string };
 let savedMealTextsRpcMissingUntil = 0;
 /**

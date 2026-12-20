@@ -1,8 +1,10 @@
 'use client';
 
 import { clearLoggedFoodsCache } from '@/lib/loggedFoodsClient';
+import { notifyAiCompleteness } from '@/lib/aiCompleteness';
 import { clearStepsHistoryCache } from '@/lib/stepsHistoryClient';
 import { applyWeighIn } from '@/lib/weightHistory';
+import { readDayStepsState, writeDayStepsState } from '@/lib/stepsOverride';
 import { conflictBasesForSave } from '@/lib/mealHistoryMerge';
 import { getClientDeviceId } from '@/lib/clientDeviceId';
 import { buildDayBase, buildFullSaveBases } from '@/lib/staleMerge';
@@ -63,6 +65,7 @@ import {
   CoachPushSubscriptionSettings,
   CustomFoodItem,
   DailyCardioLog,
+  DailyLog,
   DailyWorkoutLog,
   DayType,
   LoggedFoodItem,
@@ -79,6 +82,7 @@ import {
   QuickContextChip,
   SavedMealPreset,
   StepsSyncSource,
+  StepsOverride,
   TraineeActiveDateRange,
   TraineeActivityTargets,
   TraineeCustomUnit,
@@ -299,6 +303,9 @@ export default function HomePage() {
     openClarificationJobId?: string;
     focusChat?: boolean;
     highlightMessageId?: string;
+    /** Opened from an AI notification: show the AI explanation panel (of that scan when known). */
+    focusAiExplanation?: boolean;
+    aiJobId?: string;
     nonce: number;
   } | null>(null);
   const [coachPushSettings, setCoachPushSettings] =
@@ -1559,7 +1566,15 @@ export default function HomePage() {
         const result = (await syncRes.json().catch(() => ({}))) as {
           synced?: Record<
             string,
-            { steps: number; stepsSource: StepsSyncSource; stepsSyncedAt: string }
+            {
+              steps: number;
+              stepsSource: StepsSyncSource;
+              stepsSyncedAt: string;
+              deviceSteps?: number;
+              deviceStepsSource?: DailyLog['deviceStepsSource'];
+              deviceStepsSyncedAt?: string;
+              stepsOverride?: StepsOverride | null;
+            }
           >;
         };
         const syncedMap = result?.synced || {};
@@ -1577,12 +1592,21 @@ export default function HomePage() {
                   weightKg: t.currentWeight,
                   meals: {},
                 };
-                nextLogs[dKey] = {
+                // The server answers with the EFFECTIVE steps (device reading + any coach override) and the raw device fields.
+                const syncedDay: DailyLog = {
                   ...prevDay,
                   steps: sInfo.steps,
                   stepsSource: sInfo.stepsSource,
                   stepsSyncedAt: sInfo.stepsSyncedAt,
                 };
+                if (typeof sInfo.deviceSteps === 'number') {
+                  syncedDay.deviceSteps = sInfo.deviceSteps;
+                  if (sInfo.deviceStepsSource) syncedDay.deviceStepsSource = sInfo.deviceStepsSource;
+                  if (sInfo.deviceStepsSyncedAt) syncedDay.deviceStepsSyncedAt = sInfo.deviceStepsSyncedAt;
+                }
+                if (sInfo.stepsOverride) syncedDay.stepsOverride = sInfo.stepsOverride;
+                else if (sInfo.stepsOverride === null) delete syncedDay.stepsOverride;
+                nextLogs[dKey] = syncedDay;
               }
               return { ...t, logs: nextLogs };
             });
@@ -1721,6 +1745,7 @@ export default function HomePage() {
             initialTab:
               target.kind === 'ai-meal' || target.focusChat ? 'meal-items' : undefined,
             ...(target.focusChat ? { focusChat: true } : {}),
+            ...(target.kind === 'ai-meal' ? { focusAiExplanation: true } : {}),
             nonce: Date.now(),
           });
         };
@@ -2827,6 +2852,53 @@ export default function HomePage() {
         },
       };
     });
+  };
+
+  // Coach-only: set (or clear with null) a day's step override. Sent as a patch carrying ONLY stepsOverride, so a
+  // stale or slim local copy of the day can never overwrite its other fields; the server recomputes `steps`.
+  const handleSetStepsOverride = async (
+    traineeId: string,
+    date: string,
+    override: Pick<StepsOverride, 'mode' | 'value'> | null
+  ): Promise<{ error?: string }> => {
+    if (!currentUser || currentUser.role === 'trainee') return {};
+    const prevTrainees = traineesRef.current;
+    const applyDay = (list: TraineeProfile[], day: DailyLog) =>
+      list.map((t) => (t.id === traineeId ? { ...t, logs: { ...t.logs, [date]: day } } : t));
+    const localDay = prevTrainees.find((t) => t.id === traineeId)?.logs?.[date];
+    if (localDay) {
+      const state = readDayStepsState(localDay);
+      const optimistic = writeDayStepsState(localDay, {
+        device: state.device,
+        override: override
+          ? { mode: override.mode, value: override.value, setAt: new Date().toISOString(), setBy: currentUser.id }
+          : undefined,
+      });
+      traineesRef.current = applyDay(traineesRef.current, optimistic);
+      setTrainees((prev) => applyDay(prev, optimistic));
+    }
+    const res = await postDataAction({
+      action: 'patch-day-metrics',
+      traineeId,
+      date,
+      patch: { stepsOverride: override ? { mode: override.mode, value: override.value } : null },
+    });
+    if (!res || !res.ok) {
+      traineesRef.current = prevTrainees;
+      setTrainees(prevTrainees);
+      return { error: await extractApiError(res, 'שגיאה בעדכון הצעדים') };
+    }
+    try {
+      const saved = (await res.clone().json()) as { dayLog?: DailyLog };
+      if (saved?.dayLog) {
+        const serverDay = saved.dayLog;
+        traineesRef.current = applyDay(traineesRef.current, serverDay);
+        setTrainees((prev) => applyDay(prev, serverDay));
+      }
+    } catch {
+      /* the optimistic copy stays until the next refresh */
+    }
+    return {};
   };
 
   const handleUpdateActivityTargets = async (
@@ -4401,6 +4473,11 @@ export default function HomePage() {
                   }
                 : j
             )
+          );
+          notifyAiCompleteness(
+            data,
+            (n) => notifications.show({ ...n, color: 'orange', autoClose: 9000 }),
+            payload.mealSlotName
           );
           await fetchAuthorizedData({ force: true });
         } else {
@@ -6744,6 +6821,7 @@ export default function HomePage() {
             onCompleteOnboarding={handleCompleteTraineeOnboarding}
             onSaveBodyMeasurement={handleSaveBodyMeasurement}
             onUpdateDailyActivity={handleUpdateDailyActivity}
+            onSetStepsOverride={handleSetStepsOverride}
             onSaveWeeklyCheckIn={handleSaveWeeklyCheckIn}
             onPreferenceLearned={handlePreferenceLearned}
             globalQuickChips={globalQuickChips}
@@ -6810,6 +6888,7 @@ export default function HomePage() {
             onCompleteOnboarding={handleCompleteTraineeOnboarding}
             onSaveBodyMeasurement={handleSaveBodyMeasurement}
             onUpdateDailyActivity={handleUpdateDailyActivity}
+            onSetStepsOverride={handleSetStepsOverride}
             onSaveWeeklyCheckIn={handleSaveWeeklyCheckIn}
             onPreferenceLearned={handlePreferenceLearned}
             globalQuickChips={globalQuickChips}
@@ -6922,6 +7001,7 @@ export default function HomePage() {
             onManageObservationDays={handleManageObservationDays}
             onUpdateDayType={handleUpdateDayType}
             onUpdateActivityTargets={handleUpdateActivityTargets}
+            onSetStepsOverride={handleSetStepsOverride}
             onUpdateAiNotesAndSplit={handleUpdateAiNotesAndSplit}
             onOpenCoachOnboarding={() => setEditingCoachOnboarding(true)}
             onDeleteTrainee={handleDeleteTrainee}
@@ -6977,6 +7057,7 @@ export default function HomePage() {
               openClarificationJobId:
                 job.status === 'awaiting_clarification' ? job.id : undefined,
               openAdjustWithDraft: job.status === 'failed' && job.mode === 'adjust',
+              ...(job.status === 'completed' ? { focusAiExplanation: true, aiJobId: job.id } : {}),
               nonce: Date.now(),
             });
           }}
