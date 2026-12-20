@@ -2702,6 +2702,8 @@ async function handleDataPost(
       });
 
       let notFoundForRestore = false;
+      /** the item is already in the meal inside a dish (it was grouped, not deleted): restoring would count it twice */
+      let alreadyInDish = '';
       const { next: updated } = await updateTraineeAtomic(session.id, (t) => {
         if (t.status !== 'active') return null;
         const dayLog = t.logs[dateKey];
@@ -2744,6 +2746,30 @@ async function handleDataPost(
         if (!restoredItem) {
           notFoundForRestore = true;
           return t;
+        }
+        const restoredId = restoredItem.id;
+        const ownerDish = (meal.items || []).find((x) => (x.components || []).some((c) => c.id === restoredId));
+        if (ownerDish) {
+          // Notices written before grouping was told apart from deleting can point at such an item: drop the stale
+          // notice, add nothing.
+          alreadyInDish = ownerDish.name || 'מנה';
+          return {
+            ...t,
+            logs: {
+              ...t.logs,
+              [dateKey]: {
+                ...dayLog,
+                meals: {
+                  ...dayLog.meals,
+                  [mealSlotId]: {
+                    ...meal,
+                    pendingCoachDeletedItems: nextNotices.length > 0 ? nextNotices : undefined,
+                    updatedAt: nowTime,
+                  },
+                },
+              },
+            },
+          };
         }
 
         const cleanRestored: LoggedFoodItem = {
@@ -2789,6 +2815,19 @@ async function handleDataPost(
         return NextResponse.json(
           { error: 'הפריט שנמחק לא נמצא בהיסטוריית הארוחה' },
           { status: 404 }
+        );
+      }
+      if (alreadyInDish) {
+        return NextResponse.json(
+          {
+            error: `הפריט לא נמחק: הוא כבר בארוחה, בתוך המנה "${alreadyInDish}". לא שוחזר כדי שלא ייספר פעמיים.`,
+            code: 'ITEM_ALREADY_IN_MEAL',
+            traineeId: updated.id,
+            date: dateKey,
+            mealSlotId,
+            meal: updated.logs?.[dateKey]?.meals?.[mealSlotId] ?? null,
+          },
+          { status: 409 }
         );
       }
 

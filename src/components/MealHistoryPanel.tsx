@@ -449,15 +449,19 @@ export function MealHistoryPanel({
             {ev.itemChanges && ev.itemChanges.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 {ev.itemChanges.map((ch, idx) => {
+                  // grouped into a dish: not a deletion (no restore button, see MealHistoryItemChange.movedIntoItemId)
+                  const moved = ch.changeKind === 'removed' && Boolean(ch.movedIntoItemId);
                   const badgeCol =
                     ch.changeKind === 'added'
                       ? 'var(--ok-text)'
-                      : ch.changeKind === 'removed'
+                      : ch.changeKind === 'removed' && !moved
                       ? 'var(--danger-text)'
                       : 'var(--info-text)';
                   const badgeSym =
                     ch.changeKind === 'added'
                       ? '+'
+                      : moved
+                      ? '↪'
                       : ch.changeKind === 'removed'
                       ? '−'
                       : '~';

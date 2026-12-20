@@ -1,0 +1,104 @@
+/**
+ * Spec A3 (docs/specs/DISH_GROUPING_SPEC.md): a coach who groups a trainee's items into a dish creates no
+ * "deleted by coach" notices, and restoring an item that is inside a dish is refused (it would count twice).
+ * In-process, local-file store.
+ */
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { NextRequest } from 'next/server';
+
+const env = process.env as Record<string, string | undefined>;
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'spot-dishgroup-'));
+const originalCwd = process.cwd();
+process.chdir(tmp);
+for (const k of ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_ANON_KEY', 'NEXT_PUBLIC_SUPABASE_URL', 'NEXT_PUBLIC_SUPABASE_ANON_KEY']) delete env[k];
+env.NODE_ENV = 'test';
+env.AUTH_SECRET = 'dish-group-secret';
+env.COACH_EMAIL = 'admin@dg.test';
+env.COACH_PASSWORD = 'Admin-Pass-1';
+env.COACH_INVITE_CODE = 'dg-invite';
+
+type Handler = (req: NextRequest) => Promise<Response> | Response;
+let data: Record<string, Handler>;
+let store: typeof import('../serverStore');
+let groupItems: typeof import('../compositeDishes').groupItemsAsCompositeDish;
+let n = 0;
+let tc = '';
+let ac = '';
+let tid = '';
+const DATE = new Date().toISOString().slice(0, 10);
+
+function mk(url: string, method: string, ck: string, body?: unknown) {
+  const headers: Record<string, string> = { 'x-real-ip': `192.0.7.${(n++ % 250) + 1}`, cookie: ck };
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  return new NextRequest(`http://localhost${url}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+}
+const cookieOf = (r: Response) => r.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))!.split(';')[0];
+const it0 = (id: string, name: string, kcal: number) => ({
+  id, name, grams: 50, quantity: 1, unitLabel: 'גרם', source: 'manual' as const, macros: { calories: kcal, protein: 1, carbs: 1, fat: 1 },
+});
+const stored = async () => (await store.getSingleTraineeFromServer(tid))!.logs[DATE].meals.b;
+
+before(async () => {
+  const sess = (await import('../../app/api/auth/session/route')) as unknown as Record<string, Handler>;
+  data = (await import('../../app/api/data/route')) as unknown as Record<string, Handler>;
+  store = await import('../serverStore');
+  groupItems = (await import('../compositeDishes')).groupItemsAsCompositeDish;
+  const reg = await sess.POST(mk('/api/auth/session', 'POST', '', { action: 'register', name: 'DG', email: 't@dg.test', password: 'Trainee-Pass-1', inviteCode: 'dg-invite' }));
+  tid = (await reg.json()).user.id;
+  tc = cookieOf(reg);
+  ac = cookieOf(await sess.POST(mk('/api/auth/session', 'POST', '', { action: 'login', email: 'admin@dg.test', password: 'Admin-Pass-1' })));
+});
+after(() => {
+  process.chdir(originalCwd);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+describe('coach groups items into a dish', () => {
+  it('no deleted-item notices; the history records a move', async () => {
+    const items = [it0('a', 'חלה', 150), it0('b', 'קטשופ', 20), it0('c', 'גבינה', 100)];
+    const save = await data.POST(mk('/api/data', 'POST', tc, {
+      action: 'upsert-meal-slot', date: DATE, mealSlotId: 'b',
+      meal: { mealSlotId: 'b', items, updatedAt: '09:00', history: [{ id: 'mh-t1', timestamp: new Date().toISOString(), timeLabel: '09:00', kind: 'manual_add', actorId: tid, actorName: 'DG', actorRole: 'trainee', summary: 's' }] },
+    }));
+    assert.equal(save.status, 200, await save.clone().text());
+    const cur = await stored();
+    const toast = groupItems(cur.items, 'טוסט');
+    const coach = await data.POST(mk('/api/data', 'POST', ac, { action: 'upsert-meal-slot', traineeId: tid, date: DATE, mealSlotId: 'b', meal: { ...cur, items: [toast] } }));
+    assert.equal(coach.status, 200, await coach.clone().text());
+
+    const after = await stored();
+    assert.equal(after.items.length, 1);
+    assert.equal(after.items[0].components?.length, 3);
+    assert.equal((after.pendingCoachDeletedItems || []).length, 0, JSON.stringify(after.pendingCoachDeletedItems));
+    const ev = (after.history || []).find((h) => h.actorRole !== 'trainee')!;
+    const moved = (ev.itemChanges || []).filter((c) => c.movedIntoItemId);
+    assert.equal(moved.length, 3, JSON.stringify(ev.itemChanges));
+    assert.ok(moved.every((c) => !c.removedItem));
+  });
+
+  it('restoring an item that sits inside a dish is refused and the stale notice is dropped', async () => {
+    const cur = await stored();
+    // a notice written before the fix, pointing at "חלה" which is a component of the dish
+    await store.updateTraineeAtomic(tid, (t) => {
+      const day = t.logs[DATE];
+      const m = day.meals.b;
+      return {
+        ...t,
+        logs: { ...t.logs, [DATE]: { ...day, meals: { ...day.meals, b: { ...m, pendingCoachDeletedItems: [{ id: 'cdel-old', item: it0('a', 'חלה', 150), coachName: 'Coach', deletedAt: new Date().toISOString(), historyEventId: '' }] } } } },
+      };
+    });
+    const res = await data.POST(mk('/api/data', 'POST', tc, { action: 'restore-coach-deleted-item', date: DATE, mealSlotId: 'b', noticeId: 'cdel-old' }));
+    assert.equal(res.status, 409, await res.clone().text());
+    const j = await res.json();
+    assert.equal(j.code, 'ITEM_ALREADY_IN_MEAL');
+    assert.match(j.error, /טוסט/);
+    const after = await stored();
+    assert.equal(after.items.length, cur.items.length, 'nothing added');
+    assert.equal(after.pendingCoachDeletedItems, undefined, 'stale notice dropped');
+    assert.equal(j.meal.pendingCoachDeletedItems, undefined, 'the client gets the cleaned meal');
+  });
+});

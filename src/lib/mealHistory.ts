@@ -240,8 +240,32 @@ export function computeMealItemChanges(
     }
   }
 
+  // Grouping keeps the ids of the grouped items on the new dish's components (groupItemsAsCompositeDish). A top-level
+  // item that disappears and shows up as a NEW component of a dish was moved into it, not deleted.
+  const prevComponentIds = new Set<string>();
+  for (const it of prevItems || []) for (const c of it.components || []) prevComponentIds.add(c.id);
+  const nextComponentOwner = new Map<string, LoggedFoodItem>();
+  for (const it of nextItems || []) {
+    for (const c of it.components || []) {
+      if (!prevComponentIds.has(c.id) && !nextComponentOwner.has(c.id)) nextComponentOwner.set(c.id, it);
+    }
+  }
+
   for (const prevIt of prevItems || []) {
     if (!nextById.has(prevIt.id)) {
+      const owner = nextComponentOwner.get(prevIt.id);
+      if (owner) {
+        changes.push({
+          itemId: prevIt.id,
+          name: prevIt.name,
+          changeKind: 'removed',
+          summary: `הועבר למנה "${owner.name}"`,
+          prevSummary: formatItemBrief(prevIt),
+          movedIntoItemId: owner.id,
+          movedIntoName: owner.name,
+        });
+        continue;
+      }
       changes.push({
         itemId: prevIt.id,
         name: prevIt.name,
@@ -320,9 +344,20 @@ export function appendMealHistoryEntry(
   if (!autoSummary) {
     const addedCount = itemChanges.filter((c) => c.changeKind === 'added').length;
     const updatedCount = itemChanges.filter((c) => c.changeKind === 'updated').length;
-    const removedCount = itemChanges.filter((c) => c.changeKind === 'removed').length;
+    const moved = itemChanges.filter((c) => c.changeKind === 'removed' && c.movedIntoItemId);
+    const removedCount = itemChanges.filter((c) => c.changeKind === 'removed' && !c.movedIntoItemId).length;
+    const movedInto = new Set(moved.map((c) => c.movedIntoItemId));
     const parts: string[] = [];
-    if (addedCount > 0) parts.push(`נוספו ${addedCount}`);
+    if (moved.length > 0) {
+      // the new dish itself is an 'added' change: the grouping line already says it
+      parts.push(
+        movedInto.size === 1
+          ? `אוחדו ${moved.length} למנה "${moved[0].movedIntoName || ''}"`
+          : `אוחדו ${moved.length} פריטים ל-${movedInto.size} מנות`
+      );
+    }
+    const addedNotDish = addedCount - itemChanges.filter((c) => c.changeKind === 'added' && movedInto.has(c.itemId)).length;
+    if (addedNotDish > 0) parts.push(`נוספו ${addedNotDish}`);
     if (updatedCount > 0) parts.push(`עודכנו ${updatedCount}`);
     if (removedCount > 0) parts.push(`הוסרו ${removedCount}`);
     if (mealTimeChanged) parts.push(`שעה ← ${params.nextMealTime || 'ברירת מחדל'}`);

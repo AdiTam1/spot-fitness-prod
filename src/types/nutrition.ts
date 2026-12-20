@@ -458,6 +458,12 @@ export interface MealHistoryItemChange {
   summary: string;
   prevSummary?: string;
   removedItem?: LoggedFoodItem;
+  /**
+   * The item left the top level because it was grouped into this dish (it is now one of its components), so it was
+   * not deleted: no `removedItem`, no "deleted by coach" notice, nothing to restore. `changeKind` stays 'removed'.
+   */
+  movedIntoItemId?: string;
+  movedIntoName?: string;
 }
 
 /** The AI's own free-text explanation of one scan: its summary and why it chose each item (visualReason). */

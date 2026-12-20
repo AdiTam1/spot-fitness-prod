@@ -5052,6 +5052,11 @@ export default function HomePage() {
       action: 'restore-coach-deleted-item',
       ...params,
     });
+    if (res && res.status === 409) {
+      // ITEM_ALREADY_IN_MEAL: the item was grouped into a dish, not deleted; the server dropped the stale notice.
+      const json = await res.clone().json().catch(() => null);
+      if (json?.meal) applyServerMeal(json);
+    }
     if (!res || !res.ok) {
       const errMsg = await extractApiError(res, 'שגיאה בשחזור הפריט שנמחק');
       notifications.show({

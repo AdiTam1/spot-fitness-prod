@@ -1,6 +1,6 @@
 # Dishes: grouping, ungrouping, home-pot recipes, saved meals (app + MCP)
 
-Status: A1 and A2 implemented (2026-12-20, see GAPS H59); the rest not implemented. Written 2026-12-20 from a code read of the current branch (file:line references are
+Status: A1, A2 and A3 implemented (2026-12-20, see GAPS H59); the rest not implemented. Written 2026-12-20 from a code read of the current branch (file:line references are
 from that read; re-check them before editing). Owner decisions are marked **DECISION**.
 
 Question that started it: "Can I pick items (challah, ketchup, cheese) and combine them into one dish (toast), in the
@@ -90,7 +90,13 @@ computed as 10 kg → every plate is 1.5× too high.
 
 **Fix.** `clampYieldGrams()` with `MAX_RECIPE_YIELD_GRAMS`, used in those three places. Unit test with 15,000 g.
 
-### A3. A coach who groups items creates fake "deleted" notices; restoring one double-counts (MEDIUM)
+### A3. A coach who groups items creates fake "deleted" notices; restoring one double-counts (MEDIUM) — DONE
+
+Implemented as below, except: `changeKind` stays `'removed'` for a moved item (the conflict-detail types and
+the push notifier keep their unions); the move is told by `movedIntoItemId`. A move is only recorded when the id is
+a NEW component (not one that was inside a dish already), so an old stray id collision stays a delete. The
+"moved out" direction is left for B1, which is the first feature that produces it. Restore refuses only an item that
+is inside a dish; a top-level id clash keeps its old behaviour (fresh id).
 
 **Now.** History diffs only top-level ids (`computeMealItemChanges`, src/lib/mealHistory.ts:191). Grouping 3 items
 = 3 "removed" + 1 "added". For a coach edit, `applyCoachDiffToMeal` (mealHistory.ts:491) turns every "removed" into a
