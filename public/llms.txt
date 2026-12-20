@@ -35,6 +35,11 @@
   said and add what is missing) or `grams_warning` (no amount from the AI: ask the user). One meal per `analyze_meal`
   call: for a whole day, one call per meal with its `meal_slot_id` (a long request gets cut or times out). The AI
   quota allows 3 calls a minute: `rate_limit.window` "minute" means wait `retry_after_seconds` and send the next meal.
+  An AI item can also carry the options the AI could not settle: `prep_state` (cooked / dry / fried...), `weighed`
+  (the reported weight with or without bones / peel / pit), `variant` + `variant_other` (with skin / skinless, tuna
+  in oil / drained...) and `catalog_alternative` (a similar catalog item; the AI values are the default). Show them,
+  do not choose for the user; if the user picks the other option before saving, send it with `correct_meal_analysis`.
+  After saving, the user switches them in the app with one tap.
 - If the coach locked a date (a "blocked date"), the controls for that day are disabled and the MCP tool answers
   DATE_BLOCKED, and days outside the window the coach opened for the trainee (default: today and yesterday) fail with
   DATE_NOT_ACTIVE. Do not try to work around either.

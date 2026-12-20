@@ -360,3 +360,23 @@ describe('agent tokens: password guessing on the creation form', () => {
     assert.equal((await create()).status, 429, 'the correct password is refused while locked');
   });
 });
+
+describe('agent connection prompt matches the tools of each connection', () => {
+  it('every tool a prompt names exists on that connection, and every tool on it is named (both languages)', async () => {
+    const { buildAgentConnectionPrompt } = await import('../agentPrompt');
+    const { createMcpServer } = await import('../mcpServer');
+    const { AGENT_PRESETS: AGENT_TOKEN_PRESETS } = await import('../agentTokens');
+    const toolsOf = (scopes: readonly string[]) =>
+      Object.keys((createMcpServer('t', { scopes }) as unknown as { _registeredTools: Record<string, unknown> })._registeredTools).sort();
+    const all = toolsOf(AGENT_TOKEN_PRESETS.full_access.scopes);
+    for (const preset of ['water_only', 'diary_read', 'food_diary', 'full_access'] as const) {
+      const registered = toolsOf(AGENT_TOKEN_PRESETS[preset].scopes);
+      for (const lang of ['he', 'en'] as const) {
+        const prompt = buildAgentConnectionPrompt('https://example.test/api/mcp', lang, preset);
+        const named = all.filter((t) => new RegExp(`\\b${t}\\b`).test(prompt));
+        assert.deepEqual(named.filter((t) => !registered.includes(t)), [], `${preset}/${lang}: names tools this connection does not have`);
+        assert.deepEqual(registered.filter((t) => !named.includes(t)), [], `${preset}/${lang}: never names these tools`);
+      }
+    }
+  });
+});
