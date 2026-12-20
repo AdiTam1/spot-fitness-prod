@@ -230,6 +230,7 @@ export default function HomePage() {
     hasOlderLogs: boolean;
     olderLogsCount: number;
     cutoffDateIso: string;
+    oldestDateIso?: string;
   } | null>(null);
   const [olderUnreadChatAlerts, setOlderUnreadChatAlerts] = useState<
     OlderUnreadChatAlert[]
@@ -4036,12 +4037,13 @@ export default function HomePage() {
   /**
    * Trainee calendar: the stored days of ONE month (`?rangeFrom&rangeTo`), instead of the whole diary. The days are
    * kept across polls like single old days (loadedIncludeDatesRef), with the plan versions in force over the month.
-   * Resolves to false when the month could not be loaded (the calendar offers a retry).
+   * `ok` false when the range could not be loaded (the caller offers a retry); `mealDays` = stored days with meals.
    */
   const handleLoadTraineeDateRange = useCallback(
-    async (from: string, to: string): Promise<boolean> => {
+    async (from: string, to: string): Promise<{ ok: boolean; mealDays: number }> => {
+      const fail = { ok: false, mealDays: 0 };
       const me = currentUserRef.current;
-      if (me?.role !== 'trainee' || !/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) return false;
+      if (me?.role !== 'trainee' || !/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) return fail;
       try {
         const res = await fetch(
           `/api/data?rangeFrom=${encodeURIComponent(from)}&rangeTo=${encodeURIComponent(to)}&t=${Date.now()}`,
@@ -4049,9 +4051,9 @@ export default function HomePage() {
         );
         if (res.status === 401 || res.status === 403) {
           await fetchAuthorizedData({ force: true });
-          return false;
+          return fail;
         }
-        if (!res.ok) return false;
+        if (!res.ok) return fail;
         const json = (await res.json()) as {
           from?: string;
           to?: string;
@@ -4059,7 +4061,7 @@ export default function HomePage() {
           targetVersions?: TargetVersion[];
           targetHistorySig?: string;
         };
-        if (json.from !== from || json.to !== to) return false;
+        if (json.from !== from || json.to !== to) return fail;
         const logs = json.logs && typeof json.logs === 'object' ? json.logs : {};
         for (const d of Object.keys(logs)) loadedIncludeDatesRef.current.add(d);
         const heldSig = traineesRef.current.find((t) => t.id === me.id)?.targetHistorySig || '';
@@ -4080,9 +4082,10 @@ export default function HomePage() {
           })
         );
         if (!sameHistory) void refreshTraineeTargetHistory(me.id);
-        return true;
+        const mealDays = Object.values(logs).filter((d) => d && Object.keys(d.meals || {}).length > 0).length;
+        return { ok: true, mealDays };
       } catch {
-        return false;
+        return fail;
       }
     },
     [fetchAuthorizedData, refreshTraineeTargetHistory]

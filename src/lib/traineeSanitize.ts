@@ -446,6 +446,8 @@ export interface OlderLogsInfo {
   hasOlderLogs: boolean;
   olderLogsCount: number;
   cutoffDateIso: string;
+  /** The oldest stored day before the cutoff ('' = none): lets the client load older days in chunks and stop there. */
+  oldestDateIso?: string;
 }
 
 /**
@@ -461,6 +463,7 @@ export function trimTraineeLogsToWindow(
   const preserveSet = new Set(preserveDates.filter(Boolean));
   const windowedLogs: TraineeProfile['logs'] = {};
   let olderLogsCount = 0;
+  let oldestDateIso = '';
 
   for (const [dateKey, dayLog] of Object.entries(rawLogs)) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
@@ -471,6 +474,7 @@ export function trimTraineeLogsToWindow(
       windowedLogs[dateKey] = dayLog;
     } else {
       olderLogsCount += 1;
+      if (!oldestDateIso || dateKey < oldestDateIso) oldestDateIso = dateKey;
     }
   }
 
@@ -483,6 +487,7 @@ export function trimTraineeLogsToWindow(
       hasOlderLogs: olderLogsCount > 0,
       olderLogsCount,
       cutoffDateIso,
+      oldestDateIso,
     },
   };
 }

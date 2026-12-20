@@ -71,9 +71,12 @@ interface TraineeProfileViewProps {
     hasOlderLogs: boolean;
     olderLogsCount: number;
     cutoffDateIso: string;
+    oldestDateIso?: string;
   } | null;
   loadingOlderLogs?: boolean;
   onLoadOlderLogs?: () => Promise<void> | void;
+  /** Older days loaded in chunks (trainee): the list shows every logged day from this date on. '' = the latest 30. */
+  olderListFrom?: string;
 }
 
 export function TraineeProfileView({
@@ -88,6 +91,7 @@ export function TraineeProfileView({
   olderLogsInfo,
   loadingOlderLogs,
   onLoadOlderLogs,
+  olderListFrom = '',
 }: TraineeProfileViewProps) {
   const [nameInput, setNameInput] = useState(trainee.name);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -219,10 +223,13 @@ export function TraineeProfileView({
       itemsCount: number;
     }> = [];
 
-    const sortedDates = Object.keys(trainee.logs || {})
+    const allDates = Object.keys(trainee.logs || {})
       .filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k))
-      .sort((a, b) => b.localeCompare(a))
-      .slice(0, 30);
+      .sort((a, b) => b.localeCompare(a));
+    // after "load older", every loaded day down to that date (capped for rendering); before it, the latest 30
+    const sortedDates = olderListFrom
+      ? allDates.filter((d) => d >= olderListFrom).slice(0, 400)
+      : allDates.slice(0, 30);
 
     for (const date of sortedDates) {
       const dayLog = trainee.logs[date];
@@ -270,7 +277,7 @@ export function TraineeProfileView({
           r.date.includes(q)
       )
       .slice(0, 40);
-  }, [trainee, mealSearch]);
+  }, [trainee, mealSearch, olderListFrom]);
 
   const handleSaveName = async () => {
     const clean = nameInput.trim();
@@ -1409,6 +1416,8 @@ export function TraineeProfileView({
             <span>
               {loadingOlderLogs
                 ? 'טוען ארוחות ישנות יותר...'
+                : olderListFrom || olderLogsInfo?.oldestDateIso
+                ? 'טען ארוחות קודמות (חודשיים אחורה)'
                 : `מוצגים הימים האחרונים בלבד · טען היסטוריה ישנה יותר (${olderLogsInfo?.olderLogsCount || 0} ימים)`}
             </span>
           </button>

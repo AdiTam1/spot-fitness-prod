@@ -316,7 +316,7 @@ interface TraineeMobileViewProps {
   /** Loads one day outside the 14-day window (windowed fetch + that date). Resolves true when the fetch succeeded. */
   onLoadSpecificDate?: (dateIso: string) => Promise<boolean | void>;
   /** Trainee calendar: load the stored days of one month (from..to) instead of the whole diary. */
-  onLoadDateRange?: (from: string, to: string) => Promise<boolean>;
+  onLoadDateRange?: (from: string, to: string) => Promise<{ ok: boolean; mealDays: number }>;
   externalOpenMealRequest?: {
     traineeId: string;
     date: string;
@@ -353,6 +353,7 @@ interface TraineeMobileViewProps {
     hasOlderLogs: boolean;
     olderLogsCount: number;
     cutoffDateIso: string;
+    oldestDateIso?: string;
   } | null;
   loadingOlderLogs?: boolean;
   onLoadOlderLogs?: () => Promise<void> | void;
@@ -400,6 +401,13 @@ function CompactMiniRing({
 
 /** How long the trainee must stay on a day before the screen fetches it from before the 14-day window. */
 const OLD_DAY_LOAD_DELAY_MS = 700;
+
+/** YYYY-MM-DD shifted by whole days (UTC noon, so no DST edge). */
+function shiftIsoDays(iso: string, days: number): string {
+  const d = new Date(`${iso}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
 
 export function TraineeMobileView({
   trainee,
@@ -471,6 +479,21 @@ export function TraineeMobileView({
   const [checkedOldDates, setCheckedOldDates] = useState<Set<string>>(() => new Set());
   const [loadingOldDay, setLoadingOldDay] = useState<string | null>(null);
   const attemptedOldDatesRef = useRef<Set<string>>(new Set());
+  /** Every day of from..to is now known (stored or empty): no per-day fetch for them. */
+  const markRangeKnown = useCallback((from: string, to: string) => {
+    setCheckedOldDates((prev) => {
+      const next = new Set(prev);
+      const cur = new Date(`${from}T12:00:00Z`);
+      for (let i = 0; i < 62; i++) {
+        const k = cur.toISOString().slice(0, 10);
+        if (k > to) break;
+        next.add(k);
+        attemptedOldDatesRef.current.add(k);
+        cur.setUTCDate(cur.getUTCDate() + 1);
+      }
+      return next;
+    });
+  }, []);
   const loadOldDay = useCallback(
     async (date: string) => {
       if (!onLoadSpecificDate) {
@@ -572,30 +595,14 @@ export function TraineeMobileView({
       const from = `${prefix}-01`;
       const last = `${prefix}-${String(new Date(year, month + 1, 0).getDate()).padStart(2, '0')}`;
       // days from the window cutoff on are already in the sync
-      const dayBeforeCutoff = (() => {
-        const d = new Date(`${olderCutoff}T12:00:00Z`);
-        d.setUTCDate(d.getUTCDate() - 1);
-        return d.toISOString().slice(0, 10);
-      })();
+      const dayBeforeCutoff = shiftIsoDays(olderCutoff, -1);
       const to = last < olderCutoff ? last : dayBeforeCutoff;
       setMonthLoad({ month: prefix, state: 'loading' });
       try {
-        const ok = await onLoadDateRange(from, to);
+        const { ok } = await onLoadDateRange(from, to);
         if (ok) {
           setLoadedMonths((prev) => new Set(prev).add(prefix));
-          // every day of the month is now known (stored or empty): no per-day fetch for them
-          setCheckedOldDates((prev) => {
-            const next = new Set(prev);
-            const cur = new Date(`${from}T12:00:00Z`);
-            for (let i = 0; i < 62; i++) {
-              const k = cur.toISOString().slice(0, 10);
-              if (k > to) break;
-              next.add(k);
-              attemptedOldDatesRef.current.add(k);
-              cur.setUTCDate(cur.getUTCDate() + 1);
-            }
-            return next;
-          });
+          markRangeKnown(from, to);
           setMonthLoad((cur) => (cur?.month === prefix ? null : cur));
         } else {
           setMonthLoad({ month: prefix, state: 'failed' });
@@ -606,8 +613,35 @@ export function TraineeMobileView({
         if (monthLoadingRef.current === prefix) monthLoadingRef.current = null;
       }
     },
-    [onLoadDateRange, isMonthPending, olderCutoff]
+    [onLoadDateRange, isMonthPending, olderCutoff, markRangeKnown]
   );
+
+  // Profile "older meals": 62 days at a time, older and older, down to the oldest stored day (never the whole diary).
+  const [profileOlderFrom, setProfileOlderFrom] = useState('');
+  const [profileOlderLoading, setProfileOlderLoading] = useState(false);
+  const olderOldest = olderCutoff ? olderLogsInfo?.oldestDateIso || '' : '';
+  const profileHasMoreOlder = Boolean(olderCutoff && olderOldest && (profileOlderFrom || olderCutoff) > olderOldest);
+  const loadOlderForProfile = useCallback(async () => {
+    if (!onLoadDateRange || !olderCutoff || !olderOldest || profileOlderLoading) return;
+    setProfileOlderLoading(true);
+    try {
+      let start = profileOlderFrom || olderCutoff;
+      // keep going while a chunk held no meal (a quiet stretch), at most a year per tap
+      for (let i = 0; i < 6 && start > olderOldest; i++) {
+        const to = shiftIsoDays(start, -1);
+        const back = shiftIsoDays(to, -61);
+        const from = back < olderOldest ? olderOldest : back;
+        const { ok, mealDays } = await onLoadDateRange(from, to);
+        if (!ok) break;
+        markRangeKnown(from, to);
+        setProfileOlderFrom(from);
+        start = from;
+        if (mealDays > 0) break;
+      }
+    } finally {
+      setProfileOlderLoading(false);
+    }
+  }, [onLoadDateRange, olderCutoff, olderOldest, profileOlderFrom, profileOlderLoading, markRangeKnown]);
   const [mobileSection, setMobileSection] = useState<
     'journal' | 'metrics' | 'profile'
   >(restoredView?.section ?? 'journal');
@@ -3819,9 +3853,14 @@ export function TraineeMobileView({
               onPushPreferencesUpdated={onPushPreferencesUpdated}
               onUpdateMealShortcuts={onUpdateMealShortcuts}
               onOpenOnboarding={() => setEditingOnboarding(true)}
-              olderLogsInfo={olderLogsInfo}
-              loadingOlderLogs={loadingOlderLogs}
-              onLoadOlderLogs={onLoadOlderLogs}
+              {...(onLoadDateRange && !isCoachPreview
+                ? {
+                    olderLogsInfo: olderLogsInfo ? { ...olderLogsInfo, hasOlderLogs: profileHasMoreOlder } : olderLogsInfo,
+                    loadingOlderLogs: profileOlderLoading,
+                    onLoadOlderLogs: loadOlderForProfile,
+                    olderListFrom: profileOlderFrom,
+                  }
+                : { olderLogsInfo, loadingOlderLogs, onLoadOlderLogs })}
               onOpenMealFromHistory={async (date, mealSlotId) => {
                 if (date && !latestTraineeRef.current.logs[date] && onLoadSpecificDate) {
                   await onLoadSpecificDate(date);

@@ -165,7 +165,9 @@ export default async function RootLayout({
     >
       <head>
         {/* Defaults to the OS preference; the user's toggle is persisted by Mantine in localStorage. */}
-        <ColorSchemeScript defaultColorScheme="auto" nonce={nonce} />
+        {/* Browsers hide a script's nonce from the DOM after parsing (CSP), so React sees "" on the client and warns;
+            the attribute itself is fine. */}
+        <ColorSchemeScript defaultColorScheme="auto" nonce={nonce} suppressHydrationWarning />
       </head>
       <body>
         <DirectionProvider initialDirection="rtl">
