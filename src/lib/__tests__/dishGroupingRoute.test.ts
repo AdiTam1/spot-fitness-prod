@@ -102,3 +102,19 @@ describe('coach groups items into a dish', () => {
     assert.equal(j.meal.pendingCoachDeletedItems, undefined, 'the client gets the cleaned meal');
   });
 });
+
+describe('saved meals cap (app)', () => {
+  it('a new saved meal past the cap is refused and nothing is dropped; editing one still works', async () => {
+    const { MAX_SAVED_MEALS } = await import('../savedMealPreset');
+    const one = (i: number) => ({ id: `sm-${i}`, title: `ארוחה ${i}`, items: [it0(`i${i}`, 'ביצה', 90)], createdAt: new Date().toISOString() });
+    await store.updateTraineeAtomic(tid, (t) => ({ ...t, savedMeals: Array.from({ length: MAX_SAVED_MEALS }, (_, i) => one(i)) as never }));
+    const res = await data.POST(mk('/api/data', 'POST', tc, { action: 'trainee-manage-saved-meals', op: 'upsert', preset: { title: 'חדשה', items: [it0('n1', 'לחם', 100)] } }));
+    assert.equal(res.status, 409, await res.clone().text());
+    assert.equal((await res.json()).code, 'SAVED_MEALS_FULL');
+    const t = (await store.getSingleTraineeFromServer(tid))!;
+    assert.equal(t.savedMeals!.length, MAX_SAVED_MEALS);
+    assert.ok(t.savedMeals!.some((m) => m.id === `sm-${MAX_SAVED_MEALS - 1}`), 'the oldest one is still there');
+    const edit = await data.POST(mk('/api/data', 'POST', tc, { action: 'trainee-manage-saved-meals', op: 'upsert', preset: { id: 'sm-0', title: 'שונה' } }));
+    assert.equal(edit.status, 200, await edit.clone().text());
+  });
+});

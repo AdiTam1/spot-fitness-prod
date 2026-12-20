@@ -1,6 +1,6 @@
 # Dishes: grouping, ungrouping, home-pot recipes, saved meals (app + MCP)
 
-Status: A1, A2 and A3 implemented (2026-12-20, see GAPS H59); the rest not implemented. Written 2026-12-20 from a code read of the current branch (file:line references are
+Status: all of A, B1, B2 and C1–C5 implemented on branch `claude/funny-faraday-knjgtl` (2026-12-20, see GAPS H59); B3 and D are not doing by design; `move_food_item` (C3) deferred. Unit, route and MCP integration tests only, not checked in a real browser. Written 2026-12-20 from a code read of the current branch (file:line references are
 from that read; re-check them before editing). Owner decisions are marked **DECISION**.
 
 Question that started it: "Can I pick items (challah, ketchup, cheese) and combine them into one dish (toast), in the
@@ -118,7 +118,7 @@ it again while it is still inside "טוסט": its calories count twice. The trai
 **Tests.** Coach groups 3 items → 0 notices, 1 history entry with 3 moved changes. Restore of a moved id → 409, meal
 unchanged. Old history entries without the new fields still render.
 
-### A4. Grouping a dish flattens it without saying so (LOW, UX)
+### A4. Grouping a dish flattens it without saying so (LOW, UX) — DONE
 
 **Now.** Selecting "טוסט" (a dish) and "סלט" (a dish) and pressing "אחד למנה" makes one dish of 6 components; the
 names "טוסט" and "סלט" are gone. No warning (AddMealDrawer.tsx:3879, modal at ~11183).
@@ -126,11 +126,13 @@ names "טוסט" and "סלט" are gone. No warning (AddMealDrawer.tsx:3879, moda
 **Fix.** When any selected item is a dish, the group modal shows: `"טוסט", "סלט" יפורקו למרכיבים שלהם בתוך המנה
 החדשה.` The MCP tool (C1) returns `flattened: ["טוסט","סלט"]` and its description tells the agent to say so.
 
+**Done.** As written; one dish gets the singular wording (`המנה "X" תפורק...`).
+
 ---
 
 ## B. App features
 
-### B1. Ungroup a dish ("פרק מנה")
+### B1. Ungroup a dish ("פרק מנה") — DONE
 
 **Now.** The dish row can rename, edit/remove/add a component, remove the whole dish (CompositeDishRow.tsx ~1105–1536).
 A dish cannot be split back into items; the only way is delete + re-add.
@@ -144,7 +146,10 @@ A dish cannot be split back into items; the only way is delete + re-add.
   (recommended: show "מנה מסיר ביתי לא ניתנת לפירוק"), or allow with the label kept.
 - Button "פרק מנה" in the dish row actions, next to "הסר מנה שלמה". Undo through the existing meal history.
 
-### B2. Move a component out of a dish, or an item into an existing dish
+**Done.** `ungroupDishInMeal` (compositeDishes.ts). Pot plates are blocked (the recommended option): the button is not
+shown on a pot plate, and the helper refuses `POT_PLATE`. History records the split as `ungrouped` (no restore card).
+
+### B2. Move a component out of a dish, or an item into an existing dish — DONE
 
 **Now.** Neither exists. Workaround: remove + re-add (loses AI fields, history shows delete/add).
 
@@ -155,6 +160,10 @@ A dish cannot be split back into items; the only way is delete + re-add.
 - "הוסף למנה…" in selection mode when exactly one selected item is a dish and the others are plain items:
   `addItemsToDish(items, dishId, itemIds)`. Selected dishes other than the target are refused (no flatten surprise).
 - **DECISION:** both, or only "הוצא מהמנה" now (recommended: both are small once B1's helper exists).
+
+**Done (both).** `extractComponentFromDish` and `addItemsToDish` (compositeDishes.ts). "הוצא מהמנה" shows only when
+the dish has more than one component. The selection bar shows 'הוסף ל"<dish>"' when exactly one selected item is a
+dish; adding into a pot plate or adding a dish is refused. History: an extracted item is "moved out" (`movedOutOfItemId`).
 
 ### B3. Group components that belong to different dishes — NOT doing
 
@@ -172,7 +181,7 @@ create a saved meal. All new tools: scope `diary:write` unless stated, `COACH_ED
 touch, history entry kind `manual_edit` with deviceId `AGENT_DEVICE_ID`, response `{ item (projected), slot_totals,
 day_consumed, replayed }`.
 
-### C1. `group_food_items`
+### C1. `group_food_items` — DONE
 
 - Input: `meal_slot_id`, `date?`, `item_ids` (2–20 distinct top-level ids), `title` (2–60 chars), `idempotency_key`,
   `old_date_confirm_token?`, `coach_edit_decision_token?`.
@@ -187,11 +196,11 @@ day_consumed, replayed }`.
   toast"), or right after adding the parts of one dish; confirm the title with the user; dishes among the ids are
   flattened, say so.
 
-### C2. `ungroup_food_item`
+### C2. `ungroup_food_item` — DONE
 
 `meal_slot_id`, `date?`, `item_id` (a dish), keys as above. Calls B1's helper. Same pot-plate rule as B1's DECISION.
 
-### C3. Component parity for existing tools
+### C3. Component parity for existing tools — DONE (`move_food_item` deferred)
 
 - `remove_food_item`: optional `component_path` (as in `update_food_item`) to remove one component; the parent is
   re-summed; removing the last component removes the dish. Same history semantics as the app's "הסר מרכיב מהמנה".
@@ -200,7 +209,7 @@ day_consumed, replayed }`.
 - Optional, after B2: `move_food_item` (`item_id`, `component_path?`, `to_dish_item_id | to_top_level: true`).
   **DECISION:** ship with C1–C3 or wait for usage (recommended: wait; C1 + C2 + C3 cover the common cases).
 
-### C4. Saved meals from MCP: `upsert_saved_meal`, `delete_saved_meal`
+### C4. Saved meals from MCP: `upsert_saved_meal`, `delete_saved_meal` — DONE
 
 `upsert_custom_food`'s description says outright that a dish the user eats often "is a saved meal (created in the
 app)". This closes that.
@@ -220,12 +229,30 @@ app)". This closes that.
 - **DECISION:** a cap on saved meals per trainee. None found in the code read; agents can create in a loop. Recommend
   200, enforced in the shared sanitizer so the app gets it too.
 
+**Done, with these differences:**
+- The builder moved to `src/lib/savedMealPreset.ts` (not `savedMealSanitize.ts`), with the item sanitizer passed in:
+  the route passes its client-input sanitizer, MCP passes `clampLoggedItems` (items come from the stored diary).
+- There WAS a cap, found while doing this: the app's upsert did `[new, ...list].slice(0, 120)`, so the 121st saved
+  meal silently deleted the oldest one. The cap stays 120 (`MAX_SAVED_MEALS`), but a new saved meal past it is now
+  refused: the app gets 409 `SAVED_MEALS_FULL` with a Hebrew message, MCP gets `SAVED_MEALS_FULL`. Editing still works
+  at the cap. Existing lists are not cut.
+- Field names: `saved_meal_id` (as in `search_food`/`log_saved_meal`), `from_meal` (not `from`).
+- `kind: 'dish'` with several items saves ONE dish holding them, like the app's "save as one dish".
+- `recipe_yield_grams: 0` clears the pot flag (the app's builder cannot clear it; see GAPS H59).
+- A new saved meal's id is derived from the idempotency key, so a retry returns the same saved meal.
+- Scope `diary:write` (the recommended option); reading the source meal also needs `diary:read`.
+- Meal-only marks (coach badges, `itemTime`) are dropped from copied items.
+
 ### C5. Discoverability
 
 - `search_food.saved_meals[]`: add `recipe_yield_grams` (A1) and `kind` is already there.
 - `get_day` items already list components with ids (mcpDiary2.ts:607); nothing to add.
 - Server instructions: one routing line ("several logged items that are one dish → group_food_items") only if it
   fits under 2 KB; otherwise the tool descriptions carry it.
+
+**Done.** `search_food` shows `recipe_yield_grams` and `per_100g_cooked`. The routing lives in the tool descriptions
+and in the agent connection prompt (src/lib/agentPrompt.ts), not in the server instructions. `upsert_custom_food`'s
+description now points to `upsert_saved_meal`.
 
 ---
 
@@ -280,4 +307,8 @@ Each step is its own commit with its tests; steps 2–3 touch `/api/data` histor
 3. B2: both "הוצא מהמנה" and "הוסף למנה" now (recommended) vs only the first.
 4. C3: `move_food_item` now vs later (recommended: later).
 5. C4: scope `diary:write` (recommended) vs `prefs:write`; saved-meal cap 200 (recommended).
+
+Applied 2026-12-20 without a separate answer, per the recommendations: 1 always ask (no pre-fill: the drawer has no
+diary history to take the last plate from); 2 blocked; 3 both; 4 later; 5 `diary:write`, cap kept at the existing
+120 but refusing instead of dropping.
 6. D2: personal food from a pot recipe, later, only if needed.

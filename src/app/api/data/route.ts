@@ -120,6 +120,7 @@ import {
   materializeLegacyPresetChatOnWrite,
 } from '@/lib/mealChat';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
+import { buildSanitizedSavedPreset as buildSavedPresetWith, MAX_SAVED_MEALS } from '@/lib/savedMealPreset';
 import { MAX_RECIPE_YIELD_GRAMS } from '@/lib/itemLimits';
 import { sanitizeTraineeOnboarding } from '@/lib/traineeOnboardingSanitize';
 import { MAX_MEALS_PER_DAY, filterTraineePhotoUrls, guardItemCoachMarks, guardMealTime, guardPhotoStore, isAllowedTraineePhotoUrl } from '@/lib/traineeMealGuard';
@@ -274,7 +275,7 @@ function preserveSavedMealsChat(
 ): SavedMealPreset[] | undefined {
   if (!Array.isArray(incomingSaved)) return existingSaved;
   const prevById = new Map((existingSaved || []).map((m) => [m.id, m]));
-  return incomingSaved.slice(0, 120).map((preset) => {
+  return incomingSaved.slice(0, MAX_SAVED_MEALS).map((preset) => {
     if (!preset || typeof preset !== 'object') return preset;
     const prev = prevById.get(preset.id);
     const {
@@ -873,87 +874,7 @@ function buildSanitizedSavedPreset(
   raw: Partial<SavedMealPreset>,
   existing?: SavedMealPreset
 ): SavedMealPreset | null {
-  const title = sanitizeText(raw.title ?? existing?.title, 90);
-  const items =
-    raw.items !== undefined
-      ? sanitizeLoggedItems(raw.items)
-      : existing?.items || [];
-  if (!title || items.length === 0) return null;
-
-  const totals = items.reduce(
-    (acc, it) => ({
-      calories: acc.calories + (Number(it.macros?.calories) || 0),
-      protein: acc.protein + (Number(it.macros?.protein) || 0),
-      carbs: acc.carbs + (Number(it.macros?.carbs) || 0),
-      fat: acc.fat + (Number(it.macros?.fat) || 0),
-    }),
-    { calories: 0, protein: 0, carbs: 0, fat: 0 }
-  );
-
-  const rawPhotos = Array.isArray(raw.photoDataUrls)
-    ? raw.photoDataUrls
-        .filter((p): p is string => typeof p === 'string' && p.length > 0 && p.length < 400000)
-        .slice(0, 3)
-    : existing?.photoDataUrls;
-  const singlePhoto =
-    typeof raw.photoDataUrl === 'string' && raw.photoDataUrl.length < 400000
-      ? raw.photoDataUrl
-      : rawPhotos?.[0] || existing?.photoDataUrl;
-
-  const nowIso = new Date().toISOString();
-  return {
-    id: sanitizeText(raw.id, 60) || existing?.id || generateSecureId('mealpreset'),
-    title,
-    mealSlotId: raw.mealSlotId
-      ? sanitizeText(raw.mealSlotId, 50)
-      : existing?.mealSlotId,
-    presetKind:
-      raw.presetKind === 'dish' || raw.presetKind === 'meal'
-        ? raw.presetKind
-        : existing?.presetKind,
-    recipeYieldGrams:
-      raw.recipeYieldGrams !== undefined && Number(raw.recipeYieldGrams) > 0
-        ? sanitizeNumber(raw.recipeYieldGrams, 1, MAX_RECIPE_YIELD_GRAMS, 0)
-        : existing?.recipeYieldGrams,
-    items,
-    totalCalories: Math.round(totals.calories),
-    totalProtein: Math.round(totals.protein * 10) / 10,
-    totalCarbs: Math.round(totals.carbs * 10) / 10,
-    totalFat: Math.round(totals.fat * 10) / 10,
-    photoDataUrls: rawPhotos,
-    photoDataUrl: singlePhoto,
-    contextSummary:
-      raw.contextSummary !== undefined
-        ? sanitizeText(raw.contextSummary, 240)
-        : existing?.contextSummary,
-    contextParams: raw.contextParams || existing?.contextParams,
-    aiEngine:
-      raw.aiEngine !== undefined
-        ? sanitizeText(raw.aiEngine, 60)
-        : existing?.aiEngine,
-    isAiFallback:
-      raw.isAiFallback !== undefined ? Boolean(raw.isAiFallback) : existing?.isAiFallback,
-    fallbackReason:
-      raw.fallbackReason !== undefined
-        ? sanitizeText(raw.fallbackReason, 160)
-        : existing?.fallbackReason,
-    isFavorite:
-      raw.isFavorite !== undefined ? Boolean(raw.isFavorite) : existing?.isFavorite ?? false,
-    isPinned:
-      raw.isPinned !== undefined ? Boolean(raw.isPinned) : existing?.isPinned ?? false,
-    useCount:
-      raw.useCount !== undefined
-        ? sanitizeNumber(raw.useCount, 0, 100000, existing?.useCount ?? 1)
-        : existing?.useCount ?? 1,
-    lastUsedAt: raw.lastUsedAt || existing?.lastUsedAt || nowIso,
-    createdAt: existing?.createdAt || raw.createdAt || nowIso,
-    updatedAt: nowIso,
-    coachQuestion: existing?.coachQuestion,
-    ...(existing?.chat !== undefined ? { chat: existing.chat } : {}),
-    ...(existing?.chatReadState !== undefined
-      ? { chatReadState: existing.chatReadState }
-      : {}),
-  };
+  return buildSavedPresetWith(raw, existing, sanitizeLoggedItems);
 }
 
 export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
@@ -2172,6 +2093,7 @@ async function handleDataPost(
       }
 
       let presetNotFound = false;
+      let savedMealsFull = false;
       const { next: updatedSavedTrainee } = await updateTraineeAtomic(
         targetId,
         (prevTr) => {
@@ -2248,8 +2170,12 @@ async function handleDataPost(
             if (!sanitized) return prevTr;
             if (existing) {
               nextMeals = currentMeals.map((m) => (m.id === existing.id ? sanitized : m));
+            } else if (currentMeals.length >= MAX_SAVED_MEALS) {
+              // was `.slice(0, 120)`: the 121st saved meal silently deleted the oldest one
+              savedMealsFull = true;
+              return prevTr;
             } else {
-              nextMeals = [sanitized, ...currentMeals].slice(0, 120);
+              nextMeals = [sanitized, ...currentMeals];
             }
           }
 
@@ -2261,6 +2187,12 @@ async function handleDataPost(
         return NextResponse.json(
           { error: 'הארוחה השמורה לא נמצאה' },
           { status: 404 }
+        );
+      }
+      if (savedMealsFull) {
+        return NextResponse.json(
+          { error: `אפשר לשמור עד ${MAX_SAVED_MEALS} ארוחות. מחק ארוחה שמורה שכבר לא בשימוש ונסה שוב.`, code: 'SAVED_MEALS_FULL' },
+          { status: 409 }
         );
       }
 

@@ -77,6 +77,7 @@ export type DiaryErrorCode =
   | 'NOT_ENABLED_ON_DEVICE'
   | 'MEAL_FULL'
   | 'POT_NEEDS_SERVING_GRAMS'
+  | 'SAVED_MEALS_FULL'
   | 'IDEMPOTENCY_CONFLICT'
   | 'MEAL_CHANGED'
   | 'UNAVAILABLE';
@@ -355,6 +356,15 @@ function per100CookedOf(p: SavedMealPreset): MacroTargets {
 /** A saved meal (the trainee's own preset) as search_food returns it; log it with log_saved_meal. */
 function projectSavedMeal(p: SavedMealPreset, score: number, match: string) {
   return {
+    ...projectSavedMealCore(p),
+    score: Math.round(score * 100) / 100,
+    match,
+  };
+}
+
+/** A saved meal without search ranking (search_food, upsert_saved_meal). */
+export function projectSavedMealCore(p: SavedMealPreset) {
+  return {
     saved_meal_id: p.id,
     title: safeText(p.title, 90),
     kind: p.presetKind === 'dish' ? 'dish' : 'meal',
@@ -365,8 +375,6 @@ function projectSavedMeal(p: SavedMealPreset, score: number, match: string) {
     ...(isPotPreset(p)
       ? { recipe_yield_grams: Math.round(Number(p.recipeYieldGrams)), per_100g_cooked: per100CookedOf(p) }
       : {}),
-    score: Math.round(score * 100) / 100,
-    match,
   };
 }
 
