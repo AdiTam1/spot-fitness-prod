@@ -2704,6 +2704,7 @@ async function handleDataPost(
       let notFoundForRestore = false;
       /** the item is already in the meal inside a dish (it was grouped, not deleted): restoring would count it twice */
       let alreadyInDish = '';
+      let alreadyInDishSplit = false;
       const { next: updated } = await updateTraineeAtomic(session.id, (t) => {
         if (t.status !== 'active') return null;
         const dayLog = t.logs[dateKey];
@@ -2748,11 +2749,16 @@ async function handleDataPost(
           return t;
         }
         const restoredId = restoredItem.id;
-        const ownerDish = (meal.items || []).find((x) => (x.components || []).some((c) => c.id === restoredId));
+        const restoredCompIds = new Set((restoredItem.components || []).map((c) => c.id));
+        // still in the meal: the item inside a dish (grouped), or the parts of a split dish as top-level items
+        const ownerDish =
+          (meal.items || []).find((x) => (x.components || []).some((c) => c.id === restoredId)) ||
+          (meal.items || []).find((x) => restoredCompIds.has(x.id) || (x.components || []).some((c) => restoredCompIds.has(c.id)));
         if (ownerDish) {
           // Notices written before grouping was told apart from deleting can point at such an item: drop the stale
           // notice, add nothing.
-          alreadyInDish = ownerDish.name || 'מנה';
+          alreadyInDish = restoredCompIds.has(ownerDish.id) ? restoredItem.name || 'מנה' : ownerDish.name || 'מנה';
+          alreadyInDishSplit = restoredCompIds.size > 0;
           return {
             ...t,
             logs: {
@@ -2820,7 +2826,9 @@ async function handleDataPost(
       if (alreadyInDish) {
         return NextResponse.json(
           {
-            error: `הפריט לא נמחק: הוא כבר בארוחה, בתוך המנה "${alreadyInDish}". לא שוחזר כדי שלא ייספר פעמיים.`,
+            error: alreadyInDishSplit
+              ? `המנה "${alreadyInDish}" לא נמחקה: המרכיבים שלה כבר בארוחה. לא שוחזרה כדי שלא תיספר פעמיים.`
+              : `הפריט לא נמחק: הוא כבר בארוחה, בתוך המנה "${alreadyInDish}". לא שוחזר כדי שלא ייספר פעמיים.`,
             code: 'ITEM_ALREADY_IN_MEAL',
             traineeId: updated.id,
             date: dateKey,

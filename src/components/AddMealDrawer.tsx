@@ -178,6 +178,7 @@ import {
   extractSelectedItemsForPreset,
   filterUnacceptedSuggestedExtras,
   groupItemsAsCompositeDish,
+  groupSelectedInMeal,
   hasCompositeComponents,
   normalizeSuggestedExtraName,
   recalculateParentDish,
@@ -3903,20 +3904,12 @@ export function AddMealDrawer({
   const handleConfirmGroupSelected = () => {
     const title = groupDishTitle.trim();
     if (!title || selectedIds.size === 0) return;
-    const selectedTop = items.filter((it) => selectedIds.has(it.id));
-    if (selectedTop.length < 2) return;
+    const selectedTopIds = items.filter((it) => selectedIds.has(it.id)).map((it) => it.id);
+    const res = groupSelectedInMeal(items, selectedTopIds, title);
+    if (!res.ok) return;
+    const grouped = res.dish;
 
-    const firstIdx = items.findIndex((it) => selectedIds.has(it.id));
-    const grouped = groupItemsAsCompositeDish(selectedTop, title);
-    const remaining = items.filter((it) => !selectedIds.has(it.id));
-    const insertAt = Math.min(Math.max(0, firstIdx), remaining.length);
-    const nextList = [
-      ...remaining.slice(0, insertAt),
-      grouped,
-      ...remaining.slice(insertAt),
-    ];
-
-    setItems(nextList);
+    setItems(res.items);
     setEditingItemId(grouped.id);
     setSelectedIds(new Set());
     setSelectionMode(false);
@@ -11204,6 +11197,19 @@ export function AddMealDrawer({
         zIndex={275}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {(() => {
+            // A4: grouping a dish flattens it into the new one (max depth 3); say so before it happens
+            const flattenedNames = items
+              .filter((it) => selectedIds.has(it.id) && hasCompositeComponents(it))
+              .map((it) => `"${it.name}"`);
+            return flattenedNames.length > 0 ? (
+              <span style={{ fontSize: 12.5, color: 'var(--warn-text, var(--text-2))', fontWeight: 600 }}>
+                {flattenedNames.length === 1
+                  ? `המנה ${flattenedNames[0]} תפורק למרכיבים שלה בתוך המנה החדשה.`
+                  : `המנות ${flattenedNames.join(', ')} יפורקו למרכיבים שלהן בתוך המנה החדשה.`}
+              </span>
+            ) : null;
+          })()}
           <span style={{ fontSize: 12.5, color: 'var(--text-2)' }}>
             תן שם למנה המאוחדת (לדוגמה: &quot;קפה&quot; או &quot;סלט קצוץ&quot;). הפריטים שסימנת יהפכו למרכיבים פנימיים שניתן להרחיב, להכפיל או לערוך.
           </span>

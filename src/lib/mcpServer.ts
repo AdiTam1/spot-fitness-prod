@@ -57,6 +57,7 @@ import {
   markCoachEditsSeenForAgent, markMealChatReadForAgent, sendMealChatMessageForAgent,
 } from '@/lib/mcpChat';
 import { addMealPhotoForAgent, getMealPhotoForAgent, getMealPhotosForAgent, removeMealPhotoForAgent, setMealPhotoNoteForAgent } from '@/lib/mcpPhotos';
+import { groupFoodItemsForAgent, ungroupFoodItemForAgent } from '@/lib/mcpDishes';
 import { analyzeMealForAgent, commitAiAnalysisForAgent, correctMealAnalysisForAgent, learnFoodPreferenceForAgent, recommendMealForAgent, searchFoodByBarcodePhotoForAgent } from '@/lib/mcpAi';
 
 export type McpToolName =
@@ -66,6 +67,8 @@ export type McpToolName =
   | 'search_food'
   | 'add_food_item'
   | 'remove_food_item'
+  | 'group_food_items'
+  | 'ungroup_food_item'
   | 'log_saved_meal'
   | 'log_metrics'
   | 'set_day_type'
@@ -578,6 +581,51 @@ function registerDiaryTools(
         guarded('remove_food_item', deps, async () =>
           asToolResult('remove_food_item', await removeFoodItemForAgent(traineeId, args, withOldDate(ctx, args)), deps, (r) =>
             r.replayed ? 'Already removed.' : `Removed. Meal total: ${(r.slot_totals as { calories: number }).calories} kcal.`
+          )
+        )
+    );
+    server.registerTool(
+      'group_food_items',
+      {
+        title: 'Group items of a meal into one dish',
+        description:
+          'Combine several top-level items of one meal into one dish with its own name, like the app\'s "אחד למנה" (e.g. bread + ketchup + cheese -> "טוסט"). The dish\'s grams and macros are the sum of its parts; the parts stay editable (update_food_item with component_path, ids in the answer). Use it when the user says logged items are one dish, or right after logging the parts of one dish. Confirm the dish name with the user first. A selected item that is already a dish is flattened into the new one (max depth: meal -> dish -> parts); the answer lists those in flattened: tell the user. Component ids cannot be grouped. Every change is in the meal history and can be undone there.',
+        inputSchema: {
+          meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots'),
+          item_ids: z.array(z.string().min(1).max(80)).min(2).max(20).describe('Top-level item ids from get_day, 2-20'),
+          title: z.string().min(2).max(60).describe('The dish name, in the user\'s language (usually Hebrew)'),
+          idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC), old_date_confirm_token: OLD_DATE_TOKEN,
+          date: z.string().optional().describe(DATE_DESC),
+          coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async (args) =>
+        guarded('group_food_items', deps, async () =>
+          asToolResult('group_food_items', await groupFoodItemsForAgent(traineeId, args, withOldDate(ctx, args)), deps, (r) =>
+            r.replayed ? 'Already recorded.' : `Grouped into "${(r.dish as { name: string }).name}". Meal total: ${(r.slot_totals as { calories: number }).calories} kcal.`
+          )
+        )
+    );
+    server.registerTool(
+      'ungroup_food_item',
+      {
+        title: 'Split a dish back into its items',
+        description:
+          'Split one dish of a meal into its parts, which become separate items of the meal in the dish\'s place (the app\'s "פרק מנה"). Totals do not change. Use it when the user wants the parts as separate items, or to group them differently. A plate from a home pot cannot be split (its parts are raw-pot proportions). Confirm with the user first. The change is in the meal history.',
+        inputSchema: {
+          meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots'),
+          item_id: z.string().min(1).max(80).describe('The dish id (an item with components in get_day)'),
+          idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC), old_date_confirm_token: OLD_DATE_TOKEN,
+          date: z.string().optional().describe(DATE_DESC),
+          coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async (args) =>
+        guarded('ungroup_food_item', deps, async () =>
+          asToolResult('ungroup_food_item', await ungroupFoodItemForAgent(traineeId, args, withOldDate(ctx, args)), deps, (r) =>
+            r.replayed ? 'Already recorded.' : `Split into ${(r.items as unknown[]).length} items. Meal total: ${(r.slot_totals as { calories: number }).calories} kcal.`
           )
         )
     );

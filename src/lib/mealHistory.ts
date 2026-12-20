@@ -196,8 +196,36 @@ export function computeMealItemChanges(
   const nextById = new Map((nextItems || []).map((it) => [it.id, it]));
   const changes: MealHistoryItemChange[] = [];
 
+  // Dish edits keep item ids (src/lib/compositeDishes.ts): a top-level item that disappears and shows up as a NEW
+  // component of a dish was moved into it (grouping), and a component that shows up as a new top-level item was
+  // taken out of its dish (ungroup / extract). Neither is a delete + add.
+  const prevComponentOwner = new Map<string, LoggedFoodItem>();
+  for (const it of prevItems || []) for (const c of it.components || []) if (!prevComponentOwner.has(c.id)) prevComponentOwner.set(c.id, it);
+  const nextComponentIds = new Set<string>();
+  const nextComponentOwner = new Map<string, LoggedFoodItem>();
+  for (const it of nextItems || []) {
+    for (const c of it.components || []) {
+      nextComponentIds.add(c.id);
+      if (!prevComponentOwner.has(c.id) && !nextComponentOwner.has(c.id)) nextComponentOwner.set(c.id, it);
+    }
+  }
+  const movedOutOf = (id: string): LoggedFoodItem | undefined =>
+    !prevById.has(id) && !nextComponentIds.has(id) ? prevComponentOwner.get(id) : undefined;
+
   for (const nextIt of nextItems || []) {
     const prevIt = prevById.get(nextIt.id);
+    const outOf = prevIt ? undefined : movedOutOf(nextIt.id);
+    if (outOf) {
+      changes.push({
+        itemId: nextIt.id,
+        name: nextIt.name,
+        changeKind: 'added',
+        summary: `הוצא מהמנה "${outOf.name}" (${formatItemBrief(nextIt)})`,
+        movedOutOfItemId: outOf.id,
+        movedOutOfName: outOf.name,
+      });
+      continue;
+    }
     if (!prevIt) {
       changes.push({
         itemId: nextIt.id,
@@ -240,20 +268,22 @@ export function computeMealItemChanges(
     }
   }
 
-  // Grouping keeps the ids of the grouped items on the new dish's components (groupItemsAsCompositeDish). A top-level
-  // item that disappears and shows up as a NEW component of a dish was moved into it, not deleted.
-  const prevComponentIds = new Set<string>();
-  for (const it of prevItems || []) for (const c of it.components || []) prevComponentIds.add(c.id);
-  const nextComponentOwner = new Map<string, LoggedFoodItem>();
-  for (const it of nextItems || []) {
-    for (const c of it.components || []) {
-      if (!prevComponentIds.has(c.id) && !nextComponentOwner.has(c.id)) nextComponentOwner.set(c.id, it);
-    }
-  }
-
   for (const prevIt of prevItems || []) {
     if (!nextById.has(prevIt.id)) {
       const owner = nextComponentOwner.get(prevIt.id);
+      // a dish whose components are now top-level items was split, not deleted (restoring it would count them twice)
+      const split = !owner && (prevIt.components || []).some((c) => nextById.has(c.id) && !prevById.has(c.id));
+      if (split) {
+        changes.push({
+          itemId: prevIt.id,
+          name: prevIt.name,
+          changeKind: 'removed',
+          summary: 'פורקה למרכיבים',
+          prevSummary: formatItemBrief(prevIt),
+          ungrouped: true,
+        });
+        continue;
+      }
       if (owner) {
         changes.push({
           itemId: prevIt.id,
@@ -345,9 +375,13 @@ export function appendMealHistoryEntry(
     const addedCount = itemChanges.filter((c) => c.changeKind === 'added').length;
     const updatedCount = itemChanges.filter((c) => c.changeKind === 'updated').length;
     const moved = itemChanges.filter((c) => c.changeKind === 'removed' && c.movedIntoItemId);
-    const removedCount = itemChanges.filter((c) => c.changeKind === 'removed' && !c.movedIntoItemId).length;
+    const split = itemChanges.filter((c) => c.changeKind === 'removed' && c.ungrouped);
+    const outCount = itemChanges.filter((c) => c.changeKind === 'added' && c.movedOutOfItemId).length;
+    const removedCount = itemChanges.filter((c) => c.changeKind === 'removed' && !c.movedIntoItemId && !c.ungrouped).length;
     const movedInto = new Set(moved.map((c) => c.movedIntoItemId));
     const parts: string[] = [];
+    if (split.length > 0) parts.push(split.length === 1 ? `פורקה המנה "${split[0].name}"` : `פורקו ${split.length} מנות`);
+    else if (outCount > 0) parts.push(outCount === 1 ? 'פריט הוצא ממנה' : `${outCount} פריטים הוצאו ממנה`);
     if (moved.length > 0) {
       // the new dish itself is an 'added' change: the grouping line already says it
       parts.push(
@@ -356,7 +390,8 @@ export function appendMealHistoryEntry(
           : `אוחדו ${moved.length} פריטים ל-${movedInto.size} מנות`
       );
     }
-    const addedNotDish = addedCount - itemChanges.filter((c) => c.changeKind === 'added' && movedInto.has(c.itemId)).length;
+    const addedNotDish =
+      addedCount - itemChanges.filter((c) => c.changeKind === 'added' && (movedInto.has(c.itemId) || c.movedOutOfItemId)).length;
     if (addedNotDish > 0) parts.push(`נוספו ${addedNotDish}`);
     if (updatedCount > 0) parts.push(`עודכנו ${updatedCount}`);
     if (removedCount > 0) parts.push(`הוסרו ${removedCount}`);
@@ -481,6 +516,16 @@ export function applyCoachDiffToMeal(params: {
   const changeById = new Map(itemChanges.map((c) => [c.itemId, c]));
   const badgedItems: LoggedFoodItem[] = nextItems.map((it) => {
     const ch = changeById.get(it.id);
+    if (ch?.changeKind === 'added' && ch.movedOutOfItemId) {
+      // taken out of a dish by the coach: the food was already there, so it is an edit, not a new item
+      return {
+        ...it,
+        coachBadge: 'edited' as const,
+        coachPrevSummary: `בתוך המנה "${ch.movedOutOfName || ''}"`,
+        coachEditedAt: nowIso,
+        coachEditedBy: coachName,
+      };
+    }
     if (ch?.changeKind === 'added') {
       return {
         ...it,

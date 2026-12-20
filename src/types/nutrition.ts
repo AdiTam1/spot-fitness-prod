@@ -464,6 +464,11 @@ export interface MealHistoryItemChange {
    */
   movedIntoItemId?: string;
   movedIntoName?: string;
+  /** 'added': the item was a component of this dish and was taken out of it (ungroup / "הוצא מהמנה"), not a new food. */
+  movedOutOfItemId?: string;
+  movedOutOfName?: string;
+  /** 'removed': the dish was split into its components (they are now top-level items); nothing to restore. */
+  ungrouped?: boolean;
 }
 
 /** The AI's own free-text explanation of one scan: its summary and why it chose each item (visualReason). */

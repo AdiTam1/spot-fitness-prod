@@ -552,3 +552,150 @@ export {
   filterUnacceptedSuggestedExtras,
   normalizeSuggestedExtraName,
 } from './mealHistory';
+
+// ───────────── dish edits on a meal's item list (one implementation for the app and MCP) ─────────────
+// docs/specs/DISH_GROUPING_SPEC.md: group (C1), ungroup (B1/C2), extract a component / add into a dish (B2/C3).
+// Every helper keeps the ids of the items it moves, so the meal history records a move, not a delete + add.
+
+export type DishEditError =
+  | 'NOT_FOUND'
+  | 'NOT_TOP_LEVEL'
+  | 'NOT_A_DISH'
+  | 'TOO_FEW'
+  | 'DUPLICATE'
+  | 'POT_PLATE'
+  | 'DISH_NOT_ALLOWED';
+
+export type DishEditResult<T = Record<string, never>> =
+  | ({ ok: true; items: LoggedFoodItem[] } & T)
+  | { ok: false; error: DishEditError; id?: string };
+
+/**
+ * A plate from a home pot (`computeYieldPortionDish`): its grams are the COOKED plate weight while its components
+ * are raw-relative amounts. Splitting it or adding to it would mix the two, so those edits are refused.
+ */
+export function isPotPlate(item: LoggedFoodItem | undefined): boolean {
+  return Boolean(item && hasCompositeComponents(item) && Number(item.recipeYieldGrams) > 0);
+}
+
+function findTopLevel(items: LoggedFoodItem[], id: string): { idx: number; error?: DishEditError } {
+  const idx = items.findIndex((it) => it.id === id);
+  if (idx >= 0) return { idx };
+  const inside = items.some((it) => (it.components || []).some((c) => c.id === id));
+  return { idx: -1, error: inside ? 'NOT_TOP_LEVEL' : 'NOT_FOUND' };
+}
+
+/**
+ * The app's "אחד למנה": the selected top-level items become one dish at the first selected item's position.
+ * Selected dishes are flattened (max depth 3); `flattened` names them so the caller can say so.
+ */
+export function groupSelectedInMeal(
+  items: LoggedFoodItem[],
+  ids: string[],
+  title: string
+): DishEditResult<{ dish: LoggedFoodItem; flattened: string[] }> {
+  if (new Set(ids).size !== ids.length) return { ok: false, error: 'DUPLICATE' };
+  if (ids.length < 2) return { ok: false, error: 'TOO_FEW' };
+  for (const id of ids) {
+    const f = findTopLevel(items, id);
+    if (f.error) return { ok: false, error: f.error, id };
+  }
+  const sel = new Set(ids);
+  const selected = items.filter((it) => sel.has(it.id));
+  const firstIdx = items.findIndex((it) => sel.has(it.id));
+  const dish = groupItemsAsCompositeDish(selected, title);
+  const remaining = items.filter((it) => !sel.has(it.id));
+  const insertAt = Math.min(Math.max(0, firstIdx), remaining.length);
+  return {
+    ok: true,
+    items: [...remaining.slice(0, insertAt), dish, ...remaining.slice(insertAt)],
+    dish,
+    flattened: selected.filter((it) => hasCompositeComponents(it)).map((it) => it.name),
+  };
+}
+
+/** "פרק מנה": the dish is replaced by its components, in place. A dish-level time goes to components without one. */
+export function ungroupDishInMeal(
+  items: LoggedFoodItem[],
+  dishId: string
+): DishEditResult<{ released: LoggedFoodItem[] }> {
+  const f = findTopLevel(items, dishId);
+  if (f.error) return { ok: false, error: f.error, id: dishId };
+  const dish = items[f.idx];
+  if (!hasCompositeComponents(dish)) return { ok: false, error: 'NOT_A_DISH', id: dishId };
+  if (isPotPlate(dish)) return { ok: false, error: 'POT_PLATE', id: dishId };
+  const released = dish.components!.map((c) => {
+    const clean = stripNestedComponents(c);
+    return dish.itemTime && !clean.itemTime ? { ...clean, itemTime: dish.itemTime } : clean;
+  });
+  return { ok: true, items: [...items.slice(0, f.idx), ...released, ...items.slice(f.idx + 1)], released };
+}
+
+/** "הוצא מהמנה": one component becomes a top-level item right after its dish; the dish is re-summed (or dropped when empty). */
+export function extractComponentFromDish(
+  items: LoggedFoodItem[],
+  dishId: string,
+  componentId: string
+): DishEditResult<{ extracted: LoggedFoodItem }> {
+  const f = findTopLevel(items, dishId);
+  if (f.error) return { ok: false, error: f.error, id: dishId };
+  const dish = items[f.idx];
+  if (!hasCompositeComponents(dish)) return { ok: false, error: 'NOT_A_DISH', id: dishId };
+  if (isPotPlate(dish)) return { ok: false, error: 'POT_PLATE', id: dishId };
+  const comp = dish.components!.find((c) => c.id === componentId);
+  if (!comp) return { ok: false, error: 'NOT_FOUND', id: componentId };
+  const extracted = stripNestedComponents(dish.itemTime && !comp.itemTime ? { ...comp, itemTime: dish.itemTime } : comp);
+  const rest = dish.components!.filter((c) => c.id !== componentId);
+  const nextDish = rest.length > 0 ? [recalculateParentDish({ ...dish, components: rest })] : [];
+  return { ok: true, items: [...items.slice(0, f.idx), ...nextDish, extracted, ...items.slice(f.idx + 1)], extracted };
+}
+
+/**
+ * Adds plain items to an existing dish: top-level items of the meal (`itemIds`, "הוסף למנה") and/or new items
+ * (`newItems`, MCP add_food_item into_dish_item_id). Dishes are refused as additions: no silent flattening here.
+ */
+export function addItemsToDish(
+  items: LoggedFoodItem[],
+  dishId: string,
+  opts: { itemIds?: string[]; newItems?: LoggedFoodItem[] }
+): DishEditResult<{ dish: LoggedFoodItem }> {
+  const f = findTopLevel(items, dishId);
+  if (f.error) return { ok: false, error: f.error, id: dishId };
+  const dish = items[f.idx];
+  if (!hasCompositeComponents(dish)) return { ok: false, error: 'NOT_A_DISH', id: dishId };
+  if (isPotPlate(dish)) return { ok: false, error: 'POT_PLATE', id: dishId };
+  const ids = opts.itemIds || [];
+  if (new Set(ids).size !== ids.length || ids.includes(dishId)) return { ok: false, error: 'DUPLICATE' };
+  const moving: LoggedFoodItem[] = [];
+  for (const id of ids) {
+    const m = findTopLevel(items, id);
+    if (m.error) return { ok: false, error: m.error, id };
+    if (hasCompositeComponents(items[m.idx])) return { ok: false, error: 'DISH_NOT_ALLOWED', id };
+    moving.push(items[m.idx]);
+  }
+  for (const it of opts.newItems || []) {
+    if (hasCompositeComponents(it)) return { ok: false, error: 'DISH_NOT_ALLOWED', id: it.id };
+  }
+  const added = [...moving, ...(opts.newItems || [])].map(stripNestedComponents);
+  if (added.length === 0) return { ok: false, error: 'TOO_FEW' };
+  const nextDish = recalculateParentDish({ ...dish, components: [...dish.components!, ...added] });
+  const sel = new Set(ids);
+  return { ok: true, items: items.map((it) => (it.id === dishId ? nextDish : it)).filter((it) => !sel.has(it.id)), dish: nextDish };
+}
+
+/** Removes one component of a dish (the dish row's "הסר מרכיב מהמנה"); the last component takes the dish with it. */
+export function removeComponentFromDish(
+  items: LoggedFoodItem[],
+  dishId: string,
+  componentId: string
+): DishEditResult<{ removed: LoggedFoodItem; dishRemoved: boolean }> {
+  const f = findTopLevel(items, dishId);
+  if (f.error) return { ok: false, error: f.error, id: dishId };
+  const dish = items[f.idx];
+  if (!hasCompositeComponents(dish)) return { ok: false, error: 'NOT_A_DISH', id: dishId };
+  const removed = dish.components!.find((c) => c.id === componentId);
+  if (!removed) return { ok: false, error: 'NOT_FOUND', id: componentId };
+  const rest = dish.components!.filter((c) => c.id !== componentId);
+  const next = rest.length > 0 ? [recalculateParentDish({ ...dish, components: rest })] : [];
+  return { ok: true, items: [...items.slice(0, f.idx), ...next, ...items.slice(f.idx + 1)], removed, dishRemoved: rest.length === 0 };
+}
