@@ -259,6 +259,22 @@ export interface CustomFoodItem {
   traineeId?: string;
   createdAt: string;
   updatedAt: string;
+  /**
+   * Set when the product was created with "fix values" from a catalog/AI product: which row it corrects and the
+   * values that row showed at that moment. Lets an admin apply the fix to the right row and see the difference.
+   */
+  fixedFrom?: CustomFoodFixSource;
+}
+
+export interface CustomFoodFixSource {
+  catalogId: string;
+  name: string;
+  brand?: string;
+  barcode?: string;
+  sourceSiteId?: string;
+  sourceSiteName?: string;
+  per100g: MacroTargets;
+  at: string;
 }
 
 export interface UserFoodHistoryItem extends FoodCatalogItem {

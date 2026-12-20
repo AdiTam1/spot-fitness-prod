@@ -4,7 +4,7 @@ import { generateSecureId, sanitizeNumber, sanitizeText } from '@/lib/serverAuth
 import { computePer100gFromServing } from '@/lib/customFoods';
 import { MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import { isOwnMediaViewUrl } from '@/lib/traineeMealGuard';
-import type { CustomFoodItem, CustomFoodScope, FoodUnit, MacroTargets } from '@/types/nutrition';
+import type { CustomFoodFixSource, CustomFoodItem, CustomFoodScope, FoodUnit, MacroTargets } from '@/types/nutrition';
 
 function sanitizeUnitsList(
   rawUnits: unknown,
@@ -43,6 +43,41 @@ function sanitizeUnitsList(
 
   pushUnit('100 גרם', 100);
   return result.slice(0, 8);
+}
+
+/**
+ * The catalog/AI product a "fix values" copy corrects. Only accepted on creation; an edit keeps the original
+ * link (the client cannot re-point a fix to another row). Returns undefined for anything malformed.
+ */
+export function sanitizeFixSource(raw: unknown, nowIso: string): CustomFoodFixSource | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const catalogId = sanitizeText(obj.catalogId, 120);
+  const name = sanitizeText(obj.name, 140);
+  const m = (obj.per100g && typeof obj.per100g === 'object' ? obj.per100g : null) as Record<string, unknown> | null;
+  if (!catalogId || !name || !m) return undefined;
+  // Custom products are edited in place, never "fixed" by a copy.
+  if (/^(cfood|gcfood)/.test(catalogId)) return undefined;
+  const per100g: MacroTargets = {
+    calories: Math.round(sanitizeNumber(m.calories, 0, 950, 0)),
+    protein: Math.round(sanitizeNumber(m.protein, 0, 100, 0) * 100) / 100,
+    carbs: Math.round(sanitizeNumber(m.carbs, 0, 100, 0) * 100) / 100,
+    fat: Math.round(sanitizeNumber(m.fat, 0, 100, 0) * 100) / 100,
+  };
+  const brand = sanitizeText(obj.brand, 70);
+  const rawBarcode = typeof obj.barcode === 'string' ? obj.barcode.replace(/[^0-9]/g, '').slice(0, 20) : '';
+  const sourceSiteId = sanitizeText(obj.sourceSiteId, 40);
+  const sourceSiteName = sanitizeText(obj.sourceSiteName, 80);
+  return {
+    catalogId,
+    name,
+    ...(brand ? { brand } : {}),
+    ...(rawBarcode.length >= 6 ? { barcode: rawBarcode } : {}),
+    ...(sourceSiteId ? { sourceSiteId } : {}),
+    ...(sourceSiteName ? { sourceSiteName } : {}),
+    per100g,
+    at: nowIso,
+  };
 }
 
 export function buildSanitizedCustomFood(
@@ -126,6 +161,7 @@ export function buildSanitizedCustomFood(
 
   const units = sanitizeUnitsList(body.units, defaultServingLabel, defaultServingGrams);
   const nowIso = new Date().toISOString();
+  const fixedFrom = opts.existingItem ? opts.existingItem.fixedFrom : sanitizeFixSource(body.fixedFrom, nowIso);
 
   return {
     item: {
@@ -147,6 +183,7 @@ export function buildSanitizedCustomFood(
       traineeId: opts.scope === 'trainee' ? opts.traineeId : undefined,
       createdAt: opts.existingItem?.createdAt || nowIso,
       updatedAt: nowIso,
+      ...(fixedFrom ? { fixedFrom } : {}),
     },
   };
 }

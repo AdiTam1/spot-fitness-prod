@@ -313,6 +313,20 @@ export function CustomFoodModal({
           defaultServingGrams: resolvedServingGrams > 0 ? resolvedServingGrams : undefined,
           scope: actorRole === 'trainee' ? 'trainee' : scope,
           traineeId: (actorRole === 'trainee' ? undefined : traineeId) || initialFood?.traineeId,
+          // "Fix values": which product this corrects and what it showed, so an admin can apply it to that row.
+          ...(!initialFood && prefillFrom
+            ? {
+                fixedFrom: {
+                  catalogId: prefillFrom.id,
+                  name: prefillFrom.name,
+                  brand: prefillFrom.brand,
+                  barcode: prefillFrom.barcode,
+                  sourceSiteId: prefillFrom.sourceSiteId,
+                  sourceSiteName: prefillFrom.sourceSiteName,
+                  per100g: prefillFrom.per100g,
+                },
+              }
+            : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));
