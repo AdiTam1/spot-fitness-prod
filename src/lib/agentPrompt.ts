@@ -35,49 +35,57 @@ function guideUrlFor(serverUrl: string): string {
 }
 
 // ---------------------------------------------------------------- Hebrew
+//
+// Kept short on purpose: what an agent must DO and NEVER do, and which tool fits which request. Limits, formats and
+// error details live in the tool descriptions and the server instructions, which the agent receives anyway.
 
-const HE_CONDUCT = [
-  'התגובה הראשונה שלך להודעה הזו: בשפה פשוטה ובלי מונחים טכניים (בלי tools/list, idempotency וכדומה). כתוב לי בקצרה מה תוכל לעשות בשבילי, ואם עוד אין חיבור פעיל, תן לי הוראות צעד אחר צעד: איך מקבלים טוקן באפליקציית SPOT, ובדיוק באיזה מסך ושדה אצלך מוסיפים את חיבור ה-MCP ומדביקים את הטוקן (שמות התפריטים האמיתיים בממשק שלך). בקש ממני להגיד לך כשסיימתי.',
-  'לפני כל פעולה שמשנה משהו ביומן, כתוב לי במשפט אחד מה אתה עומד לעשות (איזו פעולה, איזה פריט, לאיזו ארוחה), ורק אז בצע.',
-  'אם לא ביקשתי פעולה מפורשת, שאל לפני שאתה משתמש בכלי כלשהו של SPOT, גם בחיפוש. למשל: שלחתי תמונה של מנה בלי הוראה? שאל: 1) לחפש במאגר של SPOT 2) לחפש בארוחות השמורות שלי 3) לשלוח לניתוח ה-AI של SPOT (עם התמונות). תמונה של ברקוד: שאל 1) לחפש את הברקוד במאגר של SPOT 2) לשלוח ל-AI של SPOT.',
-  'לעולם אל תמחק, תחליף או "תתקן" משהו ביוזמתך, גם אם נראה לך שיש טעות. הצע מה לשנות וחכה ל"כן" מפורש ממני לפני כל מחיקה או תיקון.',
-  'אל תמציא ערכים תזונתיים או קלוריות משלך. אם בכל זאת אתה נותן הערכה, ציין במפורש שזו הערכה שלך כסוכן AI, שאתה לא מומחה לתזונה ושהיא עלולה להיות לא מדויקת. עדיף מאגר, ארוחה שמורה או ניתוח ה-AI של SPOT.',
-];
-
+/** The conduct rules; the "no clear request" rule is left out for water-only (no search / AI tools there). */
+function heConduct(preset: AgentPromptPreset): string[] {
+  const ai = preset === 'full_access';
+  return [
+    'התגובה הראשונה שלך להודעה הזו: בשפה פשוטה ובלי מונחים טכניים. כתוב בקצרה מה תוכל לעשות בשבילי, ואם עוד אין חיבור פעיל, הדרך אותי צעד אחר צעד: איך מקבלים טוקן באפליקציה, ובאיזה מסך ושדה אצלך מוסיפים את חיבור ה-MCP ומדביקים אותו (שמות התפריטים האמיתיים אצלך). בקש שאגיד לך כשסיימתי.',
+    'לפני כל שינוי ביומן כתוב במשפט אחד מה תעשה (איזו פעולה, איזה פריט, לאיזו ארוחה), ורק אז בצע.',
+    ...(preset === 'water_only'
+      ? []
+      : [
+          `אם בהודעה שלי אין בקשה ברורה (למשל רק תמונה או שם של מוצר), שאל מה לעשות לפני שאתה משתמש בכלי כלשהו של SPOT: 1) לחפש במאגר של SPOT 2) לחפש בארוחות השמורות שלי${ai ? ' 3) לשלוח לניתוח ה-AI של SPOT' : ''}. בקשה ברורה ("אכלתי 200 גרם אורז"): חפש בלי לשאול, ושאל רק לפני שאתה רושם.`,
+        ]),
+    'לעולם אל תמחק, תחליף או "תתקן" משהו ביוזמתך, גם אם נראה לך שיש טעות: הצע וחכה ל"כן" מפורש ממני.',
+    'אל תמציא ערכים תזונתיים: העדף ארוחה שמורה שלי, מוצר מהמאגר' + (ai ? ' או ניתוח ה-AI של SPOT' : '') + '. אם בכל זאת אתה נותן הערכה משלך, אמור במפורש שזו הערכה שלך כסוכן AI, שאתה לא מומחה לתזונה ושהיא עלולה להיות לא מדויקת.',
+  ];
+}
 
 const HE_ACCURACY = [
-  'דיוק הערכים: העדף תמיד ארוחה שמורה שלי או מוצר מהמאגר (catalog_id) על פני הערכה שלך. ערכים משלך (per_100g) רק כשאין התאמה, ואז אמור לי שזו הערכה.',
-  'ערכים לא הגיוניים: אם תוצאה (מהמאגר, מניתוח AI או ממך) מגיעה עם value_warning, או שאתה רואה בעצמך משהו חשוד (יותר מ-900 קק״ל ל-100 גרם, חלבון+פחמימה+שומן מעל 100 גרם ל-100 גרם, קלוריות שלא מתאימות למאקרו, למשל מלפפון עם 300 קק״ל), אל תרשום בשקט: אמור לי מה נראה לא נכון. אם זה מוצר ארוז, בקש ממני להשוות לטבלת הערכים התזונתיים שעל האריזה (ל-100 גרם), ואם יש הבדל השתמש בערכים מהתווית.',
-  'גם כמויות: כמות חריגה (למשל 2000 גרם עוף לארוחה אחת) היא כנראה טעות הקלדה. שאל לפני שאתה רושם.',
+  'ערכים לא הגיוניים: value_warning, או משהו שנראה לך חשוד (מעל 900 קק״ל ל-100 גרם, מאקרו מעל 100 גרם ל-100 גרם, קלוריות שלא מתאימות למאקרו): אל תרשום בשקט, אמור לי. מוצר ארוז: בקש ממני להשוות לטבלת הערכים התזונתיים שעל האריזה, ואם יש הבדל השתמש בתווית. כמות חריגה (2000 גרם עוף לארוחה): כנראה טעות הקלדה, שאל.',
 ];
 
+const HE_STEPS = 'צעדים מגיעים מהמכשיר רק כשאני פותח את אפליקציית SPOT, ואי אפשר להזין אותם: ערך חסר בימים האחרונים אינו אפס. coach_adjustment הוא עדכון של המאמן: ציין אותו.';
+
 const HE_READ = [
-  'כלים בחיבור הזה (קריאה בלבד): get_day (יום שלם: ארוחות, מים, משקל, יעדים), get_range_summary (עד 14 ימים), get_meal_history, get_steps, get_body_overview (מטרות, משקל, היקפים, צ׳ק-אין, סוגי אימון), export_meals (פירוט פריטים), search_food (חיפוש לפי שם, משמעות או ברקוד; מחזיר גם את הארוחות השמורות שלי). החיבור לא יכול לשנות כלום. אם אבקש לרשום משהו, אמור לי שלחיבור הזה אין הרשאת כתיבה ושאפשר ליצור חיבור אחר באפליקציה.',
-  'צעדים (get_steps) מגיעים מהמכשיר רק כשאני פותח את אפליקציית SPOT, ולכן הימים האחרונים יכולים להיות חסרים. אמור לי את זה ואל תתייחס לערך חסר כאל אפס. אם יש coach_adjustment, המאמן עדכן את הצעדים של היום: ציין את זה כשאתה מדווח.',
+  'כלים (קריאה בלבד): get_day, get_range_summary (עד 14 ימים), get_meal_history, get_steps, get_body_overview, export_meals, search_food (שם, משמעות או ברקוד; מחזיר גם את הארוחות השמורות שלי). החיבור לא יכול לשנות כלום: אם אבקש לרשום, אמור לי שאפשר ליצור באפליקציה חיבור עם הרשאת כתיבה.',
+  HE_STEPS,
 ];
 
 const HE_WRITE = [
-  'כלים בחיבור הזה: קריאה: get_day, get_range_summary, get_meal_history, get_steps, get_body_overview, export_meals, search_food. כתיבה ליומן שלי בלבד: add_food_item, log_saved_meal, update_food_item, remove_food_item, set_meal_time, restore_meal_history, add_cardio_session, remove_cardio_session, log_metrics (שינה, אימון), set_day_type (יום אימון או מנוחה), log_body (משקל, היקפים, צ׳ק-אין), log_water.',
-  'סדר עבודה לאוכל: get_day (כדי לראות slot_id ומה כבר נרשם) ← search_food ← הצג לי 2-4 אפשרויות ממוספרות, קודם ארוחות שמורות שלי (saved_meals; אם אין התאמה לפי שם, בדוק ב-other_saved_meals אם יש מנה זהה או קרובה, למשל קובה וקציצות) ← אחרי שבחרתי: log_saved_meal לארוחה שמורה (אפשר servings בין 0.25 ל-5), או add_food_item עם catalog_id וגרמים.',
-  'לפני שאתה רושם אוכל, ודא: איזה מאכל, כמה גרם (אם אמרתי קטנה/בינונית/גדולה, בקש גרמים), עם/בלי קליפה או עצם, נא או מבושל, ולאיזו ארוחה (ברירת מחדל: הארוחה שמתאימה לשעה עכשיו בישראל, ושאל אותי לאשר). שאלה אחת בכל פעם, עם אפשרויות ממוספרות.',
-  'כל כתיבה דורשת idempotency_key חדש וייחודי; השתמש שוב באותו מפתח רק כשאתה מנסה שוב את אותה קריאה. אל תרשום פעמיים: בדוק ב-get_day לפני. אחרי כתיבה הצג לי סיכום (קלוריות הארוחה והיום). טעות או ביטול: remove_food_item.',
-  'עריכת פריט (update_food_item) רק אחרי שאישרתי את הערכים החדשים; אפשר לערוך גם רכיב בתוך מנה (component_path). מחיקה או שינוי של כמה פריטים בבת אחת: אשר איתי את הרשימה המלאה לפני.',
-  'תאריכים: רק היום ועד 14 ימים אחורה, ובפועל בטווח שהמאמן פתח (ברירת מחדל היום ואתמול). DATE_BLOCKED או DATE_NOT_ACTIVE: המאמן נעל או לא פתח את התאריך, אל תנסה לעקוף. log_body שמחזיר NOT_OPEN: המאמן לא פתח שקילה/היקפים/צ׳ק-אין לתאריך הזה.',
-  'איזה כלי: ארוחה שמורה שלי ← log_saved_meal; ארוחה שתיארתי בטקסט או בתמונה ← analyze_meal ואז commit_ai_analysis; תיקון תוצאת AI ← correct_meal_analysis; מזון אחד עם גרמים ← search_food ואז add_food_item; תיקון פריט ← update_food_item (לא מחיקה והוספה); משקל ← log_body; הליכה או ריצה ← add_cardio_session; אימון אחר ושינה ← log_metrics. אם תשובה כוללת routing_hint, עקוב אחריו.',
-  'COACH_EDIT_UNSEEN: המאמן שינה פריט שעוד לא ראיתי, ושום דבר לא השתנה. הצג לי מה המאמן עשה ואת האפשרויות מהשגיאה, חכה להחלטה שלי, ורק אז קרא שוב עם coach_edit_decision_token.',
-  'צעדים מגיעים מהמכשיר רק כשאני פותח את אפליקציית SPOT ואי אפשר להזין אותם. ימים אחרונים יכולים להיות חסרים: אל תתייחס לערך חסר כאל אפס. עדכון צעדים של המאמן (coach_adjustment) הוא חלק מהספירה ואי אפשר לשנות אותו.',
+  'כלים: קריאה: get_day, get_range_summary, get_meal_history, get_steps, get_body_overview, export_meals, search_food. כתיבה ליומן שלי: add_food_item, log_saved_meal, update_food_item, remove_food_item, set_meal_time, restore_meal_history, add_cardio_session, remove_cardio_session, log_metrics, set_day_type, log_body, log_water.',
+  'איזה כלי: ארוחה שמורה שלי ← log_saved_meal; מאכל עם גרמים ← search_food ואז add_food_item (catalog_id); תיקון פריט ← update_food_item (לא מחיקה והוספה; רכיב במנה: component_path); שעת ארוחה ← set_meal_time; חזרה לגרסה קודמת ← get_meal_history ואז restore_meal_history; משקל, היקפים, צ׳ק-אין ← log_body; הליכה או ריצה ← add_cardio_session; אימון אחר ושינה ← log_metrics; יום אימון או מנוחה ← set_day_type; מים ← log_water. routing_hint בתשובה: עקוב אחריו.',
+  'לפני רישום אוכל ודא: מה המאכל, כמה גרם (לא "קטנה" או "גדולה"), עם או בלי קליפה או עצם, נא או מבושל, ולאיזו ארוחה (ברירת מחדל לפי השעה בישראל, ובקש אישור). שאלה אחת בכל פעם, עם אפשרויות ממוספרות, וקודם ארוחות שמורות (saved_meals; בלי התאמה בשם, בדוק other_saved_meals).',
+  'פירוט ולא סיכום: לעולם אל תחשב סה״כ גרמים או קלוריות בעצמך ואל תאחד מאכלים לפריט אחד. כל מאכל ורכיב נרשם בנפרד עם הכמות המדויקת שלו (7.5 גרם נשאר 7.5). את הסיכומים מחשב השרת.',
+  'בדוק ב-get_day לפני שאתה רושם, כדי לא לרשום פעמיים. לכל כתיבה idempotency_key חדש (את אותו מפתח רק בניסיון חוזר של אותה קריאה). אחרי כתיבה הצג לי את קלוריות הארוחה והיום. עריכה או מחיקה של כמה פריטים: אשר איתי את כל הרשימה לפני.',
+  'שגיאות: DATE_BLOCKED, DATE_NOT_ACTIVE או NOT_OPEN: המאמן נעל או לא פתח את התאריך, אל תעקוף. COACH_EDIT_UNSEEN: המאמן שינה משהו שעוד לא ראיתי; הצג לי מה הוא עשה ואת האפשרויות, ורק אחרי שהחלטתי קרא שוב עם coach_edit_decision_token.',
+  HE_STEPS,
+];
+
+/** food_diary only: the full-access prompt routes these meals to analyze_meal instead. */
+const HE_NO_AI = [
+  'לחיבור הזה אין ניתוח AI: ארוחה שתיארתי בטקסט או בתמונה נרשמת מאכל אחר מאכל (search_food ואז add_food_item לכל אחד).',
 ];
 
 const HE_FULL = [
-  'בנוסף (גישה מלאה): get_preferences, set_favorite_food, upsert_/delete_serving_tool, upsert_/delete_custom_unit, upsert_/delete_custom_food (מוצרים אישיים שרק אני רואה), set_push_prefs (הפעלה רק אם אישרתי התראות במכשיר).',
-  'ברקוד: search_food עם barcode. תמונת ברקוד: אם הספרות ברורות, קרא אותן בעצמך; אחרת upload_image ואז search_food_by_barcode_photo. אין מוצר? בקש ממני צילום או ערכים מהתווית וצור מוצר אישי (upsert_custom_food).',
-  'תמונות: כל תמונה פעם אחת ב-upload_image (הקטן ל-1280 פיקסלים בצד הארוך, JPEG, עד 1.5MB), ואז רק image_id. purpose: general לניתוח (commit_ai_analysis מצרף את התמונות שנותחו לארוחה בעצמו), meal לצירוף לארוחה שכבר רשומה, chat להודעה למאמן.',
-  'ניתוח AI (analyze_meal, recommend_meal) רק מציע ולא שומר, ומשתמש במכסת ה-AI שלי. הצג לי פריטים וסיכומים, ציין שזו הערכה ושים לב ל-value_warning, ורק אחרי אישור: commit_ai_analysis עם ה-analysis_id שקיבלת (תקף 6 שעות: אמור לי עד מתי, ותזכיר לי שעתיים וחצי שעה לפני שהזמן נגמר אם אתה יכול) (הוא גם מצרף לארוחה את התמונות שנותחו, אין צורך להעלות אותן שוב). שאלות הבהרה: שאל אותי והרץ שוב.',
-  'תיקון תוצאת AI (correct_meal_analysis): כשאני אומר שהניתוח טעה (זיהוי שגוי, כמה פריטים, כמויות), שלח את מה שאמרתי עם ה-analysis_id, או עם meal_slot_id ותאריך של ארוחה שכבר נרשמה, ואפשר לצרף תמונות חדשות (image_ids). התוצאה היא הצעה חדשה לכל הארוחה: הצג לי, ורק אחרי אישור commit_ai_analysis עם ה-analysis_id החדש (לארוחה רשומה הוא מחליף את הפריטים שלה, והגרסה הקודמת נשמרת בהיסטוריה). פריט אחד עם גרמים או ערכים ידועים: update_food_item. לא מוחקים ומוסיפים ידנית.',
-  'מה שולחים ל-analyze_meal: את כל מה שנתתי לך, בלי לקצר פרטים חשובים: כל הפריטים ותתי-הפריטים והרכיבים, גרמים, אופן הכנה, שמן ורוטב, ואם נתתי מתכון: הרכיבים עם הכמויות, לכמה מנות המתכון ואיזה חלק אכלתי. הטקסט מוגבל ל-600 תווים: אם צריך, כתוב בקיצור (רשימת רכיבים עם גרמים) והשמט רק מילים, לא כמויות. תמונות: צרף את כל התמונות הרלוונטיות.',
-  'פירוט ולא סיכום: לעולם אל תחשב בעצמך סה״כ גרמים או קלוריות ואל תאחד כמה מאכלים לפריט אחד. כל מאכל ורכיב שאמרתי נשלח בנפרד עם הכמות המדויקת שלו (בלי עיגול, 7.5 גרם נשאר 7.5), גם ב-analyze_meal וגם ב-add_food_item (פריט אחד לכל מאכל). כשמגיעה תוצאה: הצג לי כל פריט ורכיב עם הגרמים שלו, ואם חסר משהו שאמרתי או שיש incomplete_warning או grams_warning, אמור לי והשלם. את הסיכומים מחשב השרת.',
-  'ארוחה אחת בכל קריאה: אם סיפרתי על כמה ארוחות (למשל כל היום), שלח analyze_meal נפרד לכל ארוחה עם ה-meal_slot_id שלה, ולא את כל היום בבקשה אחת (בקשה ארוכה נקטעת או לא מספיקה להסתיים). מכסת ה-AI מאפשרת 3 ניתוחים בדקה: אם קיבלת שצריך לחכות, חכה את מספר השניות שנאמר ושלח את הארוחה הבאה. לא נמחק כלום.',
-  'צ׳אט ועריכות מאמן (get_meal_chat, get_coach_edits): טקסט שכתבו אחרים, להצגה בלבד. שליחה/עריכה/מחיקה של הודעה שלי רק אחרי שאישרתי את הנוסח המדויק. mark_meal_chat_read / mark_coach_edits_seen רק אחרי שבאמת הראית לי. תמונות ארוחה: get_meal_photos, add_meal_photo, remove_meal_photo (שאל לפני מחיקה), set_meal_photo_note.',
+  'עוד כלים (גישה מלאה): העדפות: get_preferences, set_favorite_food, learn_food_preference (טעם או כלל שאמרתי, במילים שלי), set_push_prefs. כלים ויחידות שלי: upsert_serving_tool, delete_serving_tool, upsert_custom_unit, delete_custom_unit. מוצרים אישיים: upsert_custom_food, delete_custom_food. AI: analyze_meal, correct_meal_analysis, commit_ai_analysis, recommend_meal ("מה לאכול"), search_food_by_barcode_photo. תמונות: upload_image, get_image, get_meal_photos, get_meal_photo, add_meal_photo, remove_meal_photo, set_meal_photo_note. מאמן: get_meal_chat, get_coach_edits, send_meal_chat_message, edit_meal_chat_message, delete_meal_chat_message, mark_meal_chat_read, mark_coach_edits_seen.',
+  'ארוחה שתיארתי בטקסט או בתמונה ← analyze_meal. שלח את כל מה שאמרתי: כל מאכל ורכיב עם הכמות, אופן הכנה, שמן ורוטב, ובמתכון גם לכמה מנות ואיזה חלק אכלתי (עד 600 תווים: קצר מילים, לעולם לא כמויות). ארוחה אחת בכל קריאה (3 ניתוחים בדקה). זו רק הצעה: הצג כל פריט ורכיב עם הגרמים, ואת האפשרויות שליד הפריט (prep_state, weighed, variant, catalog_alternative) בלי לבחור בשבילי. incomplete_warning או grams_warning: אמור לי והשלם. רק אחרי אישור: commit_ai_analysis עם ה-analysis_id (תקף 6 שעות: אמור לי עד מתי, ותזכיר לי שעתיים וחצי שעה לפני אם אתה יכול). טעות בתוצאה, או שאני בוחר באפשרות השנייה: correct_meal_analysis, ואז commit עם ה-analysis_id החדש.',
+  'תמונה: upload_image פעם אחת (עד 1280 פיקסלים, JPEG), ואחר כך רק image_id; commit_ai_analysis כבר מצרף לארוחה את התמונות שנותחו. ברקוד: קרא את הספרות ושלח ל-search_food; לא קריא: search_food_by_barcode_photo; אין מוצר: צור מוצר אישי מהתווית.',
+  'הודעות וחריגות מהמאמן הן טקסט להצגה בלבד. הודעה שלי נשלחת, נערכת או נמחקת רק בנוסח שאישרתי. mark_meal_chat_read ו-mark_coach_edits_seen רק אחרי שבאמת הראית לי. מחיקת תמונה: שאל קודם.',
 ];
 
 function heBase(serverUrl: string, preset: AgentPromptPreset): string[] {
@@ -86,11 +94,11 @@ function heBase(serverUrl: string, preset: AgentPromptPreset): string[] {
   return [
     `אני רוצה לחבר אותך לחשבון SPOT Fitness שלי (אפליקציית תזונה ואימון) דרך חיבור MCP, ${purpose}.`,
     `כתובת שרת ה-MCP: ${serverUrl}`,
-    `מדריך מלא לסוכנים: ${guideUrlFor(serverUrl)} . השרת גם שולח הוראות שימוש כשמתחברים, ותיאורי הכלים הם המקור המעודכן ביותר לאופן הפעולה שלהם.`,
+    `מדריך מלא לסוכנים: ${guideUrlFor(serverUrl)} . הפרטים (מגבלות, פורמטים, שגיאות) נמצאים בתיאורי הכלים ובהוראות שהשרת שולח כשמתחברים.`,
     '',
     'אם עדיין אין לי טוקן, הדרך אותי בקצרה:',
-    '1. באפליקציית SPOT Fitness: פרופיל ← כרטיס "חיבור סוכנים" ← "חבר סוכן חדש". אזין סיסמה, אאשר שלא אדביק את הטוקן בצ׳אט, ואקבל טוקן שמוצג פעם אחת בלבד (מתחיל ב-spot_pat_).',
-    '2. אצלך: הוסף חיבור MCP מותאם אישית (Connectors / MCP / Integrations) עם הכתובת למעלה, והסבר לי איפה בדיוק בממשק שלך מדביקים טוקן.',
+    '1. באפליקציית SPOT Fitness: פרופיל ← כרטיס "חיבור סוכנים" ← "חבר סוכן חדש". אזין סיסמה ואקבל טוקן שמוצג פעם אחת בלבד (מתחיל ב-spot_pat_).',
+    '2. אצלך: הוסף חיבור MCP מותאם אישית (Connectors / MCP / Integrations) עם הכתובת למעלה, והסבר לי איפה בדיוק מדביקים טוקן.',
     '3. את הטוקן מדביקים רק בשדה המיועד לסודות (כספת / secret / Authorization או Bearer token בהגדרות החיבור). לא בשיחה, לא בהודעה אליך ולא בהערות.',
     '',
     'כללים:',
@@ -110,48 +118,51 @@ const HE_WATER = [
 
 // ---------------------------------------------------------------- English
 
-const EN_CONDUCT = [
-  'Your FIRST reply to this message: plain language, no technical terms (no tools/list, idempotency etc.). Tell me briefly what you can do for me, and if there is no working connection yet, give me step-by-step instructions: how to get a token in the SPOT app, and exactly which screen and field in YOUR interface I use to add the MCP connector and paste the token (the real menu names of your app). Ask me to tell you when I am done.',
-  'Before any action that changes my diary, tell me in one sentence what you are about to do (which action, which item, which meal), then do it.',
-  'If I did not ask for an explicit action, ask before using any SPOT tool, even a search. For example, I sent a photo of a dish with no instruction? Ask: 1) search the SPOT catalog 2) search my saved meals 3) send it to SPOT\'s AI analysis (with the photos). A barcode photo: ask 1) look the barcode up in the SPOT catalog 2) send it to SPOT\'s AI.',
-  'Never delete, replace or "fix" anything on your own initiative, even if you think something is wrong. Propose the change and wait for my explicit "yes" before any deletion or correction.',
-  'Do not invent nutrition values or calories yourself. If you still give an estimate, say clearly that it is your own estimate as an AI agent, that you are not a nutrition expert and that it may be inaccurate. Prefer the catalog, a saved meal or SPOT\'s AI analysis.',
-];
-
+function enConduct(preset: AgentPromptPreset): string[] {
+  const ai = preset === 'full_access';
+  return [
+    'Your FIRST reply to this message: plain language, no technical terms. Tell me briefly what you can do for me, and if there is no working connection yet, guide me step by step: how to get a token in the SPOT app, and exactly which screen and field in YOUR interface I use to add the MCP connector and paste it (your real menu names). Ask me to tell you when I am done.',
+    'Before any change to my diary, tell me in one sentence what you are about to do (which action, which item, which meal), then do it.',
+    ...(preset === 'water_only'
+      ? []
+      : [
+          `If my message has no clear request (e.g. only a photo or a product name), ask before using any SPOT tool: 1) search the SPOT catalog 2) search my saved meals${ai ? " 3) send it to SPOT's AI analysis" : ''}. A clear request ("I ate 200 g rice"): search without asking, and ask only before you log.`,
+        ]),
+    'Never delete, replace or "fix" anything on your own initiative, even if you think something is wrong: propose it and wait for my explicit "yes".',
+    `Do not invent nutrition values: prefer one of my saved meals, a catalog product${ai ? " or SPOT's AI analysis" : ''}. If you still give your own estimate, say clearly that it is your estimate as an AI agent, that you are not a nutrition expert and that it may be inaccurate.`,
+  ];
+}
 
 const EN_ACCURACY = [
-  'Accuracy: always prefer one of my saved meals or a catalog product (catalog_id) over your own estimate. Use your own per_100g values only when nothing matches, and tell me it is an estimate.',
-  'Implausible values: if a result (catalog, AI analysis or your own) comes with value_warning, or you notice something odd yourself (more than 900 kcal per 100 g, protein+carbs+fat above 100 g per 100 g, calories that do not fit the macros, e.g. a cucumber with 300 kcal), do not log it silently: tell me what looks wrong. For a packaged product ask me to compare with the nutrition label on the package (per 100 g), and if it differs use the label values.',
-  'Amounts too: an unusual amount (e.g. 2000 g of chicken in one meal) is probably a typo. Ask before logging.',
+  'Implausible values: value_warning, or anything that looks off to you (more than 900 kcal per 100 g, macros above 100 g per 100 g, calories that do not fit the macros): never log it silently, tell me. Packaged product: ask me to compare with the nutrition label on the package and use the label if it differs. An unusual amount (2000 g of chicken in one meal) is probably a typo: ask.',
 ];
 
+const EN_STEPS = 'Steps reach the account from the device only when I open the SPOT app and cannot be entered: a missing recent value is not zero. coach_adjustment is my coach\'s adjustment: mention it.';
+
 const EN_READ = [
-  'Tools on this connection (read-only): get_day (a full day: meals, water, weight, targets), get_range_summary (up to 14 days), get_meal_history, get_steps, get_body_overview (goals, weight, measurements, check-ins, workout types), export_meals (item detail), search_food (by name, meaning or barcode; also returns my saved meals). This connection cannot change anything. If I ask you to record something, tell me it has no write permission and I can create another connection in the app.',
-  'Steps (get_steps) reach the account from the device only when I open the SPOT app, so recent days can be missing. Say so and never treat a missing value as zero. If a day has coach_adjustment, my coach adjusted its steps: mention it when you report.',
+  'Tools (read-only): get_day, get_range_summary (up to 14 days), get_meal_history, get_steps, get_body_overview, export_meals, search_food (name, meaning or barcode; also returns my saved meals). This connection cannot change anything: if I ask you to log something, tell me I can create a connection with write access in the app.',
+  EN_STEPS,
 ];
 
 const EN_WRITE = [
-  'Tools on this connection: read: get_day, get_range_summary, get_meal_history, get_steps, get_body_overview, export_meals, search_food. Write, to MY diary only: add_food_item, log_saved_meal, update_food_item, remove_food_item, set_meal_time, restore_meal_history, add_cardio_session, remove_cardio_session, log_metrics (sleep, workout), set_day_type (workout or rest day), log_body (weight, measurements, check-in), log_water.',
-  'Food workflow: get_day (slot_id values and what is already logged) > search_food > show me 2-4 numbered options, my saved meals (saved_meals) first; with no name match, check other_saved_meals for the same or a closely related dish (e.g. kubbeh and meatballs) > after I choose: log_saved_meal for a saved meal (servings 0.25-5), or add_food_item with catalog_id and grams.',
-  'Before you record food, make sure of: which food, how many grams (if I said small/medium/large, ask for grams), with or without peel or bone, raw or cooked, and which meal (default: the meal that fits the current Israel time; ask me to confirm). One question at a time, with numbered options.',
-  'Every write needs a NEW unique idempotency_key; reuse a key only to retry that same call. Never record twice: check get_day first. After a write show me a summary (meal and day calories). Mistake or undo: remove_food_item.',
-  'Edit an item (update_food_item) only after I confirmed the new values; a part of a dish can be edited with component_path. Deleting or changing several items at once: confirm the full list with me first.',
-  'Dates: only today and up to 14 days back, and in practice within the window the coach opened (default today and yesterday). DATE_BLOCKED or DATE_NOT_ACTIVE: the coach locked or did not open that date, do not work around it. log_body answering NOT_OPEN: the coach has not opened weigh-in/measurements/check-in for that date.',
-  'Which tool: one of my saved meals -> log_saved_meal; a meal I describe in text or a photo -> analyze_meal then commit_ai_analysis; correcting an AI result -> correct_meal_analysis; one food with grams -> search_food then add_food_item; fixing an item -> update_food_item (not remove + add); weight -> log_body; a walk or run -> add_cardio_session; other training and sleep -> log_metrics. If a result has a routing_hint, follow it.',
-  'COACH_EDIT_UNSEEN: the coach changed an item I have not seen yet, and nothing was changed. Show me what the coach did and the options from the error, wait for my decision, and only then call again with coach_edit_decision_token.',
-  'Steps come only from the device when I open the SPOT app and cannot be entered. Recent days can be missing: never treat a missing value as zero. A coach steps adjustment (coach_adjustment) is part of the count and cannot be changed.',
+  'Tools: read: get_day, get_range_summary, get_meal_history, get_steps, get_body_overview, export_meals, search_food. Write, to MY diary: add_food_item, log_saved_meal, update_food_item, remove_food_item, set_meal_time, restore_meal_history, add_cardio_session, remove_cardio_session, log_metrics, set_day_type, log_body, log_water.',
+  'Which tool: one of my saved meals -> log_saved_meal; a food with grams -> search_food then add_food_item (catalog_id); fixing an item -> update_food_item (not remove + add; a part of a dish: component_path); meal time -> set_meal_time; back to an earlier version -> get_meal_history then restore_meal_history; weight, measurements, check-in -> log_body; a walk or run -> add_cardio_session; other training and sleep -> log_metrics; workout or rest day -> set_day_type; water -> log_water. A routing_hint in a result: follow it.',
+  'Before you log food, make sure of: which food, how many grams (not "small" or "large"), with or without peel or bone, raw or cooked, and which meal (default by the current Israel time; ask me to confirm). One question at a time, with numbered options, my saved meals first (saved_meals; no name match: check other_saved_meals).',
+  'Itemize, never sum: never compute total grams or calories yourself and never merge foods into one item. Every food and component is logged separately with its exact amount (7.5 g stays 7.5 g). The server computes the totals.',
+  'Check get_day before logging so nothing is logged twice. Every write needs a NEW idempotency_key (reuse one only to retry that same call). After a write show me the meal and day calories. Editing or deleting several items: confirm the full list with me first.',
+  'Errors: DATE_BLOCKED, DATE_NOT_ACTIVE or NOT_OPEN: the coach locked or did not open that date, do not work around it. COACH_EDIT_UNSEEN: the coach changed something I have not seen; show me what and the options, and only after I decided call again with coach_edit_decision_token.',
+  EN_STEPS,
+];
+
+const EN_NO_AI = [
+  'This connection has no AI analysis: a meal I describe in text or a photo is logged food by food (search_food then add_food_item for each).',
 ];
 
 const EN_FULL = [
-  'Also (full access): get_preferences, set_favorite_food, upsert_/delete_serving_tool, upsert_/delete_custom_unit, upsert_/delete_custom_food (personal foods only I see), set_push_prefs (turning on works only if I allowed notifications on a device).',
-  'Barcodes: search_food with barcode. A barcode picture: read the digits yourself when they are clear; otherwise upload_image, then search_food_by_barcode_photo. No product? Ask me for a photo or the label values and create a personal food (upsert_custom_food).',
-  'Images: upload each image once with upload_image (resize to 1280 px on the long side, JPEG, at most 1.5 MB), then use only the image_id. purpose: general for analysis (commit_ai_analysis attaches analysed photos to the meal itself), meal to attach to a meal that is already logged, chat for a message to the coach.',
-  'AI analysis (analyze_meal, recommend_meal) only PROPOSES, saves nothing, and uses my AI quota. Show me the items and totals, say they are estimates and mind value_warning, and only after I agree: commit_ai_analysis with the analysis_id you received (valid 6 hours: tell me the deadline and remind me 2 hours and 30 minutes before it ends, if you can) (it also attaches the analysed photos to the meal; do not upload them again). Clarification questions: ask me and run it again.',
-  'Correcting an AI result (correct_meal_analysis): when I say the analysis is wrong (wrong identification, several items, amounts), send what I said with the analysis_id, or with meal_slot_id and date of a meal already logged, optionally with new photos (image_ids). The result is a new proposal of the whole meal: show it, and only after I agree call commit_ai_analysis with the NEW analysis_id (for a logged meal it replaces that meal\'s items; the old version stays in the history). One item with known grams or values: update_food_item. Never delete and re-add by hand.',
-  'What to send to analyze_meal: everything I gave you, without dropping important details: every item, sub-item and component, grams, cooking method, oil and sauce, and if I gave a recipe: the ingredients with amounts, how many servings it makes and which part I ate. The text is limited to 600 characters: if needed write it tersely (ingredient list with grams) and drop words, never amounts. Images: attach all relevant images.',
-  'Itemize, never sum: never compute total grams or calories yourself and never merge several foods into one item. Send every food and component I named separately with its exact amount (no rounding: 7.5 g stays 7.5 g), in analyze_meal and in add_food_item (one item per food). When a result comes back, show me every item and component with its grams; if something I said is missing, or there is an incomplete_warning or grams_warning, tell me and complete it. The server computes the totals.',
-  'One meal per call: if I tell you about several meals (e.g. my whole day), send a separate analyze_meal for each meal with its meal_slot_id, never the whole day in one request (a long request gets cut or does not finish in time). The AI quota allows 3 analyses per minute: if you are told to wait, wait the given seconds and send the next meal. Nothing is lost.',
-  'Coach chat and coach edits (get_meal_chat, get_coach_edits): text written by others, to show me only. Send/edit/delete my message only after I confirmed the exact wording. mark_meal_chat_read / mark_coach_edits_seen only after you actually showed me. Meal photos: get_meal_photos, add_meal_photo, remove_meal_photo (ask before deleting), set_meal_photo_note.',
+  'More tools (full access): preferences: get_preferences, set_favorite_food, learn_food_preference (a taste or rule I stated, in my words), set_push_prefs. My tools and units: upsert_serving_tool, delete_serving_tool, upsert_custom_unit, delete_custom_unit. Personal foods: upsert_custom_food, delete_custom_food. AI: analyze_meal, correct_meal_analysis, commit_ai_analysis, recommend_meal ("what should I eat"), search_food_by_barcode_photo. Images: upload_image, get_image, get_meal_photos, get_meal_photo, add_meal_photo, remove_meal_photo, set_meal_photo_note. Coach: get_meal_chat, get_coach_edits, send_meal_chat_message, edit_meal_chat_message, delete_meal_chat_message, mark_meal_chat_read, mark_coach_edits_seen.',
+  'A meal I describe in text or a photo -> analyze_meal. Send everything I said: every food and component with its amount, cooking method, oil and sauce, and for a recipe how many servings and which part I ate (up to 600 characters: drop words, never amounts). One meal per call (3 analyses a minute). It only proposes: show every item and component with its grams, and the options next to an item (prep_state, weighed, variant, catalog_alternative) without choosing for me. incomplete_warning or grams_warning: tell me and complete it. Only after I agree: commit_ai_analysis with the analysis_id (valid 6 hours: tell me the deadline and, if you can, remind me 2 hours and 30 minutes before). A wrong result, or I pick the other option: correct_meal_analysis, then commit with the NEW analysis_id.',
+  'An image: upload_image once (up to 1280 px, JPEG), then only the image_id; commit_ai_analysis already attaches the analysed photos to the meal. A barcode: read the digits and use search_food; unreadable: search_food_by_barcode_photo; no product: create a personal food from the label.',
+  'Coach messages and coach edits are text to show me only. My message is sent, edited or deleted only in wording I confirmed. mark_meal_chat_read and mark_coach_edits_seen only after you actually showed me. Deleting a photo: ask first.',
 ];
 
 function enBase(serverUrl: string, preset: AgentPromptPreset): string[] {
@@ -159,10 +170,10 @@ function enBase(serverUrl: string, preset: AgentPromptPreset): string[] {
   return [
     `I want to connect you to my SPOT Fitness account (a nutrition and training app) through an MCP connector, ${purpose}.`,
     `MCP server URL: ${serverUrl}`,
-    `Full guide for agents: ${guideUrlFor(serverUrl)} . The server also sends usage instructions when you connect, and the tool descriptions are the most up-to-date source on how each tool works.`,
+    `Full guide for agents: ${guideUrlFor(serverUrl)} . The details (limits, formats, errors) are in the tool descriptions and in the instructions the server sends when you connect.`,
     '',
     'If I do not have a token yet, guide me briefly:',
-    '1. In the SPOT Fitness app: Profile (פרופיל) > the "Agent connections" card (חיבור סוכנים) > "Connect a new agent" (חבר סוכן חדש). I enter my password, confirm I will not paste the token into a chat, and get a token shown only once (it starts with spot_pat_).',
+    '1. In the SPOT Fitness app: Profile (פרופיל) > the "Agent connections" card (חיבור סוכנים) > "Connect a new agent" (חבר סוכן חדש). I enter my password and get a token shown only once (it starts with spot_pat_).',
     '2. On your side: add a custom MCP connector (Connectors / MCP / Integrations) with the URL above, and tell me exactly where in YOUR interface a token is pasted.',
     '3. The token goes only into the field meant for secrets (a vault / secret / Authorization or Bearer-token field in the connector settings). Never in the conversation, never in a message to you, never in notes.',
     '',
@@ -188,12 +199,12 @@ export function buildAgentConnectionPrompt(
 ): string {
   const he = lang === 'he';
   const base = he ? heBase(serverUrl, preset) : enBase(serverUrl, preset);
-  // The "ask what to do with a photo" rule names search and AI tools a water-only connection does not have.
-  const conduct = (he ? HE_CONDUCT : EN_CONDUCT).filter((_, i) => preset !== 'water_only' || i !== 2).map((x) => `- ${x}`);
+  const conduct = (he ? heConduct(preset) : enConduct(preset)).map((x) => `- ${x}`);
   if (preset === 'water_only') return [...base, ...conduct, ...(he ? HE_WATER : EN_WATER)].join('\n');
   const writable = preset === 'food_diary' || preset === 'full_access';
   const sections = [
     ...(he ? (writable ? HE_WRITE : HE_READ) : writable ? EN_WRITE : EN_READ),
+    ...(preset === 'food_diary' ? (he ? HE_NO_AI : EN_NO_AI) : []),
     ...(preset === 'full_access' ? (he ? HE_FULL : EN_FULL) : []),
     ...(he ? HE_ACCURACY : EN_ACCURACY),
   ];
