@@ -121,6 +121,7 @@ import {
 } from '@/lib/mealChat';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
 import { buildSanitizedSavedPreset as buildSavedPresetWith, MAX_SAVED_MEALS } from '@/lib/savedMealPreset';
+import { diffSections, hashSections, parseSyncManifest, SYNC_MANIFEST_HEADER, traineeSyncSections } from '@/lib/syncDelta';
 import { MAX_RECIPE_YIELD_GRAMS } from '@/lib/itemLimits';
 import { sanitizeTraineeOnboarding } from '@/lib/traineeOnboardingSanitize';
 import { MAX_MEALS_PER_DAY, filterTraineePhotoUrls, guardItemCoachMarks, guardMealTime, guardPhotoStore, isAllowedTraineePhotoUrl } from '@/lib/traineeMealGuard';
@@ -1218,27 +1219,55 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       scheduleSystemMetaCustomFoodsOffloadToR2();
     }
 
-    const responseBody = JSON.stringify({
-      trainees: [clientProfile],
-      templates: [],
-      groups: [],
-      coaches: [],
-      coachDirectory: [],
+    // H60 (FOT): a client that sends a section manifest gets the section hashes, and when its manifest is for this
+    // window, only the sections it lacks. No header = the full answer exactly as before.
+    const manifestHeader = request.headers.get(SYNC_MANIFEST_HEADER);
+    const sharedLists = {
       globalQuickChips: bundle.globalQuickChips,
       groupQuickChips: bundle.groupQuickChips,
       globalCustomFoods: bundle.globalCustomFoods,
       sharedCoachCustomFoods,
       semanticSearchEnabled: bundle.semanticSearchEnabled,
-      olderLogsInfo,
-      olderUnreadChatAlerts,
-      syncVersion,
-      role: 'trainee',
-    });
+    };
+    let sectionHashes: Record<string, string> | undefined;
+    let partialChanged: Record<string, unknown> | undefined;
+    if (manifestHeader !== null && effectiveWindowDays > 0) {
+      const sections = traineeSyncSections(clientProfile, sharedLists);
+      sectionHashes = hashSections(sections);
+      const manifest = parseSyncManifest(manifestHeader);
+      if (manifest && manifest.windowScope === windowScope && manifest.hashes.size > 0 && !includeDate) {
+        partialChanged = diffSections(sections, sectionHashes, manifest.hashes);
+      }
+    }
+    const responseBody = partialChanged
+      ? JSON.stringify({
+          partial: true,
+          sectionHashes,
+          changed: partialChanged,
+          olderLogsInfo,
+          olderUnreadChatAlerts,
+          syncVersion,
+          role: 'trainee',
+        })
+      : JSON.stringify({
+          trainees: [clientProfile],
+          templates: [],
+          groups: [],
+          coaches: [],
+          coachDirectory: [],
+          ...sharedLists,
+          olderLogsInfo,
+          olderUnreadChatAlerts,
+          syncVersion,
+          role: 'trainee',
+          ...(sectionHashes ? { sectionHashes } : {}),
+        });
     const payloadKB = Math.round(Buffer.byteLength(responseBody, 'utf8') / 1024);
 
-    ctx.setActionName('trainee_sync');
+    ctx.setActionName(partialChanged ? 'trainee_sync_partial' : 'trainee_sync');
     ctx.setAiUsage({
       diag: {
+        ...(partialChanged ? { partialSections: Object.keys(partialChanged).length } : {}),
         authMs,
         profileMs,
         extrasMs,

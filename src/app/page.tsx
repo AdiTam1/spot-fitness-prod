@@ -38,6 +38,16 @@ import {
   subscribeOutboxEvictions,
 } from '@/lib/offlineOutbox';
 import {
+  claimableHashes,
+  encodeSyncManifest,
+  localSectionValue,
+  memoAfterApply,
+  rebuildFromPartial,
+  SYNC_MANIFEST_HEADER,
+  type PartialSyncAnswer,
+  type SyncSectionMemo,
+} from '@/lib/syncDelta';
+import {
   Crown,
   LogOut,
   ShieldCheck,
@@ -346,6 +356,11 @@ export default function HomePage() {
   const inFlightDataFetchRef = useRef<Promise<void> | null>(null);
   const lastSyncVersionRef = useRef<string | null>(null);
   const lastSyncUserKeyRef = useRef<string | null>(null);
+  /** H60: per section of the trainee sync, the server's hash and the local object that stood for it (syncDelta.ts). */
+  const syncSectionMemoRef = useRef<SyncSectionMemo>(new Map());
+  const syncSectionMemoKeyRef = useRef<string>('');
+  /** The shared lists of the trainee sync as they are in state now (claimed in the manifest only while unchanged). */
+  const syncSharedListsRef = useRef<Record<string, unknown>>({});
   const traineeFullHistoryLoadedRef = useRef<boolean>(false);
   const previewLoadingTraineeIdRef = useRef<string | null>(null);
   const hydratedTraineeSyncRef = useRef<Map<string, string>>(new Map());
@@ -369,6 +384,15 @@ export default function HomePage() {
   useEffect(() => {
     traineesRef.current = trainees;
   }, [trainees]);
+  useEffect(() => {
+    syncSharedListsRef.current = {
+      globalQuickChips,
+      groupQuickChips: traineeGroupQuickChips,
+      globalCustomFoods,
+      sharedCoachCustomFoods,
+      semanticSearchEnabled,
+    };
+  }, [globalQuickChips, traineeGroupQuickChips, globalCustomFoods, sharedCoachCustomFoods, semanticSearchEnabled]);
   useEffect(() => {
     liveBgJobIdsRef.current = liveBgJobIds;
   }, [liveBgJobIds]);
@@ -821,11 +845,24 @@ export default function HomePage() {
         const sinceQuery = canUseSince
           ? `&since=${encodeURIComponent(lastSyncVersionRef.current!)}`
           : '';
+        // H60 (FOT): the windowed self-sync sends the hashes of the sections it still holds unchanged, so the server
+        // answers with only what changed. A forced fetch sends an empty manifest: a full answer, with fresh hashes.
+        const useSectionSync = useWindowed && !includeDateParam && Boolean(curUserKey);
+        const selfAtFetch = traineesRef.current.find((p) => p.id === actorIdAtFetch);
+        const sharedAtFetch = syncSharedListsRef.current;
+        const claimed =
+          useSectionSync && !opts?.force && syncSectionMemoKeyRef.current === curUserKey
+            ? claimableHashes(syncSectionMemoRef.current, selfAtFetch, sharedAtFetch)
+            : {};
         const dataRes = await fetch(
           `/api/data?t=${Date.now()}${previewQuery}${windowQuery}${includeDateQuery}${sinceQuery}`,
           {
             cache: 'no-store',
-            headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+            headers: {
+              'Cache-Control': 'no-cache',
+              Pragma: 'no-cache',
+              ...(useSectionSync ? { [SYNC_MANIFEST_HEADER]: encodeSyncManifest('w14', claimed) } : {}),
+            },
           }
         );
         const durationMs = Math.max(0, Date.now() - reqStartedAt);
@@ -923,6 +960,36 @@ export default function HomePage() {
             lastDataFetchDiagRef.current = { ok: true, status: dataRes.status, durationMs, payloadKB: resolvedPayloadKB };
             return;
           }
+          if (remoteData.partial === true) {
+            // Rebuild a full answer: changed sections from the server, the others from the local objects the
+            // manifest claimed (the state may have moved on since the request: rebuild only from what was claimed).
+            const selfNow = traineesRef.current.find((p) => p.id === actorIdAtFetch);
+            const stillClaimed =
+              selfNow === selfAtFetch ||
+              Object.keys(claimed).every(
+                (k) => localSectionValue(selfNow, k, syncSharedListsRef.current) === localSectionValue(selfAtFetch, k, sharedAtFetch)
+              );
+            const rebuilt = stillClaimed
+              ? rebuildFromPartial(remoteData as PartialSyncAnswer, selfAtFetch, sharedAtFetch)
+              : null;
+            if (!rebuilt) {
+              syncSectionMemoRef.current = new Map();
+              syncSectionMemoKeyRef.current = '';
+              lastDataFetchDiagRef.current = { ok: true, status: dataRes.status, durationMs, payloadKB: resolvedPayloadKB };
+              void fetchAuthorizedData({ force: true });
+              return;
+            }
+            remoteData.trainees = [rebuilt.trainee];
+            Object.assign(remoteData, rebuilt.extras);
+          }
+          const answerHashes =
+            useSectionSync && remoteData.sectionHashes && typeof remoteData.sectionHashes === 'object'
+              ? (remoteData.sectionHashes as Record<string, string>)
+              : null;
+          if (useSectionSync && !answerHashes) {
+            syncSectionMemoRef.current = new Map();
+            syncSectionMemoKeyRef.current = '';
+          }
           if (Array.isArray(remoteData.trainees)) {
             const freshPending = actorIdAtFetch
               ? await getOfflineOutboxItems({
@@ -977,6 +1044,19 @@ export default function HomePage() {
                   const withHistory = mergedHistory !== rt.targetHistory ? { targetHistory: mergedHistory } : {};
                   return augmentedLogs || mergedHistory !== rt.targetHistory ? { ...rt, ...withHistory, ...(augmentedLogs ? { logs: augmentedLogs } : {}) } : rt;
                 });
+              }
+              if (answerHashes && curUserKey) {
+                // recorded before the offline overlay: a day it changes is not claimed, so it is sent again
+                const shared: Record<string, unknown> = {};
+                for (const k of ['globalQuickChips', 'groupQuickChips', 'globalCustomFoods', 'sharedCoachCustomFoods', 'semanticSearchEnabled']) {
+                  if (remoteData[k] !== undefined) shared[k] = remoteData[k];
+                }
+                syncSectionMemoRef.current = memoAfterApply(
+                  answerHashes,
+                  mergedRoster.find((p) => p.id === actorIdAtFetch),
+                  shared
+                );
+                syncSectionMemoKeyRef.current = curUserKey;
               }
               return freshPending.length > 0 && actorIdAtFetch
                 ? applyPendingOutboxOverlayToTrainees(
