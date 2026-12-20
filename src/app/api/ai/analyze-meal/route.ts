@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { readJsonBounded } from '@/lib/boundedBody';
 import { MAX_AI_COMPONENTS, MAX_ITEM_GRAMS, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
-import { buildAiScanExplanation } from '@/lib/aiExplanation';
+import { buildAiScanExplanation, stripItemReasons } from '@/lib/aiExplanation';
 import { createChargedCaller } from '@/lib/chargedCall';
 import {
   finalizeInedibleBasis,
@@ -1069,7 +1069,9 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       }
       // per100g is for the edible part until here; scale the items whose reported weight includes bones/peel.
       const userGaveMealGrams =
-        (Number(contextParams?.netFoodWeightGrams) || 0) > 0 || /\d/.test(contextParams?.portionOrGrams || '');
+        (Number(contextParams?.netFoodWeightGrams) || 0) > 0 ||
+        // A weight, not a count: "300 גרם" / "300g" / "0.5 ק"ג" — "2 שוקיים" leaves the AI's own edible estimate.
+        /\d\s*(?:גר|ג['׳]|g\b|gr\b|ק["״]?ג|kg\b)/i.test(contextParams?.portionOrGrams || '');
       const withBasis = (list: LoggedFoodItem[]) =>
         list.map((it) => {
           const next = finalizeInedibleBasis(it, userGaveMealGrams);
@@ -1751,10 +1753,9 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
           .filter((u, i, arr) => arr.indexOf(u) === i)
           .slice(0, 16);
 
+        // The reasons were copied into the scan's explanation above; the stored items do not carry them.
         const nextItemsList = succeeded
-          ? isReplace
-            ? params.items!
-            : [...existingMeal.items, ...params.items!]
+          ? stripItemReasons(isReplace ? params.items! : [...existingMeal.items, ...params.items!])
           : existingMeal.items;
 
         const histKind =

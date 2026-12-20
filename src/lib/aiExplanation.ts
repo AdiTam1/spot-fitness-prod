@@ -77,3 +77,16 @@ export function listMealAiExplanations(history: MealHistoryEntry[] | undefined):
   }
   return out.sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
 }
+
+/**
+ * The AI's per-item reason is kept in the scan's explanation (history), not on the stored item: the item copy was
+ * shown nowhere and was repeated in every history snapshot of the meal, i.e. in every /api/data sync.
+ */
+export function stripItemReasons<T extends { visualReason?: string; components?: T[] }>(items: T[]): T[] {
+  return items.map((it) => {
+    const { visualReason: _drop, ...rest } = it;
+    return (Array.isArray(it.components) && it.components.length > 0
+      ? { ...rest, components: stripItemReasons(it.components) }
+      : rest) as T;
+  });
+}

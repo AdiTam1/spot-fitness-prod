@@ -1,5 +1,6 @@
 'use client';
 
+import { catalogValueSets } from '@/lib/prepState';
 import { ResilientImage } from './ui/ResilientImage';
 import { notifyAiCompleteness, type AiCompletenessData } from '@/lib/aiCompleteness';
 import { buildAiScanExplanation, listMealAiExplanations, type MealAiExplanationEntry } from '@/lib/aiExplanation';
@@ -4542,7 +4543,8 @@ export function AddMealDrawer({
     const focusItem = aiExplFocusId
       ? items.flatMap((it) => [it, ...(it.components || [])]).find((it) => it.id === aiExplFocusId)
       : undefined;
-    const catalogRef = focusItem?.catalogRef;
+    const sets = focusItem ? catalogValueSets(focusItem) : null;
+    const catalogRef = sets ? focusItem?.catalogRef : undefined;
     if (aiExplanations.length === 0 && !catalogRef) return null;
     const idx = Math.min(Math.max(0, aiExplIdx), Math.max(0, aiExplanations.length - 1));
     const entry = aiExplanations.length > 0 ? aiExplanations[idx] : null;
@@ -4680,12 +4682,11 @@ export function AddMealDrawer({
                 <bdi>{catalogRef.name}</bdi>
               </div>
               <div className="num-mono" style={{ color: 'var(--text-2)' }}>
-                ל-100 גרם: {catalogRef.per100g.calories} קק״ל · ח׳ {catalogRef.per100g.protein}g · פ׳ {catalogRef.per100g.carbs}g · ש׳{' '}
-                {catalogRef.per100g.fat}g
+                ל-100 גרם: {sets!.catalog.calories} קק״ל · ח׳ {sets!.catalog.protein}g · פ׳ {sets!.catalog.carbs}g · ש׳{' '}
+                {sets!.catalog.fat}g
               </div>
               <div className="num-mono" style={{ color: 'var(--text-2)' }}>
-                הערכת AI ל-100 גרם: {catalogRef.aiPer100g.calories} קק״ל · ח׳ {catalogRef.aiPer100g.protein}g · פ׳{' '}
-                {catalogRef.aiPer100g.carbs}g · ש׳ {catalogRef.aiPer100g.fat}g
+                הערכת AI ל-100 גרם: {sets!.ai.calories} קק״ל · ח׳ {sets!.ai.protein}g · פ׳ {sets!.ai.carbs}g · ש׳ {sets!.ai.fat}g
               </div>
               <div style={{ color: 'var(--text-2)', fontSize: 11.5 }}>
                 {catalogRef.applied

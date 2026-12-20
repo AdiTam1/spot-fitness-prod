@@ -745,16 +745,19 @@ describe('AI explanation: stored per scan for the meal page panel', () => {
     const ev = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId].history![0];
     assert.equal(ev.aiDetail?.explanation?.summary, 'stub');
     assert.deepEqual(ev.aiDetail?.explanation?.reasons, [{ name: 'שקשוקה', text: 'מחבת עם שתי ביצים ברוטב' }]);
+    const stored = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId];
+    assert.equal(stored.items[0].visualReason, undefined, 'the reason is kept once, in the explanation');
   });
 
-  it('an agent commit stores the item reasons and the explanation too', async () => {
+  it('an agent commit stores the reasons in the explanation only (not repeated on the items / snapshots)', async () => {
     const user = await makeUser();
     geminiItems = [{ name: 'טוסט', grams: 120, calories: 300, raw: { visualReason: 'שתי פרוסות קלויות עם גבינה' } }];
     const an = await call(user.token, 'analyze_meal', { text: 'טוסט' });
     assert.equal((an.data!.items as Array<{ ai_reason?: string }>)[0].ai_reason, 'שתי פרוסות קלויות עם גבינה');
     await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
     const meal = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId];
-    assert.equal(meal.items[0].visualReason, 'שתי פרוסות קלויות עם גבינה');
+    assert.equal(meal.items[0].visualReason, undefined);
+    assert.equal(meal.history![0].itemsSnapshot?.[0].visualReason, undefined);
     assert.deepEqual(meal.history![0].aiDetail?.explanation, { summary: 'stub', reasons: [{ name: 'טוסט', text: 'שתי פרוסות קלויות עם גבינה' }] });
     const hist = await call(user.token, 'get_meal_history', { meal_slot_id: slotId });
     assert.deepEqual(hist.data!.events[0].ai_explanation, { summary: 'stub', reasons: [{ name: 'טוסט', text: 'שתי פרוסות קלויות עם גבינה' }] });
@@ -900,5 +903,29 @@ describe('composition variant (skin / drained) reaches the app, the agent and th
     await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
     const stored = (await store.getSingleTraineeFromServer(user.id))!.logs[today()].meals[slotId].items[0];
     assert.equal(stored.variantAlternative?.otherLabel, 'מסוננת');
+  });
+});
+
+describe('proposal tokens: compressed, old tokens still valid, length checked before handing one out', () => {
+  it('a compressed token round-trips, an uncompressed (older) one still verifies, a tampered one does not', async () => {
+    const { signScopedBlob, verifyScopedBlob } = await import('@/lib/serverAuth');
+    const data = { items: Array.from({ length: 30 }, (_, i) => ({ n: `אורז לבן מבושל ${i}`, vr: 'נראית מנה בגודל בינוני על צלחת לבנה' })) };
+    const z = signScopedBlob('t-scope', data, 60, { compress: true });
+    const plain = signScopedBlob('t-scope', data, 60);
+    assert.ok(z.startsWith('z~'));
+    assert.ok(z.length * 3 < plain.length, `compressed ${z.length} vs plain ${plain.length}`);
+    assert.deepEqual(verifyScopedBlob('t-scope', z), data);
+    assert.deepEqual(verifyScopedBlob('t-scope', plain), data);
+    assert.equal(verifyScopedBlob('other-scope', z), null);
+    assert.equal(verifyScopedBlob('t-scope', `${z.slice(0, -3)}abc`), null);
+  });
+
+  it('analyze_meal answers with a compressed analysis_id that commit accepts', async () => {
+    const user = await makeUser();
+    geminiItems = [{ name: 'סלט ירקות', grams: 200, calories: 120, raw: { visualReason: 'קערה גדולה של ירקות חתוכים' } }];
+    const an = await call(user.token, 'analyze_meal', { text: 'סלט' });
+    assert.ok(String(an.data!.analysis_id).startsWith('z~'));
+    const c = await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    assert.equal(c.isError, false, c.raw);
   });
 });

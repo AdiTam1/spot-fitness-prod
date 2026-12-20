@@ -103,7 +103,7 @@ export function swapPrepState(item: LoggedFoodItem): LoggedFoodItem {
 }
 
 function transferCatalogRef(ref: CatalogValueRef, from: MacroTargets, to: MacroTargets): CatalogValueRef {
-  return { ...ref, per100g: transferPer100g(ref.per100g, from, to), aiPer100g: transferPer100g(ref.aiPer100g, from, to) };
+  return { ...ref, otherPer100g: transferPer100g(ref.otherPer100g, from, to) };
 }
 
 /**
@@ -184,7 +184,7 @@ function rescaleBasis(item: LoggedFoodItem, factor: number, included: boolean): 
       ? { variantAlternative: { ...item.variantAlternative, per100g: scalePer100g(item.variantAlternative.per100g, factor) } }
       : {}),
     ...(item.catalogRef
-      ? { catalogRef: { ...item.catalogRef, per100g: scalePer100g(item.catalogRef.per100g, factor), aiPer100g: scalePer100g(item.catalogRef.aiPer100g, factor) } }
+      ? { catalogRef: { ...item.catalogRef, otherPer100g: scalePer100g(item.catalogRef.otherPer100g, factor) } }
       : {}),
     inedible: { ...item.inedible, included },
   };
@@ -311,11 +311,10 @@ export function parseCatalogRefField(obj: Record<string, unknown>, deps: PrepFie
   const raw = obj.catalogRef as Record<string, unknown> | undefined;
   if (!raw || typeof raw !== 'object') return {};
   const id = deps.sanitizeText(raw.id, 80);
-  const name = deps.sanitizeText(raw.name, 80);
-  const per100g = parseMacros(raw.per100g, deps);
-  const aiPer100g = parseMacros(raw.aiPer100g, deps);
-  if (!id || !name || !per100g || !aiPer100g) return {};
-  return { catalogRef: { id, name, per100g, aiPer100g, applied: raw.applied === true } };
+  const name = deps.sanitizeText(raw.name, 60);
+  const otherPer100g = parseMacros(raw.otherPer100g, deps);
+  if (!id || !name || !otherPer100g) return {};
+  return { catalogRef: { id, name, otherPer100g, applied: raw.applied === true } };
 }
 
 export function hasCatalogToggle(item: LoggedFoodItem): item is LoggedFoodItem & { catalogRef: CatalogValueRef } {
@@ -328,7 +327,7 @@ export function swapCatalogValues(item: LoggedFoodItem): LoggedFoodItem {
   const ref = item.catalogRef;
   const prev = item.per100g;
   const applied = !ref.applied;
-  const per100g = applied ? ref.per100g : ref.aiPer100g;
+  const per100g = ref.otherPer100g;
   const { matchedCatalogId: _m, ...rest } = item;
   return {
     ...rest,
@@ -341,8 +340,16 @@ export function swapCatalogValues(item: LoggedFoodItem): LoggedFoodItem {
     ...(item.variantAlternative
       ? { variantAlternative: { ...item.variantAlternative, per100g: transferPer100g(item.variantAlternative.per100g, prev, per100g) } }
       : {}),
-    catalogRef: { ...ref, applied },
+    catalogRef: { ...ref, otherPer100g: prev, applied },
   };
+}
+
+/** Both value sets of an item with a catalog alternative, for the (i) panel. */
+export function catalogValueSets(item: LoggedFoodItem): { catalog: MacroTargets; ai: MacroTargets } | null {
+  if (!item.catalogRef || !item.per100g) return null;
+  return item.catalogRef.applied
+    ? { catalog: item.per100g, ai: item.catalogRef.otherPer100g }
+    : { catalog: item.catalogRef.otherPer100g, ai: item.per100g };
 }
 
 /** Badge text: what the values are based on. */

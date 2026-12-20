@@ -854,9 +854,7 @@ function sanitizeSingleLoggedItem(
     ...(obj.matchedCatalogId
       ? { matchedCatalogId: sanitizeText(obj.matchedCatalogId, 60) }
       : {}),
-    ...(obj.visualReason
-      ? { visualReason: sanitizeText(obj.visualReason, 160) }
-      : {}),
+    // visualReason is not stored: the scan's explanation (meal history) keeps the AI's reasons.
     ...(componentRole ? { componentRole } : {}),
     ...parsePrepFields(obj as Record<string, unknown>, { sanitizeText, sanitizeNumber }),
     ...parseInedibleField(obj as Record<string, unknown>, { sanitizeText, sanitizeNumber }),

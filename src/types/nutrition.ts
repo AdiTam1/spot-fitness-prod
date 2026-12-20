@@ -320,14 +320,15 @@ export interface VariantAlternative {
 
 /**
  * A generic catalog match whose values differ from the AI's. The AI values stay the default; the user can switch
- * to the catalog's ("AI ומאגר") with one tap on the badge. Both per100g are on the item's current serving state,
- * composition and weight basis. Personal products and brand matches still apply the catalog directly (no toggle).
+ * to the catalog's ("AI ומאגר") with one tap on the badge. Personal products and brand matches still apply the
+ * catalog directly (no toggle). Only the set NOT shown is stored (`otherPer100g`): the shown one is the item's
+ * per100g. While `applied`, the item shows the catalog values and `otherPer100g` holds the AI's; otherwise the
+ * reverse. Always on the item's current serving state, composition and weight basis.
  */
 export interface CatalogValueRef {
   id: string;
   name: string;
-  per100g: MacroTargets;
-  aiPer100g: MacroTargets;
+  otherPer100g: MacroTargets;
   applied: boolean;
 }
 

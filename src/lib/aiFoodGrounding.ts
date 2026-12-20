@@ -979,7 +979,7 @@ async function groundSingleFlatItemWithAudit(
     const cat = resolvedPer100g;
     const ai = validAiPer100g;
     if (Math.abs(cat.calories - ai.calories) > Math.max(5, 0.1 * Math.max(cat.calories, ai.calories))) {
-      catalogRef = { id: matched.item.id, name: String(matched.item.name || '').slice(0, 80), per100g: cat, aiPer100g: ai, applied: false };
+      catalogRef = { id: matched.item.id, name: String(matched.item.name || '').slice(0, 60), otherPer100g: cat, applied: false };
     }
     resolvedPer100g = ai;
     aiKept = true;
@@ -1008,7 +1008,8 @@ async function groundSingleFlatItemWithAudit(
       itemName: item.name,
       parentName,
       grams,
-      source,
+      // The AI values were kept: stats must not count this as a catalog replacement (the match stays listed).
+      source: aiKept ? 'gemini' : source,
       geminiPer100g: validAiPer100g,
       finalPer100g: resolvedPer100g,
       ...(matched

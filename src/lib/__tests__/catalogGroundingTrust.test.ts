@@ -85,7 +85,7 @@ describe('grounding keeps model values on uncorroborated disagreement', () => {
       item('אורז בסמטי לבן מבושל', 150, { calories: 135, protein: 2.7, carbs: 28, fat: 0.3 }),
     ]);
     const d = res.decisions[0];
-    assert.equal(d.source, 'local_catalog');
+    assert.equal(d.source, 'gemini');
     assert.equal(d.acceptReason, 'agrees_with_model');
     assert.equal(d.finalPer100g.calories, 135);
     assert.equal(res.items[0].catalogRef, undefined);
@@ -100,8 +100,9 @@ describe('grounding keeps model values on uncorroborated disagreement', () => {
     assert.equal(it0.per100g?.calories, 155);
     assert.equal(it0.macros.calories, Math.round(155 * 1.5));
     assert.equal(it0.catalogRef?.applied, false);
-    assert.equal(it0.catalogRef?.per100g.calories, 130);
-    assert.equal(it0.catalogRef?.aiPer100g.calories, 155);
+    assert.equal(it0.catalogRef?.otherPer100g.calories, 130, 'only the set not shown is stored');
+    assert.equal(res.decisions[0].source, 'gemini', 'stats count it as kept model values');
+    assert.equal(res.decisions[0].matchedCatalogId, it0.catalogRef?.id);
     assert.ok(it0.catalogRef?.name);
   });
 

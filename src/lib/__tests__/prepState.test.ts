@@ -6,6 +6,7 @@ import {
   hasPrepAlternative,
   inedibleLabel,
   aiValuesLabel,
+  catalogValueSets,
   itemStateSummary,
   parseCatalogRefField,
   swapCatalogValues,
@@ -217,7 +218,7 @@ describe('AI values vs a generic catalog row ("הערכת AI" <-> "AI ומאגר
     id: 'r', name: 'אורז', unitLabel: '200 גרם', quantity: 1, grams: 200, source: 'ai-text', inputConfidence: 'reported',
     per100g: { calories: 155, protein: 3, carbs: 33, fat: 0.5 },
     macros: { calories: 310, protein: 6, carbs: 66, fat: 1 },
-    catalogRef: { id: 'cat-rice', name: 'אורז לבן מבושל', per100g: { calories: 130, protein: 2.7, carbs: 28, fat: 0.3 }, aiPer100g: { calories: 155, protein: 3, carbs: 33, fat: 0.5 }, applied: false },
+    catalogRef: { id: 'cat-rice', name: 'אורז לבן מבושל', otherPer100g: { calories: 130, protein: 2.7, carbs: 28, fat: 0.3 }, applied: false },
     ...over,
   });
 
@@ -241,15 +242,18 @@ describe('AI values vs a generic catalog row ("הערכת AI" <-> "AI ומאגר
     assert.equal(cat.prepAlternative!.per100g.calories, Math.round((360 * 130) / 155));
     // Prep swap on the catalog values moves both stored sets too.
     const dry = swapPrepState(cat);
-    assert.equal(dry.catalogRef!.per100g.calories, dry.per100g!.calories);
-    assert.ok(dry.catalogRef!.aiPer100g.calories > dry.catalogRef!.per100g.calories);
+    const sets = catalogValueSets(dry)!;
+    assert.equal(sets.catalog.calories, dry.per100g!.calories);
+    assert.ok(sets.ai.calories > sets.catalog.calories);
+    assert.equal(catalogValueSets(start)!.catalog.calories, 130);
+    assert.equal(catalogValueSets(start)!.ai.calories, 155);
     // Back to AI on the dry state, then back to cooked: the original AI values return.
     assert.equal(swapPrepState(swapCatalogValues(dry)).per100g!.calories, 155);
   });
 
   it('parseCatalogRefField keeps a sane ref and drops a broken one', () => {
     assert.equal(parseCatalogRefField({ catalogRef: rice().catalogRef }, deps).catalogRef?.name, 'אורז לבן מבושל');
-    assert.deepEqual(parseCatalogRefField({ catalogRef: { ...rice().catalogRef, per100g: { calories: 900, protein: 1, carbs: 1, fat: 1 } } }, deps), {});
+    assert.deepEqual(parseCatalogRefField({ catalogRef: { ...rice().catalogRef, otherPer100g: { calories: 900, protein: 1, carbs: 1, fat: 1 } } }, deps), {});
     assert.deepEqual(parseCatalogRefField({ catalogRef: { ...rice().catalogRef, id: '' } }, deps), {});
   });
 });
