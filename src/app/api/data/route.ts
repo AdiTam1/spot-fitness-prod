@@ -60,7 +60,9 @@ import {
   trimTraineeLogsToWindow,
   updateServerMetaState,
   updateTraineeAtomic,
+  getTraineeAiContextFromServer,
 } from '@/lib/serverStore';
+import { liteTraineeHistories } from '@/lib/mealHistoryLite';
 import {
   applyPromotedOptionToTraineeTemplates,
   computeNutritionTemplateConflictHash,
@@ -986,6 +988,29 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
   const { searchParams } = new URL(request.url);
   const since = sanitizeText(searchParams.get('since') || '', 160);
 
+  // The full history of ONE meal (the windowed sync sends lite histories): loaded when its page opens.
+  // Reads only that day and the access fields (slim RPC), never the whole trainee.
+  if (searchParams.get('mealHistory') === '1') {
+    const date = sanitizeText(searchParams.get('date') || '', 12);
+    const slotId = sanitizeText(searchParams.get('slot') || '', 80);
+    const targetId =
+      session.role === 'trainee' ? session.id : sanitizeText(searchParams.get('traineeId') || '', 120);
+    ctx.setActionName('meal_history');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !slotId || !targetId) {
+      return NextResponse.json({ error: 'בקשה לא תקינה' }, { status: 400 });
+    }
+    const t = await getTraineeAiContextFromServer(targetId, date, date).catch(() => null);
+    if (!t) return NextResponse.json({ error: 'מתאמן לא נמצא' }, { status: 404 });
+    if (session.role !== 'trainee' && !canCoachAccessTrainee(session, t)) {
+      return NextResponse.json({ error: 'אין הרשאה לצפות במתאמן זה' }, { status: 403 });
+    }
+    const history = t.logs?.[date]?.meals?.[slotId]?.history || [];
+    return NextResponse.json(
+      { history },
+      { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+    );
+  }
+
   // 1. מתאמן מחובר: מקבל אך ורק את הפרופיל של עצמו + צ'יפים קבוצתיים/כלליים לקונטקסט AI
   if (session.role === 'trainee') {
     const hasWindowParam = searchParams.has('windowDays');
@@ -1126,6 +1151,8 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       clientProfile = trimmed.trainee;
       olderLogsInfo = trimmed.olderLogsInfo;
     }
+    // Meal histories go lite: the meal page loads one meal's full history when it opens (?mealHistory=1).
+    clientProfile = liteTraineeHistories(clientProfile);
 
     const sentLogEntries = Object.values(clientProfile.logs || {});
     let approxPhotosCount = 0;
@@ -1229,7 +1256,7 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       scheduleTraineeBase64OffloadToR2(singleTrainee.id, 15);
     }
     const singleBody = JSON.stringify({
-      trainee: sanitizeTraineeForClient(singleTrainee),
+      trainee: liteTraineeHistories(sanitizeTraineeForClient(singleTrainee)),
     });
     const payloadKB = Math.round(Buffer.byteLength(singleBody, 'utf8') / 1024);
     ctx.setActionName('coach_preview_trainee');
@@ -1331,7 +1358,7 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
 
   const sanitizeForRoster = (t: TraineeProfile) =>
     previewTraineeId && t.id === previewTraineeId
-      ? sanitizeTraineeForClient(t)
+      ? liteTraineeHistories(sanitizeTraineeForClient(t))
       : sanitizeTraineeForRosterList(t);
 
   // 2. מאמן רגיל מחובר: מקבל אך ורק מתאמנים שלו או ששותפו איתו + טמפלייטים מותרים לו

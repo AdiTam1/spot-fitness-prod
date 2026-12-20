@@ -32,6 +32,12 @@ function mk(url: string, method: string, ck: string, body?: unknown) {
 }
 const cookieOf = (r: Response) => r.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))!.split(';')[0];
 const meals = async () => (await (await data.GET(mk('/api/data', 'GET', tc))).json()).trainees[0].logs[DATE].meals;
+/** One meal with its full history (the sync's copy is lite). */
+const fullMeal = async (slot: string) => {
+  const meal = (await meals())[slot];
+  const full = await (await data.GET(mk(`/api/data?mealHistory=1&date=${DATE}&slot=${slot}`, 'GET', tc))).json();
+  return { ...meal, history: full.history };
+};
 const it0 = (id: string, name: string, kcal: number) => ({ id, name, grams: 100, quantity: 1, unitLabel: 'g', macros: { calories: kcal, protein: 1, carbs: 1, fat: 1 } });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -107,7 +113,7 @@ describe('profile-level saves and stale meals', () => {
       })
     );
     assert.equal(res.status, 200);
-    const q = (await meals()).q;
+    const q = await fullMeal('q');
     assert.deepEqual(q.items.map((i: any) => i.name), ['אורז', 'תפוח']);
     const ev = q.history.find((h: any) => h.kind === 'conflict_override');
     assert.ok(ev, 'a snapshot event exists');

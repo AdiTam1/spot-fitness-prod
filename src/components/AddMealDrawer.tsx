@@ -1,6 +1,7 @@
 'use client';
 
 import { catalogValueSets } from '@/lib/prepState';
+import { mergeHistoryLists } from '@/lib/mealHistoryMerge';
 import { ResilientImage } from './ui/ResilientImage';
 import { notifyAiCompleteness, type AiCompletenessData } from '@/lib/aiCompleteness';
 import { buildAiScanExplanation, listMealAiExplanations, type MealAiExplanationEntry } from '@/lib/aiExplanation';
@@ -904,13 +905,47 @@ export function AddMealDrawer({
    * itself only when the user asked to see an AI result: from an AI notification, from "צפה" in the AI-finished
    * banner, or from "צפה וערוך" after an analysis here. Otherwise it opens from the (i) next to "הערכת AI".
    */
+  /**
+   * The sync sends lite meal histories (no snapshots / explanations). While this meal is open its full history is
+   * loaded once (again when a new event arrives) and merged over the lite one: explanations, history tab, rollback
+   * and retry all read `historyEntry`.
+   */
+  const [fullHistory, setFullHistory] = useState<{ key: string; history: MealHistoryEntry[] } | null>(null);
+  const liteHistory = existingEntry?.historyLite ? existingEntry.history : undefined;
+  const historyPrefix = `${traineeId || ''}|${selectedDate || ''}|${mealSlot?.id || ''}|`;
+  const historyKey =
+    opened && liteHistory && liteHistory.length > 0 && selectedDate && mealSlot?.id
+      ? `${historyPrefix}${liteHistory.map((e) => e.id).sort().join(',').slice(-400)}|${liteHistory.length}`
+      : '';
+  useEffect(() => {
+    if (!historyKey || fullHistory?.key === historyKey) return;
+    const ctrl = new AbortController();
+    const qs = new URLSearchParams({ mealHistory: '1', date: selectedDate!, slot: mealSlot!.id });
+    if (traineeId) qs.set('traineeId', traineeId);
+    fetch(`/api/data?${qs.toString()}`, { signal: ctrl.signal, cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j: { history?: MealHistoryEntry[] } | null) => {
+        if (j && Array.isArray(j.history)) setFullHistory({ key: historyKey, history: j.history });
+      })
+      .catch(() => {
+        /* offline / aborted: the lite history stays */
+      });
+    return () => ctrl.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [historyKey]);
+  const historyEntry = useMemo(() => {
+    if (!existingEntry?.historyLite || !fullHistory || !fullHistory.key.startsWith(historyPrefix)) return existingEntry;
+    // full copies win; events newer than the loaded copy stay (lite) until the next load
+    return { ...existingEntry, history: mergeHistoryLists(fullHistory.history, existingEntry.history) };
+  }, [existingEntry, fullHistory, historyPrefix]);
+
   const [localAiExplanation, setLocalAiExplanation] = useState<MealAiExplanationEntry | null>(null);
   const aiExplanations = useMemo(() => {
-    const stored = listMealAiExplanations(existingEntry?.history);
+    const stored = listMealAiExplanations(historyEntry?.history);
     // The stored entry of the same scan replaces the local copy as soon as it is loaded.
     const hasStoredCopy = localAiExplanation && stored.some((e) => e.timestamp >= localAiExplanation.timestamp);
     return localAiExplanation && !hasStoredCopy ? [...stored, localAiExplanation] : stored;
-  }, [existingEntry?.history, localAiExplanation]);
+  }, [historyEntry?.history, localAiExplanation]);
   const [aiExplIdx, setAiExplIdx] = useState<number | null>(null);
   const lastAiScanStartedRef = useRef<string | null>(null);
   /** A pending "show the explanation" request: a job's scan, the newest scan since a time, or just the newest. */
@@ -9797,7 +9832,7 @@ export function AddMealDrawer({
 
             {activeTab === 'meal-history' && (
               <MealHistoryPanel
-                meal={existingEntry}
+                meal={historyEntry}
                 highlightedEventId={highlightedHistoryEventId}
                 onRetryFailed={(draft, histEvent) => {
                   void handleDirectRetryFailedJob(undefined, draft, histEvent);

@@ -35,9 +35,13 @@ function mk(url: string, method: string, ck: string, body?: unknown) {
   return new NextRequest(`http://localhost${url}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
 }
 const cookieOf = (r: Response) => r.headers.getSetCookie().find((c) => c.startsWith('spot_session_token='))!.split(';')[0];
+// As the meal page does: the sync carries a lite history, the meal's full history is loaded on open.
 const readMeal = async (slot: string) => {
   const t = (await (await data.GET(mk('/api/data', 'GET', tc))).json()).trainees[0];
-  return t.logs[DATE]?.meals?.[slot];
+  const meal = t.logs[DATE]?.meals?.[slot];
+  if (!meal) return meal;
+  const full = await (await data.GET(mk(`/api/data?mealHistory=1&date=${DATE}&slot=${slot}`, 'GET', tc))).json();
+  return { ...meal, history: full.history };
 };
 const it0 = (id: string, name: string, kcal: number) => ({
   id, name, grams: 100, quantity: 1, unitLabel: 'g', macros: { calories: kcal, protein: 1, carbs: 1, fat: 1 },

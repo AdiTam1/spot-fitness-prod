@@ -470,6 +470,8 @@ export interface MealHistoryAiDetail {
   jobId?: string;
   /** Shown on the meal page in a closable panel (once automatically after the scan, and from the AI notification). */
   explanation?: AiScanExplanation;
+  /** Lite history only: this scan has an explanation (load the meal's full history to read it). */
+  hasExplanation?: boolean;
   mode: 'photo' | 'text' | 'adjust' | 'clarify';
   prompt?: string;
   chips?: string[];
@@ -503,6 +505,8 @@ export interface MealHistoryEntry {
   itemChanges?: MealHistoryItemChange[];
   aiDetail?: MealHistoryAiDetail;
   itemsSnapshot?: LoggedFoodItem[];
+  /** A lite copy from the windowed sync: snapshot / details left out (see mealHistoryLite.ts). Never stored. */
+  lite?: boolean;
   mealTimeSnapshot?: string;
 }
 
@@ -591,6 +595,8 @@ export interface OlderUnreadChatAlert {
 }
 
 export interface LoggedMealEntry {
+  /** Set by the windowed sync when `history` is the lite copy (see mealHistoryLite.ts). Never stored. */
+  historyLite?: boolean;
   mealSlotId: string;
   items: LoggedFoodItem[];
   aiSuggestedExtras?: LoggedFoodItem[];
