@@ -93,6 +93,8 @@ export interface AdminLogEntry {
   note?: string | null;
   createdAt: string;
   undoneAt?: string | null;
+  /** The row overrides one of the built-in products (a "publish" there means its values were replaced). */
+  builtIn?: boolean;
 }
 
 export interface ReviewCounts {
@@ -525,7 +527,11 @@ export async function listAdminLog(limit = 50): Promise<AdminLogEntry[]> {
     list = ((data || []) as Array<Record<string, unknown>>).map(rowToLog);
   }
   const names = await namesFor(list.map((e) => e.catalogId));
-  return list.map((e) => ({ ...e, ...(names.get(e.catalogId) ? { name: names.get(e.catalogId)!.name } : {}) }));
+  return list.map((e) => ({
+    ...e,
+    ...(names.get(e.catalogId) ? { name: names.get(e.catalogId)!.name } : {}),
+    ...(isBuiltInCatalogId(e.catalogId) ? { builtIn: true } : {}),
+  }));
 }
 
 async function getLogEntry(id: number): Promise<AdminLogEntry | null> {
