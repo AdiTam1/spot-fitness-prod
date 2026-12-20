@@ -472,6 +472,121 @@ describe('Nutrition Templates Feature — Security, Sanitization, Helpers & Rout
     assert.equal(planJson.template.name, 'Updated Coach Plan');
     assert.equal(planJson.template.meals[0].timeHint, undefined);
     assert.equal(planJson.tolerancePercent, 15);
+
+    // dated targets (GAPS H54): a logged past day keeps the targets in force then
+    const { updateTraineeAtomic } = await import('../../lib/serverStore');
+    const { israelTodayKey, shiftDateKey } = await import('../../lib/targetHistory');
+    const { getActiveTraineeTemplate } = await import('../../lib/mealSlots');
+    const today = israelTodayKey();
+    const tenAgo = shiftDateKey(today, -10);
+    await updateTraineeAtomic(createdTrainee.id, (t) => ({
+      ...t,
+      logs: {
+        ...t.logs,
+        [tenAgo]: {
+          date: tenAgo,
+          dayType: 'workout',
+          waterCups: 6,
+          waterGoal: 8,
+          steps: 9123,
+          stepsSource: 'manual',
+          meals: {
+            'meal-1': {
+              mealSlotId: 'meal-1',
+              updatedAt: '08:00',
+              items: [{ id: 'x1', name: 'ביצה', grams: 60, macros: { calories: 90, protein: 7, carbs: 1, fat: 6 } }],
+            },
+          },
+        } as never,
+      },
+    }));
+    const planAt = (cal: number, effectiveFrom?: string) =>
+      dataRoute.POST(
+        mkReq('/api/data', 'POST', coachBCookie, {
+          action: 'update-trainee-plan',
+          traineeId: createdTrainee.id,
+          dayType: 'workout',
+          tolerancePercent: 15,
+          ...(effectiveFrom ? { effectiveFrom } : {}),
+          updatedTemplate: {
+            ...updatedT.workoutTemplate,
+            name: 'Updated Coach Plan',
+            meals: [{ id: 'meal-1', name: 'בוקר', targets: { calories: cal, protein: 40, carbs: 50, fat: 12 } }],
+          },
+        })
+      );
+    const dayCal = (t: Parameters<typeof getActiveTraineeTemplate>[0], date: string) =>
+      getActiveTraineeTemplate(t, 'workout', date).meals.reduce((a, m) => a + m.targets.calories, 0);
+
+    // a target change never touches the diary itself (meals, steps, water)
+    const logsSnapshot = async () =>
+      JSON.stringify((await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!.logs);
+    const logsBefore = await logsSnapshot();
+
+    const fromThreeAgo = await planAt(400, shiftDateKey(today, -3));
+    assert.equal(fromThreeAgo.status, 200);
+    const fromThreeAgoJson = await fromThreeAgo.json();
+    assert.deepEqual(
+      fromThreeAgoJson.targetHistory.map((v: { until: string }) => v.until),
+      [shiftDateKey(today, -4)]
+    );
+    let saved = (await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!;
+    assert.equal(dayCal(saved, tenAgo), 500);
+    assert.equal(dayCal(saved, shiftDateKey(today, -3)), 400);
+    assert.equal(dayCal(saved, today), 400);
+    // the trainee has no push target: the change still lands in the inbox, with numbers and the date
+    const notice = saved.pushHistory?.[0];
+    assert.ok(notice, 'plan change must reach the inbox without a push target');
+    assert.equal(notice!.inboxOnly, true);
+    assert.equal(notice!.targetScreen, 'journal');
+    assert.equal(notice!.targetDate, today);
+    assert.match(notice!.body, /400 קק״ל \(היה 500\)/);
+    const [, mm, dd] = shiftDateKey(today, -3).split('-');
+    assert.ok(notice!.body.includes(`החל מ־${dd}/${mm}.`), notice!.body);
+
+    // no effective date (or a bad one) = from today
+    assert.equal((await planAt(350, 'not-a-date')).status, 200);
+    saved = (await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!;
+    assert.equal(dayCal(saved, tenAgo), 500);
+    assert.equal(dayCal(saved, shiftDateKey(today, -1)), 400);
+    assert.equal(dayCal(saved, today), 350);
+
+    // 'all' rewrites every day on purpose
+    const all = await planAt(300, 'all');
+    assert.deepEqual((await all.json()).targetHistory, []);
+    saved = (await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!;
+    assert.equal(dayCal(saved, tenAgo), 300);
+    assert.ok(saved.pushHistory?.[0]?.body.includes('השינוי חל גם על הימים הקודמים.'));
+
+    // a change that starts later: the inbox opens on its first day, the body says when
+    const inbox = saved.pushHistory!.length;
+    const future = shiftDateKey(today, 5);
+    assert.equal((await planAt(320, future)).status, 200);
+    saved = (await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!;
+    assert.equal(saved.pushHistory!.length, inbox + 1);
+    assert.equal(saved.pushHistory![0].targetDate, future);
+    assert.equal(dayCal(saved, today), 300);
+    // saving the same targets again: no notice
+    assert.equal((await planAt(320)).status, 200);
+    saved = (await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!;
+    assert.equal(saved.pushHistory!.length, inbox + 1);
+
+    // also a library template assigned to the trainee's group
+    const bulkAgain = await dataRoute.POST(
+      mkReq('/api/data', 'POST', coachBCookie, {
+        action: 'bulk-group-assign-template',
+        groupId: grpId,
+        templateId: 'tpl-bravo-clean-1',
+        dayType: 'workout',
+      })
+    );
+    assert.equal(bulkAgain.status, 200);
+
+    assert.equal(await logsSnapshot(), logsBefore, 'meals, steps and water must not change');
+    const day = (await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!.logs[tenAgo];
+    assert.equal(day.steps, 9123);
+    assert.equal(day.waterCups, 6);
+    assert.equal(day.meals['meal-1'].items[0].macros.calories, 90);
   });
 
   it('mealSlots, resolveTraineeGoalMode, and mealExport helpers prevent calorie loss, split leaks, and cut/bulk negation', async () => {
@@ -1175,6 +1290,8 @@ describe('Nutrition Templates Feature — Security, Sanitization, Helpers & Rout
     assert.equal(updatedTr.enableWorkoutRestSplit, false);
     assert.equal(updatedTr.restTemplate.name, 'Dormant Rest Plan');
     assert.equal(updatedTr.logs[todayIso]?.dayType, 'workout');
+    // merging changes the rest days' targets: the trainee is told
+    assert.match(updatedTr.pushHistory?.[0]?.body || '', /התפריט אוחד/);
 
     // Onboarding completion returns incremental templates/groups/myCoachProfile
     const echoCoachRes = await dataRoute.POST(

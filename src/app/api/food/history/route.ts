@@ -9,6 +9,7 @@ import {
   roundMacros,
 } from '@/lib/scrapers/helpers';
 import { getUserFoodHistorySql, recordUserFoodHistorySql } from '@/lib/supabase';
+import { resolveHistoryOwner } from '@/lib/foodHistoryOwner';
 import { FoodCatalogItem, FoodUnit } from '@/types/nutrition';
 import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 
@@ -31,9 +32,17 @@ export const GET = withTelemetryHandler('/api/food/history', async (request: Nex
     return NextResponse.json({ error: 'נסה שוב בעוד מספר שניות' }, { status: 429 });
   }
 
-  const { items, tableReady } = await getUserFoodHistorySql(session.id, 80);
-  return NextResponse.json({ items, tableReady });
+  // A coach (or admin) adding food for a trainee reads that trainee's history, not their own.
+  const target = await resolveHistoryOwner(session, request.nextUrl.searchParams.get('traineeId'));
+  if (!target.ok) {
+    ctx.setErrorCode(target.code, target.error);
+    return NextResponse.json({ error: target.error }, { status: target.status });
+  }
+  const { items, tableReady } = await getUserFoodHistorySql(target.userId, 80);
+  return NextResponse.json({ items, tableReady }, { headers: { 'Cache-Control': 'private, no-store' } });
 });
+
+
 
 const ALLOWED_SOURCES = new Set(['local', 'moh', 'openfoodfacts', 'scraper', 'custom']);
 
@@ -66,6 +75,7 @@ export const POST = withTelemetryHandler('/api/food/history', async (request: Ne
 
   try {
     const body = (await request.json()) as {
+      traineeId?: string;
       entries?: IncomingHistoryEntry[];
       item?: FoodCatalogItem;
       actionKind?: 'picked' | 'barcode' | 'logged';
@@ -178,11 +188,18 @@ export const POST = withTelemetryHandler('/api/food/history', async (request: Ne
       })
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
+    // a coach logging food for a trainee records it in that trainee's history
+    const target = await resolveHistoryOwner(session, body?.traineeId);
+    if (!target.ok) {
+      ctx.setErrorCode(target.code, target.error);
+      return NextResponse.json({ error: target.error }, { status: target.status });
+    }
+
     if (mapped.length === 0) {
       return NextResponse.json({ ok: true, savedCount: 0 });
     }
 
-    const res = await recordUserFoodHistorySql(session.id, mapped);
+    const res = await recordUserFoodHistorySql(target.userId, mapped);
     return NextResponse.json(res);
   } catch {
     ctx.setErrorCode('HISTORY_SAVE_ERR', 'שגיאה בשמירת היסטוריית מזון');

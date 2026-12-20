@@ -32,11 +32,13 @@ import {
   redactWebPushSubscriptions,
   sanitizeTraineeForClient,
   sanitizeTraineeForRosterList,
+  trimTargetHistoryForLogs,
   trimTraineeLogsToWindow,
 } from '@/lib/traineeSanitize';
 export {
   sanitizeTraineeForClient,
   sanitizeTraineeForRosterList,
+  trimTargetHistoryForLogs,
   trimTraineeLogsToWindow,
 };
 export type { OlderLogsInfo };
@@ -106,7 +108,14 @@ import {
   replacePasswordHashInSupabase,
   loadTraineeSavedMealTextsFromSupabase,
   type SavedMealText,
+  loadTraineeLoggedFoodsFromSupabase,
+  searchTraineeLoggedFoodsFromSupabase,
+  listTraineeLoggedFoodsFromSupabase,
+  type TraineeLoggedFoodsResult,
 } from '@/lib/supabase';
+import { createHash } from 'crypto';
+import { applyTargetHistory, israelTodayKey, type TargetEffectiveFrom } from '@/lib/targetHistory';
+import { buildLoggedFoodIndex, loggedFoodRowsFromLogs, loggedFoodSearchTerms } from '@/lib/loggedFoodIndex';
 export { parseRosterSyncVersion };
 export type { RosterSyncStampParts, RosterSyncViewer };
 
@@ -766,6 +775,66 @@ export async function getTraineeSavedMealTexts(traineeId: string): Promise<Saved
     .map((p) => ({ id: p.id, title: String(p.title || '').slice(0, 90), itemNames: (p.items || []).slice(0, 12).map((i) => String(i.name || '').slice(0, 60)).join(', ') }));
 }
 
+/**
+ * Every distinct food a trainee ever logged, for the logged-food search (see loadTraineeLoggedFoodsFromSupabase).
+ * Supabase: the database builds the list; the trainee row never leaves Postgres. Local file store (dev/tests): the
+ * same rows from the TypeScript twin, stamped with a hash of the diary.
+ */
+export async function getTraineeLoggedFoods(
+  traineeId: string,
+  since?: string | null,
+  delta = false
+): Promise<TraineeLoggedFoodsResult> {
+  // local store: no previous version is kept, so a changed diary always gets the whole list
+  if (isSupabaseConfigured) return loadTraineeLoggedFoodsFromSupabase(traineeId, since, delta);
+  const t = await getSingleTraineeFromServer(traineeId);
+  if (!t) return { status: 'not_found' };
+  const stamp = createHash('sha1').update(JSON.stringify(t.logs ?? {})).digest('hex').slice(0, 16);
+  if (since && since === stamp) return { status: 'unchanged', stamp };
+  return { status: 'ok', stamp, rows: loggedFoodRowsFromLogs(t.logs) };
+}
+
+/**
+ * Logged foods that may match `query` (agents' search_food). Supabase: filtered in the database on the cached list
+ * (see searchTraineeLoggedFoodsFromSupabase); local file store: all rows (the caller ranks and cuts them).
+ */
+export async function searchTraineeLoggedFoodRows(traineeId: string, query: string): Promise<unknown[]> {
+  if (isSupabaseConfigured) {
+    return (await searchTraineeLoggedFoodsFromSupabase(traineeId, query, loggedFoodSearchTerms(query))) ?? [];
+  }
+  const t = await getSingleTraineeFromServer(traineeId);
+  return t ? loggedFoodRowsFromLogs(t.logs) : [];
+}
+
+/**
+ * One page of the trainee's logged food names for agents (list_logged_foods). Supabase: sliced from the cached list in
+ * the database; local file store: the same order computed here. null = unavailable.
+ */
+export async function listTraineeLoggedFoods(
+  traineeId: string,
+  sort: 'most_used' | 'recent',
+  offset: number,
+  limit: number
+): Promise<{ total: number; rows: Array<{ name: string; uses: number; lastDate: string; parentName: string | null }> } | null> {
+  type Row = { name: string; uses: number; lastDate: string; parentName: string | null };
+  if (isSupabaseConfigured) {
+    const res = await listTraineeLoggedFoodsFromSupabase(traineeId, sort, offset, limit);
+    if (!res) return null;
+    const rows: Row[] = [];
+    for (const r of res.rows as Array<Record<string, unknown>>) {
+      const name = String(r?.name ?? '').trim();
+      if (!name) continue;
+      rows.push({ name, uses: Number(r.uses) || 1, lastDate: String(r.lastDate ?? ''), parentName: typeof r.parentName === 'string' ? r.parentName : null });
+    }
+    return { total: res.total, rows };
+  }
+  const t = await getSingleTraineeFromServer(traineeId);
+  if (!t) return null;
+  const all = buildLoggedFoodIndex(loggedFoodRowsFromLogs(t.logs), 5000).map((e) => ({ name: e.n, uses: e.c, lastDate: e.d, parentName: e.pn ?? null }));
+  if (sort === 'most_used') all.sort((a, b) => b.uses - a.uses || (a.lastDate < b.lastDate ? 1 : a.lastDate > b.lastDate ? -1 : 0));
+  return { total: all.length, rows: all.slice(offset, offset + limit) };
+}
+
 export async function getSingleTraineeFromServer(
   traineeId: string
 ): Promise<TraineeProfile | null> {
@@ -1182,10 +1251,34 @@ export async function getTraineeIdsForCoachOnServer(
     .map((t) => t.id);
 }
 
+export interface UpdateTraineeAtomicOptions {
+  /**
+   * When the update changes the trainee's nutrition targets: the first day the new targets apply
+   * (YYYY-MM-DD, or 'all' for every day). Default: today (Israel). See targetHistory.ts.
+   */
+  targetsEffectiveFrom?: TargetEffectiveFrom;
+}
+
+/**
+ * Every plan change is recorded in the dated target history here, whatever writer made it, so past
+ * days keep the targets that were in force (GAPS H54).
+ */
+function withTargetHistory(
+  prev: TraineeProfile,
+  next: TraineeProfile,
+  opts: UpdateTraineeAtomicOptions | undefined
+): TraineeProfile {
+  // The history is server-owned: whatever the updater returned (e.g. a client's trimmed copy) is ignored, and only
+  // applyTargetHistory changes it. The signature is transport only and never stored.
+  const { targetHistorySig: _sig, ...rest } = next;
+  return applyTargetHistory(prev, { ...rest, targetHistory: prev.targetHistory }, opts?.targetsEffectiveFrom, israelTodayKey());
+}
+
 export async function updateTraineeAtomic(
   traineeId: string,
   updater: (prev: TraineeProfile) => TraineeProfile | null,
-  maxCasAttempts = 6
+  maxCasAttempts = 6,
+  opts?: UpdateTraineeAtomicOptions
 ): Promise<{ prev: TraineeProfile | null; next: TraineeProfile | null }> {
   return runWithTraineeLock(traineeId, async () => {
     if (isSupabaseConfigured) {
@@ -1198,7 +1291,7 @@ export async function updateTraineeAtomic(
           return { prev: loaded.trainee, next: loaded.trainee };
         }
         // A client may send back the lite history the sync gave it: never store that over the full events.
-        const updated = rehydrateLiteHistories(loaded.trainee, raw);
+        const updated = withTargetHistory(loaded.trainee, rehydrateLiteHistories(loaded.trainee, raw), opts);
         const { conflicted, dbError } = await saveSingleTraineeCasToSupabase(
           updated,
           loaded.updatedAt
@@ -1225,7 +1318,8 @@ export async function updateTraineeAtomic(
       if (!raw || raw === existing) {
         return { prev: existing, next: existing };
       }
-      const updated = rehydrateLiteHistories(existing, raw);
+      // A client may send back the lite history the sync gave it: never store that over the full events.
+      const updated = withTargetHistory(existing, rehydrateLiteHistories(existing, raw), opts);
       const nextState: ServerDatabaseState = {
         ...current,
         trainees: current.trainees.map((t) => (t.id === traineeId ? updated : t)),

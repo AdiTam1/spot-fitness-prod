@@ -167,6 +167,34 @@ describe('/api/data write/read round trip', () => {
   });
 });
 
+describe('GET ?dayOnly= (one day before the window)', () => {
+  const back = (k: number) => {
+    const d = new Date(`${new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(new Date())}T12:00:00Z`);
+    d.setUTCDate(d.getUTCDate() - k);
+    return d.toISOString().slice(0, 10);
+  };
+  it('answers only that day of the caller, nothing else, and null for a day without a log', async () => {
+    const date = back(30);
+    const meal = { mealSlotId: 's1', items: [{ id: 'd1', name: 'יום ישן', grams: 100, macros: { calories: 120, protein: 5, carbs: 10, fat: 4 } }] };
+    assert.equal((await postData(A.cookie, { action: 'upsert-meal-slot', date, mealSlotId: 's1', meal })).status, 200);
+    const res = await getData(A.cookie, `?dayOnly=${date}`);
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    const json = JSON.parse(text);
+    assert.deepEqual(Object.keys(json).sort(), ['date', 'dayLog', 'targetHistorySig', 'targetVersion']);
+    assert.equal(json.date, date);
+    assert.equal(json.dayLog.meals.s1.items[0].name, 'יום ישן');
+    assert.ok(!text.includes(A.email) && !text.includes('scrypt$'), 'no profile fields');
+    assert.ok(Buffer.byteLength(text) < 4000, `one day only, got ${Buffer.byteLength(text)} bytes`);
+    const other = await (await getData(B.cookie, `?dayOnly=${date}`)).json();
+    assert.equal(other.dayLog, null, "B never gets A's day");
+    const empty = await (await getData(A.cookie, `?dayOnly=${back(31)}`)).json();
+    assert.equal(empty.dayLog, null);
+    assert.equal((await getData(A.cookie, '?dayOnly=2026-13-99x')).status, 400);
+    assert.equal((await getData('', `?dayOnly=${date}`)).status, 401);
+  });
+});
+
 describe('water in ml', () => {
   it('stores fractional cups (ml / 250) with 2 decimals and caps at 50', async () => {
     const D = '2026-11-26';
@@ -223,6 +251,36 @@ describe('coach-manage-observation-days setDayStatus', () => {
     assert.equal((await set(['2026-12-01'], 'weird')).status, 400);
     assert.equal((await set([], 'blocked')).status, 400);
     assert.equal((await set(['not-a-date'], 'blocked')).status, 400);
+  });
+});
+
+describe('coach-manage-observation-days activeDateRange keeps the start date', () => {
+  const save = (activeDateRange: unknown) =>
+    postData(adminCookie, { action: 'coach-manage-observation-days', traineeId: A.id, activeDateRange });
+  const range = async () => (await (await getData(adminCookie, `?traineeId=${A.id}`)).json()).trainee.activeDateRange;
+
+  it('sets a start date, and a later save without the key keeps it', async () => {
+    assert.equal((await save({ limitPast: false, pastDays: 1, futureDays: 0, startDate: '2026-01-05' })).status, 200);
+    assert.equal((await range()).startDate, '2026-01-05');
+    assert.equal((await save({ limitPast: true, pastDays: 7, futureDays: 2 })).status, 200);
+    const r = await range();
+    assert.equal(r.startDate, '2026-01-05');
+    assert.equal(r.limitPast, true);
+    assert.equal(r.pastDays, 7);
+  });
+
+  it('an explicit empty value clears it', async () => {
+    assert.equal((await save({ limitPast: true, pastDays: 7, futureDays: 2, startDate: '' })).status, 200);
+    assert.equal((await range()).startDate, undefined);
+  });
+
+  it('refuses a future or malformed start date', async () => {
+    assert.equal((await save({ startDate: '2999-01-01' })).status, 400);
+    assert.equal((await save({ startDate: 'yesterday' })).status, 400);
+  });
+
+  it('restores the open window for the tests after this block', async () => {
+    assert.equal((await save({ limitPast: false, pastDays: 1, futureDays: 0, startDate: '' })).status, 200);
   });
 });
 
@@ -413,5 +471,68 @@ describe('walk / run sessions (cardioLog.sessions)', () => {
     assert.equal((await save('abc')).status, 200);
     t = (await (await getData(adminCookie, `?traineeId=${A.id}`)).json()).trainee;
     assert.equal(t.activityTargets.weeklyCardioMinutesTarget, undefined, 'junk falls back to the derived default');
+  });
+});
+
+describe('old days get the targets that were in force on them', () => {
+  const back = (k: number) => {
+    const d = new Date(`${new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(new Date())}T12:00:00Z`);
+    d.setUTCDate(d.getUTCDate() - k);
+    return d.toISOString().slice(0, 10);
+  };
+  const tpl = (kcal: number) => ({ id: 'tpl-old-days', name: 'בדיקה', meals: [{ id: 's1', name: 'בוקר', targets: { calories: kcal, protein: 30, carbs: 40, fat: 10 } }] });
+
+  it('dayOnly sends the version of that day; the whole history on request; a write cannot replace the stored history', async () => {
+    const store = await import('../serverStore');
+    const original = (await store.getSingleTraineeFromServer(A.id))!;
+    // a meal 45 days back (older than any sync window), so the plan before a dated change is kept as a version
+    const meal = { mealSlotId: 's1', items: [{ id: 'o1', name: 'ישן מאוד', grams: 100, macros: { calories: 100, protein: 5, carbs: 10, fat: 4 } }] };
+    assert.equal((await postData(A.cookie, { action: 'upsert-meal-slot', date: back(45), mealSlotId: 's1', meal })).status, 200);
+    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, workoutTemplate: tpl(500) as never }), 6, { targetsEffectiveFrom: back(100) });
+    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, workoutTemplate: tpl(400) as never }), 6, { targetsEffectiveFrom: back(42) });
+    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, workoutTemplate: tpl(300) as never }), 6, { targetsEffectiveFrom: back(5) });
+    const stored = (await store.getSingleTraineeFromServer(A.id))!;
+    assert.deepEqual(stored.targetHistory?.map((v) => [v.until, v.w[0][2]]), [[back(43), 500], [back(6), 400]]);
+
+    const synced = (await (await getData(A.cookie, '?windowDays=14')).json()).trainees[0];
+    assert.ok(!synced.logs[back(45)], 'the day is outside the sync window');
+    assert.deepEqual(synced.targetHistory.map((v: { until: string }) => v.until), [back(6)], 'the sync is trimmed to its own days');
+    assert.ok(synced.targetHistorySig);
+
+    const day = await (await getData(A.cookie, `?dayOnly=${back(45)}`)).json();
+    assert.equal(day.dayLog.meals.s1.items[0].name, 'ישן מאוד');
+    assert.equal(day.targetVersion.until, back(43));
+    assert.equal(day.targetVersion.w[0][2], 500);
+    assert.equal(day.targetHistorySig, synced.targetHistorySig);
+    assert.equal((await (await getData(A.cookie, `?dayOnly=${back(2)}`)).json()).targetVersion, null, 'live plan');
+
+    const whole = await (await getData(A.cookie, '?targetHistory=1')).json();
+    assert.equal(whole.targetHistory.length, 2);
+    assert.equal(whole.targetHistorySig, synced.targetHistorySig);
+
+    // a client's trimmed copy coming back through a save never replaces the stored history
+    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, targetHistory: synced.targetHistory, targetHistorySig: 'x', name: t.name }));
+    const after = (await store.getSingleTraineeFromServer(A.id))!;
+    assert.equal(after.targetHistory?.length, 2);
+    assert.equal((after as { targetHistorySig?: string }).targetHistorySig, undefined, 'the signature is never stored');
+
+    // the calendar month read: only the days in the range, with the versions in force over it
+    const range = await getData(A.cookie, `?rangeFrom=${back(50)}&rangeTo=${back(20)}`);
+    assert.equal(range.status, 200);
+    const rangeText = await range.text();
+    const rj = JSON.parse(rangeText);
+    assert.deepEqual(Object.keys(rj).sort(), ['from', 'logs', 'targetHistorySig', 'targetVersions', 'to']);
+    assert.ok(Object.keys(rj.logs).every((d) => d >= back(50) && d <= back(20)), Object.keys(rj.logs).join(','));
+    assert.equal(rj.logs[back(45)].meals.s1.items[0].name, 'ישן מאוד');
+    assert.deepEqual(rj.targetVersions.map((v: { until: string }) => v.until), [back(43), back(6)]);
+    assert.ok(!rangeText.includes(A.email) && !rangeText.includes('scrypt$'), 'no profile fields');
+    const bRange = await (await getData(B.cookie, `?rangeFrom=${back(50)}&rangeTo=${back(20)}`)).json();
+    assert.equal(bRange.logs[back(45)], undefined, "B never gets A's days");
+    assert.equal((await getData(A.cookie, `?rangeFrom=${back(100)}&rangeTo=${back(20)}`)).status, 400, 'at most 62 days');
+    assert.equal((await getData(A.cookie, `?rangeFrom=${back(20)}&rangeTo=${back(50)}`)).status, 400);
+    assert.equal((await getData(A.cookie, '?rangeFrom=x&rangeTo=y')).status, 400);
+    assert.equal((await getData('', `?rangeFrom=${back(50)}&rangeTo=${back(20)}`)).status, 401);
+
+    await store.updateTraineeAtomic(A.id, (t) => ({ ...t, workoutTemplate: original.workoutTemplate }), 6, { targetsEffectiveFrom: 'all' });
   });
 });

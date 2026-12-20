@@ -10,7 +10,8 @@ export type RateLimitScope =
   | 'food_search_live'
   | 'food_search_embed'
   | 'ai_product_lookup'
-  | 'admin_backfill_embeddings';
+  | 'admin_backfill_embeddings'
+  | 'agent_logged_foods_list';
 
 export type RateLimitWindow = 'minute' | 'hour' | 'day' | 'role';
 
@@ -75,6 +76,17 @@ export const ROLE_RATE_LIMIT_POLICIES: Record<RateLimitScope, ScopeConfig> = {
       trainee: { perMinute: 10, perHour: 40, perDay: 80 },
       coach: { perMinute: 15, perHour: 80, perDay: 180 },
       admin: { perMinute: 25, perHour: 200, perDay: 500 },
+    },
+  },
+  // MCP list_logged_foods: one page of diary food names (~7-14 kB). Called only when a name search found nothing, so
+  // a low cap; it bounds what a runaway agent can move through Vercel (worst case ~1 MB a day per trainee).
+  agent_logged_foods_list: {
+    labelHe: 'רשימת מזונות מהיומן (סוכן)',
+    persistHourlyDaily: true,
+    byRole: {
+      trainee: { perMinute: 6, perHour: 30, perDay: 60 },
+      coach: { perMinute: 6, perHour: 30, perDay: 60 },
+      admin: { perMinute: 6, perHour: 30, perDay: 60 },
     },
   },
   food_search_live: {

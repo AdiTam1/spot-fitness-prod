@@ -15,7 +15,7 @@ import { MAX_SCOPED_BLOB_LENGTH, sanitizeNumber, signScopedBlob, verifyScopedBlo
 import { AI_CALL_TIMEOUT_MS, callAppRoute } from '@/lib/mcpInternalCall';
 import { israelDateKey } from '@/lib/mcpWater';
 import type { AgentCallContext } from '@/lib/mcpGuard';
-import { appendMealHistoryEntry } from '@/lib/mealHistory';
+import { AGENT_DEVICE_ID, appendMealHistoryEntry } from '@/lib/mealHistory';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
 import { MAX_AI_COMPONENTS, MAX_ITEM_GRAMS, MAX_ITEM_QUANTITY } from '@/lib/itemLimits';
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
@@ -658,7 +658,7 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
         const day = t.logs?.[date] ?? emptyDay(t, date);
         const existing = day.meals?.[slotId];
         const { isOrphan } = resolveTraineeMealSlotForEditing(t, slotId, { date, dayType: day.dayType });
-        if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee today (see get_day.slots)');
+        if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee on that date (see get_day.slots for the same date)');
         const prev = existing?.items || [];
         const seed = `${proposal.at}|${t.id}`;
         let nextItems: LoggedFoodItem[];
@@ -728,7 +728,7 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
         const storedItems = stripItemReasons(nextItems);
         const { history } = appendMealHistoryEntry(existing, storedItems, replace
           ? {
-              kind: 'ai_adjust', actorId: t.id, actorName: t.name, actorRole: 'trainee',
+              kind: 'ai_adjust', actorId: t.id, actorName: t.name, actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
               summary: `תוקן דרך סוכן AI (תיקון ארוחה): ${lastCorrection.slice(0, 100)}`,
               // Same field the app records, so a later correction (app or agent) sees this one in its history.
               aiDetail: {
@@ -740,7 +740,7 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
               },
             }
           : {
-              kind: 'ai_analyze', actorId: t.id, actorName: t.name, actorRole: 'trainee',
+              kind: 'ai_analyze', actorId: t.id, actorName: t.name, actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
               summary: `נוסף דרך סוכן AI (ניתוח ארוחה): ${fresh.map((f) => f.name).join(', ').slice(0, 120)}`,
               aiDetail: {
                 mode: proposal.photo ? ('photo' as const) : ('text' as const),

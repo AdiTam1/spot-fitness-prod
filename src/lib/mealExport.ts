@@ -24,6 +24,7 @@ import type {
 import { cardioTotalsForLogs, formatCardioSummary, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
 import { getEffectiveMealChat } from '@/lib/mealChat';
 import { displayWorkoutLabel } from '@/lib/workoutTypes';
+import { traineePlanForDate } from '@/lib/targetHistory';
 
 // ---------------------------------------------------------------- limits
 /** Max days a single request may cover (trainee-days per response). */
@@ -428,16 +429,19 @@ export function buildMealExportChunk(
 ): MealExportChunk {
   const splitEnabled = Boolean(trainee.enableWorkoutRestSplit);
 
-  const slotNameFallback = (slotId: string, dayType: string): string => {
-    const useRestPrimary = splitEnabled && dayType === 'rest';
-    const primary = useRestPrimary ? trainee.restTemplate : trainee.workoutTemplate;
+  // `plan`: the trainee's plan as it was on that day (target history, GAPS H54)
+  const slotNameFallback = (plan: TraineeProfile, slotId: string, dayType: string): string => {
+    const planSplit = Boolean(plan.enableWorkoutRestSplit);
+    const useRestPrimary = planSplit && dayType === 'rest';
+    const primary = useRestPrimary ? plan.restTemplate : plan.workoutTemplate;
     const inPrimary = slotNameOf(primary, slotId);
     if (inPrimary) return inPrimary;
-    if (splitEnabled) {
-      const other = useRestPrimary ? trainee.workoutTemplate : trainee.restTemplate;
+    if (planSplit) {
+      const other = useRestPrimary ? plan.workoutTemplate : plan.restTemplate;
       const inOther = slotNameOf(other, slotId);
       if (inOther) return inOther;
     }
+    if (plan !== trainee) return slotNameFallback(trainee, slotId, dayType);
     return slotId;
   };
 
@@ -448,6 +452,7 @@ export function buildMealExportChunk(
     const log: DailyLog = logs[date];
     if (!log) continue;
     const dayType = log.dayType === 'rest' ? 'rest' : 'workout';
+    const dayPlan = traineePlanForDate(trainee, date);
     const meals: ExportMeal[] = [];
     for (const [slotId, meal] of Object.entries(log.meals || {})) {
       if (!meal) continue;
@@ -455,7 +460,7 @@ export function buildMealExportChunk(
       if (items.length === 0 && !(meal.history && meal.history.length > 0)) continue;
       const em: ExportMeal = {
         slotId,
-        slotName: slotNameFallback(slotId, dayType),
+        slotName: slotNameFallback(dayPlan, slotId, dayType),
         items,
         totals: sumMacros(items),
       };
@@ -504,9 +509,9 @@ export function buildMealExportChunk(
       meals.push(em);
     }
     const t =
-      splitEnabled && dayType === 'rest'
-        ? trainee.restTemplate
-        : trainee.workoutTemplate;
+      dayPlan.enableWorkoutRestSplit && dayType === 'rest'
+        ? dayPlan.restTemplate || dayPlan.workoutTemplate
+        : dayPlan.workoutTemplate;
     const day: ExportDay = {
       date,
       dayType,

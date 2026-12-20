@@ -24,7 +24,8 @@ do $$ begin
 end $$;
 create schema if not exists extensions;
 create extension if not exists pg_trgm with schema extensions;
-create extension if not exists vector with schema extensions;
+-- pgvector is optional here: without it only the semantic-search migration fails (see docs/WORKFLOWS.md)
+do $$ begin create extension if not exists vector with schema extensions; exception when others then raise notice 'pgvector not installed: semantic search untested'; end $$;
 grant usage on schema public, extensions to anon, authenticated, service_role;
 -- Supabase grants ALL on every new public object to these roles by default
 alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
@@ -58,6 +59,8 @@ FILES=(
   supabase/migrations/20261209_coach_alert_queue.sql
   supabase/migrations/20261210_trainee_saved_meal_texts.sql
   supabase/migrations/20261218_trainee_ai_context.sql
+  supabase/migrations/20261218_trainee_logged_foods.sql
+  supabase/migrations/20261219_logged_foods_delta.sql
 )
 for f in "${FILES[@]}"; do
   out=$(PGOPTIONS="-c search_path=public,extensions" "${P[@]}" -d "$DB" -f "$ROOT/$f" 2>&1) \

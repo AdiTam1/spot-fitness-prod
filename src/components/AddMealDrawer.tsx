@@ -57,6 +57,7 @@ import {
   Maximize2,
   MessageSquare,
   ZoomIn,
+  Lock,
 } from 'lucide-react';
 import {
   AiContextParams,
@@ -107,6 +108,14 @@ import {
   sumMacros,
 } from '@/data/israeliFoodCatalog';
 import { matchesByStem, normalizeMatchText } from '@/lib/hebrewMatch';
+import { searchLoggedFoods, type LoggedFoodEntry } from '@/lib/loggedFoodIndex';
+import {
+  addLoggedItemsToCache,
+  isLoggedOnlyFood,
+  loadLoggedFoods,
+  loggedEntryToHistoryItem,
+  readLoggedFoodsCache,
+} from '@/lib/loggedFoodsClient';
 import {
   BarcodeSearchPayload,
   buildSearchCacheKey,
@@ -114,6 +123,7 @@ import {
   getCachedFoodSearch,
   getInstantLocalFoods,
   loadLocalFoodHistory,
+  makeFoodDedupeKey,
   mergeLocalAndRemoteFoodResults,
   mergeServerAndLocalHistory,
   normalizeClientFoodText,
@@ -475,6 +485,11 @@ interface AddMealDrawerProps {
   /** Opened from an AI notification: show the AI explanation panel (of that job's scan when found). */
   focusAiExplanation?: { jobId?: string; nonce: number } | null;
   focusCoachEdits?: boolean;
+  /**
+   * The day may not be edited (coach-blocked, outside the coach's window, or its data still loading): the drawer shows
+   * the meal and its chat only. The items, the meal time and saving are off; the chat with the coach stays usable.
+   */
+  readOnlyReason?: string | null;
   highlightMessageId?: string | null;
   externalSavedPresetId?: string | null;
   externalFocusSavedPresetChat?: boolean;
@@ -524,6 +539,19 @@ interface AddMealDrawerProps {
     since?: string;
   }) => Promise<{ chatSyncStamp?: string }>;
 }
+
+/** "From your diary" line of a search result that came from the logged-food index (its lastUsedAt is a bare date). */
+function loggedFoodBadge(item: Partial<UserFoodHistoryItem>): string {
+  const d = item.lastUsedAt;
+  if (!item.foodKey || !/^[cn]:/.test(item.foodKey) || !d || !/^\d{4}-\d{2}-\d{2}$/.test(d)) return '';
+  const [, m, day] = d.split('-');
+  const times = (item.useCount || 0) > 1 ? ` · ${item.useCount} פעמים` : '';
+  return `ביומן שלך · לאחרונה ${Number(day)}/${Number(m)}${times}`;
+}
+
+/** The catalog-pick history (/api/food/history) is refetched at most this often per user (was: on every drawer open). */
+const HISTORY_REFETCH_MS = 10 * 60 * 1000;
+const historyFetchedAt = new Map<string, number>();
 
 /** Saved-meal related matches per query + saved-meal list (this page session only). */
 const savedMealMatchCache = new Map<string, string[]>();
@@ -582,6 +610,7 @@ export function AddMealDrawer({
   focusChat = false,
   focusAiExplanation = null,
   focusCoachEdits = false,
+  readOnlyReason = null,
   highlightMessageId = null,
   externalSavedPresetId = null,
   externalFocusSavedPresetChat = false,
@@ -836,6 +865,12 @@ export function AddMealDrawer({
     effectiveChatMessages,
     items,
   ]);
+
+  const readOnly = Boolean(readOnlyReason);
+  // A read-only day shows the meal only: no entry tabs (photo, text, search...) where nothing could be saved.
+  useEffect(() => {
+    if (opened && readOnly && activeTab !== 'meal-items') setActiveTab('meal-items');
+  }, [opened, readOnly, activeTab]);
 
   const handleQuoteItemToChat = (qt: MealChatQuotedTarget) => {
     lastChatActivityRef.current = Date.now();
@@ -1148,6 +1183,8 @@ export function AddMealDrawer({
   const [selectedBrand, setSelectedBrand] = useState<string>('all');
   const [remoteAvailableBrands, setRemoteAvailableBrands] = useState<string[]>([]);
   const [personalHistory, setPersonalHistory] = useState<UserFoodHistoryItem[]>([]);
+  // every food this trainee ever logged (diary-wide index, cached on the device; see loggedFoodsClient)
+  const [loggedFoods, setLoggedFoods] = useState<LoggedFoodEntry[]>([]);
   const [remoteResults, setRemoteResults] = useState<FoodCatalogItem[]>([]);
   const [hasRemoteSynced, setHasRemoteSynced] = useState(false);
   const [searchLoading, setSearchLoading] = useState(false);
@@ -1759,21 +1796,73 @@ export function AddMealDrawer({
     if (localHist.length > 0) {
       setPersonalHistory(localHist);
     }
+    // The server copy changes only through this device's own POSTs (or another device of the same user), so it is
+    // fetched once per HISTORY_REFETCH_MS per user instead of on every drawer open.
+    const historyKey = traineeId || 'me';
+    const lastHistoryFetch = historyFetchedAt.get(historyKey) || 0;
     const controller = new AbortController();
-    fetch('/api/food/history', { signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { items?: UserFoodHistoryItem[] } | null) => {
-        if (controller.signal.aborted || !data?.items) return;
-        setPersonalHistory((prev) => {
-          const merged = mergeServerAndLocalHistory(data.items || [], prev);
-          saveLocalFoodHistory(traineeId, merged);
-          return merged;
+    if (Date.now() - lastHistoryFetch >= HISTORY_REFETCH_MS) {
+      historyFetchedAt.set(historyKey, Date.now());
+      // a coach adding for a trainee reads the trainee's history, not their own
+      const viewingOtherTrainee = effectiveViewerRole !== 'trainee' && Boolean(traineeId);
+      fetch(
+        viewingOtherTrainee
+          ? `/api/food/history?traineeId=${encodeURIComponent(traineeId!)}`
+          : '/api/food/history',
+        { signal: controller.signal }
+      )
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { items?: UserFoodHistoryItem[] } | null) => {
+          if (!data?.items) {
+            historyFetchedAt.delete(historyKey);
+            return;
+          }
+          if (controller.signal.aborted) return;
+          setPersonalHistory((prev) => {
+            // the coach's local copy is only a cache of the trainee's server list (older versions of this
+            // drawer merged the coach's own picks into it), so the server list replaces it
+            const merged = viewingOtherTrainee
+              ? data.items || []
+              : mergeServerAndLocalHistory(data.items || [], prev);
+            saveLocalFoodHistory(traineeId, merged);
+            return merged;
+          });
+        })
+        .catch(() => {
+          historyFetchedAt.delete(historyKey);
         });
-      })
-      .catch(() => undefined);
+    }
+
+    // logged foods: the cached index at once, revalidated in the background at most every 15 minutes
+    if (currentUserId && traineeId) {
+      const cachedLogged = readLoggedFoodsCache(currentUserId, traineeId);
+      setLoggedFoods(cachedLogged?.items ?? []);
+      void loadLoggedFoods(currentUserId, traineeId, { asCoach: effectiveViewerRole !== 'trainee' }).then((res) => {
+        if (!controller.signal.aborted && res) setLoggedFoods(res.items);
+      });
+    } else {
+      setLoggedFoods([]);
+    }
 
     return () => controller.abort();
-  }, [opened, traineeId]);
+  }, [opened, traineeId, currentUserId, effectiveViewerRole]);
+
+  // Logged foods that match the query join the personal history for this search only (top few, Hebrew-aware match).
+  // A food already in the recent history (same name and kcal, or the catalog name with its brand) is not added twice.
+  const searchHistory = useMemo(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2 || loggedFoods.length === 0 || /^\d{4,}$/.test(q.replace(/\s+/g, ''))) return personalHistory;
+    const taken = new Set<string>();
+    for (const h of personalHistory) {
+      taken.add(makeFoodDedupeKey(h));
+      taken.add(normalizeMatchText(h.name));
+      if (h.brand) taken.add(normalizeMatchText(`${h.name} (${h.brand})`));
+    }
+    const extra = searchLoggedFoods(loggedFoods, q, 8)
+      .map(loggedEntryToHistoryItem)
+      .filter((it) => !taken.has(makeFoodDedupeKey(it)) && !taken.has(normalizeMatchText(it.name)));
+    return extra.length ? [...personalHistory, ...extra] : personalHistory;
+  }, [searchQuery, loggedFoods, personalHistory]);
 
   const trackFoodInteraction = (
     food: FoodCatalogItem,
@@ -1797,6 +1886,8 @@ export function AddMealDrawer({
       keepalive: true,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        // a coach logging for a trainee records the pick in the trainee's history
+        ...(effectiveViewerRole !== 'trainee' && traineeId ? { traineeId } : {}),
         item: slimHistoryItem,
         actionKind,
         lastUnitLabel,
@@ -1838,13 +1929,13 @@ export function AddMealDrawer({
         sourceGroup,
         retailSubSite: effectiveRetailSubSite,
         selectedBrand,
-        personalHistory,
+        personalHistory: searchHistory,
         favoriteIds,
         customFoods: customCatalogItems,
         semanticEnabled: semanticSearchActive,
         limit: 36,
       }),
-    [searchQuery, sourceGroup, effectiveRetailSubSite, selectedBrand, personalHistory, favoriteIds, customCatalogItems, semanticSearchActive]
+    [searchQuery, sourceGroup, effectiveRetailSubSite, selectedBrand, searchHistory, favoriteIds, customCatalogItems, semanticSearchActive]
   );
 
   // Barcode query: Section A = exact matches (server order, or local ones until the server answers),
@@ -1889,7 +1980,7 @@ export function AddMealDrawer({
         instantLocalResults,
         remoteResults,
         searchQuery,
-        personalHistory,
+        searchHistory,
         favoriteIds,
         36,
         semanticSearchActive
@@ -1908,7 +1999,7 @@ export function AddMealDrawer({
     remoteResults,
     searchQuery,
     selectedBrand,
-    personalHistory,
+    searchHistory,
     favoriteIds,
     semanticSearchActive,
   ]);
@@ -2665,7 +2756,7 @@ export function AddMealDrawer({
     setInlineUnitOpen(false);
     setSelectedFood(food);
     const combined = getCombinedUnitsForFood(food);
-    const histEntry = personalHistory.find((h) => h.id === food.id);
+    const histEntry = searchHistory.find((h) => h.id === food.id);
     const histUnitMatch =
       histEntry?.lastUnitLabel
         ? combined.find((u) => u.label === histEntry.lastUnitLabel)
@@ -2901,7 +2992,9 @@ export function AddMealDrawer({
     const addedViaBarcode =
       sourceOverride === 'barcode' ||
       Boolean(barcodeQueryCode && barcodesEqual(selectedFood.barcode, barcodeQueryCode));
-    trackFoodInteraction(
+    // A food known only from the diary is not a catalog product: it is already in the logged-food index and must not
+    // enter the catalog-pick history (user_food_history) under a synthetic id.
+    if (!isLoggedOnlyFood(selectedFood)) trackFoodInteraction(
       selectedFood,
       addedViaBarcode ? 'barcode' : 'logged',
       selectedUnitLabel === 'custom-grams' ? `${totalGrams} גרם` : selectedUnitLabel,
@@ -4083,7 +4176,7 @@ export function AddMealDrawer({
     });
 
   const handleSaveMealAndClose = async () => {
-    if (saveLockRef.current || !hasMealChanges) return;
+    if (readOnly || saveLockRef.current || !hasMealChanges) return;
     const invalidItem = items.find((it) => {
       const gDraft = itemFieldDrafts[it.id]?.grams;
       if (gDraft === undefined) return false;
@@ -4137,6 +4230,10 @@ export function AddMealDrawer({
         mealTime || undefined,
         remainingSuggestedExtras
       );
+      if (currentUserId && traineeId && selectedDate) {
+        const nextLogged = addLoggedItemsToCache(currentUserId, traineeId, selectedDate, finalItems);
+        if (nextLogged) setLoggedFoods(nextLogged.items);
+      }
       setSuggestedExtras([]);
       setPreCorrectionItems(null);
       setItemFieldDrafts({});
@@ -5660,6 +5757,7 @@ export function AddMealDrawer({
                       type="time"
                       aria-label="שעת הארוחה"
                       value={mealTime || mealSlot.timeHint || '12:00'}
+                      disabled={readOnly}
                       onChange={(e) => setMealTime(e.target.value)}
                       dir="ltr"
                       style={{
@@ -7931,6 +8029,7 @@ export function AddMealDrawer({
                                   {histInfo.useCount && histInfo.actionKind === 'barcode' && (
                                     <span>נסרק לאחרונה</span>
                                   )}
+                                  {loggedFoodBadge(histInfo) && <span>{loggedFoodBadge(histInfo)}</span>}
                                   {visibleSourceName && visibleSourceName !== displayBrand && (
                                     <span
                                       style={{
@@ -8932,6 +9031,8 @@ export function AddMealDrawer({
             {/* פאנל נפרד לניהול ועריכת המרכיבים שכבר בארוחה (נפתח מלחיצה על הכרטיסייה התחתונה) */}
             {activeTab === 'meal-items' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                {/* Read-only day: everything above the chat is inert (no edit, delete, add, time, extras). */}
+                <div {...(readOnly ? { inert: true } : {})} style={{ display: 'contents' }}>
                 {/* Result header (design: PhotoResult) — swipeable hero photos carousel */}
                 {allMealPhotos.length > 0 && (
                   <div
@@ -9561,6 +9662,7 @@ export function AddMealDrawer({
                     ))}
                   </div>
                 )}
+                </div>
 
                 {traineeId && selectedDate && (onSendChatMessage || effectiveChatMessages.length > 0) && (() => {
                   const activeMealChatMsgs = effectiveChatMessages.filter((m) => !m.deleted);
@@ -9905,7 +10007,28 @@ export function AddMealDrawer({
         )}
 
         {activeTab === 'meal-items' && renderAiExplanationPanel()}
-        {activeTab === 'meal-items' && (
+        {activeTab === 'meal-items' && readOnly && (
+          <div
+            role="status"
+            style={{
+              flexShrink: 0,
+              background: heroScreen ? 'var(--card)' : 'var(--bg)',
+              borderTop: '1px solid var(--line)',
+              padding: vvRect ? '12px 16px' : '12px 16px calc(var(--sa-bottom) + 14px)',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              fontSize: 13.5,
+              color: 'var(--text-2)',
+            }}
+          >
+            <Lock size={15} style={{ flexShrink: 0 }} />
+            <span>
+              {readOnlyReason}. אפשר לקרוא את הארוחה ולכתוב למאמן בצ׳אט.
+            </span>
+          </div>
+        )}
+        {activeTab === 'meal-items' && !readOnly && (
           <div
             style={{
               flexShrink: 0,

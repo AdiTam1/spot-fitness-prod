@@ -42,6 +42,7 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
     'src/app/api/auth/heartbeat/route.ts',
     'src/app/api/food/custom/route.ts',
     'src/app/api/food/search/route.ts',
+    'src/app/api/food/logged/route.ts',
     'src/app/api/profile/route.ts',
     'src/app/api/steps/sync/route.ts',
     'src/app/api/steps/history/route.ts',
@@ -74,6 +75,37 @@ describe('Architecture guards: prevent Supabase 57014 full-table scans & egress 
       );
     });
   }
+
+  it('/api/food/logged lets the database build the list and never reads a whole trainee row', () => {
+    const code = stripComments(readRepoFile('src/app/api/food/logged/route.ts'));
+    for (const banned of ['getSingleTraineeFromServer', 'getSingleTraineeOutcomeFromServer', 'getServerDbState', 'loggedFoodRowsFromLogs']) {
+      assert.equal(new RegExp(`\\b${banned}\\b`).test(code), false, `/api/food/logged must not use ${banned}`);
+    }
+    assert.ok(code.includes('getTraineeLoggedFoods('), 'expected getTraineeLoggedFoods (RPC) in /api/food/logged');
+    const sb = stripComments(readRepoFile('src/lib/supabase.ts'));
+    const fn = sb.slice(sb.indexOf('export async function loadTraineeLoggedFoodsFromSupabase'));
+    const body = fn.slice(0, fn.indexOf('\nexport '));
+    assert.ok(body.includes("rpc('get_trainee_logged_foods'"), 'logged foods must come from the cached RPC');
+    assert.equal(/\.from\(\s*['"]trainees['"]/.test(body), false, 'loadTraineeLoggedFoodsFromSupabase must not select the trainees table');
+  });
+
+  it('agents search logged foods in the database (filtered RPC), never by loading the whole list per call', () => {
+    const code = stripComments(readRepoFile('src/lib/mcpDiary.ts'));
+    assert.equal(/\bgetTraineeLoggedFoods\s*\(/.test(code), false, 'search_food must not load the whole logged-food list per call');
+    assert.ok(code.includes('searchTraineeLoggedFoodRows('), 'expected searchTraineeLoggedFoodRows in mcpDiary');
+    const sb = stripComments(readRepoFile('src/lib/supabase.ts'));
+    assert.ok(sb.includes("rpc('search_trainee_logged_foods'"), 'expected the search_trainee_logged_foods RPC');
+    const sql = readRepoFile('supabase/migrations/20261218_trainee_logged_foods.sql');
+    assert.ok(/trainee_logged_foods_cache/.test(sql) && /p_min_age_seconds/.test(sql), 'the logged-food list must be cached per trainee with a minimum rebuild age');
+  });
+
+  it('the app revalidates logged foods by content and gets deltas (FOT: a row write must not resend the list)', () => {
+    const sql = readRepoFile('supabase/migrations/20261219_logged_foods_delta.sql');
+    assert.ok(/spot_logged_rows_hash/.test(sql) && /out_stamp := c_content/.test(sql), 'the stamp must be a hash of the list content, not the row xmin');
+    assert.ok(/'upsert'/.test(sql) && /'removed'/.test(sql) && /prev_rows/.test(sql), 'a changed list must be sent as a delta to the previous version');
+    const client = stripComments(readRepoFile('src/lib/loggedFoodsClient.ts'));
+    assert.ok(client.includes("qs.set('delta', '1')"), 'the client must ask for deltas');
+  });
 
   it('coach-alerts only loads full db state inside save-preferences and never calls updateServerDbState()', () => {
     const code = stripComments(readRepoFile('src/app/api/push/coach-alerts/route.ts'));

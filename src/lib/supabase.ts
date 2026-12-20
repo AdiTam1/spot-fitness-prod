@@ -1,3 +1,4 @@
+import { sanitizeTargetHistory } from '@/lib/targetHistory';
 import { defaultActivityTargets } from '@/lib/activityDefaults';
 import { runInBackground } from './backgroundWork';
 import crypto from 'crypto';
@@ -224,6 +225,7 @@ interface EmbeddedTraineeMeta {
   restrictToObservationDaysWhenTodayIsObservation?: boolean;
   countObservationInStats?: boolean;
   activeDateRange?: TraineeProfile['activeDateRange'];
+  targetHistory?: unknown;
   metricsSchedule?: TraineeProfile['metricsSchedule'];
   mealCardShortcuts?: TraineeProfile['mealCardShortcuts'];
   savedMeals?: SavedMealPreset[];
@@ -386,6 +388,9 @@ export function mapRowToTrainee(row: Record<string, unknown>): TraineeProfile {
     restrictToObservationDaysWhenTodayIsObservation,
     countObservationInStats,
     activeDateRange: embeddedMeta.activeDateRange,
+    ...(Array.isArray(embeddedMeta.targetHistory) && embeddedMeta.targetHistory.length > 0
+      ? { targetHistory: sanitizeTargetHistory(embeddedMeta.targetHistory) }
+      : {}),
     metricsSchedule: embeddedMeta.metricsSchedule,
     mealCardShortcuts: Array.isArray(embeddedMeta.mealCardShortcuts)
       ? embeddedMeta.mealCardShortcuts
@@ -1475,6 +1480,115 @@ export async function loadTraineeSavedMealTextsFromSupabase(traineeId: string): 
         itemNames: String(r.item_names ?? ''),
       }))
       .filter((r) => r.id);
+  } catch {
+    return null;
+  }
+}
+
+export type TraineeLoggedFoodsResult =
+  | { status: 'unchanged'; stamp: string }
+  | { status: 'ok'; stamp: string; rows: unknown[] }
+  | { status: 'delta'; stamp: string; base: string; upsert: unknown[]; removed: unknown[] }
+  | { status: 'not_found' }
+  | { status: 'unavailable' };
+let loggedFoodsRpcMissingUntil = 0;
+const markLoggedFoodsRpcMissing = (code?: string) => {
+  // missing function (migration not run yet): do not retry on every call
+  if (code === 'PGRST202' || code === '42883') loggedFoodsRpcMissingUntil = Date.now() + 10 * 60 * 1000;
+};
+/**
+ * Every distinct food a trainee ever logged (RPC `get_trainee_logged_foods`, migration 20261218). The database walks
+ * the diary JSON and keeps the result per trainee (rebuilt at most every 10 minutes, only after a change), so the
+ * route never reads the trainee row and frequent calls never repeat the walk. `since` = the stamp the caller holds:
+ * same copy -> 'unchanged' (a few bytes). 'unavailable' = RPC missing or failed: callers treat it as "no logged
+ * foods", never as an error for the user.
+ */
+export async function loadTraineeLoggedFoodsFromSupabase(
+  traineeId: string,
+  since?: string | null,
+  delta = false
+): Promise<TraineeLoggedFoodsResult> {
+  if (!supabase || Date.now() < loggedFoodsRpcMissingUntil) return { status: 'unavailable' };
+  try {
+    const { data, error } = await supabase.rpc('get_trainee_logged_foods', {
+      p_id: traineeId,
+      p_since: since || null,
+      p_delta: Boolean(delta && since),
+    });
+    if (error) {
+      markLoggedFoodsRpcMissing(error.code);
+      return { status: 'unavailable' };
+    }
+    if (data == null) return { status: 'not_found' };
+    const payload = data as { stamp?: unknown; rows?: unknown; unchanged?: unknown; base?: unknown; upsert?: unknown; removed?: unknown };
+    const stamp = String(payload.stamp ?? '');
+    if (payload.unchanged === true) return { status: 'unchanged', stamp };
+    if (typeof payload.base === 'string' && Array.isArray(payload.upsert)) {
+      return {
+        status: 'delta',
+        stamp,
+        base: payload.base,
+        upsert: payload.upsert,
+        removed: Array.isArray(payload.removed) ? payload.removed : [],
+      };
+    }
+    return { status: 'ok', stamp, rows: Array.isArray(payload.rows) ? payload.rows : [] };
+  } catch {
+    return { status: 'unavailable' };
+  }
+}
+
+/**
+ * Agents: only the logged foods whose name contains every term (RPC `search_trainee_logged_foods`, filtered on the
+ * cached copy in the database), so a search moves a few rows, not the whole list. null = unavailable / not found.
+ */
+export async function searchTraineeLoggedFoodsFromSupabase(
+  traineeId: string,
+  query: string,
+  terms: string[],
+  limit = 60
+): Promise<unknown[] | null> {
+  if (!supabase || Date.now() < loggedFoodsRpcMissingUntil) return null;
+  try {
+    const { data, error } = await supabase.rpc('search_trainee_logged_foods', {
+      p_id: traineeId,
+      p_query: query,
+      p_terms: terms,
+      p_limit: limit,
+    });
+    if (error) {
+      markLoggedFoodsRpcMissing(error.code);
+      return null;
+    }
+    const rows = (data as { rows?: unknown } | null)?.rows;
+    return Array.isArray(rows) ? rows : null;
+  } catch {
+    return null;
+  }
+}
+
+/** One page of a trainee's logged food names (RPC `list_trainee_logged_foods`, cached list). null = unavailable / not found. */
+export async function listTraineeLoggedFoodsFromSupabase(
+  traineeId: string,
+  sort: 'most_used' | 'recent',
+  offset: number,
+  limit: number
+): Promise<{ total: number; rows: unknown[] } | null> {
+  if (!supabase || Date.now() < loggedFoodsRpcMissingUntil) return null;
+  try {
+    const { data, error } = await supabase.rpc('list_trainee_logged_foods', {
+      p_id: traineeId,
+      p_sort: sort,
+      p_offset: offset,
+      p_limit: limit,
+    });
+    if (error) {
+      markLoggedFoodsRpcMissing(error.code);
+      return null;
+    }
+    if (data == null) return null;
+    const payload = data as { total?: unknown; rows?: unknown };
+    return { total: Number(payload.total) || 0, rows: Array.isArray(payload.rows) ? payload.rows : [] };
   } catch {
     return null;
   }
@@ -2794,6 +2908,7 @@ export function packTraineeLogsWithMeta(t: TraineeProfile) {
       ),
       countObservationInStats: Boolean(t.countObservationInStats),
       activeDateRange: t.activeDateRange,
+      ...(t.targetHistory && t.targetHistory.length > 0 ? { targetHistory: t.targetHistory } : {}),
       metricsSchedule: t.metricsSchedule,
       mealCardShortcuts: t.mealCardShortcuts,
       savedMeals: t.savedMeals || [],

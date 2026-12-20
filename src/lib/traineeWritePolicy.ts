@@ -22,7 +22,8 @@ export function traineeDateWriteError(t: DateFields, dateKey: string, todayIso: 
   if (isDateActiveForTrainee(dateKey, t, todayIso)) return null;
   if (!isTodayObservationRestricted(t, todayIso)) {
     const { minIso, maxIso } = getResolvedTraineeDateRange(t, todayIso);
-    if (dateKey >= addDaysIso(minIso, -DATE_WINDOW_GRACE_DAYS) && dateKey <= maxIso) return null;
+    // minIso '' = no lower bound: then only a date past maxIso can get here, and the grace does not apply to it
+    if (minIso && dateKey >= addDaysIso(minIso, -DATE_WINDOW_GRACE_DAYS) && dateKey <= maxIso) return null;
     return 'התאריך הזה אינו פתוח לעדכון (המאמן קובע אילו ימים פתוחים)';
   }
   return 'היום הוא יום תשקיף והמאמן הגביל את ההזנה לימי תשקיף בלבד';

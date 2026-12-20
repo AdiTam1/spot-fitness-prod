@@ -26,7 +26,7 @@ env.COACH_PASSWORD = 'Admin-Pass-1';
 env.COACH_INVITE_CODE = 'profile-invite';
 
 const TODAY = '2026-12-08';
-const ctx = (extra: Record<string, unknown> = {}) => ({ logs: {}, activeDateRange: { pastDays: 3, futureDays: 0 }, ...extra }) as never;
+const ctx = (extra: Record<string, unknown> = {}) => ({ logs: {}, activeDateRange: { limitPast: true, pastDays: 3, futureDays: 0 }, ...extra }) as never;
 
 describe('onboarding sanitizer (pure)', () => {
   const full = {

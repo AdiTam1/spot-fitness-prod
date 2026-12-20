@@ -57,7 +57,7 @@ export function mergeHistoryLists(
 export function sanitizeTraineeClientHistory(
   clientHist: MealHistoryEntry[] | undefined,
   serverHist: MealHistoryEntry[] | undefined,
-  actor: { id: string; name: string }
+  actor: { id: string; name: string; deviceId?: string }
 ): MealHistoryEntry[] | undefined {
   if (!Array.isArray(clientHist)) return clientHist;
   const known = new Set((Array.isArray(serverHist) ? serverHist : []).map((e) => e?.id));
@@ -71,13 +71,23 @@ export function sanitizeTraineeClientHistory(
     if (!TRAINEE_CLIENT_KINDS.has(ev.kind)) continue;
     const ts = Date.parse(ev.timestamp);
     if (!Number.isFinite(ts) || ts > Date.now() + MAX_FUTURE_EVENT_MS) continue;
+    // a new event is stamped with the sending install (whatever the client wrote there)
+    const deviceOk = (ev.deviceId || '') === (actor.deviceId || '');
     const alreadyAttributed =
-      ev.actorRole === 'trainee' && ev.actorId === actor.id && ev.actorName === actor.name;
-    out.push(
-      alreadyAttributed
-        ? ev
-        : { ...ev, actorRole: 'trainee', actorId: actor.id, actorName: actor.name }
-    );
+      ev.actorRole === 'trainee' && ev.actorId === actor.id && ev.actorName === actor.name && deviceOk;
+    if (alreadyAttributed) {
+      out.push(ev);
+    } else {
+      const { deviceId: _clientDevice, ...rest } = ev;
+      void _clientDevice;
+      out.push({
+        ...rest,
+        actorRole: 'trainee',
+        actorId: actor.id,
+        actorName: actor.name,
+        ...(actor.deviceId ? { deviceId: actor.deviceId } : {}),
+      });
+    }
   }
   return out;
 }
@@ -142,6 +152,46 @@ export function newestOtherStaffEventId(history: MealHistoryEntry[] | undefined,
   return best ? best.id : '';
 }
 
+/**
+ * Id of the newest content event the same user (`selfId`) wrote from ANOTHER install than `deviceId`: their other
+ * phone/computer, or an MCP agent. Events without a device id (before this was recorded, server-side AI results)
+ * are not counted: nobody can tell which device wrote them. `''` when there is none.
+ */
+export function newestOwnOtherDeviceEventId(
+  history: MealHistoryEntry[] | undefined,
+  selfId: string,
+  deviceId: string
+): string {
+  if (!Array.isArray(history) || !selfId || !deviceId) return '';
+  let best: MealHistoryEntry | undefined;
+  let bestTs = -Infinity;
+  for (const e of history) {
+    if (
+      !e ||
+      typeof e.id !== 'string' ||
+      e.actorId !== selfId ||
+      !e.deviceId ||
+      e.deviceId === deviceId ||
+      NON_CONTENT_KINDS.has(e.kind)
+    ) continue;
+    const ts = Date.parse(e.timestamp || '');
+    const rank = Number.isFinite(ts) ? ts : -1;
+    if (!best || rank > bestTs) {
+      best = e;
+      bestTs = rank;
+    }
+  }
+  return best ? best.id : '';
+}
+
+export function knownOwnOtherDeviceEventIdForSave(
+  meal: { history?: MealHistoryEntry[] } | undefined,
+  selfId: string,
+  deviceId: string
+): string | undefined {
+  return Array.isArray(meal?.history) ? newestOwnOtherDeviceEventId(meal!.history, selfId, deviceId) : undefined;
+}
+
 export function knownOtherStaffEventIdForSave(
   meal: { history?: MealHistoryEntry[] } | undefined,
   selfId: string
@@ -164,20 +214,31 @@ export function knownTraineeEventIdForSave(meal: { history?: MealHistoryEntry[] 
  * - otherwise the newest event of the OTHER side(s) that the client holds. A trainee watches for coach/admin edits;
  *   a coach/admin watches for trainee edits AND for edits of another coach/admin.
  */
+export type ConflictBaseField = 'baseCoachEventId' | 'baseTraineeEventId' | 'baseOtherStaffEventId' | 'baseOwnDeviceEventId';
+
 export function conflictBasesForSave(
   actorRole: string,
   before: { history?: MealHistoryEntry[] } | undefined,
-  selfId = ''
-): Array<{ field: 'baseCoachEventId' | 'baseTraineeEventId' | 'baseOtherStaffEventId'; id: string }> {
+  selfId = '',
+  deviceId = ''
+): Array<{ field: ConflictBaseField; id: string }> {
+  // the same user's other install (or their agent): checked for every role once the client has a device id
+  const own: Array<{ field: ConflictBaseField; id: string }> = (() => {
+    if (!deviceId || !selfId) return [];
+    if (!before) return [{ field: 'baseOwnDeviceEventId', id: '' }];
+    const id = knownOwnOtherDeviceEventIdForSave(before, selfId, deviceId);
+    return id === undefined ? [] : [{ field: 'baseOwnDeviceEventId', id }];
+  })();
   if (actorRole === 'trainee') {
-    if (!before) return [{ field: 'baseCoachEventId', id: '' }];
+    if (!before) return [{ field: 'baseCoachEventId', id: '' }, ...own];
     const id = knownCoachEventIdForSave(before);
-    return id === undefined ? [] : [{ field: 'baseCoachEventId', id }];
+    return [...(id === undefined ? [] : [{ field: 'baseCoachEventId' as const, id }]), ...own];
   }
   if (!before) {
     return [
       { field: 'baseTraineeEventId', id: '' },
       { field: 'baseOtherStaffEventId', id: '' },
+      ...own,
     ];
   }
   const t = knownTraineeEventIdForSave(before);
@@ -185,6 +246,7 @@ export function conflictBasesForSave(
   return [
     ...(t === undefined ? [] : [{ field: 'baseTraineeEventId' as const, id: t }]),
     ...(o === undefined ? [] : [{ field: 'baseOtherStaffEventId' as const, id: o }]),
+    ...own,
   ];
 }
 
@@ -230,6 +292,23 @@ export function isStaleAgainstTraineeEdit(
   clientHistory?: MealHistoryEntry[]
 ): boolean {
   return isStaleAgainstEvents(newestTraineeEventId(serverHistory), serverHistory, knownTraineeEventId, clientHistory);
+}
+
+/** Any client saving over an edit the same user made on another install (or through an agent) that it has not seen. */
+export function isStaleAgainstOwnOtherDevice(
+  serverHistory: MealHistoryEntry[] | undefined,
+  knownOwnDeviceEventId: unknown,
+  clientHistory: MealHistoryEntry[] | undefined,
+  selfId: string,
+  deviceId: string
+): boolean {
+  if (!deviceId) return false;
+  return isStaleAgainstEvents(
+    newestOwnOtherDeviceEventId(serverHistory, selfId, deviceId),
+    serverHistory,
+    knownOwnDeviceEventId,
+    clientHistory
+  );
 }
 
 /** A coach/admin client saving over an edit of ANOTHER coach/admin it has not seen. */

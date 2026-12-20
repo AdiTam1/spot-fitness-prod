@@ -3,7 +3,7 @@
 import { defaultActivityTargets } from '@/lib/activityDefaults';
 import { catalogFor, isWorkoutTypeSelected } from '@/lib/workoutTypes';
 import { ResilientImage } from './ui/ResilientImage';
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { readViewState, writeViewState } from '@/lib/viewState';
 import { titleClampStyle } from './ui/titleClamp';
 import { CoachEditedMark } from './ui/CoachEditedMark';
@@ -79,6 +79,7 @@ import {
   getOrphanedLoggedSlots,
   resolveTraineeMealSlotForEditing,
 } from '@/lib/mealSlots';
+import { traineePlanForDate } from '@/lib/targetHistory';
 import { hasCompositeComponents } from '@/lib/compositeDishes';
 import { getMealChatSummary } from '@/lib/mealChat';
 import { resolveMealPhotos } from '@/lib/mealHistory';
@@ -320,7 +321,10 @@ interface TraineeMobileViewProps {
   }) => Promise<{ chatSyncStamp?: string }>;
   onMarkAllNotificationsRead?: () => Promise<void> | void;
   onMarkSingleNotificationRead?: (item: NormalizedTraineeNotification) => Promise<void> | void;
-  onLoadSpecificDate?: (dateIso: string) => Promise<void>;
+  /** Loads one day outside the 14-day window (windowed fetch + that date). Resolves true when the fetch succeeded. */
+  onLoadSpecificDate?: (dateIso: string) => Promise<boolean | void>;
+  /** Trainee calendar: load the stored days of one month (from..to) instead of the whole diary. */
+  onLoadDateRange?: (from: string, to: string) => Promise<{ ok: boolean; mealDays: number }>;
   externalOpenMealRequest?: {
     traineeId: string;
     date: string;
@@ -359,6 +363,7 @@ interface TraineeMobileViewProps {
     hasOlderLogs: boolean;
     olderLogsCount: number;
     cutoffDateIso: string;
+    oldestDateIso?: string;
   } | null;
   loadingOlderLogs?: boolean;
   onLoadOlderLogs?: () => Promise<void> | void;
@@ -402,6 +407,16 @@ function CompactMiniRing({
       />
     </svg>
   );
+}
+
+/** How long the trainee must stay on a day before the screen fetches it from before the 14-day window. */
+const OLD_DAY_LOAD_DELAY_MS = 700;
+
+/** YYYY-MM-DD shifted by whole days (UTC noon, so no DST edge). */
+function shiftIsoDays(iso: string, days: number): string {
+  const d = new Date(`${iso}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
 }
 
 export function TraineeMobileView({
@@ -449,6 +464,7 @@ export function TraineeMobileView({
   onMarkAllNotificationsRead,
   onMarkSingleNotificationRead,
   onLoadSpecificDate,
+  onLoadDateRange,
   externalOpenMealRequest,
   externalSectionRequest,
   onConsumeExternalOpenMealRequest,
@@ -468,6 +484,44 @@ export function TraineeMobileView({
   const restoredView = useRef(isCoachPreview ? null : readViewState(trainee.id, todayIso)).current;
   const [selectedDate, setSelectedDate] = useState<string>(restoredView?.date ?? todayIso);
 
+  // An old day (before the 14-day window) is fetched on its own, NOT through the full history: loading the full
+  // history switches every later poll of the session to `fullHistory=1` (Vercel FOT). One automatic attempt per day;
+  // the banner offers a retry. A day fetched without a stored log is known to be empty (`checkedOldDates`).
+  const [checkedOldDates, setCheckedOldDates] = useState<Set<string>>(() => new Set());
+  const [loadingOldDay, setLoadingOldDay] = useState<string | null>(null);
+  const attemptedOldDatesRef = useRef<Set<string>>(new Set());
+  /** Every day of from..to is now known (stored or empty): no per-day fetch for them. */
+  const markRangeKnown = useCallback((from: string, to: string) => {
+    setCheckedOldDates((prev) => {
+      const next = new Set(prev);
+      const cur = new Date(`${from}T12:00:00Z`);
+      for (let i = 0; i < 62; i++) {
+        const k = cur.toISOString().slice(0, 10);
+        if (k > to) break;
+        next.add(k);
+        attemptedOldDatesRef.current.add(k);
+        cur.setUTCDate(cur.getUTCDate() + 1);
+      }
+      return next;
+    });
+  }, []);
+  const loadOldDay = useCallback(
+    async (date: string) => {
+      if (!onLoadSpecificDate) {
+        await onLoadOlderLogs?.();
+        return;
+      }
+      attemptedOldDatesRef.current.add(date);
+      setLoadingOldDay(date);
+      try {
+        const ok = await onLoadSpecificDate(date);
+        if (ok !== false) setCheckedOldDates((prev) => new Set(prev).add(date));
+      } finally {
+        setLoadingOldDay((cur) => (cur === date ? null : cur));
+      }
+    },
+    [onLoadSpecificDate, onLoadOlderLogs]
+  );
   useEffect(() => {
     if (
       !isCoachPreview &&
@@ -475,9 +529,12 @@ export function TraineeMobileView({
       !loadingOlderLogs &&
       olderLogsInfo.cutoffDateIso &&
       selectedDate < olderLogsInfo.cutoffDateIso &&
-      !trainee.logs[selectedDate]
+      !trainee.logs[selectedDate] &&
+      !attemptedOldDatesRef.current.has(selectedDate)
     ) {
-      void onLoadOlderLogs?.();
+      // wait until the trainee stops on the day: stepping back with the arrows must not fetch every day passed
+      const timer = setTimeout(() => void loadOldDay(selectedDate), OLD_DAY_LOAD_DELAY_MS);
+      return () => clearTimeout(timer);
     }
   }, [
     isCoachPreview,
@@ -486,7 +543,7 @@ export function TraineeMobileView({
     loadingOlderLogs,
     selectedDate,
     trainee.logs,
-    onLoadOlderLogs,
+    loadOldDay,
   ]);
   const [notificationsSheetOpen, setNotificationsSheetOpen] = useState(false);
   const lastHeaderBellNonceRef = useRef(0);
@@ -528,6 +585,75 @@ export function TraineeMobileView({
     const [y, m] = todayIso.split('-').map(Number);
     return { year: y, month: m - 1 };
   });
+  // Calendar months before the sync window are loaded one at a time (onLoadDateRange), never the whole diary.
+  const [loadedMonths, setLoadedMonths] = useState<Set<string>>(() => new Set());
+  const [monthLoad, setMonthLoad] = useState<{ month: string; state: 'loading' | 'failed' } | null>(null);
+  const monthLoadingRef = useRef<string | null>(null);
+  const olderCutoff = !isCoachPreview && olderLogsInfo?.hasOlderLogs ? olderLogsInfo.cutoffDateIso || '' : '';
+  /** A month with days before the window whose stored days this client has not loaded yet. */
+  const isMonthPending = useCallback(
+    (year: number, month: number) => {
+      const prefix = `${year}-${String(month + 1).padStart(2, '0')}`;
+      return Boolean(olderCutoff) && `${prefix}-01` < olderCutoff && !loadedMonths.has(prefix);
+    },
+    [olderCutoff, loadedMonths]
+  );
+  const loadCalendarMonth = useCallback(
+    async (year: number, month: number) => {
+      if (!onLoadDateRange || !isMonthPending(year, month)) return;
+      const prefix = `${year}-${String(month + 1).padStart(2, '0')}`;
+      if (monthLoadingRef.current === prefix) return;
+      monthLoadingRef.current = prefix;
+      const from = `${prefix}-01`;
+      const last = `${prefix}-${String(new Date(year, month + 1, 0).getDate()).padStart(2, '0')}`;
+      // days from the window cutoff on are already in the sync
+      const dayBeforeCutoff = shiftIsoDays(olderCutoff, -1);
+      const to = last < olderCutoff ? last : dayBeforeCutoff;
+      setMonthLoad({ month: prefix, state: 'loading' });
+      try {
+        const { ok } = await onLoadDateRange(from, to);
+        if (ok) {
+          setLoadedMonths((prev) => new Set(prev).add(prefix));
+          markRangeKnown(from, to);
+          setMonthLoad((cur) => (cur?.month === prefix ? null : cur));
+        } else {
+          setMonthLoad({ month: prefix, state: 'failed' });
+        }
+      } catch {
+        setMonthLoad({ month: prefix, state: 'failed' });
+      } finally {
+        if (monthLoadingRef.current === prefix) monthLoadingRef.current = null;
+      }
+    },
+    [onLoadDateRange, isMonthPending, olderCutoff, markRangeKnown]
+  );
+
+  // Profile "older meals": 62 days at a time, older and older, down to the oldest stored day (never the whole diary).
+  const [profileOlderFrom, setProfileOlderFrom] = useState('');
+  const [profileOlderLoading, setProfileOlderLoading] = useState(false);
+  const olderOldest = olderCutoff ? olderLogsInfo?.oldestDateIso || '' : '';
+  const profileHasMoreOlder = Boolean(olderCutoff && olderOldest && (profileOlderFrom || olderCutoff) > olderOldest);
+  const loadOlderForProfile = useCallback(async () => {
+    if (!onLoadDateRange || !olderCutoff || !olderOldest || profileOlderLoading) return;
+    setProfileOlderLoading(true);
+    try {
+      let start = profileOlderFrom || olderCutoff;
+      // keep going while a chunk held no meal (a quiet stretch), at most a year per tap
+      for (let i = 0; i < 6 && start > olderOldest; i++) {
+        const to = shiftIsoDays(start, -1);
+        const back = shiftIsoDays(to, -61);
+        const from = back < olderOldest ? olderOldest : back;
+        const { ok, mealDays } = await onLoadDateRange(from, to);
+        if (!ok) break;
+        markRangeKnown(from, to);
+        setProfileOlderFrom(from);
+        start = from;
+        if (mealDays > 0) break;
+      }
+    } finally {
+      setProfileOlderLoading(false);
+    }
+  }, [onLoadDateRange, olderCutoff, olderOldest, profileOlderFrom, profileOlderLoading, markRangeKnown]);
   const [mobileSection, setMobileSection] = useState<
     'journal' | 'metrics' | 'profile'
   >(restoredView?.section ?? 'journal');
@@ -621,6 +747,84 @@ export function TraineeMobileView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [trainee.id, lastWeeklyCheckInId]);
 
+  type ExternalMealRequest = NonNullable<typeof externalOpenMealRequest>;
+  // A notification, an AI job or the history can ask to open a meal of any day. The drawer has no lock of its own, so
+  // the request is held while an older day's data loads (a save before that would replace meals the screen does not
+  // show) and dropped on a blocked/closed day unless it only opens the chat or the coach's edits (same rule as
+  // openMealDrawer). The day itself is still selected, so its banner explains why.
+  const deferredExternalMealRef = useRef<{ req: ExternalMealRequest; reached: boolean } | null>(null);
+  // Same rule as isCoachBlockedDay / isOutsideWindowDay / isDayDataPending below, for any date (those exist only for
+  // selectedDate and are computed after the onboarding early return, where no hook may use them).
+  const externalDayLock = (date: string) => {
+    const t = latestTraineeRef.current;
+    const coachBlocked = isDayBlockedForTrainee(date, t);
+    const outside = !isCoachPreview && !coachBlocked && !isDateActiveForTrainee(date, t, todayIso);
+    const pending =
+      !isCoachPreview &&
+      Boolean(
+        olderLogsInfo?.hasOlderLogs &&
+          olderLogsInfo.cutoffDateIso &&
+          date < olderLogsInfo.cutoffDateIso &&
+          !t.logs?.[date] &&
+          !checkedOldDates.has(date)
+      );
+    return { closed: coachBlocked || outside, pending };
+  };
+  const openExternalMeal = (req: ExternalMealRequest) => {
+    const latestT = latestTraineeRef.current;
+    const existingLog = latestT.logs?.[req.date];
+    // A chat/coach-edits request may open a locked day read-only: never write its day type (the server refuses it).
+    const reqLock = externalDayLock(req.date);
+    if (
+      !reqLock.closed &&
+      !reqLock.pending &&
+      latestT.enableWorkoutRestSplit &&
+      req.dayType &&
+      existingLog &&
+      countLoggedMealsInDay(existingLog) === 0 &&
+      (existingLog.dayType === 'rest' ? 'rest' : 'workout') !==
+        req.dayType
+    ) {
+      onUpdateDayType(
+        latestT.id,
+        req.date,
+        req.dayType
+      );
+    }
+    const { slot: targetSlot } = resolveTraineeMealSlotForEditing(
+      latestT,
+      req.mealSlotId,
+      {
+        date: req.date,
+        dayType: req.dayType,
+      }
+    );
+    setDrawerTargetDayType(req.dayType || null);
+    setExternalSavedPresetId(null);
+    setExternalFocusSavedPresetChat(false);
+    setDrawerFocusChat(Boolean(req.focusChat));
+    setDrawerAiExplanationFocus(
+      req.focusAiExplanation
+        ? { jobId: req.aiJobId, nonce: req.nonce }
+        : null
+    );
+    setDrawerFocusCoachEdits(Boolean(req.focusCoachEdits));
+    setDrawerHighlightMsgId(req.highlightMessageId || null);
+    setActiveMealSlot(targetSlot);
+    setDrawerTab(
+      req.initialTab === 'ai-clarify'
+        ? 'meal-items'
+        : req.initialTab || 'hub'
+    );
+    if (req.openAdjustWithDraft) {
+      setExternalOpenAdjustNonce(req.nonce);
+    }
+    if (req.openClarificationJobId) {
+      setExternalClarifyJobId(req.openClarificationJobId);
+    } else {
+      setExternalClarifyJobId(undefined);
+    }
+  };
   useEffect(() => {
     if (
       !externalOpenMealRequest ||
@@ -638,58 +842,36 @@ export function TraineeMobileView({
     if (Number.isFinite(cy) && Number.isFinite(cm)) {
       setCalendarCursor({ year: cy, month: cm - 1 });
     }
-    const latestT = latestTraineeRef.current;
-    const existingLog = latestT.logs?.[externalOpenMealRequest.date];
-    if (
-      latestT.enableWorkoutRestSplit &&
-      externalOpenMealRequest.dayType &&
-      existingLog &&
-      countLoggedMealsInDay(existingLog) === 0 &&
-      (existingLog.dayType === 'rest' ? 'rest' : 'workout') !==
-        externalOpenMealRequest.dayType
-    ) {
-      onUpdateDayType(
-        latestT.id,
-        externalOpenMealRequest.date,
-        externalOpenMealRequest.dayType
-      );
-    }
-    const { slot: targetSlot } = resolveTraineeMealSlotForEditing(
-      latestT,
-      externalOpenMealRequest.mealSlotId,
-      {
-        date: externalOpenMealRequest.date,
-        dayType: externalOpenMealRequest.dayType,
-      }
-    );
-    setDrawerTargetDayType(externalOpenMealRequest.dayType || null);
-    setExternalSavedPresetId(null);
-    setExternalFocusSavedPresetChat(false);
-    setDrawerFocusChat(Boolean(externalOpenMealRequest.focusChat));
-    setDrawerAiExplanationFocus(
-      externalOpenMealRequest.focusAiExplanation
-        ? { jobId: externalOpenMealRequest.aiJobId, nonce: externalOpenMealRequest.nonce }
-        : null
-    );
-    setDrawerFocusCoachEdits(Boolean(externalOpenMealRequest.focusCoachEdits));
-    setDrawerHighlightMsgId(externalOpenMealRequest.highlightMessageId || null);
-    setActiveMealSlot(targetSlot);
-    setDrawerTab(
-      externalOpenMealRequest.initialTab === 'ai-clarify'
-        ? 'meal-items'
-        : externalOpenMealRequest.initialTab || 'hub'
-    );
-    if (externalOpenMealRequest.openAdjustWithDraft) {
-      setExternalOpenAdjustNonce(externalOpenMealRequest.nonce);
-    }
-    if (externalOpenMealRequest.openClarificationJobId) {
-      setExternalClarifyJobId(externalOpenMealRequest.openClarificationJobId);
-    } else {
-      setExternalClarifyJobId(undefined);
+    const req = externalOpenMealRequest;
+    const reqLock = externalDayLock(req.date);
+    deferredExternalMealRef.current = null;
+    if (reqLock.pending) {
+      deferredExternalMealRef.current = { req, reached: false };
+    } else if (!(reqLock.closed && !req.focusChat && !req.focusCoachEdits)) {
+      openExternalMeal(req);
     }
     onConsumeExternalOpenMealRequest?.(externalOpenMealRequest.nonce);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalOpenMealRequest, trainee.id, onConsumeExternalOpenMealRequest]);
+  // A meal request held while its day loaded (see openExternalMeal): open it once the data is there, or drop it if the
+  // trainee moved to another day or the loaded day turns out closed.
+  useEffect(() => {
+    const held = deferredExternalMealRef.current;
+    if (!held) return;
+    const req = held.req;
+    if (req.date !== selectedDate) {
+      // the request's own navigation may not have rendered yet; drop only once the day was shown and left
+      if (held.reached) deferredExternalMealRef.current = null;
+      return;
+    }
+    held.reached = true;
+    const lock = externalDayLock(req.date);
+    if (lock.pending) return;
+    deferredExternalMealRef.current = null;
+    if (lock.closed && !req.focusChat && !req.focusCoachEdits) return;
+    openExternalMeal(req);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedDate, trainee.logs, trainee.blockedDates, trainee.activeDateRange, olderLogsInfo, checkedOldDates]);
 
   useEffect(() => {
     if (
@@ -724,8 +906,10 @@ export function TraineeMobileView({
       setJournalSubTab('meals');
     }
     if (externalSectionRequest.date) {
-      setSelectedDate(externalSectionRequest.date);
-      const [cy, cm] = externalSectionRequest.date.split('-').map(Number);
+      const reqDate =
+        externalSectionRequest.date > todayIso ? todayIso : externalSectionRequest.date;
+      setSelectedDate(reqDate);
+      const [cy, cm] = reqDate.split('-').map(Number);
       if (Number.isFinite(cy) && Number.isFinite(cm)) {
         setCalendarCursor({ year: cy, month: cm - 1 });
       }
@@ -891,7 +1075,32 @@ export function TraineeMobileView({
   const isObservationDay =
     (trainee.observationDates || []).includes(selectedDate) ||
     Boolean(dailyLog.isObservationDay);
-  const isBlockedDay = isDayBlockedForTrainee(selectedDate, trainee);
+  // Entry is locked when the coach blocked the day, when the day is outside the coach's window (reachable through a
+  // chart, a notification or a restored view; the server would refuse the save) or while an older day's stored data has
+  // not loaded yet: a save then would replace meals the screen does not show. The coach's preview is not locked here.
+  const isCoachBlockedDay = isDayBlockedForTrainee(selectedDate, trainee);
+  const isOutsideWindowDay =
+    !isCoachPreview && !isCoachBlockedDay && !isDateActiveForTrainee(selectedDate, trainee, todayIso);
+  const isDayDataPending =
+    !isCoachPreview &&
+    Boolean(
+      olderLogsInfo?.hasOlderLogs &&
+        olderLogsInfo.cutoffDateIso &&
+        selectedDate < olderLogsInfo.cutoffDateIso &&
+        !trainee.logs[selectedDate] &&
+        !checkedOldDates.has(selectedDate)
+    );
+  const isBlockedDay = isCoachBlockedDay || isOutsideWindowDay || isDayDataPending;
+  // The drawer still opens on such a day for the chat or the coach's edits (openMealDrawer): it is read-only then.
+  const drawerReadOnlyReason = isCoachPreview
+    ? null
+    : isCoachBlockedDay
+    ? 'היום נעול להזנה על ידי המאמן'
+    : isOutsideWindowDay
+    ? 'היום הזה סגור להזנה'
+    : isDayDataPending
+    ? 'נתוני היום עוד נטענים'
+    : null;
   const obsLockedToObservation = isTodayObservationRestricted(trainee, todayIso);
   const isWeightScheduled = isMetricScheduledForDate(trainee, 'weight', selectedDate);
   const isMeasurementsScheduled = isMetricScheduledForDate(
@@ -905,7 +1114,9 @@ export function TraineeMobileView({
     selectedDate
   );
 
-  const activeTemplate = getActiveTraineeTemplate(trainee, dailyLog.dayType);
+  // the plan in force on the selected day (coach target changes do not rewrite the past, GAPS H54)
+  const planTrainee = traineePlanForDate(trainee, selectedDate);
+  const activeTemplate = getActiveTraineeTemplate(planTrainee, dailyLog.dayType);
   const orphanedLoggedSlots = getOrphanedLoggedSlots(
     dailyLog,
     activeTemplate,
@@ -928,7 +1139,7 @@ export function TraineeMobileView({
   const isOverLimit =
     !isObservationDay &&
     dailyConsumed.calories >
-      dailyTarget.calories * (1 + trainee.tolerancePercent / 100);
+      dailyTarget.calories * (1 + planTrainee.tolerancePercent / 100);
 
   const radius = 78;
   const circumference = 2 * Math.PI * radius;
@@ -1583,7 +1794,7 @@ export function TraineeMobileView({
                     if (opt.id === curType) return;
                     const wouldOrphan = findSlotsBecomingOrphanedOnDayTypeSwitch(
                       dailyLog,
-                      trainee,
+                      planTrainee,
                       opt.id
                     );
                     if (wouldOrphan.length > 0) {
@@ -1646,11 +1857,42 @@ export function TraineeMobileView({
                 <Ban size={18} color="var(--danger-text)" style={{ flexShrink: 0 }} />
                 <div style={{ fontSize: 12 }}>
                   <div style={{ fontWeight: 800, color: 'var(--danger-text)' }}>
-                    יום חסום להזנה
+                    {isCoachBlockedDay
+                      ? 'יום חסום להזנה'
+                      : isOutsideWindowDay
+                      ? 'היום הזה סגור להזנה'
+                      : loadingOlderLogs || loadingOldDay === selectedDate
+                      ? 'טוען את נתוני היום...'
+                      : 'נתוני היום עוד לא נטענו'}
                   </div>
                   <div style={{ color: 'var(--text-2)' }}>
-                    היום הנבחר מוגדר כיום חסום — לא ניתן להזין או לערוך ארוחות, פעילות, מים או מדדים.
+                    {isCoachBlockedDay
+                      ? 'היום הנבחר מוגדר כיום חסום — לא ניתן להזין או לערוך ארוחות, פעילות, מים או מדדים.'
+                      : isOutsideWindowDay
+                      ? 'המאמן הגביל את התאריכים הפתוחים להזנה, והיום הזה מחוץ להם.'
+                      : 'ההזנה תיפתח כשההיסטוריה תיטען, כדי לא לדרוס ארוחות שכבר שמורות ביום הזה.'}
                   </div>
+                  {isDayDataPending && !loadingOlderLogs && loadingOldDay !== selectedDate && (onLoadSpecificDate || onLoadOlderLogs) && (
+                    <button
+                      type="button"
+                      onClick={() => void loadOldDay(selectedDate)}
+                      style={{
+                        marginTop: 6,
+                        height: 30,
+                        padding: '0 12px',
+                        borderRadius: 999,
+                        border: '1px solid var(--line-2)',
+                        background: 'var(--surface-2)',
+                        color: 'var(--text)',
+                        fontFamily: 'inherit',
+                        fontSize: 12,
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      נסה לטעון שוב
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -2194,9 +2436,13 @@ export function TraineeMobileView({
                       cacheKey={trainee.id}
                       traineeId={isCoachPreview ? trainee.id : undefined}
                       canSelectDate={(iso) =>
-                        !olderLogsInfo?.hasOlderLogs ||
-                        !olderLogsInfo.cutoffDateIso ||
-                        iso >= olderLogsInfo.cutoffDateIso
+                        isDateActiveForTrainee(iso, trainee, todayIso) &&
+                        // a day older than the loaded window is loaded on its own when selected (loadOldDay), except
+                        // in the coach preview, which does not load single days
+                        (!(isCoachPreview || (!onLoadSpecificDate && !onLoadOlderLogs)) ||
+                          !olderLogsInfo?.hasOlderLogs ||
+                          !olderLogsInfo.cutoffDateIso ||
+                          iso >= olderLogsInfo.cutoffDateIso)
                       }
                       onSelectDate={(iso) => {
                         setSelectedDate(iso);
@@ -3069,6 +3315,7 @@ export function TraineeMobileView({
                       todayIso={todayIso}
                       selectedDate={selectedDate}
                       onSelectDate={setSelectedDate}
+                      canSelectDate={(iso) => isDateActiveForTrainee(iso, trainee, todayIso)}
                     />
                   </>
                 );
@@ -3630,9 +3877,14 @@ export function TraineeMobileView({
               onPushPreferencesUpdated={onPushPreferencesUpdated}
               onUpdateMealShortcuts={onUpdateMealShortcuts}
               onOpenOnboarding={() => setEditingOnboarding(true)}
-              olderLogsInfo={olderLogsInfo}
-              loadingOlderLogs={loadingOlderLogs}
-              onLoadOlderLogs={onLoadOlderLogs}
+              {...(onLoadDateRange && !isCoachPreview
+                ? {
+                    olderLogsInfo: olderLogsInfo ? { ...olderLogsInfo, hasOlderLogs: profileHasMoreOlder } : olderLogsInfo,
+                    loadingOlderLogs: profileOlderLoading,
+                    onLoadOlderLogs: loadOlderForProfile,
+                    olderListFrom: profileOlderFrom,
+                  }
+                : { olderLogsInfo, loadingOlderLogs, onLoadOlderLogs })}
               onOpenMealFromHistory={async (date, mealSlotId) => {
                 if (date && !latestTraineeRef.current.logs[date] && onLoadSpecificDate) {
                   await onLoadSpecificDate(date);
@@ -3698,6 +3950,18 @@ export function TraineeMobileView({
         olderLogsInfo={olderLogsInfo}
         loadingOlderLogs={loadingOlderLogs}
         onLoadOlderLogs={onLoadOlderLogs}
+        {...(onLoadDateRange && !isCoachPreview
+          ? {
+              monthLoader: {
+                isMonthPending,
+                onLoadMonth: (y: number, m: number) => void loadCalendarMonth(y, m),
+                state:
+                  monthLoad && monthLoad.month === `${calendarCursor.year}-${String(calendarCursor.month + 1).padStart(2, '0')}`
+                    ? monthLoad.state
+                    : null,
+              },
+            }
+          : {})}
       />
 
       <WaterAmountSheet
@@ -3827,7 +4091,11 @@ export function TraineeMobileView({
           }
           const latestT = latestTraineeRef.current;
           const existingLog = latestT.logs?.[targetDate];
+          // The chat opens read-only on a locked day; its day type is never written there (the server refuses it).
+          const targetLock = externalDayLock(targetDate);
           if (
+            !targetLock.closed &&
+            !targetLock.pending &&
             latestT.enableWorkoutRestSplit &&
             dayType &&
             existingLog &&
@@ -3869,8 +4137,10 @@ export function TraineeMobileView({
           setActiveMealSlot(fallbackSlot);
           setDrawerTab('saved-meals');
         }}
-        onOpenSection={async (section, date) => {
-          if (date && !latestTraineeRef.current.logs[date] && onLoadSpecificDate) {
+        onOpenSection={async (section, rawDate) => {
+          // a plan change that starts later opens today: the journal does not show future days
+          const date = rawDate && rawDate > todayIso ? todayIso : rawDate;
+          if (date && date !== todayIso && !latestTraineeRef.current.logs[date] && onLoadSpecificDate) {
             await onLoadSpecificDate(date);
           }
           setMobileSection(section);
@@ -3961,15 +4231,15 @@ export function TraineeMobileView({
           const currentLogDayType: DayType =
             dailyLog.dayType === 'rest' ? 'rest' : 'workout';
           const effectiveDrawerDayType: DayType =
-            trainee.enableWorkoutRestSplit &&
+            planTrainee.enableWorkoutRestSplit &&
             !hasLoggedMealsInDay &&
             drawerTargetDayType
               ? drawerTargetDayType
-              : trainee.enableWorkoutRestSplit
+              : planTrainee.enableWorkoutRestSplit
               ? currentLogDayType
               : 'workout';
           const effectiveDrawerTpl = getActiveTraineeTemplate(
-            trainee,
+            planTrainee,
             effectiveDrawerDayType
           );
           const effectiveDrawerOrphans = getOrphanedLoggedSlots(
@@ -3989,6 +4259,7 @@ export function TraineeMobileView({
             base.push(activeMealSlot);
           }
           const dayTypeConflictPrompt =
+            !drawerReadOnlyReason &&
             trainee.enableWorkoutRestSplit &&
             drawerTargetDayType &&
             hasLoggedMealsInDay &&
@@ -4020,6 +4291,7 @@ export function TraineeMobileView({
           };
         })()}
         onChangeMealSlot={(slot) => setActiveMealSlot(slot)}
+        readOnlyReason={drawerReadOnlyReason}
         existingEntry={
           activeMealSlot ? dailyLog.meals[activeMealSlot.id] : undefined
         }

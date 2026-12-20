@@ -10,6 +10,8 @@ export type AgentCallContext = {
   requiredSessionVersion?: number;
   /** Personal agent token that authorised the call. */
   agentToken?: { id: string; hash: string };
+  /** The user confirmed a write more than 14 days back (from OLD_DATE_CONFIRM). Set per tool call, never stored. */
+  oldDateConfirmToken?: string;
 };
 
 export type GuardFailure = { code: 'INACTIVE' | 'REVOKED'; message: string };

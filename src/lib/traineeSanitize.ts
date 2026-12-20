@@ -1,3 +1,4 @@
+import { isDateKey, israelTodayKey, shiftDateKey, targetHistorySignature, trimTargetHistoryFrom } from '@/lib/targetHistory';
 import type {
   MealChatSummary,
   TraineeFcmTokenEntry,
@@ -46,6 +47,23 @@ export function redactWebPushSubscriptions(
   }));
 }
 
+/**
+ * Target history for a payload: only the versions that can cover the days in it and every day from the window start
+ * (default: the last 14 days). Older days the
+ * client holds keep their versions on the client (dayOnly sends each one; see mergeKnownTargetVersions).
+ */
+export function trimTargetHistoryForLogs(
+  history: TraineeProfile['targetHistory'],
+  logs: TraineeProfile['logs'] | undefined,
+  windowStartDate?: string
+): TraineeProfile['targetHistory'] {
+  const dateKeys = Object.keys(logs || {}).filter(isDateKey).sort();
+  // every day from the window start on (empty ones too) must find its version in the copy
+  const windowStart = windowStartDate && isDateKey(windowStartDate) ? windowStartDate : shiftDateKey(israelTodayKey(), -14);
+  const historyFrom = dateKeys.length > 0 && dateKeys[0] < windowStart ? dateKeys[0] : windowStart;
+  return trimTargetHistoryFrom(history, historyFrom);
+}
+
 export function sanitizeTraineeForClient(
   trainee: TraineeProfile
 ): TraineeProfile {
@@ -59,6 +77,11 @@ export function sanitizeTraineeForClient(
   } = trainee;
   return {
     ...publicFields,
+    // signature of the WHOLE stored history, so a client holding a trimmed copy can tell whether the versions it keeps
+    // for older days are still the stored ones (see mergeKnownTargetVersions)
+    ...(publicFields.targetHistory && publicFields.targetHistory.length > 0
+      ? { targetHistorySig: targetHistorySignature(publicFields.targetHistory) }
+      : {}),
     password: '',
     pendingAiJobs: normalizePendingAiJobs(publicFields.pendingAiJobs).jobs,
     fcmTokens: redactFcmTokens(publicFields.fcmTokens),
@@ -146,11 +169,14 @@ export function sanitizeTraineeForRosterList(
       })
     : base.pendingAiJobs;
 
+  const slimTargetHistory = trimTargetHistoryForLogs(base.targetHistory, slimLogs);
+
   return {
     ...base,
     logs: slimLogs,
     savedMeals: slimSavedMeals,
     pendingAiJobs: slimPendingJobs,
+    ...(base.targetHistory ? { targetHistory: slimTargetHistory } : {}),
   };
 }
 
@@ -190,13 +216,13 @@ export function buildTraineeUpdateDeltaPayload(
     return next;
   }
 
-  const delta: TraineeUpdateDeltaPayload = {
-    id: next.id,
-    name: next.name,
-    goal: next.goal,
-    currentWeight: next.currentWeight,
-    targetWeight: next.targetWeight,
-  };
+  // Scalars only when this edit changed them: a stale copy sending its old weight / goal / target would undo a
+  // change made meanwhile on another device or by the coach (the server keeps the stored value when one is absent).
+  const delta: TraineeUpdateDeltaPayload = { id: next.id };
+  if (next.name !== prev.name) delta.name = next.name;
+  if (next.goal !== prev.goal) delta.goal = next.goal;
+  if (next.currentWeight !== prev.currentWeight) delta.currentWeight = next.currentWeight;
+  if (next.targetWeight !== prev.targetWeight) delta.targetWeight = next.targetWeight;
 
   const prevLogs = prev.logs || {};
   const nextLogs = next.logs || {};
@@ -420,6 +446,8 @@ export interface OlderLogsInfo {
   hasOlderLogs: boolean;
   olderLogsCount: number;
   cutoffDateIso: string;
+  /** The oldest stored day before the cutoff ('' = none): lets the client load older days in chunks and stop there. */
+  oldestDateIso?: string;
 }
 
 /**
@@ -435,6 +463,7 @@ export function trimTraineeLogsToWindow(
   const preserveSet = new Set(preserveDates.filter(Boolean));
   const windowedLogs: TraineeProfile['logs'] = {};
   let olderLogsCount = 0;
+  let oldestDateIso = '';
 
   for (const [dateKey, dayLog] of Object.entries(rawLogs)) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
@@ -445,6 +474,7 @@ export function trimTraineeLogsToWindow(
       windowedLogs[dateKey] = dayLog;
     } else {
       olderLogsCount += 1;
+      if (!oldestDateIso || dateKey < oldestDateIso) oldestDateIso = dateKey;
     }
   }
 
@@ -457,6 +487,7 @@ export function trimTraineeLogsToWindow(
       hasOlderLogs: olderLogsCount > 0,
       olderLogsCount,
       cutoffDateIso,
+      oldestDateIso,
     },
   };
 }

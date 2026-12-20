@@ -11,7 +11,7 @@
 import { checkAgentCall } from '@/lib/mcpGuard';
 import { updateTraineeAtomic } from '@/lib/serverStore';
 import { notifyCoachesOfAgentWrite } from '@/lib/mcpCoachNotify';
-import { agentDateDenial, agentDateInputError } from '@/lib/mcpDateGuard';
+import { agentDateDenial, agentDateInputError, agentOldDateGate } from '@/lib/mcpDateGuard';
 import type { DailyLog, TraineeProfile } from '@/types/nutrition';
 
 export const WATER_CUP_ML = 250;
@@ -51,9 +51,11 @@ export type LogWaterResult =
         | 'REVOKED'
         | 'DATE_BLOCKED'
         | 'DATE_NOT_ACTIVE'
+        | 'OLD_DATE_CONFIRM'
         | 'DAILY_CAP'
         | 'IDEMPOTENCY_CONFLICT';
       message: string;
+      details?: Record<string, unknown>;
     };
 
 export async function logWaterForTrainee(
@@ -70,6 +72,8 @@ export async function logWaterForTrainee(
     date?: string;
     /** 'add' (default): add to the day's total. 'set': the day's total becomes amountMl (to fix a mistake). */
     mode?: 'add' | 'set';
+    /** The user confirmed a date more than 14 days back (token from OLD_DATE_CONFIRM). */
+    oldDateConfirmToken?: string;
   } = {}
 ): Promise<LogWaterResult> {
   const now = opts.now ?? new Date();
@@ -121,6 +125,11 @@ export async function logWaterForTrainee(
     const dateDenied = agentDateDenial(t, date, today);
     if (dateDenied) {
       outcome = { ok: false, code: dateDenied.code, message: dateDenied.message };
+      return t;
+    }
+    const old = agentOldDateGate({ traineeId, agentTokenId: opts.agentToken?.id, date, today, token: opts.oldDateConfirmToken, tool: 'log_water' });
+    if (old) {
+      outcome = { ok: false, code: old.code, message: old.message, details: old.details };
       return t;
     }
 

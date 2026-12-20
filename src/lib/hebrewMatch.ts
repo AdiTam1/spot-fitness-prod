@@ -6,8 +6,9 @@
  */
 
 const FINAL_FORMS: Record<string, string> = { ך: 'כ', ם: 'מ', ן: 'נ', ף: 'פ', ץ: 'צ' };
-// longest first; only stripped while the stem keeps at least MIN_STEM letters
-const SUFFIXES = ['יות', 'ות', 'ים', 'ית', 'ה', 'ת', 'י'];
+// longest first; only stripped while the stem keeps at least MIN_STEM letters. Matching normalizes final letters
+// first (ם -> מ), so the plural ending is listed in both forms: with only 'ים', "ביצים" never matched "ביצה".
+const SUFFIXES = ['יות', 'ות', 'ים', 'ימ', 'ית', 'ה', 'ת', 'י'];
 const MIN_STEM = 3;
 
 export function normalizeMatchText(raw: string): string {

@@ -14,6 +14,8 @@ interface WeightChartProps {
   selectedDate: string;
   /** Called when the user taps "go to this day" for an ISO-dated point. */
   onSelectDate?: (iso: string) => void;
+  /** Days the trainee may open; a point on any other day offers no jump. */
+  canSelectDate?: (iso: string) => boolean;
 }
 
 const ISO_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -45,7 +47,7 @@ function addDays(iso: string, delta: number) {
  * (value, date, change vs the previous weigh-in) and a "go to this day" action.
  * One point per date (the latest weigh-in of that date wins).
  */
-export function WeightChart({ history, target, todayIso, selectedDate, onSelectDate }: WeightChartProps) {
+export function WeightChart({ history, target, todayIso, selectedDate, onSelectDate, canSelectDate }: WeightChartProps) {
   const [range, setRange] = useState<RangeKey>('all');
   const [activeIdx, setActiveIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -214,7 +216,11 @@ export function WeightChart({ history, target, todayIso, selectedDate, onSelectD
           // "Back to today" when the user is on another day (or the point is today); otherwise jump to the point's day.
           const backToToday =
             selectedDate !== todayIso && (shown.date === selectedDate || shown.date === todayIso);
-          const jumpToPoint = !backToToday && ISO_RE.test(shown.date) && shown.date !== selectedDate;
+          const jumpToPoint =
+            !backToToday &&
+            ISO_RE.test(shown.date) &&
+            shown.date !== selectedDate &&
+            (canSelectDate ? canSelectDate(shown.date) : true);
           if (!backToToday && !jumpToPoint) return null;
           return (
             <button

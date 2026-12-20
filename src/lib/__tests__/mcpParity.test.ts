@@ -95,7 +95,7 @@ async function addFood(user: User, date?: string) {
 // Every tool and the scopes it needs. If a tool is registered under another scope the matrix below fails.
 const TOOL_SCOPES: Record<string, string[]> = {
   log_water: ['water:write'],
-  get_day: ['diary:read'], get_range_summary: ['diary:read'], get_meal_history: ['diary:read'], get_steps: ['diary:read'], get_body_overview: ['diary:read'], export_meals: ['diary:read'],
+  get_day: ['diary:read'], get_range_summary: ['diary:read'], get_meal_history: ['diary:read'], get_steps: ['diary:read'], get_body_overview: ['diary:read'], export_meals: ['diary:read'], list_logged_foods: ['diary:read'],
   search_food: ['foods:read'],
   add_food_item: ['diary:write'], log_saved_meal: ['diary:write'], remove_food_item: ['diary:write'], log_metrics: ['diary:write'], set_day_type: ['diary:write'], update_food_item: ['diary:write'], set_meal_time: ['diary:write'],
   restore_meal_history: ['diary:write'], add_cardio_session: ['diary:write'], remove_cardio_session: ['diary:write'], log_body: ['diary:write'],
@@ -227,7 +227,7 @@ describe('isolation between trainees', () => {
 });
 
 describe('dates and locked days follow the app', () => {
-  it('writes refuse future days, days older than 14, and coach-locked days', async () => {
+  it('writes refuse future days and coach-locked days; days older than 14 ask for a date confirmation', async () => {
     const x = await makeUser();
     await addFood(x);
     const locked = dayOffset(-2);
@@ -242,7 +242,7 @@ describe('dates and locked days follow the app', () => {
       ['log_metrics', { weight_kg: 80 }],
     ];
     for (const [tool, extra] of cases) {
-      for (const [label, date, re] of [['future', dayOffset(2), /INVALID_INPUT/], ['too old', dayOffset(-20), /INVALID_INPUT/], ['locked', locked, /DATE_BLOCKED/]] as const) {
+      for (const [label, date, re] of [['future', dayOffset(2), /INVALID_INPUT/], ['too old', dayOffset(-20), /OLD_DATE_CONFIRM/], ['locked', locked, /DATE_BLOCKED/]] as const) {
         const r = await call(x.token, tool, { meal_slot_id: slotId, date, idempotency_key: key(), ...extra });
         assert.ok(r.isError && re.test(r.text), `${tool} ${label}: ${r.raw.slice(0, 200)}`);
       }
@@ -314,7 +314,7 @@ describe('payload sizes (Vercel Fast Origin Transfer)', () => {
       sizes[label] = Buffer.byteLength(text);
     };
     await measure('get_day', 'get_day', {});
-    await measure('export_meals(31d)', 'export_meals', { from: dayOffset(-30), to: today() });
+    await measure('export_meals(14d)', 'export_meals', { from: dayOffset(-13), to: today() });
     await measure('get_range_summary(14d)', 'get_range_summary', { from: dayOffset(-13), to: today() });
     await measure('get_image', 'get_image', { image_id: up.data!.image_id });
     await measure('get_meal_photo', 'get_meal_photo', { meal_slot_id: slotId, index: 0 });

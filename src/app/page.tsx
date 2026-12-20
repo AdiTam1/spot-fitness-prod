@@ -1,10 +1,13 @@
 'use client';
 
+import { clearLoggedFoodsCache } from '@/lib/loggedFoodsClient';
 import { notifyAiCompleteness } from '@/lib/aiCompleteness';
 import { clearStepsHistoryCache } from '@/lib/stepsHistoryClient';
 import { applyWeighIn } from '@/lib/weightHistory';
 import { readDayStepsState, writeDayStepsState } from '@/lib/stepsOverride';
 import { conflictBasesForSave } from '@/lib/mealHistoryMerge';
+import { getClientDeviceId } from '@/lib/clientDeviceId';
+import { buildDayBase, buildFullSaveBases } from '@/lib/staleMerge';
 import { requestDecision } from '@/lib/decisionPrompt';
 import { buildConflictDialogDetail, toLiteItems, type ConflictServerDetail } from '@/lib/conflictDetail';
 import {
@@ -163,6 +166,13 @@ import {
 } from '@/lib/telemetry/clientTracker';
 import { normalizeHhMmTime } from '@/lib/numericInput';
 import {
+  applyTargetHistory,
+  israelTodayKey,
+  mergeKnownTargetVersions,
+  type TargetEffectiveFrom,
+  type TargetVersion,
+} from '@/lib/targetHistory';
+import {
   PushDeepLinkTarget,
   getAndroidPushStatus,
   hasPromptedAndroidPushBefore,
@@ -183,12 +193,24 @@ import {
   unregisterWebPushOnLogout,
 } from '@/lib/webPushClient';
 
-type ConflictEditor = 'coach' | 'trainee' | 'other_coach';
+type ConflictEditor = 'coach' | 'trainee' | 'other_coach' | 'own_device';
 function editorForConflictCode(code: string): ConflictEditor {
-  return code === 'MEAL_EDITED_BY_COACH' ? 'coach' : code === 'MEAL_EDITED_BY_OTHER_COACH' ? 'other_coach' : 'trainee';
+  return code === 'MEAL_EDITED_BY_COACH'
+    ? 'coach'
+    : code === 'MEAL_EDITED_BY_OTHER_COACH'
+    ? 'other_coach'
+    : code === 'MEAL_EDITED_ON_OTHER_DEVICE'
+    ? 'own_device'
+    : 'trainee';
 }
 function otherSideLabel(editor: ConflictEditor): string {
-  return editor === 'coach' ? 'המאמן' : editor === 'other_coach' ? 'מאמן אחר' : 'המתאמן';
+  return editor === 'coach'
+    ? 'המאמן'
+    : editor === 'other_coach'
+    ? 'מאמן אחר'
+    : editor === 'own_device'
+    ? 'מכשיר אחר שלך'
+    : 'המתאמן';
 }
 
 export default function HomePage() {
@@ -226,6 +248,7 @@ export default function HomePage() {
     hasOlderLogs: boolean;
     olderLogsCount: number;
     cutoffDateIso: string;
+    oldestDateIso?: string;
   } | null>(null);
   const [olderUnreadChatAlerts, setOlderUnreadChatAlerts] = useState<
     OlderUnreadChatAlert[]
@@ -696,7 +719,38 @@ export default function HomePage() {
     };
   }, [refreshOutboxCount, flushPendingOutboxNow]);
 
-  const fetchAuthorizedData = useCallback(async (opts?: { force?: boolean; includeDate?: string }): Promise<void> => {
+  // `fullHistory`: one fetch of the trainee's whole log (the "load older" action). Polling always stays on the 14-day
+  // window; the older days this client already holds are kept by the merge below (Vercel FOT: a full-history poll
+  // re-sent every day ever logged on each change).
+  // Trainee only: the whole stored target history (a few KB). Asked when the stored history changed while this client
+  // holds days older than the window, so those days pick up the versions that now cover them.
+  const targetHistoryFetchRef = useRef(false);
+  const refreshTraineeTargetHistory = useCallback(async (traineeId: string): Promise<void> => {
+    if (targetHistoryFetchRef.current) return;
+    targetHistoryFetchRef.current = true;
+    try {
+      const res = await fetch(`/api/data?targetHistory=1&t=${Date.now()}`, {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+      });
+      if (!res.ok) return;
+      const json = (await res.json().catch(() => null)) as { targetHistory?: TargetVersion[]; targetHistorySig?: string } | null;
+      if (!json || !Array.isArray(json.targetHistory)) return;
+      setTrainees((prev) =>
+        prev.map((t) =>
+          t.id === traineeId
+            ? { ...t, targetHistory: json.targetHistory, targetHistorySig: json.targetHistorySig || undefined }
+            : t
+        )
+      );
+    } catch {
+      // the next poll tries again
+    } finally {
+      targetHistoryFetchRef.current = false;
+    }
+  }, []);
+
+  const fetchAuthorizedData = useCallback(async (opts?: { force?: boolean; includeDate?: string; fullHistory?: boolean }): Promise<void> => {
     const includeDateParam =
       opts?.includeDate && /^\d{4}-\d{2}-\d{2}$/.test(opts.includeDate)
         ? opts.includeDate
@@ -736,7 +790,7 @@ export default function HomePage() {
       try {
         const activePreviewId = coachPreviewTraineeIdRef.current;
         const isTraineeRole = currentUserRef.current?.role === 'trainee';
-        const useWindowed = isTraineeRole && !traineeFullHistoryLoadedRef.current;
+        const useWindowed = isTraineeRole && !opts?.fullHistory;
         const previewQuery =
           activePreviewId && !isTraineeRole
             ? `&previewTraineeId=${encodeURIComponent(activePreviewId)}`
@@ -881,19 +935,47 @@ export default function HomePage() {
                 remoteData.trainees,
                 prev
               );
-              if (isTraineeRole && loadedIncludeDatesRef.current.size > 0) {
+              // A windowed answer leaves out days before its cutoff: keep the ones this client already holds (loaded
+              // one by one, or once through the "load older" action). Days inside the window always come from the server.
+              const windowCutoff =
+                remoteData.olderLogsInfo && typeof remoteData.olderLogsInfo === 'object'
+                  ? String((remoteData.olderLogsInfo as { cutoffDateIso?: string }).cutoffDateIso || '')
+                  : '';
+              const keepOlderDays = traineeFullHistoryLoadedRef.current && Boolean(windowCutoff);
+              const holdsOlderDays = loadedIncludeDatesRef.current.size > 0 || keepOlderDays;
+              if (isTraineeRole && holdsOlderDays) {
+                // the answer's target history is trimmed to its own days; a changed stored history may also change
+                // the versions of the older days this client holds, so fetch it whole once
+                const prevSelf = traineesRef.current.find((p) => p.id === actorIdAtFetch);
+                const remoteSelf = (remoteData.trainees as TraineeProfile[]).find((p) => p && p.id === actorIdAtFetch);
+                if (prevSelf && remoteSelf && (prevSelf.targetHistorySig || '') !== (remoteSelf.targetHistorySig || '')) {
+                  void refreshTraineeTargetHistory(remoteSelf.id);
+                }
+              }
+              if (isTraineeRole && holdsOlderDays) {
                 const prevById = new Map(prev.map((p) => [p.id, p]));
                 mergedRoster = mergedRoster.map((rt) => {
                   const pt = prevById.get(rt.id);
                   if (!pt) return rt;
                   let augmentedLogs: Record<string, typeof rt.logs[string]> | undefined;
-                  for (const d of loadedIncludeDatesRef.current) {
+                  const keep = (d: string) => {
                     if (!rt.logs?.[d] && pt.logs?.[d]) {
                       if (!augmentedLogs) augmentedLogs = { ...(rt.logs || {}) };
                       augmentedLogs[d] = pt.logs[d];
                     }
+                  };
+                  for (const d of loadedIncludeDatesRef.current) keep(d);
+                  if (keepOlderDays) {
+                    for (const d of Object.keys(pt.logs || {})) if (d < windowCutoff) keep(d);
                   }
-                  return augmentedLogs ? { ...rt, logs: augmentedLogs } : rt;
+                  // keep the plan versions of those older days while the stored history is the same one
+                  const mergedHistory = mergeKnownTargetVersions(
+                    rt.targetHistory,
+                    pt.targetHistory,
+                    (rt.targetHistorySig || '') === (pt.targetHistorySig || '')
+                  );
+                  const withHistory = mergedHistory !== rt.targetHistory ? { targetHistory: mergedHistory } : {};
+                  return augmentedLogs || mergedHistory !== rt.targetHistory ? { ...rt, ...withHistory, ...(augmentedLogs ? { logs: augmentedLogs } : {}) } : rt;
                 });
               }
               return freshPending.length > 0 && actorIdAtFetch
@@ -957,10 +1039,15 @@ export default function HomePage() {
             setSyncError(remoteData.dbError);
           }
           if (isTraineeRole) {
-            setOlderLogsInfo(
+            const info =
               remoteData.olderLogsInfo && typeof remoteData.olderLogsInfo === 'object'
                 ? remoteData.olderLogsInfo
-                : { hasOlderLogs: false, olderLogsCount: 0, cutoffDateIso: '' }
+                : { hasOlderLogs: false, olderLogsCount: 0, cutoffDateIso: '' };
+            // older days already loaded once (and kept by the merge): nothing more to load
+            setOlderLogsInfo(
+              traineeFullHistoryLoadedRef.current
+                ? { ...info, hasOlderLogs: false, olderLogsCount: 0 }
+                : info
             );
             if (Array.isArray(remoteData.olderUnreadChatAlerts)) {
               setOlderUnreadChatAlerts(remoteData.olderUnreadChatAlerts);
@@ -1006,7 +1093,7 @@ export default function HomePage() {
         inFlightDataFetchRef.current = null;
       }
     }
-  }, [clearAllClientSessionState, flushPendingOutboxNow]);
+  }, [clearAllClientSessionState, flushPendingOutboxNow, refreshTraineeTargetHistory]);
 
   useEffect(() => {
     fetchAuthorizedDataRef.current = fetchAuthorizedData;
@@ -1029,7 +1116,7 @@ export default function HomePage() {
     lastSyncVersionRef.current = null;
     lastSyncUserKeyRef.current = null;
     try {
-      await fetchAuthorizedData({ force: true });
+      await fetchAuthorizedData({ force: true, fullHistory: true });
       if (!lastDataFetchDiagRef.current.ok) {
         traineeFullHistoryLoadedRef.current = false;
       }
@@ -1693,7 +1780,8 @@ export default function HomePage() {
           nonce: Date.now(),
         });
       };
-      if (target.date && !matchedTrainee.logs?.[targetDate]) {
+      // today is always in the synced window: an empty today needs no extra fetch
+      if (target.date && targetDate < getLocalDateOffsetIso(0) && !matchedTrainee.logs?.[targetDate]) {
         void fetchAuthorizedData({ includeDate: targetDate }).finally(dispatchSectionOpen);
       } else {
         dispatchSectionOpen();
@@ -1979,7 +2067,8 @@ export default function HomePage() {
     mutationEpochRef.current += 1;
     setSyncingCount(activePostOpsRef.current.size);
     setSyncError(null);
-    const bodyStr = JSON.stringify(payload);
+    // every write carries this install's id (stamped by the server on the meal-history events it writes)
+    const bodyStr = JSON.stringify(payload.deviceId ? payload : { ...payload, deviceId: getClientDeviceId() });
     const payloadKB = Math.round(bodyStr.length / 1024);
     const startedAt = Date.now();
     try {
@@ -2131,7 +2220,8 @@ export default function HomePage() {
         ? conflictBasesForSave(
             actorRole,
             prevProfile.logs?.[granular.date]?.meals?.[granular.mealSlotId],
-            String(currentUser?.id || '')
+            String(currentUser?.id || ''),
+            getClientDeviceId()
           )
         : [];
 
@@ -2142,6 +2232,14 @@ export default function HomePage() {
             traineeId: granular.traineeId,
             date: granular.date,
             patch: granular.patch,
+            // what this device held before the edit: water goes in as a change, cardio sessions are merged
+            ...(() => {
+              const before = buildDayBase(prevProfile?.logs?.[granular.date]);
+              const base: Record<string, unknown> = {};
+              if ('waterCups' in granular.patch && typeof before.waterCups === 'number') base.waterCups = before.waterCups;
+              if ('cardioLog' in granular.patch && before.cardio) base.cardio = before.cardio;
+              return prevProfile?.logs?.[granular.date] && Object.keys(base).length > 0 ? { base } : {};
+            })(),
           }
         : granular.kind === 'upsert-meal-slot'
         ? {
@@ -2150,13 +2248,15 @@ export default function HomePage() {
             date: granular.date,
             mealSlotId: granular.mealSlotId,
             meal: granular.meal,
-            // lets the server detect that the OTHER side (coach <-> trainee) changed this meal after we last saw it
+            // lets the server detect that the OTHER side (coach <-> trainee), or this user's other device, changed
+            // this meal after we last saw it. The device id is stored with the queued payload: a replay keeps it.
             ...Object.fromEntries(knownEventBases.map((b) => [b.field, b.id])),
+            deviceId: getClientDeviceId(),
           }
-        : {
-            action,
-            trainee: granular.delta,
-          };
+        : (() => {
+            const bases = buildFullSaveBases(prevProfile, granular.delta);
+            return { action, trainee: granular.delta, ...(bases ? { bases } : {}) };
+          })();
 
     const idemKey = isGranularOutboxEligible ? generateOutboxItemId() : '';
     const granularDate = granular.kind === 'full-delta' ? '' : granular.date;
@@ -2268,7 +2368,8 @@ export default function HomePage() {
       if (
         conflict?.code === 'MEAL_EDITED_BY_COACH' ||
         conflict?.code === 'MEAL_EDITED_BY_TRAINEE' ||
-        conflict?.code === 'MEAL_EDITED_BY_OTHER_COACH'
+        conflict?.code === 'MEAL_EDITED_BY_OTHER_COACH' ||
+        conflict?.code === 'MEAL_EDITED_ON_OTHER_DEVICE'
       ) {
         const decisionKey = coachConflictKey(
           granular.traineeId,
@@ -2550,6 +2651,7 @@ export default function HomePage() {
     setDeadLetterOutboxCount(0);
     void clearOfflineOutbox();
     clearStepsHistoryCache();
+    clearLoggedFoodsCache();
     try {
       await Promise.all([
         configureBackgroundStepsSync({
@@ -3980,11 +4082,113 @@ export default function HomePage() {
   );
 
   const handleLoadSpecificDate = useCallback(
-    async (dateIso: string) => {
-      if (!dateIso || !/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return;
-      await fetchAuthorizedData({ includeDate: dateIso });
+    async (dateIso: string): Promise<boolean> => {
+      if (!dateIso || !/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return false;
+      const me = currentUserRef.current;
+      if (me?.role !== 'trainee') {
+        await fetchAuthorizedData({ includeDate: dateIso });
+        return lastDataFetchDiagRef.current.ok;
+      }
+      // A trainee asks for that ONE day only (not the 14-day window again); polls keep it (loadedIncludeDatesRef).
+      loadedIncludeDatesRef.current.add(dateIso);
+      try {
+        const res = await fetch(`/api/data?dayOnly=${encodeURIComponent(dateIso)}&t=${Date.now()}`, {
+          cache: 'no-store',
+          headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+        });
+        if (res.status === 401 || res.status === 403) {
+          // the normal sync path owns session / account rejections
+          await fetchAuthorizedData({ force: true });
+          return false;
+        }
+        if (!res.ok) return false;
+        const json = (await res.json()) as {
+          date?: string;
+          dayLog?: TraineeProfile['logs'][string] | null;
+          targetVersion?: TargetVersion | null;
+          targetHistorySig?: string;
+        };
+        const dayLog = json.dayLog;
+        const heldSig = traineesRef.current.find((t) => t.id === me.id)?.targetHistorySig || '';
+        const sameHistory = (json.targetHistorySig || '') === heldSig;
+        if (json.date === dateIso && (dayLog || (sameHistory && json.targetVersion))) {
+          setTrainees((prev) =>
+            prev.map((t) => {
+              if (t.id !== me.id) return t;
+              const withDay = dayLog && !t.logs?.[dateIso] ? { logs: { ...(t.logs || {}), [dateIso]: dayLog } } : {};
+              // the version in force that day, so the old day shows its own targets (null = the live plan)
+              const withVersion =
+                sameHistory && json.targetVersion
+                  ? { targetHistory: mergeKnownTargetVersions([json.targetVersion], t.targetHistory, true) }
+                  : {};
+              return { ...t, ...withDay, ...withVersion };
+            })
+          );
+        }
+        if (json.date === dateIso && !sameHistory) void refreshTraineeTargetHistory(me.id);
+        return json.date === dateIso;
+      } catch {
+        return false;
+      }
     },
-    [fetchAuthorizedData]
+    [fetchAuthorizedData, refreshTraineeTargetHistory]
+  );
+
+  /**
+   * Trainee calendar: the stored days of ONE month (`?rangeFrom&rangeTo`), instead of the whole diary. The days are
+   * kept across polls like single old days (loadedIncludeDatesRef), with the plan versions in force over the month.
+   * `ok` false when the range could not be loaded (the caller offers a retry); `mealDays` = stored days with meals.
+   */
+  const handleLoadTraineeDateRange = useCallback(
+    async (from: string, to: string): Promise<{ ok: boolean; mealDays: number }> => {
+      const fail = { ok: false, mealDays: 0 };
+      const me = currentUserRef.current;
+      if (me?.role !== 'trainee' || !/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) return fail;
+      try {
+        const res = await fetch(
+          `/api/data?rangeFrom=${encodeURIComponent(from)}&rangeTo=${encodeURIComponent(to)}&t=${Date.now()}`,
+          { cache: 'no-store', headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' } }
+        );
+        if (res.status === 401 || res.status === 403) {
+          await fetchAuthorizedData({ force: true });
+          return fail;
+        }
+        if (!res.ok) return fail;
+        const json = (await res.json()) as {
+          from?: string;
+          to?: string;
+          logs?: TraineeProfile['logs'];
+          targetVersions?: TargetVersion[];
+          targetHistorySig?: string;
+        };
+        if (json.from !== from || json.to !== to) return fail;
+        const logs = json.logs && typeof json.logs === 'object' ? json.logs : {};
+        for (const d of Object.keys(logs)) loadedIncludeDatesRef.current.add(d);
+        const heldSig = traineesRef.current.find((t) => t.id === me.id)?.targetHistorySig || '';
+        const sameHistory = (json.targetHistorySig || '') === heldSig;
+        const versions = Array.isArray(json.targetVersions) ? json.targetVersions : [];
+        setTrainees((prev) =>
+          prev.map((t) => {
+            if (t.id !== me.id) return t;
+            let nextLogs = t.logs;
+            for (const [d, dayLog] of Object.entries(logs)) {
+              if (dayLog && !nextLogs?.[d]) nextLogs = { ...(nextLogs || {}), [d]: dayLog };
+            }
+            const withVersions =
+              sameHistory && versions.length > 0
+                ? { targetHistory: mergeKnownTargetVersions(versions, t.targetHistory, true) }
+                : {};
+            return nextLogs === t.logs && !('targetHistory' in withVersions) ? t : { ...t, logs: nextLogs, ...withVersions };
+          })
+        );
+        if (!sameHistory) void refreshTraineeTargetHistory(me.id);
+        const mealDays = Object.values(logs).filter((d) => d && Object.keys(d.meals || {}).length > 0).length;
+        return { ok: true, mealDays };
+      } catch {
+        return fail;
+      }
+    },
+    [fetchAuthorizedData, refreshTraineeTargetHistory]
   );
 
   // סנכרון משימות AI פתוחות ב-localStorage וניקוי אוטומטי כשמשימות הסתיימו בשרת
@@ -5166,6 +5370,7 @@ export default function HomePage() {
           traineeId: string;
           workoutTemplate?: NutritionTemplate;
           restTemplate?: NutritionTemplate;
+          targetHistory?: TraineeProfile['targetHistory'];
         }>)
       : [];
     if (syncedPlansDelta.length > 0) {
@@ -5178,6 +5383,7 @@ export default function HomePage() {
             ...t,
             ...(delta.workoutTemplate ? { workoutTemplate: delta.workoutTemplate } : {}),
             ...(delta.restTemplate ? { restTemplate: delta.restTemplate } : {}),
+            ...(Array.isArray(delta.targetHistory) ? { targetHistory: delta.targetHistory } : {}),
           };
         })
       );
@@ -5280,6 +5486,8 @@ export default function HomePage() {
       sourceTemplateId?: string;
       expectedBaseHash?: string;
       forceOverwrite?: boolean;
+      /** First day the new targets apply (YYYY-MM-DD or 'all'); default today. */
+      effectiveFrom?: TargetEffectiveFrom;
     }
   ): Promise<{
     error?: string;
@@ -5311,10 +5519,13 @@ export default function HomePage() {
       customizedAfterAssign: !isLibraryAssign,
     };
 
+    // 'record': apply the dated-history rule locally (optimistic); 'keep': leave the history as is;
+    // an array: the server's history after the save
     const applyLocalPlanState = (
       tplToStore: NutritionTemplate,
       tolToStore: number,
-      splitOverride?: boolean
+      splitOverride?: boolean,
+      historyMode: 'record' | 'keep' | NonNullable<TraineeProfile['targetHistory']> = 'record'
     ) => {
       setTrainees((prev) =>
         prev.map((t) => {
@@ -5329,7 +5540,7 @@ export default function HomePage() {
                   ) as NutritionTemplate,
                 }
               : {};
-          return {
+          const nextTrainee: TraineeProfile = {
             ...t,
             tolerancePercent: tolToStore,
             ...(splitOverride !== undefined
@@ -5339,6 +5550,9 @@ export default function HomePage() {
               ? { workoutTemplate: tplToStore, ...mirrorRest }
               : { restTemplate: tplToStore }),
           };
+          if (Array.isArray(historyMode)) return { ...nextTrainee, targetHistory: historyMode };
+          if (historyMode === 'keep') return nextTrainee;
+          return applyTargetHistory(t, nextTrainee, opts?.effectiveFrom, israelTodayKey());
         })
       );
     };
@@ -5364,6 +5578,7 @@ export default function HomePage() {
       ...(resolvedSourceId ? { sourceTemplateId: resolvedSourceId } : {}),
       ...(opts?.expectedBaseHash ? { expectedBaseHash: opts.expectedBaseHash } : {}),
       ...(opts?.forceOverwrite ? { forceOverwrite: true } : {}),
+      ...(opts?.effectiveFrom ? { effectiveFrom: opts.effectiveFrom } : {}),
     });
     if (!res || !res.ok) {
       if (res && res.status === 409) {
@@ -5376,10 +5591,13 @@ export default function HomePage() {
             }
           | undefined;
         if (errJson?.conflict && latestPlan?.template) {
+          traineesRef.current = prevTrainees;
+          setTrainees(prevTrainees);
           applyLocalPlanState(
             latestPlan.template,
             latestPlan.tolerancePercent,
-            latestPlan.enableWorkoutRestSplit
+            latestPlan.enableWorkoutRestSplit,
+            'keep'
           );
           return {
             error:
@@ -5409,7 +5627,10 @@ export default function HomePage() {
         serverTol,
         typeof json.enableWorkoutRestSplit === 'boolean'
           ? json.enableWorkoutRestSplit
-          : enableWorkoutRestSplitOpt
+          : enableWorkoutRestSplitOpt,
+        Array.isArray(json.targetHistory)
+          ? (json.targetHistory as NonNullable<TraineeProfile['targetHistory']>)
+          : 'keep'
       );
       return {
         template: json.template as NutritionTemplate,
@@ -5714,7 +5935,7 @@ export default function HomePage() {
                   ) as NutritionTemplate,
                 }
               : {};
-          return {
+          const nextTrainee: TraineeProfile = {
             ...t,
             ...(typeof json.appliedTolerancePercent === 'number'
               ? { tolerancePercent: json.appliedTolerancePercent }
@@ -5726,6 +5947,8 @@ export default function HomePage() {
               ? { workoutTemplate: cloned, ...mirrorRest }
               : { restTemplate: cloned }),
           };
+          // same rule as the server: the new targets apply from today, past days keep theirs
+          return applyTargetHistory(t, nextTrainee, undefined, israelTodayKey());
         })
       );
     } else {
@@ -6647,6 +6870,7 @@ export default function HomePage() {
             onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
             onMarkSingleNotificationRead={handleMarkSingleNotificationRead}
             onLoadSpecificDate={handleLoadSpecificDate}
+            onLoadDateRange={handleLoadTraineeDateRange}
           />
         ) : (currentUser.role === 'admin' || currentUser.role === 'coach') &&
           coachPreviewTraineeId &&

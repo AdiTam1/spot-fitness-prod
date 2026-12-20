@@ -508,6 +508,11 @@ export interface MealHistoryEntry {
   /** A lite copy from the windowed sync: snapshot / details left out (see mealHistoryLite.ts). Never stored. */
   lite?: boolean;
   mealTimeSnapshot?: string;
+  /**
+   * Which install wrote the event (a random id kept in the browser's localStorage; 'agent' for MCP writes).
+   * Lets a save from one device detect an edit made on the same user's OTHER device after it last synced.
+   */
+  deviceId?: string;
 }
 
 export interface CoachDeletedItemNotice {
@@ -832,6 +837,8 @@ export interface CoachOnboardingData {
   defaultCountObservationInStats: boolean;
   defaultTolerancePercent: number;
   defaultWaterGoal: number;
+  /** New trainees start with the past limited to defaultActivePastDays days. Off = open past. */
+  defaultLimitPast?: boolean;
   defaultActivePastDays?: number;
   defaultActiveFutureDays?: number;
   defaultRestrictNonObsOnObsDays?: boolean;
@@ -1001,7 +1008,9 @@ export type MealCardShortcutId =
   | 'favorites';
 
 export interface TraineeActiveDateRange {
-  pastDays?: number; // כמה ימים אחורה מהיום (ברירת מחדל: 1)
+  /** The coach limited logging to the last `pastDays` days. Off (absent) = the past is open, back to `startDate` if set. */
+  limitPast?: boolean;
+  pastDays?: number; // number of days back, applied only when limitPast is true
   futureDays?: number; // כמה ימים קדימה מהיום (ברירת מחדל: 0)
   startDate?: string; // אופציונלי YYYY-MM-DD
   endDate?: string; // אופציונלי YYYY-MM-DD
@@ -1275,6 +1284,8 @@ export interface TraineePushHistoryEntry {
   readAt?: string;
   sourceChatKey?: string;
   sourceAlertId?: string;
+  /** Written to the inbox only: the trainee had no push target or turned these pushes off. */
+  inboxOnly?: boolean;
 }
 
 export type CoachAlertEventKey = 'meals' | 'weight' | 'workouts' | 'water';
@@ -1333,6 +1344,10 @@ export interface TraineeProfile {
   restrictToObservationDaysWhenTodayIsObservation?: boolean; // אם היום יום תשקיף בארץ, ננעל את הניווט אצל המתאמן לימי תשקיף בלבד
   countObservationInStats?: boolean; // בחירת מאמן בקליק אם ימי תשקיף נספרים בחישוב היעדים או לא
   activeDateRange?: TraineeActiveDateRange; // חלון התאריכים הפעילים לניווט המתאמן (מוגדר כברירת מחדל ע"י המאמן או אישית)
+  /** Dated history of nutrition targets; the live plan is in force after the last entry (src/lib/targetHistory.ts). */
+  targetHistory?: import('@/lib/targetHistory').TargetVersion[];
+  /** Transport only (never stored): signature of the whole stored history, sent with the trimmed copy. */
+  targetHistorySig?: string;
   metricsSchedule?: TraineeMetricsScheduleConfig; // תזמון פתיחה נפרד לצ'ק-אין שבועי, שקילה והיקפי גוף ע"י המאמן
   mealCardShortcuts?: MealCardShortcutId[]; // עד 2 קיצורי דרך מותאמים בכרטיסיית הארוחה
   savedMeals?: SavedMealPreset[]; // ספריית ארוחות שמורות (מועדפים, נעיצה, פופולריות, התאמת AI, שאלות למאמן)

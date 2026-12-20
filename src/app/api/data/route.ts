@@ -43,6 +43,7 @@ import {
   getServerMetaAndCoachesState,
   getSingleCoachFromServer,
   getSingleTraineeFromServer,
+  getSingleTraineeWindowFromServer,
   getSingleTraineeOutcomeFromServer,
   getTemplatesOnlyOnServer,
   getTraineeIdsForCoachOnServer,
@@ -57,11 +58,13 @@ import {
   sanitizeCoachPushSettingsForClient,
   sanitizeTraineeForClient,
   sanitizeTraineeForRosterList,
+  trimTargetHistoryForLogs,
   trimTraineeLogsToWindow,
   updateServerMetaState,
   updateTraineeAtomic,
   getTraineeAiContextFromServer,
 } from '@/lib/serverStore';
+import { israelTodayKey, normalizeTargetEffectiveFrom, targetHistorySignature, targetVersionForDate, type TargetVersion } from '@/lib/targetHistory';
 import { liteTraineeHistories } from '@/lib/mealHistoryLite';
 import {
   applyPromotedOptionToTraineeTemplates,
@@ -79,16 +82,19 @@ import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
 import { DEFAULT_WORKOUT_TYPES, catalogFor, dedupeWorkoutTypes, mergeWorkoutCatalog, stampRenamedWorkoutLogs, stampWorkoutLog } from '@/lib/workoutTypes';
 import { applyStepsPatch, mergeDayStepsForFullSave, STEPS_FIELDS } from '@/lib/stepsOverride';
 import { guardMeasurementsHistory, guardWeeklyCheckIns, guardWeightHistory, revertDisallowedTraineeLogChanges, stampWorkoutTypeIds, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
+import { shouldNotifyTraineeCoachMealChange } from '@/lib/pushDispatcher';
 import {
-  buildPlanMealChangeSummary,
+  buildPlanChangeNotice,
   detectCoachChangedLoggedMeals,
-  detectCoachChangedPlanMeals,
   dispatchCoachMealChangePushes,
+  planNoticePushItem,
+  prependTraineePushHistory,
   type CoachMealPushDispatchItem,
+  type PlanChangeNotice,
 } from '@/lib/traineeMealPushNotifier';
 import { DEFAULT_TEMPLATES, getTodayIso } from '@/data/israeliFoodCatalog';
 import { filterUnacceptedSuggestedExtras, recalculateParentDish } from '@/lib/compositeDishes';
-import { sanitizeMetricsScheduleConfig } from '@/lib/dateUtils';
+import { mergeTraineeActiveDateRange, sanitizeMetricsScheduleConfig } from '@/lib/dateUtils';
 import { normalizePendingAiJobs } from '@/lib/aiJobs';
 import {
   hasTraineeInlineBase64,
@@ -98,6 +104,7 @@ import {
 } from '@/lib/mediaOffload';
 import {
   appendMealHistoryEntry,
+  sanitizeDeviceId,
   buildConflictHistoryEvent,
   prependHistoryEvent,
   applyCoachDiffToMeal,
@@ -117,16 +124,19 @@ import { MAX_RECIPE_YIELD_GRAMS } from '@/lib/itemLimits';
 import { sanitizeTraineeOnboarding } from '@/lib/traineeOnboardingSanitize';
 import { MAX_MEALS_PER_DAY, filterTraineePhotoUrls, guardItemCoachMarks, guardMealTime, guardPhotoStore, isAllowedTraineePhotoUrl } from '@/lib/traineeMealGuard';
 import { appendOverrideEvents, reconcileIncomingLogs } from '@/lib/staleLogsGuard';
+import { applyFullSaveBases, mergeCardioSessions, mergeCounter, readBaseSigs } from '@/lib/staleMerge';
 import { sortIsoWeighIns } from '@/lib/weightHistory';
 import { sanitizeCustomUnits, sanitizeServingTools } from '@/lib/servingToolsSanitize';
 import { buildServerConflictDetail, toLiteItems, type ConflictServerDetail } from '@/lib/conflictDetail';
 import {
   isStaleAgainstCoachEdit,
   isStaleAgainstOtherStaffEdit,
+  isStaleAgainstOwnOtherDevice,
   isStaleAgainstTraineeEdit,
   mergeHistoryLists,
   newestNonTraineeEventId,
   newestOtherStaffEventId,
+  newestOwnOtherDeviceEventId,
   newestTraineeEventId,
   sanitizeTraineeClientHistory,
 } from '@/lib/mealHistoryMerge';
@@ -223,7 +233,11 @@ async function requireAccessibleTraineeForCoach(
   return { ok: true, trainee: outcome.trainee };
 }
 
-type MealConflictCode = 'MEAL_EDITED_BY_COACH' | 'MEAL_EDITED_BY_TRAINEE' | 'MEAL_EDITED_BY_OTHER_COACH';
+type MealConflictCode =
+  | 'MEAL_EDITED_BY_COACH'
+  | 'MEAL_EDITED_BY_TRAINEE'
+  | 'MEAL_EDITED_BY_OTHER_COACH'
+  | 'MEAL_EDITED_ON_OTHER_DEVICE';
 
 async function runBatched<T>(
   items: T[],
@@ -315,7 +329,8 @@ function recordTraineeMealDiffsToHistory(
   existingLogs: Record<string, DailyLog>,
   nextLogs: Record<string, DailyLog>,
   actorId: string,
-  actorName: string
+  actorName: string,
+  deviceId = ''
 ): Record<string, DailyLog> {
   const out = { ...nextLogs };
   const allDates = new Set([
@@ -346,6 +361,7 @@ function recordTraineeMealDiffsToHistory(
       const cleanClientHist = sanitizeTraineeClientHistory(nextMeal?.history, prevMeal?.history, {
         id: actorId,
         name: actorName,
+        deviceId,
       });
       const mergedHist = mergeHistoryLists(prevMeal?.history, cleanClientHist);
       // judged on the cleaned list: an event the sanitizer dropped must not suppress the server's own diff event
@@ -485,6 +501,7 @@ function recordTraineeMealDiffsToHistory(
             actorId,
             actorName,
             actorRole: 'trainee',
+            deviceId,
             prevMealTime: prevMeal?.mealTime,
             nextMealTime: nextMeal?.mealTime,
           }
@@ -689,28 +706,6 @@ function sanitizeMealShortcuts(raw: unknown): MealCardShortcutId[] | undefined {
     if (cleaned.length >= 2) break;
   }
   return cleaned;
-}
-
-function sanitizeActiveDateRange(raw: unknown): TraineeActiveDateRange | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const obj = raw as TraineeActiveDateRange;
-  const pastDays =
-    obj.pastDays !== undefined
-      ? Math.max(0, Math.min(365, Math.round(Number(obj.pastDays) || 0)))
-      : 1;
-  const futureDays =
-    obj.futureDays !== undefined
-      ? Math.max(0, Math.min(180, Math.round(Number(obj.futureDays) || 0)))
-      : 0;
-  const startDate =
-    typeof obj.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.startDate.trim())
-      ? obj.startDate.trim()
-      : undefined;
-  const endDate =
-    typeof obj.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.endDate.trim())
-      ? obj.endDate.trim()
-      : undefined;
-  return { pastDays, futureDays, startDate, endDate };
 }
 
 function sanitizeQuickChips(
@@ -1004,6 +999,123 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
 
   // 1. מתאמן מחובר: מקבל אך ורק את הפרופיל של עצמו + צ'יפים קבוצתיים/כלליים לקונטקסט AI
   if (session.role === 'trainee') {
+    // `?dayOnly=YYYY-MM-DD`: ONE stored day, nothing else (the trainee opened a day before the 14-day window).
+    // Reads only that day's log and answers ~1 day of bytes instead of the whole window + profile (Vercel FOT).
+    // `?targetHistory=1`: the whole stored target history (a few KB at most). Asked only when the history changed while
+    // the client holds days older than the window (their versions may have changed).
+    if (searchParams.has('targetHistory')) {
+      ctx.setActionName('trainee_target_history');
+      const today = getTodayIso();
+      let histProfile: TraineeProfile | null = null;
+      try {
+        histProfile = await getSingleTraineeWindowFromServer(session.id, today, today);
+      } catch {
+        histProfile = null;
+      }
+      if (!histProfile) {
+        return NextResponse.json({ error: 'תקלה זמנית — נסה שוב בעוד רגע', transient: true }, { status: 503, headers: { 'Cache-Control': 'no-store, max-age=0' } });
+      }
+      const history = histProfile.targetHistory || [];
+      return NextResponse.json(
+        { targetHistory: history, targetHistorySig: targetHistorySignature(history) },
+        { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+      );
+    }
+    // `?rangeFrom=YYYY-MM-DD&rangeTo=YYYY-MM-DD`: the stored days of one calendar month (at most 62 days), nothing else.
+    // The calendar asks for the month on screen instead of the whole diary (Vercel FOT). Reads only those days.
+    if (searchParams.has('rangeFrom') || searchParams.has('rangeTo')) {
+      ctx.setActionName('trainee_day_range');
+      const from = sanitizeText(searchParams.get('rangeFrom') || '', 12);
+      const to = sanitizeText(searchParams.get('rangeTo') || '', 12);
+      const isKey = (k: string) => /^\d{4}-\d{2}-\d{2}$/.test(k);
+      const spanDays = isKey(from) && isKey(to) ? (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000 : NaN;
+      if (!Number.isFinite(spanDays) || spanDays < 0 || spanDays > 61) {
+        return NextResponse.json({ error: 'טווח תאריכים לא תקין' }, { status: 400 });
+      }
+      let rangeProfile: TraineeProfile | null = null;
+      try {
+        rangeProfile = await getSingleTraineeWindowFromServer(session.id, from, to);
+      } catch {
+        rangeProfile = null;
+      }
+      if (!rangeProfile) {
+        ctx.setErrorCode('PROFILE_LOAD_FAILED', 'טעינת החודש מהשרת נכשלה זמנית');
+        return NextResponse.json(
+          { error: 'תקלה זמנית בטעינת החודש — נסה שוב בעוד רגע', transient: true },
+          { status: 503, headers: { 'Cache-Control': 'no-store, max-age=0' } }
+        );
+      }
+      if (rangeProfile.status !== 'active') {
+        ctx.setErrorCode('ACCOUNT_BLOCKED', 'החשבון אינו פעיל');
+        const res = NextResponse.json(
+          { error: 'החשבון אינו פעיל', code: 'ACCOUNT_BLOCKED' },
+          { status: 403, headers: { 'Cache-Control': 'no-store, max-age=0' } }
+        );
+        return clearSessionCookie(res);
+      }
+      const clean = sanitizeTraineeForClient(rangeProfile);
+      const logs: TraineeProfile['logs'] = {};
+      for (const [k, v] of Object.entries(clean.logs || {})) if (isKey(k) && k >= from && k <= to && v) logs[k] = v;
+      // the plan versions in force over the range (an empty list = the live plan everywhere in it)
+      const versions: TargetVersion[] = [];
+      for (const v of rangeProfile.targetHistory || []) {
+        if (v.until < from) continue;
+        versions.push(v);
+        if (v.until >= to) break;
+      }
+      const body = JSON.stringify({ from, to, logs, targetVersions: versions, targetHistorySig: targetHistorySignature(rangeProfile.targetHistory) });
+      const payloadKB = Math.round((Buffer.byteLength(body) / 1024) * 10) / 10;
+      ctx.setAiUsage({ diag: { authMs, payloadKB, windowScope: `range:${from}:${to}` } });
+      return new NextResponse(body, {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store, max-age=0', 'x-spot-payload-kb': String(payloadKB) },
+      });
+    }
+    const dayOnly = sanitizeText(searchParams.get('dayOnly') || '', 12);
+    if (searchParams.has('dayOnly')) {
+      ctx.setActionName('trainee_day_only');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dayOnly)) {
+        return NextResponse.json({ error: 'תאריך לא תקין' }, { status: 400 });
+      }
+      let dayProfile: TraineeProfile | null = null;
+      try {
+        dayProfile = await getSingleTraineeWindowFromServer(session.id, dayOnly, dayOnly);
+      } catch {
+        dayProfile = null;
+      }
+      if (!dayProfile) {
+        ctx.setErrorCode('PROFILE_LOAD_FAILED', 'טעינת היום מהשרת נכשלה זמנית');
+        return NextResponse.json(
+          { error: 'תקלה זמנית בטעינת היום — נסה שוב בעוד רגע', transient: true },
+          { status: 503, headers: { 'Cache-Control': 'no-store, max-age=0' } }
+        );
+      }
+      if (dayProfile.status !== 'active') {
+        ctx.setErrorCode('ACCOUNT_BLOCKED', 'החשבון אינו פעיל');
+        const res = NextResponse.json(
+          { error: 'החשבון אינו פעיל', code: 'ACCOUNT_BLOCKED' },
+          { status: 403, headers: { 'Cache-Control': 'no-store, max-age=0' } }
+        );
+        return clearSessionCookie(res);
+      }
+      const dayLog = sanitizeTraineeForClient(dayProfile).logs?.[dayOnly] ?? null;
+      // the plan version in force that day (null = the live plan), so an old day shows its own targets; the client
+      // adds it to the versions it holds while the signature matches
+      const body = JSON.stringify({
+        date: dayOnly,
+        dayLog,
+        targetVersion: targetVersionForDate(dayProfile, dayOnly),
+        targetHistorySig: targetHistorySignature(dayProfile.targetHistory),
+      });
+      const payloadKB = Math.round((Buffer.byteLength(body) / 1024) * 10) / 10;
+      ctx.setAiUsage({ diag: { authMs, payloadKB, windowScope: `day:${dayOnly}` } });
+      return new NextResponse(body, {
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store, max-age=0',
+          'x-spot-payload-kb': String(payloadKB),
+        },
+      });
+    }
     const hasWindowParam = searchParams.has('windowDays');
     const rawWindowDays = Number(searchParams.get('windowDays') || 0);
     const fullHistoryReq = searchParams.get('fullHistory') === '1';
@@ -1139,7 +1251,10 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
         cutoffDateIso,
         preserveDates
       );
-      clientProfile = trimmed.trainee;
+      clientProfile = trimmed.trainee.targetHistory
+        ? // the history was cut for the whole diary above; cut it again for the days actually sent (FOT)
+          { ...trimmed.trainee, targetHistory: trimTargetHistoryForLogs(myProfile.targetHistory, trimmed.trainee.logs, cutoffDateIso) }
+        : trimmed.trainee;
       olderLogsInfo = trimmed.olderLogsInfo;
     }
     // Meal histories go lite: the meal page loads one meal's full history when it opens (?mealHistory=1).
@@ -2644,6 +2759,7 @@ async function handleDataPost(
           actorId: session.id,
           actorName: t.name,
           actorRole: 'trainee',
+          deviceId: sanitizeDeviceId((body as { deviceId?: unknown }).deviceId),
           summary: `שחזור פריט שנמחק ע"י מאמן: ${cleanRestored.name}`,
         });
 
@@ -2753,6 +2869,7 @@ async function handleDataPost(
           actorId: session.id,
           actorName: session.role === 'trainee' ? t.name : session.name,
           actorRole: session.role,
+          deviceId: sanitizeDeviceId((body as { deviceId?: unknown }).deviceId),
           prevMealTime: meal.mealTime,
           nextMealTime: restoredMealTime,
           summary:
@@ -2829,6 +2946,9 @@ async function handleDataPost(
       if (!rawPatch) {
         return NextResponse.json({ error: 'חסרים נתוני עדכון ליום' }, { status: 400 });
       }
+      // what the client held before the edit: water is applied as a change, cardio sessions are merged
+      const patchBase =
+        body.base && typeof body.base === 'object' ? (body.base as Record<string, unknown>) : {};
 
       if (session.role === 'trainee') {
         const selfOutcome = await getSingleTraineeOutcomeFromServer(session.id);
@@ -2911,10 +3031,11 @@ async function handleDataPost(
         }
         if ('waterCups' in rawPatch && rawPatch.waterCups !== null) {
           // 2 decimals: the trainee can log free amounts in ml (ml / 250 per cup)
-          nextDay.waterCups =
+          const incomingCups =
             Math.round(
               sanitizeNumber(rawPatch.waterCups, 0, 50, curDay.waterCups || 0) * 100
             ) / 100;
+          nextDay.waterCups = mergeCounter(curDay.waterCups, incomingCups, patchBase.waterCups, 0, 50);
         }
         // The daily water goal is not a trainee setting either (no trainee screen edits it).
         if ('waterGoal' in rawPatch && rawPatch.waterGoal !== null && session.role !== 'trainee') {
@@ -2982,7 +3103,9 @@ async function handleDataPost(
           } else if ('sessions' in rawCl) {
             // Current format: sessions[] is the source of truth; completed / mode /
             // durationMinutes are derived here and never trusted from the client.
-            nextDay.cardioLog = buildCardioLog(rawCl.sessions);
+            nextDay.cardioLog = buildCardioLog(
+              mergeCardioSessions(curDay, rawCl.sessions, readBaseSigs(patchBase.cardio))
+            );
           } else {
             // Legacy single-entry format (stale PWA clients still sending the old shape).
             const existingSessions = Array.isArray(curDay.cardioLog?.sessions)
@@ -3123,6 +3246,9 @@ async function handleDataPost(
       const knownCoachEventId = (body as { baseCoachEventId?: unknown }).baseCoachEventId;
       const knownTraineeEventId = (body as { baseTraineeEventId?: unknown }).baseTraineeEventId;
       const knownOtherStaffEventId = (body as { baseOtherStaffEventId?: unknown }).baseOtherStaffEventId;
+      // the sending install, and the newest edit of the same user's OTHER install it had seen (see staleness below)
+      const clientDeviceId = sanitizeDeviceId((body as { deviceId?: unknown }).deviceId);
+      const knownOwnDeviceEventId = (body as { baseOwnDeviceEventId?: unknown }).baseOwnDeviceEventId;
       const overrideConcurrentEdit =
         (body as { overrideConcurrentEdit?: unknown }).overrideConcurrentEdit === true ||
         (body as { overrideCoachEdit?: unknown }).overrideCoachEdit === true;
@@ -3220,26 +3346,40 @@ async function handleDataPost(
               : isStaleAgainstOtherStaffEdit(storedHistory, knownOtherStaffEventId, rawMeal.history, session.id)
               ? 'MEAL_EDITED_BY_OTHER_COACH'
               : null;
-          if (staleCode && !overrideConcurrentEdit) {
+          // checked last: an edit by the other side is the more important thing to tell
+          const ownDeviceStale =
+            !staleCode &&
+            isStaleAgainstOwnOtherDevice(storedHistory, knownOwnDeviceEventId, rawMeal.history, session.id, clientDeviceId);
+          const effectiveStaleCode: MealConflictCode | null = staleCode || (ownDeviceStale ? 'MEAL_EDITED_ON_OTHER_DEVICE' : null);
+          if (effectiveStaleCode && !overrideConcurrentEdit) {
             editConflict = {
-              code: staleCode,
+              code: effectiveStaleCode,
               eventId:
-                staleCode === 'MEAL_EDITED_BY_COACH'
+                effectiveStaleCode === 'MEAL_EDITED_BY_COACH'
                   ? newestNonTraineeEventId(storedHistory)
-                  : staleCode === 'MEAL_EDITED_BY_TRAINEE'
+                  : effectiveStaleCode === 'MEAL_EDITED_BY_TRAINEE'
                   ? newestTraineeEventId(storedHistory)
+                  : effectiveStaleCode === 'MEAL_EDITED_ON_OTHER_DEVICE'
+                  ? newestOwnOtherDeviceEventId(storedHistory, session.id, clientDeviceId)
                   : newestOtherStaffEventId(storedHistory, session.id),
             };
             conflictDetail = buildServerConflictDetail(
               storedMeal,
               rawMeal.history,
-              staleCode === 'MEAL_EDITED_BY_COACH' ? 'trainee' : staleCode === 'MEAL_EDITED_BY_TRAINEE' ? 'coach' : 'staff',
-              session.id
+              effectiveStaleCode === 'MEAL_EDITED_BY_COACH'
+                ? 'trainee'
+                : effectiveStaleCode === 'MEAL_EDITED_BY_TRAINEE'
+                ? 'coach'
+                : effectiveStaleCode === 'MEAL_EDITED_ON_OTHER_DEVICE'
+                ? 'own_device'
+                : 'staff',
+              session.id,
+              clientDeviceId
             );
             return t;
           }
           // keep-mine: the version that gets replaced stays in the history as a restorable snapshot
-          const overriddenMeal = staleCode && overrideConcurrentEdit ? storedMeal : undefined;
+          const overriddenMeal = effectiveStaleCode && overrideConcurrentEdit ? storedMeal : undefined;
           const withOverrideEvent = (u: TraineeProfile): TraineeProfile => {
             const day = u.logs?.[dateKey];
             const m = day?.meals?.[mealSlotId];
@@ -3290,7 +3430,8 @@ async function handleDataPost(
             t.logs || {},
             candidateLogs,
             session.id,
-            t.name
+            t.name,
+            clientDeviceId
           );
           const updated: TraineeProfile = {
             ...t,
@@ -3321,6 +3462,7 @@ async function handleDataPost(
           coachName: session.name,
           nowIso,
           slotName,
+          deviceId: clientDeviceId,
         });
         const newAlerts = diffRes.changed
           ? [
@@ -3396,6 +3538,8 @@ async function handleDataPost(
             'המאמן ערך את הארוחה (או הוסיף משוב) לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסת המאמן',
           MEAL_EDITED_BY_TRAINEE: 'המתאמן עדכן את הארוחה לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסת המתאמן',
           MEAL_EDITED_BY_OTHER_COACH: 'מאמן אחר ערך את הארוחה לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסתו',
+          MEAL_EDITED_ON_OTHER_DEVICE:
+            'הארוחה עודכנה ממכשיר אחר שלך (או דרך סוכן) לפני שהשינוי שלך נשמר — הארוחה עודכנה לגרסה ההיא',
         };
         ctx.setErrorCode(conflict.code, errorByCode[conflict.code]);
         return NextResponse.json(
@@ -3503,90 +3647,92 @@ async function handleDataPost(
         );
       }
 
-      const safeWeight = sanitizeNumber(
-        traineeInput.currentWeight,
-        30,
-        300,
-        liveTrainee.currentWeight
-      );
-
       let prevTraineeSnapshot = null as TraineeProfile | null;
       let nextTraineeSnapshot = null as TraineeProfile | null;
 
       await updateTraineeAtomic(session.id, (existing) => {
         prevTraineeSnapshot = existing;
+        // what this device saw before the edit (lists, days): keeps what another device saved meanwhile
+        const ti = applyFullSaveBases(existing, traineeInput, (body as { bases?: unknown }).bases);
         const todayBlocked = (existing.blockedDates || []).includes(getTodayIso());
         const mergedLogs = stampWorkoutTypeIds(
           existing,
           existing.logs,
           revertDisallowedTraineeLogChanges(
             existing,
-            mergeLogsPreservingPendingAi(existing, traineeInput.logs, true),
+            mergeLogsPreservingPendingAi(existing, ti.logs, true),
             getTodayIso()
           )
         );
         // meals this client never touched but holds in an older version must not overwrite the other side's edit
         const staleGuard = reconcileIncomingLogs(existing.logs, mergedLogs || {});
         const historyAwareLogs = appendOverrideEvents(
-          recordTraineeMealDiffsToHistory(existing.logs || {}, staleGuard.logs, session.id, existing.name),
+          recordTraineeMealDiffsToHistory(existing.logs || {}, staleGuard.logs, session.id, existing.name, sanitizeDeviceId((body as { deviceId?: unknown }).deviceId)),
           staleGuard.overridden,
           { id: session.id, name: existing.name, role: 'trainee' },
           new Date().toISOString()
         );
         const updated: TraineeProfile = {
           ...existing,
-          name: sanitizeText(traineeInput.name, 80) || existing.name,
+          name: sanitizeText(ti.name, 80) || existing.name,
+          // not sent = not changed by this save (the onboarding fallback is only for a goal sent empty)
           goal:
-            typeof traineeInput.goal === 'string' && sanitizeText(traineeInput.goal, 120)
-              ? sanitizeText(traineeInput.goal, 120)
-              : traineeInput.onboarding?.goal && sanitizeText(traineeInput.onboarding.goal, 120)
-              ? sanitizeText(traineeInput.onboarding.goal, 120)
+            ti.goal === undefined
+              ? existing.goal
+              : typeof ti.goal === 'string' && sanitizeText(ti.goal, 120)
+              ? sanitizeText(ti.goal, 120)
+              : ti.onboarding?.goal && sanitizeText(ti.onboarding.goal, 120)
+              ? sanitizeText(ti.onboarding.goal, 120)
               : existing.goal,
-          currentWeight: todayBlocked ? existing.currentWeight : safeWeight,
+          // not sent = not changed by this save (a stale copy must not move the weight back)
+          currentWeight:
+            todayBlocked || ti.currentWeight === undefined
+              ? existing.currentWeight
+              : sanitizeNumber(ti.currentWeight, 30, 300, existing.currentWeight),
           targetWeight: sanitizeNumber(
-            traineeInput.targetWeight,
+            ti.targetWeight,
             30,
             300,
             existing.targetWeight
           ),
           weightHistory:
-            !todayBlocked && Array.isArray(traineeInput.weightHistory)
+            !todayBlocked && Array.isArray(ti.weightHistory)
               ? sortIsoWeighIns(
-                  guardWeightHistory(existing, existing.weightHistory, sanitizeWeightHistory(traineeInput.weightHistory.slice(-400)), getTodayIso())
+                  guardWeightHistory(existing, existing.weightHistory, sanitizeWeightHistory(ti.weightHistory.slice(-400)), getTodayIso())
                 ).slice(-60)
               : existing.weightHistory,
           measurementsHistory:
-            !todayBlocked && Array.isArray(traineeInput.measurementsHistory)
-              ? guardMeasurementsHistory(existing, existing.measurementsHistory, sanitizeMeasurementsHistory(traineeInput.measurementsHistory.slice(-60)), getTodayIso())
+            !todayBlocked && Array.isArray(ti.measurementsHistory)
+              ? guardMeasurementsHistory(existing, existing.measurementsHistory, sanitizeMeasurementsHistory(ti.measurementsHistory.slice(-60)), getTodayIso())
               : existing.measurementsHistory,
-          weeklyCheckIns: Array.isArray(traineeInput.weeklyCheckIns)
-            ? guardWeeklyCheckIns(existing, existing.weeklyCheckIns, sanitizeWeeklyCheckIns(traineeInput.weeklyCheckIns.slice(-52)), getTodayIso())
+          weeklyCheckIns: Array.isArray(ti.weeklyCheckIns)
+            ? guardWeeklyCheckIns(existing, existing.weeklyCheckIns, sanitizeWeeklyCheckIns(ti.weeklyCheckIns.slice(-52)), getTodayIso())
             : existing.weeklyCheckIns,
-          onboarding: sanitizeTraineeOnboarding(traineeInput.onboarding, existing.onboarding),
-          favoriteFoodIds: Array.isArray(traineeInput.favoriteFoodIds)
-            ? Array.from(new Set(traineeInput.favoriteFoodIds.map((x: unknown) => sanitizeText(x, 120)).filter(Boolean))).slice(0, 50)
+          onboarding: sanitizeTraineeOnboarding(ti.onboarding, existing.onboarding),
+          favoriteFoodIds: Array.isArray(ti.favoriteFoodIds)
+            ? Array.from(new Set(ti.favoriteFoodIds.map((x: unknown) => sanitizeText(x, 120)).filter(Boolean))).slice(0, 50)
             : existing.favoriteFoodIds,
           mealCardShortcuts:
-            traineeInput.mealCardShortcuts !== undefined
-              ? sanitizeMealShortcuts(traineeInput.mealCardShortcuts)
+            ti.mealCardShortcuts !== undefined
+              ? sanitizeMealShortcuts(ti.mealCardShortcuts)
               : existing.mealCardShortcuts,
           savedMeals: sanitizeIncomingSavedMeals(
             existing.savedMeals,
-            traineeInput.savedMeals
+            ti.savedMeals
           ),
-          customServingTools: Array.isArray(traineeInput.customServingTools)
-            ? sanitizeServingTools(traineeInput.customServingTools)
+          customServingTools: Array.isArray(ti.customServingTools)
+            ? sanitizeServingTools(ti.customServingTools)
             : existing.customServingTools,
-          customFoodUnits: Array.isArray(traineeInput.customFoodUnits)
-            ? sanitizeCustomUnits(traineeInput.customFoodUnits)
+          customFoodUnits: Array.isArray(ti.customFoodUnits)
+            ? sanitizeCustomUnits(ti.customFoodUnits)
             : existing.customFoodUnits,
-          recentContextChips: Array.isArray(traineeInput.recentContextChips)
-            ? sanitizeQuickChips(traineeInput.recentContextChips, 'user', 60)
+          recentContextChips: Array.isArray(ti.recentContextChips)
+            ? sanitizeQuickChips(ti.recentContextChips, 'user', 60)
             : existing.recentContextChips,
-          recentLabelProducts: Array.isArray(traineeInput.recentLabelProducts)
+          recentLabelProducts: Array.isArray(ti.recentLabelProducts)
             ? Array.from(
                 new Set([
-                  ...traineeInput.recentLabelProducts
+                  ...ti.recentLabelProducts
                     .map((s) => sanitizeText(s, 70))
                     .filter(Boolean),
                   ...(existing.recentLabelProducts || []),
@@ -3713,6 +3859,7 @@ async function handleDataPost(
                 Math.round(Number(rawOnboarding.defaultActiveFutureDays ?? 0) || 0)
               )
             ),
+            defaultLimitPast: rawOnboarding.defaultLimitPast === true,
             defaultRestrictNonObsOnObsDays: Boolean(
               rawOnboarding.defaultRestrictNonObsOnObsDays
             ),
@@ -3844,8 +3991,11 @@ async function handleDataPost(
           ? val.map((x) => sanitizeText(x, 80)).filter(Boolean).slice(0, 20)
           : fallback;
 
+      const splitToday = israelTodayKey();
+      let splitNotice: PlanChangeNotice | null = null;
       const { next: updated } = await updateTraineeAtomic(traineeId, (target) => {
         restInitialized = false;
+        splitNotice = null;
         const enableWorkoutRestSplit =
           typeof body.enableWorkoutRestSplit === 'boolean'
             ? body.enableWorkoutRestSplit
@@ -3968,7 +4118,7 @@ async function handleDataPost(
           restInitialized = true;
         }
 
-        return {
+        const nextT: TraineeProfile = {
           ...target,
           ...(nextLogs !== target.logs ? { logs: nextLogs } : {}),
           ...(nextRestTemplate !== target.restTemplate
@@ -3981,9 +4131,29 @@ async function handleDataPost(
           goal: nextGoal,
           onboarding: nextOnboarding,
         };
+        // splitting or merging changes the rest days' targets: tell the trainee (GAPS H58)
+        splitNotice = buildPlanChangeNotice(target, nextT, {
+          coachName: session.name,
+          today: splitToday,
+          inboxOnly: !shouldNotifyTraineeCoachMealChange(target),
+        });
+        return splitNotice
+          ? { ...nextT, pushHistory: prependTraineePushHistory(target.pushHistory, splitNotice.historyEntry) }
+          : nextT;
       });
 
       const out = updated || access.trainee;
+      const sentSplitNotice = splitNotice as PlanChangeNotice | null;
+      if (sentSplitNotice && updated) {
+        const pushTask = dispatchCoachMealChangePushes([
+          planNoticePushItem(sentSplitNotice, updated, session.name, splitToday, request.nextUrl.origin),
+        ]);
+        try {
+          waitUntil(pushTask);
+        } catch {
+          // ignore outside Vercel lifecycle
+        }
+      }
       return NextResponse.json({
         ok: true,
         enableWorkoutRestSplit: out.enableWorkoutRestSplit,
@@ -4108,10 +4278,18 @@ async function handleDataPost(
         typeof body.restrictToObservationDaysWhenTodayIsObservation === 'boolean'
           ? body.restrictToObservationDaysWhenTodayIsObservation
           : undefined;
-      const incomingActiveRange =
-        body.activeDateRange !== undefined
-          ? sanitizeActiveDateRange(body.activeDateRange)
-          : undefined;
+      let incomingActiveRange: TraineeActiveDateRange | undefined;
+      if (body.activeDateRange !== undefined) {
+        const merged = mergeTraineeActiveDateRange(
+          access.trainee.activeDateRange,
+          body.activeDateRange,
+          getTodayIso()
+        );
+        if ('error' in merged) {
+          return NextResponse.json({ error: merged.error }, { status: 400 });
+        }
+        incomingActiveRange = merged.range;
+      }
 
       // Set one explicit day type on many dates at once (coach calendar picker).
       // 'observation' and 'blocked' are mutually exclusive; 'regular' clears both.
@@ -4225,9 +4403,13 @@ async function handleDataPost(
             toggleCountInStats !== undefined
               ? toggleCountInStats
               : t.countObservationInStats,
+          // Re-merged against the row being written (CAS retries can see a newer stored range).
           activeDateRange:
-            incomingActiveRange !== undefined
-              ? incomingActiveRange
+            body.activeDateRange !== undefined && incomingActiveRange !== undefined
+              ? (() => {
+                  const merged = mergeTraineeActiveDateRange(t.activeDateRange, body.activeDateRange, getTodayIso());
+                  return 'error' in merged ? incomingActiveRange : merged.range;
+                })()
               : t.activeDateRange,
           metricsSchedule:
             incomingMetricsSchedule !== undefined
@@ -4275,6 +4457,11 @@ async function handleDataPost(
           ? body.expectedBaseHash.trim()
           : undefined;
       const forceOverwrite = Boolean(body.forceOverwrite);
+      // first day the new targets apply; past days keep the targets in force then (GAPS H54)
+      const targetsEffectiveFrom = normalizeTargetEffectiveFrom(
+        body.effectiveFrom,
+        israelTodayKey()
+      );
 
       const access = await requireAccessibleTraineeForCoach(session, traineeId, {
         forbiddenMessage: 'אין הרשאה לערוך מתאמן זה',
@@ -4332,7 +4519,8 @@ async function handleDataPost(
         customizedAfterAssign: !isLibraryAssign,
       };
 
-      let changedPlanSlots: string[] = [];
+      let planNotice: PlanChangeNotice | null = null;
+      const planToday = israelTodayKey();
       let updatedTraineeSnapshot: TraineeProfile | null = null;
       let planConflicted = false;
       let conflictLatestPlan: {
@@ -4342,6 +4530,7 @@ async function handleDataPost(
       } | null = null;
 
       const { next } = await updateTraineeAtomic(traineeId, (t) => {
+        planNotice = null;
         const nextSplit =
           requestedSplit !== undefined ? requestedSplit : t.enableWorkoutRestSplit;
         const prevTemplate =
@@ -4363,10 +4552,6 @@ async function handleDataPost(
           };
           return t;
         }
-        changedPlanSlots = detectCoachChangedPlanMeals(
-          prevTemplate,
-          cleanTemplate
-        );
         const mirrorUnifiedRest =
           !nextSplit && dayType === 'workout' && syncUnifiedRest
             ? {
@@ -4375,7 +4560,7 @@ async function handleDataPost(
                 ) as NutritionTemplate,
               }
             : {};
-        return {
+        const nextT: TraineeProfile = {
           ...t,
           tolerancePercent,
           ...(requestedSplit !== undefined
@@ -4385,7 +4570,16 @@ async function handleDataPost(
             ? { workoutTemplate: cleanTemplate, ...mirrorUnifiedRest }
             : { restTemplate: cleanTemplate }),
         };
-      });
+        planNotice = buildPlanChangeNotice(t, nextT, {
+          coachName: session.name,
+          today: planToday,
+          effectiveFrom: targetsEffectiveFrom,
+          inboxOnly: !shouldNotifyTraineeCoachMealChange(t),
+        });
+        return planNotice
+          ? { ...nextT, pushHistory: prependTraineePushHistory(t.pushHistory, planNotice.historyEntry) }
+          : nextT;
+      }, undefined, { targetsEffectiveFrom });
       if (planConflicted && conflictLatestPlan) {
         return NextResponse.json(
           {
@@ -4400,16 +4594,10 @@ async function handleDataPost(
       }
       updatedTraineeSnapshot = next;
 
-      if (changedPlanSlots.length > 0 && updatedTraineeSnapshot) {
+      const sentPlanNotice = planNotice as PlanChangeNotice | null;
+      if (sentPlanNotice && updatedTraineeSnapshot) {
         const pushTask = dispatchCoachMealChangePushes([
-          {
-            trainee: updatedTraineeSnapshot,
-            coachName: session.name,
-            title: `המאמן ${session.name} עדכן את התפריט שלך ✨`,
-            body: buildPlanMealChangeSummary(changedPlanSlots, dayType),
-            screen: 'journal',
-            origin: request.nextUrl.origin,
-          },
+          planNoticePushItem(sentPlanNotice, updatedTraineeSnapshot, session.name, planToday, request.nextUrl.origin),
         ]);
         try {
           waitUntil(pushTask);
@@ -4423,6 +4611,7 @@ async function handleDataPost(
         template: cleanTemplate,
         tolerancePercent,
         enableWorkoutRestSplit: savedSplit,
+        targetHistory: updatedTraineeSnapshot?.targetHistory || [],
         baseHash: computeTraineePlanConflictHash(
           cleanTemplate,
           tolerancePercent,
@@ -4454,7 +4643,9 @@ async function handleDataPost(
 
       await updateTraineeAtomic(traineeInput.id, (t) => {
         prevSnapshot = t;
-        const mergedLogsRaw = stampWorkoutTypeIds(t, t.logs, mergeLogsPreservingPendingAi(t, traineeInput.logs));
+        // days only: a coach view older than the trainee's latest save must not drop the meals/water added meanwhile
+        const baseAwareLogs = applyFullSaveBases(t, { logs: traineeInput.logs }, (body as { bases?: unknown }).bases).logs;
+        const mergedLogsRaw = stampWorkoutTypeIds(t, t.logs, mergeLogsPreservingPendingAi(t, baseAwareLogs));
         const nowIso = new Date().toISOString();
         // meals this coach client never touched but holds in an older version must not overwrite the trainee's edit
         const staleGuard = reconcileIncomingLogs(t.logs, mergedLogsRaw || {});
@@ -5036,6 +5227,7 @@ async function handleDataPost(
         countObservationInStats:
           coachDefaults?.defaultCountObservationInStats ?? false,
         activeDateRange: {
+          limitPast: coachDefaults?.defaultLimitPast === true,
           pastDays: coachDefaults?.defaultActivePastDays ?? 1,
           futureDays: coachDefaults?.defaultActiveFutureDays ?? 0,
         },
@@ -5236,13 +5428,15 @@ async function handleDataPost(
         sanitizeNumber(baseTemplate.tolerancePercent, 1, 30, 10)
       );
 
+      const assignToday = israelTodayKey();
       await runBatched(groupTraineeIds, 6, async (tid) => {
-        let changedSlotsForTrainee: string[] = [];
+        let assignNotice: PlanChangeNotice | null = null;
         let didMutate = false;
         let wasSkippedCustomized = false;
         const { next } = await updateTraineeAtomic(tid, (t) => {
           didMutate = false;
           wasSkippedCustomized = false;
+          assignNotice = null;
           if (t.groupId !== groupId || !canCoachAccessTrainee(session, t)) {
             return t;
           }
@@ -5264,10 +5458,6 @@ async function handleDataPost(
           const cloned = JSON.parse(
             JSON.stringify(baseTemplate)
           ) as NutritionTemplate;
-          changedSlotsForTrainee = detectCoachChangedPlanMeals(
-            prevTemplate,
-            cloned
-          );
           didMutate = true;
           const nextSplit =
             dayType === 'rest' && enableSplitIfRest
@@ -5281,7 +5471,7 @@ async function handleDataPost(
                   ) as NutritionTemplate,
                 }
               : {};
-          return {
+          const nextT: TraineeProfile = {
             ...t,
             ...(applyTemplateTolerance ? { tolerancePercent: tplTolerance } : {}),
             ...(dayType === 'rest' && enableSplitIfRest
@@ -5291,6 +5481,15 @@ async function handleDataPost(
               ? { workoutTemplate: cloned, ...mirrorUnifiedRest }
               : { restTemplate: cloned }),
           };
+          assignNotice = buildPlanChangeNotice(t, nextT, {
+            coachName: session.name,
+            today: assignToday,
+            templateName: baseTemplate.name,
+            inboxOnly: !shouldNotifyTraineeCoachMealChange(t),
+          });
+          return assignNotice
+            ? { ...nextT, pushHistory: prependTraineePushHistory(t.pushHistory, assignNotice.historyEntry) }
+            : nextT;
         });
         if (wasSkippedCustomized) {
           skippedCount += 1;
@@ -5299,22 +5498,11 @@ async function handleDataPost(
           updatedCount += 1;
           updatedTraineeIds.push(tid);
         }
-        if (
-          didMutate &&
-          next &&
-          changedSlotsForTrainee.length > 0 &&
-          (dayType === 'workout' || Boolean(next.enableWorkoutRestSplit))
-        ) {
-          bulkPushItems.push({
-            trainee: next,
-            coachName: session.name,
-            title: `המאמן ${session.name} עדכן את התפריט שלך ✨`,
-            body: `הוקצה תפריט מעודכן (${baseTemplate.name}) עבור ${
-              dayType === 'workout' ? 'יום אימון' : 'יום מנוחה'
-            }`,
-            screen: 'journal',
-            origin: request.nextUrl.origin,
-          });
+        const sentAssignNotice = assignNotice as PlanChangeNotice | null;
+        if (didMutate && next && sentAssignNotice) {
+          bulkPushItems.push(
+            planNoticePushItem(sentAssignNotice, next, session.name, assignToday, request.nextUrl.origin)
+          );
         }
       });
 
@@ -5750,6 +5938,7 @@ async function handleDataPost(
         traineeId: string;
         workoutTemplate?: NutritionTemplate;
         restTemplate?: NutritionTemplate;
+        targetHistory?: TraineeProfile['targetHistory'];
       }> = [];
       if (syncLinkedTrainees && previousLiveExisting) {
         const baseRefList = [previousLiveExisting];
@@ -5758,6 +5947,7 @@ async function handleDataPost(
           isSuperAdmin(session)
         );
         const syncPushItems: CoachMealPushDispatchItem[] = [];
+        const syncToday = israelTodayKey();
 
         await runBatched(candidateIds, 6, async (tid) => {
           let syncedDeltaEntry:
@@ -5808,55 +5998,40 @@ async function handleDataPost(
               ? makePlanClone('rest', t.restTemplate)
               : undefined;
 
-            if (nextWorkout) {
-              const changed = detectCoachChangedPlanMeals(
-                t.workoutTemplate,
-                nextWorkout
-              );
-              if (changed.length > 0) {
-                pendingPushes.push({
-                  trainee: t,
-                  coachName: session.name,
-                  title: `המאמן ${session.name} עדכן את התפריט שלך ✨`,
-                  body: buildPlanMealChangeSummary(changed, 'workout'),
-                  screen: 'journal',
-                  origin: request.nextUrl.origin,
-                });
-              }
-            }
-            if (restLinked && nextRest) {
-              const changed = detectCoachChangedPlanMeals(
-                t.restTemplate,
-                nextRest
-              );
-              if (changed.length > 0) {
-                pendingPushes.push({
-                  trainee: t,
-                  coachName: session.name,
-                  title: `המאמן ${session.name} עדכן את התפריט שלך ✨`,
-                  body: buildPlanMealChangeSummary(changed, 'rest'),
-                  screen: 'journal',
-                  origin: request.nextUrl.origin,
-                });
-              }
-            }
-
             syncedDeltaEntry = {
               traineeId: t.id,
               ...(nextWorkout ? { workoutTemplate: nextWorkout } : {}),
               ...(nextRest ? { restTemplate: nextRest } : {}),
             };
 
-            return {
+            const nextT: TraineeProfile = {
               ...t,
               ...(nextWorkout ? { workoutTemplate: nextWorkout } : {}),
               ...(nextRest ? { restTemplate: nextRest } : {}),
             };
+            // one notice for the whole sync (workout and rest together)
+            const syncNotice = buildPlanChangeNotice(t, nextT, {
+              coachName: session.name,
+              today: syncToday,
+              inboxOnly: !shouldNotifyTraineeCoachMealChange(t),
+            });
+            if (!syncNotice) return nextT;
+            pendingPushes.push(
+              planNoticePushItem(syncNotice, t, session.name, syncToday, request.nextUrl.origin)
+            );
+            return { ...nextT, pushHistory: prependTraineePushHistory(t.pushHistory, syncNotice.historyEntry) };
           });
 
           if (syncedDeltaEntry && next) {
             syncedTraineeIds.push(tid);
-            syncedPlansDelta.push(syncedDeltaEntry);
+            syncedPlansDelta.push({
+              ...(syncedDeltaEntry as {
+                traineeId: string;
+                workoutTemplate?: NutritionTemplate;
+                restTemplate?: NutritionTemplate;
+              }),
+              targetHistory: (next as TraineeProfile).targetHistory || [],
+            });
             for (const p of pendingPushes) {
               syncPushItems.push({ ...p, trainee: next });
             }

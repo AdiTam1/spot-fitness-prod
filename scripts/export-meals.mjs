@@ -43,6 +43,9 @@ export const TRAINEE_COLUMNS =
   'id, name, email, phone, goal, current_weight, target_weight, tolerance_percent, workout_template, rest_template, weight_history, weekly_check_ins, logs';
 
 export function rowToTrainee(row) {
+  const meta = row.logs && typeof row.logs === 'object' && row.logs.__profile_meta && typeof row.logs.__profile_meta === 'object'
+    ? row.logs.__profile_meta
+    : {};
   return {
     id: String(row.id),
     name: String(row.name || ''),
@@ -54,6 +57,9 @@ export function rowToTrainee(row) {
     tolerancePercent: Number(row.tolerance_percent) || 10,
     workoutTemplate: row.workout_template,
     restTemplate: row.rest_template,
+    enableWorkoutRestSplit: Boolean(meta.enableWorkoutRestSplit),
+    // dated target history (past days keep the targets in force then)
+    ...(Array.isArray(meta.targetHistory) && meta.targetHistory.length > 0 ? { targetHistory: meta.targetHistory } : {}),
     weightHistory: Array.isArray(row.weight_history) ? row.weight_history : [],
     weeklyCheckIns: Array.isArray(row.weekly_check_ins) ? row.weekly_check_ins : [],
     logs: row.logs && typeof row.logs === 'object' ? row.logs : {},

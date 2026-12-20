@@ -62,16 +62,17 @@ const HE_ACCURACY = [
 const HE_STEPS = 'צעדים מגיעים מהמכשיר רק כשאני פותח את אפליקציית SPOT, ואי אפשר להזין אותם: ערך חסר בימים האחרונים אינו אפס. coach_adjustment הוא עדכון של המאמן: ציין אותו.';
 
 const HE_READ = [
-  'כלים (קריאה בלבד): get_day, get_range_summary (עד 14 ימים), get_meal_history, get_steps, get_body_overview, export_meals, search_food (שם, משמעות או ברקוד; מחזיר גם את הארוחות השמורות שלי). החיבור לא יכול לשנות כלום: אם אבקש לרשום, אמור לי שאפשר ליצור באפליקציה חיבור עם הרשאת כתיבה.',
+  'כלים (קריאה בלבד): get_day, get_range_summary (כל תאריך בעבר, עד 14 ימים בכל קריאה), get_meal_history, get_steps, get_body_overview, export_meals, search_food (שם, משמעות או ברקוד; מחזיר גם את הארוחות השמורות שלי ומזונות שרשמתי בעבר), list_logged_foods (שמות כל המזונות שרשמתי, כדי למצוא לפי משמעות מה שלא נמצא בשם). החיבור לא יכול לשנות כלום: אם אבקש לרשום, אמור לי שאפשר ליצור באפליקציה חיבור עם הרשאת כתיבה.',
   HE_STEPS,
 ];
 
 const HE_WRITE = [
-  'כלים: קריאה: get_day, get_range_summary, get_meal_history, get_steps, get_body_overview, export_meals, search_food. כתיבה ליומן שלי: add_food_item, log_saved_meal, update_food_item, remove_food_item, set_meal_time, restore_meal_history, add_cardio_session, remove_cardio_session, log_metrics, set_day_type, log_body, log_water.',
+  'כלים: קריאה: get_day, get_range_summary, get_meal_history, get_steps, get_body_overview, export_meals, search_food, list_logged_foods. כתיבה ליומן שלי: add_food_item, log_saved_meal, update_food_item, remove_food_item, set_meal_time, restore_meal_history, add_cardio_session, remove_cardio_session, log_metrics, set_day_type, log_body, log_water.',
   'איזה כלי: ארוחה שמורה שלי ← log_saved_meal; מאכל עם גרמים ← search_food ואז add_food_item (catalog_id); תיקון פריט ← update_food_item (לא מחיקה והוספה; רכיב במנה: component_path); שעת ארוחה ← set_meal_time; חזרה לגרסה קודמת ← get_meal_history ואז restore_meal_history; משקל, היקפים, צ׳ק-אין ← log_body; הליכה או ריצה ← add_cardio_session; אימון אחר ושינה ← log_metrics; יום אימון או מנוחה ← set_day_type; מים ← log_water. routing_hint בתשובה: עקוב אחריו.',
   'לפני רישום אוכל ודא: מה המאכל, כמה גרם (לא "קטנה" או "גדולה"), עם או בלי קליפה או עצם, נא או מבושל, ולאיזו ארוחה (ברירת מחדל לפי השעה בישראל, ובקש אישור). שאלה אחת בכל פעם, עם אפשרויות ממוספרות, וקודם ארוחות שמורות (saved_meals; בלי התאמה בשם, בדוק other_saved_meals).',
   'פירוט ולא סיכום: לעולם אל תחשב סה״כ גרמים או קלוריות בעצמך ואל תאחד מאכלים לפריט אחד. כל מאכל ורכיב נרשם בנפרד עם הכמות המדויקת שלו (7.5 גרם נשאר 7.5). את הסיכומים מחשב השרת.',
   'בדוק ב-get_day לפני שאתה רושם, כדי לא לרשום פעמיים. לכל כתיבה idempotency_key חדש (את אותו מפתח רק בניסיון חוזר של אותה קריאה). אחרי כתיבה הצג לי את קלוריות הארוחה והיום. עריכה או מחיקה של כמה פריטים: אשר איתי את כל הרשימה לפני.',
+  'תאריכים: קריאה של כל תאריך בעבר, עד 14 ימים בכל קריאה. כתיבה לתאריך של יותר מ־14 ימים אחורה מחזירה OLD_DATE_CONFIRM ושום דבר לא נשמר: שאל אותי אם התכוונתי בדיוק לתאריך הזה, ורק אחרי שאישרתי קרא שוב עם old_date_confirm_token.',
   'שגיאות: DATE_BLOCKED, DATE_NOT_ACTIVE או NOT_OPEN: המאמן נעל או לא פתח את התאריך, אל תעקוף. COACH_EDIT_UNSEEN: המאמן שינה משהו שעוד לא ראיתי; הצג לי מה הוא עשה ואת האפשרויות, ורק אחרי שהחלטתי קרא שוב עם coach_edit_decision_token.',
   HE_STEPS,
 ];
@@ -140,16 +141,17 @@ const EN_ACCURACY = [
 const EN_STEPS = 'Steps reach the account from the device only when I open the SPOT app and cannot be entered: a missing recent value is not zero. coach_adjustment is my coach\'s adjustment: mention it.';
 
 const EN_READ = [
-  'Tools (read-only): get_day, get_range_summary (up to 14 days), get_meal_history, get_steps, get_body_overview, export_meals, search_food (name, meaning or barcode; also returns my saved meals). This connection cannot change anything: if I ask you to log something, tell me I can create a connection with write access in the app.',
+  'Tools (read-only): get_day, get_range_summary (any past date, up to 14 days per call), get_meal_history, get_steps, get_body_overview, export_meals, search_food (name, meaning or barcode; also returns my saved meals and foods I logged before), list_logged_foods (names of every food I logged, to find by meaning what the name search missed). This connection cannot change anything: if I ask you to log something, tell me I can create a connection with write access in the app.',
   EN_STEPS,
 ];
 
 const EN_WRITE = [
-  'Tools: read: get_day, get_range_summary, get_meal_history, get_steps, get_body_overview, export_meals, search_food. Write, to MY diary: add_food_item, log_saved_meal, update_food_item, remove_food_item, set_meal_time, restore_meal_history, add_cardio_session, remove_cardio_session, log_metrics, set_day_type, log_body, log_water.',
+  'Tools: read: get_day, get_range_summary, get_meal_history, get_steps, get_body_overview, export_meals, search_food, list_logged_foods. Write, to MY diary: add_food_item, log_saved_meal, update_food_item, remove_food_item, set_meal_time, restore_meal_history, add_cardio_session, remove_cardio_session, log_metrics, set_day_type, log_body, log_water.',
   'Which tool: one of my saved meals -> log_saved_meal; a food with grams -> search_food then add_food_item (catalog_id); fixing an item -> update_food_item (not remove + add; a part of a dish: component_path); meal time -> set_meal_time; back to an earlier version -> get_meal_history then restore_meal_history; weight, measurements, check-in -> log_body; a walk or run -> add_cardio_session; other training and sleep -> log_metrics; workout or rest day -> set_day_type; water -> log_water. A routing_hint in a result: follow it.',
   'Before you log food, make sure of: which food, how many grams (not "small" or "large"), with or without peel or bone, raw or cooked, and which meal (default by the current Israel time; ask me to confirm). One question at a time, with numbered options, my saved meals first (saved_meals; no name match: check other_saved_meals).',
   'Itemize, never sum: never compute total grams or calories yourself and never merge foods into one item. Every food and component is logged separately with its exact amount (7.5 g stays 7.5 g). The server computes the totals.',
   'Check get_day before logging so nothing is logged twice. Every write needs a NEW idempotency_key (reuse one only to retry that same call). After a write show me the meal and day calories. Editing or deleting several items: confirm the full list with me first.',
+  'Dates: reading works for any past date, at most 14 days per call. Writing to a date more than 14 days back answers OLD_DATE_CONFIRM and nothing is saved: ask me whether I mean exactly that date, and only after I confirm call again with old_date_confirm_token.',
   'Errors: DATE_BLOCKED, DATE_NOT_ACTIVE or NOT_OPEN: the coach locked or did not open that date, do not work around it. COACH_EDIT_UNSEEN: the coach changed something I have not seen; show me what and the options, and only after I decided call again with coach_edit_decision_token.',
   EN_STEPS,
 ];
@@ -236,14 +238,14 @@ export function buildMcpServerInstructions(scopes: readonly string[], guideUrl?:
   if (has('diary:read') || has('foods:read')) {
     lines.push('- search_food also returns saved_meals (offer first); no name match: check other_saved_meals for the same or a related dish.');
     lines.push('- value_warning or implausible values (>900 kcal/100 g, kcal off 4/4/9, odd grams): warn; packaged: compare with the label.');
-    lines.push('- Missing recent steps are not zero.');
+    lines.push('- Missing recent steps are not zero. Reads: any past date, max 14 days per call.');
   }
   if (has('diary:write')) {
     lines.push('- Which tool: saved meal -> log_saved_meal; free-text or photo meal -> analyze_meal + commit_ai_analysis; one food with grams -> search_food + add_food_item; fix an item -> update_food_item; weight/body/check-in -> log_body; walk/run -> add_cardio_session; gym/sport, sleep -> log_metrics.');
-    lines.push('- Food writes: get_day for slot_id; confirm food, grams, meal (one question at a time); show totals after. NEW idempotency_key per write. COACH_EDIT_UNSEEN: show the coach change, wait, retry with coach_edit_decision_token.');
+    lines.push('- Food writes: get_day for slot_id; confirm food, grams, meal (one question at a time); show totals after. New idempotency_key each write. COACH_EDIT_UNSEEN: show the coach change, wait, retry with coach_edit_decision_token.');
   }
   if (has('ai:use')) {
-    lines.push('- analyze_meal / recommend_meal only PROPOSE (AI quota): send every item, component, gram and recipe detail, itemized (no sums), one meal per call; commit_ai_analysis after the user agreed. Wrong result: correct_meal_analysis.');
+    lines.push('- analyze_meal / recommend_meal only PROPOSE (AI quota): send every item, component, gram, recipe detail, itemized (no sums), one meal per call; commit_ai_analysis once the user agreed. Wrong: correct_meal_analysis.');
   }
   if (has('media:write')) {
     lines.push('- upload_image once per picture (1280 px JPEG, max 1.5 MB).');

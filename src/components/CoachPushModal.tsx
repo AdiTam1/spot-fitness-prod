@@ -385,6 +385,7 @@ export function CoachPushModal({
                   }}
                 >
                   <b style={{ color: 'var(--text-primary)' }}>{h.body}</b> •{' '}
+                  {h.inboxOnly ? 'באינבוקס בלבד (אין התראות פוש) • ' : ''}
                   {new Date(h.sentAt).toLocaleString('he-IL', {
                     day: '2-digit',
                     month: '2-digit',

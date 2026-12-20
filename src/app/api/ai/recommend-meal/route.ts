@@ -1,3 +1,4 @@
+import { traineePlanForDate } from '@/lib/targetHistory';
 import { NextRequest, NextResponse } from 'next/server';
 
 export const runtime = 'nodejs';
@@ -263,19 +264,21 @@ export const POST = withTelemetryHandler('/api/ai/recommend-meal', async (reques
       typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())
         ? date.trim()
         : '';
-    const resolvedDayType: DayType = trainee.enableWorkoutRestSplit
+    // the plan in force on that date (target history, GAPS H54)
+    const planT = cleanDate ? traineePlanForDate(trainee, cleanDate) : trainee;
+    const resolvedDayType: DayType = planT.enableWorkoutRestSplit
       ? dayType === 'rest' ||
         (cleanDate && trainee.logs?.[cleanDate]?.dayType === 'rest')
         ? 'rest'
         : 'workout'
       : 'workout';
-    const activeTpl = getActiveTraineeTemplate(trainee, resolvedDayType);
+    const activeTpl = getActiveTraineeTemplate(planT, resolvedDayType);
     const matchedSlot = cleanSlotId
       ? activeTpl.meals.find((s) => s.id === cleanSlotId)
       : undefined;
     const tolerancePct = Math.min(
       30,
-      Math.max(1, Math.round(Number(trainee.tolerancePercent) || 10))
+      Math.max(1, Math.round(Number(planT.tolerancePercent) || 10))
     );
     const slotRecommendedOptions = Array.isArray(matchedSlot?.recommendedOptions)
       ? matchedSlot.recommendedOptions
@@ -288,7 +291,7 @@ export const POST = withTelemetryHandler('/api/ai/recommend-meal', async (reques
       matchedSlot?.name || mealName || 'הארוחה הבאה',
       60
     );
-    const dayModeLine = trainee.enableWorkoutRestSplit
+    const dayModeLine = planT.enableWorkoutRestSplit
       ? resolvedDayType === 'rest'
         ? 'יום מנוחה (פיצול אימון/מנוחה פעיל)'
         : 'יום אימון (פיצול אימון/מנוחה פעיל)'
