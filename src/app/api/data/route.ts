@@ -121,7 +121,16 @@ import {
 } from '@/lib/mealChat';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
 import { buildSanitizedSavedPreset as buildSavedPresetWith, MAX_SAVED_MEALS } from '@/lib/savedMealPreset';
-import { diffSections, hashSections, parseSyncManifest, SYNC_MANIFEST_HEADER, traineeSyncSections } from '@/lib/syncDelta';
+import {
+  diffSections,
+  hashSections,
+  parseSyncManifest,
+  ROSTER_SCOPE,
+  rosterOldBefore,
+  rosterSyncSections,
+  SYNC_MANIFEST_HEADER,
+  traineeSyncSections,
+} from '@/lib/syncDelta';
 import { MAX_RECIPE_YIELD_GRAMS } from '@/lib/itemLimits';
 import { sanitizeTraineeOnboarding } from '@/lib/traineeOnboardingSanitize';
 import { MAX_MEALS_PER_DAY, filterTraineePhotoUrls, guardItemCoachMarks, guardMealTime, guardPhotoStore, isAllowedTraineePhotoUrl } from '@/lib/traineeMealGuard';
@@ -1422,6 +1431,30 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       ? liteTraineeHistories(sanitizeTraineeForClient(t))
       : sanitizeTraineeForRosterList(t);
 
+  // H60 (FOT): as for the trainee, a coach/admin client that sends a section manifest gets section hashes, and when
+  // it claims any, only the roster entries, preview days and shared lists it lacks. No header = the full answer.
+  const rosterManifestHeader = request.headers.get(SYNC_MANIFEST_HEADER);
+  const buildRosterBody = (
+    trainees: TraineeProfile[],
+    body: Record<string, unknown>
+  ): { json: string; partialSections?: number } => {
+    if (rosterManifestHeader === null) return { json: JSON.stringify({ trainees, ...body }) };
+    const { syncVersion, role, dbError, ...shared } = body;
+    const oldBefore = rosterOldBefore(israelTodayKey());
+    const sections = rosterSyncSections(trainees, previewTraineeId, shared, oldBefore);
+    if (!sections) return { json: JSON.stringify({ trainees, ...body }) };
+    const sectionHashes = hashSections(sections);
+    const manifest = parseSyncManifest(rosterManifestHeader);
+    if (manifest && manifest.windowScope === ROSTER_SCOPE && manifest.hashes.size > 0) {
+      const changed = diffSections(sections, sectionHashes, manifest.hashes);
+      return {
+        json: JSON.stringify({ partial: true, sectionHashes, changed, rosterOldBefore: oldBefore, syncVersion, role, dbError }),
+        partialSections: Object.keys(changed).length,
+      };
+    }
+    return { json: JSON.stringify({ trainees, ...body, sectionHashes, rosterOldBefore: oldBefore }) };
+  };
+
   // 2. מאמן רגיל מחובר: מקבל אך ורק מתאמנים שלו או ששותפו איתו + טמפלייטים מותרים לו
   if (session.role === 'coach') {
     const liveCoach =
@@ -1461,8 +1494,7 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       canCoachManageGroup(session, grp)
     );
 
-    const coachResponseBody = JSON.stringify({
-      trainees: visibleTrainees,
+    const coachBuilt = buildRosterBody(visibleTrainees, {
       templates: visibleTemplates,
       groups: visibleGroups,
       coaches: [], // מאמן רגיל לעולם לא מקבל את טבלת המאמנים המלאה
@@ -1480,10 +1512,12 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       syncVersion: preRosterStamp,
       role: 'coach',
     });
+    const coachResponseBody = coachBuilt.json;
     const payloadKB = Math.round(Buffer.byteLength(coachResponseBody, 'utf8') / 1024);
-    ctx.setActionName('coach_sync');
+    ctx.setActionName(coachBuilt.partialSections !== undefined ? 'coach_sync_partial' : 'coach_sync');
     ctx.setAiUsage({
       diag: {
+        ...(coachBuilt.partialSections !== undefined ? { partialSections: coachBuilt.partialSections } : {}),
         authMs,
         loadMs,
         payloadKB,
@@ -1509,8 +1543,7 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
 
   const adminSelfProfile = state.coaches.find((c) => c.id === 'coach-admin');
   const rosterTrainees = state.trainees.map(sanitizeForRoster);
-  const adminResponseBody = JSON.stringify({
-    trainees: rosterTrainees,
+  const adminBuilt = buildRosterBody(rosterTrainees, {
     templates: state.templates,
     groups: state.groups,
     coaches: state.coaches
@@ -1537,6 +1570,7 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
     role: 'admin',
     dbError,
   });
+  const adminResponseBody = adminBuilt.json;
   const payloadKB = Math.round(Buffer.byteLength(adminResponseBody, 'utf8') / 1024);
   if (payloadKB >= 500) {
     let scheduledTrainees = 0;
@@ -1556,9 +1590,10 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       scheduleSystemMetaCustomFoodsOffloadToR2();
     }
   }
-  ctx.setActionName('admin_sync');
+  ctx.setActionName(adminBuilt.partialSections !== undefined ? 'admin_sync_partial' : 'admin_sync');
   ctx.setAiUsage({
     diag: {
+      ...(adminBuilt.partialSections !== undefined ? { partialSections: adminBuilt.partialSections } : {}),
       authMs,
       loadMs,
       payloadKB,

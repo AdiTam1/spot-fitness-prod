@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import * as sd from '../syncDelta';
 import {
   claimableHashes,
   diffSections,
@@ -75,5 +76,36 @@ describe('syncDelta (H60)', () => {
     const hashes = hashSections(traineeSyncSections(s, {}));
     assert.equal(rebuildFromPartial({ partial: true, sectionHashes: hashes, changed: {} }, { ...s, savedMeals: undefined } as TraineeProfile, {}), null);
     assert.equal(rebuildFromPartial({ partial: true, sectionHashes: hashes, changed: {} }, undefined, {}), null);
+  });
+});
+
+describe('roster sections', () => {
+  const tr = (id: string, logs: Record<string, unknown> = {}) => ({ id, name: id, logs }) as unknown as TraineeProfile;
+
+  it('splits the previewed trainee into meta, recent days and older days; rebuilds it in roster order', () => {
+    const oldBefore = sd.rosterOldBefore('2026-12-20');
+    assert.equal(oldBefore, '2026-11-29');
+    const p = tr('p1', { '2026-12-19': { a: 1 }, '2026-11-01': { b: 2 }, '2026-10-01': { c: 3 } });
+    const list = [tr('a1'), p, tr('b1')];
+    const sections = sd.rosterSyncSections(list, 'p1', { templates: [1] }, oldBefore)!;
+    assert.deepEqual([...sections.keys()], [`R:${sd.idHash('a1')}`, 'P:meta', 'P:2026-12-19', 'P:old', `R:${sd.idHash('b1')}`, '@templates']);
+    assert.deepEqual(sections.get('P:old'), { '2026-11-01': { b: 2 }, '2026-10-01': { c: 3 } });
+    const hashes = sd.hashSections(sections);
+    const rebuilt = sd.rebuildRosterFromPartial({ partial: true, sectionHashes: hashes, changed: Object.fromEntries(sections) }, new Map())!;
+    assert.deepEqual(rebuilt.trainees, list);
+    assert.deepEqual(rebuilt.shared, { templates: [1] });
+  });
+
+  it('two roster ids with the same short hash: no sections (full answer)', () => {
+    const a = tr('dup');
+    assert.equal(sd.rosterSyncSections([a, { ...a }], '', {}, '2026-01-01'), null);
+  });
+
+  it('claims stop at the header budget', () => {
+    const memo: import('../syncDelta').RosterMemo = new Map();
+    for (let i = 0; i < 400; i++) memo.set(`R:${String(i).padStart(8, '0')}`, { hash: 'abcdefabcdef', value: {} });
+    const claimed = sd.rosterClaimableHashes(memo);
+    assert.ok(Object.keys(claimed).length < 400);
+    assert.ok(sd.encodeSyncManifest(sd.ROSTER_SCOPE, claimed).length <= sd.MAX_SYNC_MANIFEST_BYTES);
   });
 });

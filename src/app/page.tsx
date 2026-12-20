@@ -43,6 +43,11 @@ import {
   localSectionValue,
   memoAfterApply,
   rebuildFromPartial,
+  rebuildRosterFromPartial,
+  ROSTER_SCOPE,
+  rosterClaimableHashes,
+  rosterMemoFromAnswer,
+  type RosterMemo,
   SYNC_MANIFEST_HEADER,
   type PartialSyncAnswer,
   type SyncSectionMemo,
@@ -361,6 +366,9 @@ export default function HomePage() {
   const syncSectionMemoKeyRef = useRef<string>('');
   /** The shared lists of the trainee sync as they are in state now (claimed in the manifest only while unchanged). */
   const syncSharedListsRef = useRef<Record<string, unknown>>({});
+  /** H60: per section of the coach/admin roster sync, the server's hash and the value last received (content-addressed). */
+  const rosterSectionMemoRef = useRef<RosterMemo>(new Map());
+  const rosterSectionMemoKeyRef = useRef<string>('');
   const traineeFullHistoryLoadedRef = useRef<boolean>(false);
   const previewLoadingTraineeIdRef = useRef<string | null>(null);
   const hydratedTraineeSyncRef = useRef<Map<string, string>>(new Map());
@@ -854,6 +862,16 @@ export default function HomePage() {
           useSectionSync && !opts?.force && syncSectionMemoKeyRef.current === curUserKey
             ? claimableHashes(syncSectionMemoRef.current, selfAtFetch, sharedAtFetch)
             : {};
+        // Coach/admin roster: claims the sections of earlier answers (hashes are of content, so any of them still
+        // matching on the server can be rebuilt from what was received). A forced fetch claims nothing.
+        const rosterMemoKey = currentUserRef.current ? `${currentUserRef.current.id}:${currentUserRef.current.role}` : '';
+        const useRosterSections = !isTraineeRole && Boolean(rosterMemoKey);
+        if (useRosterSections && rosterSectionMemoKeyRef.current !== rosterMemoKey) {
+          rosterSectionMemoRef.current = new Map();
+          rosterSectionMemoKeyRef.current = rosterMemoKey;
+        }
+        const rosterClaimed =
+          useRosterSections && !opts?.force ? rosterClaimableHashes(rosterSectionMemoRef.current) : {};
         const dataRes = await fetch(
           `/api/data?t=${Date.now()}${previewQuery}${windowQuery}${includeDateQuery}${sinceQuery}`,
           {
@@ -862,6 +880,7 @@ export default function HomePage() {
               'Cache-Control': 'no-cache',
               Pragma: 'no-cache',
               ...(useSectionSync ? { [SYNC_MANIFEST_HEADER]: encodeSyncManifest('w14', claimed) } : {}),
+              ...(useRosterSections ? { [SYNC_MANIFEST_HEADER]: encodeSyncManifest(ROSTER_SCOPE, rosterClaimed) } : {}),
             },
           }
         );
@@ -959,6 +978,49 @@ export default function HomePage() {
           ) {
             lastDataFetchDiagRef.current = { ok: true, status: dataRes.status, durationMs, payloadKB: resolvedPayloadKB };
             return;
+          }
+          if (useRosterSections) {
+            const rosterMemo = rosterSectionMemoRef.current;
+            if (remoteData.partial === true) {
+              const rebuiltRoster = rebuildRosterFromPartial(remoteData as PartialSyncAnswer, rosterMemo);
+              if (!rebuiltRoster) {
+                rosterSectionMemoRef.current = new Map();
+                lastDataFetchDiagRef.current = { ok: true, status: dataRes.status, durationMs, payloadKB: resolvedPayloadKB };
+                void fetchAuthorizedData({ force: true });
+                return;
+              }
+              delete remoteData.partial;
+              delete remoteData.changed;
+              remoteData.trainees = rebuiltRoster.trainees;
+              Object.assign(remoteData, rebuiltRoster.shared);
+            }
+            if (
+              Array.isArray(remoteData.trainees) &&
+              remoteData.sectionHashes &&
+              typeof remoteData.sectionHashes === 'object' &&
+              typeof remoteData.rosterOldBefore === 'string' &&
+              rosterSectionMemoKeyRef.current === rosterMemoKey
+            ) {
+              const {
+                trainees: _t,
+                syncVersion: _v,
+                role: _r,
+                dbError: _e,
+                sectionHashes: _h,
+                rosterOldBefore: _o,
+                ...rosterShared
+              } = remoteData as Record<string, unknown>;
+              void _t; void _v; void _r; void _e; void _h; void _o;
+              rosterSectionMemoRef.current = rosterMemoFromAnswer(
+                remoteData.sectionHashes as Record<string, string>,
+                remoteData.trainees as TraineeProfile[],
+                activePreviewId || '',
+                rosterShared,
+                remoteData.rosterOldBefore
+              );
+            } else {
+              rosterSectionMemoRef.current = new Map();
+            }
           }
           if (remoteData.partial === true) {
             // Rebuild a full answer: changed sections from the server, the others from the local objects the

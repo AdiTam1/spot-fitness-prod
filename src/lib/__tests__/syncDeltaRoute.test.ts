@@ -25,6 +25,8 @@ let data: Record<string, Handler>;
 let sd: typeof import('../syncDelta');
 let n = 0;
 let tc = '';
+let tc2 = '';
+let ac = '';
 const DATE = new Date().toISOString().slice(0, 10);
 
 function mk(url: string, method: string, ck: string, body?: unknown, extra: Record<string, string> = {}) {
@@ -46,6 +48,9 @@ before(async () => {
   sd = await import('../syncDelta');
   const reg = await sess.POST(mk('/api/auth/session', 'POST', '', { action: 'register', name: 'SD', email: 't@sd.test', password: 'Trainee-Pass-1', inviteCode: 'sd-invite' }));
   tc = cookieOf(reg);
+  const reg2 = await sess.POST(mk('/api/auth/session', 'POST', '', { action: 'register', name: 'SD2', email: 't2@sd.test', password: 'Trainee-Pass-1', inviteCode: 'sd-invite' }));
+  tc2 = cookieOf(reg2);
+  ac = cookieOf(await sess.POST(mk('/api/auth/session', 'POST', '', { action: 'login', email: 'admin@sd.test', password: 'Admin-Pass-1' })));
   const save = await data.POST(mk('/api/data', 'POST', tc, { action: 'upsert-meal-slot', date: DATE, mealSlotId: 'b', meal: { mealSlotId: 'b', items: [item('a', 100)], updatedAt: '09:00' } }));
   assert.equal(save.status, 200, await save.clone().text());
 });
@@ -93,5 +98,89 @@ describe('trainee sync by sections', () => {
   it('a manifest for another window, or a malformed one, gets the full answer', async () => {
     assert.ok(Array.isArray((await sync('v1|w30|T:id~abcdef')).json.trainees));
     assert.ok(Array.isArray((await sync('garbage')).json.trainees));
+  });
+});
+
+describe('coach/admin roster sync by sections', () => {
+  const NOT_SHARED = new Set(['trainees', 'syncVersion', 'role', 'dbError', 'sectionHashes', 'rosterOldBefore', 'partial', 'changed']);
+  const roster = async (manifest?: string, preview = '') => {
+    const q = preview ? `&previewTraineeId=${encodeURIComponent(preview)}` : '';
+    const res = await data.GET(mk(`/api/data?t=${n}${q}`, 'GET', ac, undefined, manifest !== undefined ? { [sd.SYNC_MANIFEST_HEADER]: manifest } : {}));
+    assert.equal(res.status, 200);
+    return (await res.json()) as Record<string, any>;
+  };
+  const sharedOf = (j: Record<string, any>) => Object.fromEntries(Object.entries(j).filter(([k]) => !NOT_SHARED.has(k)));
+  const memoOf = (j: Record<string, any>, preview = '') =>
+    sd.rosterMemoFromAnswer(j.sectionHashes, j.trainees, preview, sharedOf(j), j.rosterOldBefore);
+  const write = async (ck: string, slot: string, kcal: number) => {
+    const r = await data.POST(mk('/api/data', 'POST', ck, { action: 'upsert-meal-slot', date: DATE, mealSlotId: slot, meal: { mealSlotId: slot, items: [item(`${slot}-${kcal}`, kcal)], updatedAt: '10:00' } }));
+    assert.equal(r.status, 200, await r.clone().text());
+  };
+  const assertRebuildEqualsFresh = async (part: Record<string, any>, memo: import('../syncDelta').RosterMemo, preview = '') => {
+    const rebuilt = sd.rebuildRosterFromPartial(part as never, memo);
+    assert.ok(rebuilt, 'rebuild succeeded');
+    const fresh = await roster(undefined, preview);
+    assert.deepEqual(rebuilt!.trainees, fresh.trainees, 'partial + received = a fresh full answer (trainees)');
+    assert.deepEqual(rebuilt!.shared, JSON.parse(JSON.stringify(sharedOf(fresh))), 'shared lists');
+  };
+
+  it('no header: the old full answer; empty manifest: full answer with hashes', async () => {
+    const plain = await roster();
+    assert.ok(Array.isArray(plain.trainees) && plain.trainees.length >= 2);
+    assert.equal(plain.sectionHashes, undefined);
+    const first = await roster(sd.encodeSyncManifest(sd.ROSTER_SCOPE, {}));
+    assert.ok(first.sectionHashes && typeof first.rosterOldBefore === 'string');
+    assert.equal(Object.keys(first.sectionHashes).filter((k) => k.startsWith('R:')).length, first.trainees.length);
+  });
+
+  it('a trainee write: only that roster entry comes back, and the rebuild equals a fresh full answer', async () => {
+    const first = await roster(sd.encodeSyncManifest(sd.ROSTER_SCOPE, {}));
+    const memo = memoOf(first);
+    const same = await roster(sd.encodeSyncManifest(sd.ROSTER_SCOPE, sd.rosterClaimableHashes(memo)));
+    assert.equal(same.partial, true);
+    assert.deepEqual(same.changed, {});
+    assert.equal(same.trainees, undefined);
+
+    await write(tc2, 'd', 444);
+    const t2 = first.trainees.find((t: { name: string }) => t.name === 'SD2');
+    const part = await roster(sd.encodeSyncManifest(sd.ROSTER_SCOPE, sd.rosterClaimableHashes(memo)));
+    assert.equal(part.partial, true);
+    assert.deepEqual(Object.keys(part.changed), [`R:${sd.idHash(t2.id)}`]);
+    await assertRebuildEqualsFresh(part, memo);
+  });
+
+  it('preview: the previewed trainee by days; a preview switch sends only the preview sections', async () => {
+    const plain = await roster();
+    const t1 = plain.trainees.find((t: { name: string }) => t.name === 'SD');
+    const t2 = plain.trainees.find((t: { name: string }) => t.name === 'SD2');
+    const noPreview = await roster(sd.encodeSyncManifest(sd.ROSTER_SCOPE, {}));
+    const memo0 = memoOf(noPreview);
+
+    const switched = await roster(sd.encodeSyncManifest(sd.ROSTER_SCOPE, sd.rosterClaimableHashes(memo0)), t1.id);
+    assert.equal(switched.partial, true);
+    const keys = Object.keys(switched.changed);
+    assert.ok(keys.includes('P:meta') && keys.includes(`P:${DATE}`), keys.join());
+    assert.ok(!keys.includes(`R:${sd.idHash(t2.id)}`), 'the other trainee is not resent');
+    assert.ok(!keys.some((k) => k.startsWith('@')), 'shared lists are not resent');
+    await assertRebuildEqualsFresh(switched, memo0, t1.id);
+
+    const rebuilt = sd.rebuildRosterFromPartial(switched as never, memo0)!;
+    const memo1 = sd.rosterMemoFromAnswer(switched.sectionHashes, rebuilt.trainees, t1.id, rebuilt.shared, switched.rosterOldBefore);
+    await write(tc, 'e', 555);
+    const part = await roster(sd.encodeSyncManifest(sd.ROSTER_SCOPE, sd.rosterClaimableHashes(memo1)), t1.id);
+    const pk = Object.keys(part.changed);
+    assert.ok(pk.includes(`P:${DATE}`), pk.join());
+    assert.ok(!pk.includes(`R:${sd.idHash(t2.id)}`), pk.join());
+    await assertRebuildEqualsFresh(part, memo1, t1.id);
+  });
+
+  it('a manifest for another scope gets the full answer; a missing section makes the rebuild fail (client asks again)', async () => {
+    assert.ok(Array.isArray((await roster('v1|w14|R:abcdefgh~abcdef')).trainees));
+    const first = await roster(sd.encodeSyncManifest(sd.ROSTER_SCOPE, {}));
+    const memo = memoOf(first);
+    const part = await roster(sd.encodeSyncManifest(sd.ROSTER_SCOPE, sd.rosterClaimableHashes(memo)));
+    const [k] = [...memo.keys()];
+    memo.delete(k);
+    assert.equal(sd.rebuildRosterFromPartial(part as never, memo), null);
   });
 });

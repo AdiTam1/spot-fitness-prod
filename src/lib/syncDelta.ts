@@ -39,7 +39,8 @@ export function sectionHash(value: unknown): string {
   return (h1 >>> 0).toString(36).padStart(7, '0') + (h2 >>> 0).toString(36).padStart(7, '0').slice(0, 5);
 }
 
-const isKey = (k: string) => /^(L:\d{4}-\d{2}-\d{2}|T:[A-Za-z0-9_]{1,60}|@[A-Za-z0-9_]{1,60})$/.test(k);
+const isKey = (k: string) =>
+  /^(L:\d{4}-\d{2}-\d{2}|T:[A-Za-z0-9_]{1,60}|@[A-Za-z0-9_]{1,60}|R:[0-9a-z]{8}|P:(meta|old|\d{4}-\d{2}-\d{2}))$/.test(k);
 
 /** The sections of one trainee answer: every window day, every other top-level field, the shared lists. */
 export function traineeSyncSections(
@@ -180,4 +181,140 @@ export function memoAfterApply(
     if (ref !== undefined) memo.set(k, { hash, ref });
   }
   return memo;
+}
+
+
+// ───────────── coach / admin roster ─────────────
+//
+//   `R:<idh>`   one roster trainee (the whole slim entry); idh = 8 chars of the id's hash, so the header stays short
+//   `P:meta`    the previewed trainee (sent in full) without its logs, at its place in the roster order
+//   `P:<date>`  one of its days within the last ROSTER_RECENT_DAYS
+//   `P:old`     all its older days together (they rarely change)
+//   `@<key>`    one shared list of the answer (templates, groups, foods...)
+
+export const ROSTER_RECENT_DAYS = 21;
+/** The client claims sections only while its manifest stays under this size (unclaimed sections are simply sent). */
+export const CLIENT_MANIFEST_BUDGET_BYTES = 6000;
+
+export const idHash = (id: string) => sectionHash(id).slice(0, 8);
+
+/** Days before this date go together into `P:old`; the answer carries it so the client knows which days those are. */
+export function rosterOldBefore(todayIso: string): string {
+  const d = new Date(`${todayIso}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return '0000-00-00';
+  d.setUTCDate(d.getUTCDate() - ROSTER_RECENT_DAYS);
+  return d.toISOString().slice(0, 10);
+}
+
+/** Null when two roster ids share a short hash (the caller then answers in full). */
+export function rosterSyncSections(
+  trainees: TraineeProfile[],
+  previewTraineeId: string,
+  shared: Record<string, unknown>,
+  oldBefore: string
+): Map<string, unknown> | null {
+  const out = new Map<string, unknown>();
+  const cutoff = oldBefore;
+  for (const t of trainees) {
+    if (!t || !t.id) continue;
+    if (!(previewTraineeId && t.id === previewTraineeId) && out.has(`R:${idHash(t.id)}`)) return null;
+    if (previewTraineeId && t.id === previewTraineeId) {
+      const { logs, ...meta } = t;
+      out.set('P:meta', meta);
+      const older: Record<string, unknown> = {};
+      for (const [date, day] of Object.entries(logs || {})) {
+        if (day === undefined) continue;
+        if (date >= cutoff) out.set(`P:${date}`, day);
+        else older[date] = day;
+      }
+      if (Object.keys(older).length > 0) out.set('P:old', older);
+    } else {
+      out.set(`R:${idHash(t.id)}`, t);
+    }
+  }
+  for (const [key, value] of Object.entries(shared)) {
+    if (value !== undefined) out.set(`@${key}`, value);
+  }
+  return out;
+}
+
+/**
+ * The client keeps, per section, the hash and the value of its last answer. Hashes are content hashes, so a section
+ * whose hash the server still has can be rebuilt from that value exactly as the server would send it — whatever the
+ * client did to its own state since (local edits reach the server through POSTs, never through this rebuild).
+ */
+export type RosterMemo = Map<string, { hash: string; value: unknown }>;
+
+/** The roster scope is constant: sections are content-addressed, so a preview switch only changes some of them. */
+export const ROSTER_SCOPE = 'r1';
+
+export function rosterMemoFromAnswer(
+  sectionHashes: Record<string, string>,
+  trainees: TraineeProfile[],
+  previewTraineeId: string,
+  shared: Record<string, unknown>,
+  oldBefore: string
+): RosterMemo {
+  const memo: RosterMemo = new Map();
+  const sections = rosterSyncSections(trainees, previewTraineeId, shared, oldBefore);
+  if (!sections) return memo;
+  for (const [k, hash] of Object.entries(sectionHashes)) {
+    if (sections.has(k)) memo.set(k, { hash, value: sections.get(k) });
+  }
+  return memo;
+}
+
+/** The hashes to claim, within the header budget (unclaimed sections are simply sent). */
+export function rosterClaimableHashes(memo: RosterMemo, budgetBytes = CLIENT_MANIFEST_BUDGET_BYTES): Record<string, string> {
+  const out: Record<string, string> = {};
+  let size = 0;
+  for (const [k, m] of memo) {
+    size += k.length + m.hash.length + 2;
+    if (size > budgetBytes) break;
+    out[k] = m.hash;
+  }
+  return out;
+}
+
+/**
+ * Rebuilds the full roster answer: trainees in the server's order, the previewed trainee from its meta and days,
+ * and the shared lists. Null = a needed section is missing; ask again for a full answer.
+ */
+export function rebuildRosterFromPartial(
+  answer: PartialSyncAnswer,
+  memo: RosterMemo
+): { trainees: TraineeProfile[]; shared: Record<string, unknown> } | null {
+  const has = (k: string) => Object.prototype.hasOwnProperty.call(answer.changed, k);
+  const value = (k: string): unknown => {
+    if (has(k)) return answer.changed[k];
+    const m = memo.get(k);
+    return m && m.hash === answer.sectionHashes[k] ? m.value : undefined;
+  };
+  const keys = Object.keys(answer.sectionHashes);
+  const out: TraineeProfile[] = [];
+  const shared: Record<string, unknown> = {};
+  for (const k of keys) {
+    if (k.startsWith('R:')) {
+      const t = value(k);
+      if (t === undefined) return null;
+      out.push(t as TraineeProfile);
+    } else if (k === 'P:meta') {
+      const meta = value(k);
+      if (meta === undefined) return null;
+      const logs: Record<string, unknown> = {};
+      for (const dk of keys) {
+        if (!dk.startsWith('P:') || dk === 'P:meta') continue;
+        const v = value(dk);
+        if (v === undefined) return null;
+        if (dk === 'P:old') Object.assign(logs, v as Record<string, unknown>);
+        else logs[dk.slice(2)] = v;
+      }
+      out.push({ ...(meta as TraineeProfile), logs: logs as TraineeProfile['logs'] });
+    } else if (k.startsWith('@')) {
+      const v = value(k);
+      if (v === undefined) return null;
+      shared[k.slice(1)] = v;
+    }
+  }
+  return { trainees: out, shared };
 }
