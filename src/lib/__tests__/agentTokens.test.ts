@@ -380,3 +380,23 @@ describe('agent connection prompt matches the tools of each connection', () => {
     }
   });
 });
+
+describe('agent connection prompt: short, and asks only when the request is unclear', () => {
+  it('stays within its length budget and only offers SPOT AI where the connection has it', async () => {
+    const { buildAgentConnectionPrompt } = await import('../agentPrompt');
+    for (const lang of ['he', 'en'] as const) {
+      const full = buildAgentConnectionPrompt('https://example.test/api/mcp', lang, 'full_access');
+      // Details belong in the tool descriptions; a long pasted prompt is followed worse.
+      assert.ok(full.length < (lang === 'he' ? 6500 : 7800), `${lang} full_access prompt is ${full.length} chars`);
+      for (const preset of ['diary_read', 'food_diary'] as const) {
+        const p = buildAgentConnectionPrompt('https://example.test/api/mcp', lang, preset);
+        assert.doesNotMatch(p, lang === 'he' ? /לשלוח לניתוח ה-AI של SPOT|ניתוח ה-AI של SPOT\./ : /SPOT's AI analysis/, `${preset}/${lang}`);
+      }
+      assert.match(full, lang === 'he' ? /לשלוח לניתוח ה-AI של SPOT/ : /send it to SPOT's AI analysis/);
+    }
+    const en = buildAgentConnectionPrompt('https://example.test/api/mcp', 'en', 'full_access');
+    assert.match(en, /A clear request \("I ate 200 g rice"\): search without asking, and ask only before you log/);
+    const he = buildAgentConnectionPrompt('https://example.test/api/mcp', 'he', 'full_access');
+    assert.match(he, /בקשה ברורה \("אכלתי 200 גרם אורז"\): חפש בלי לשאול/);
+  });
+});
