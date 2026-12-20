@@ -38,6 +38,7 @@ import {
   insertWithinCap,
   shareIntegrityProblems,
 } from '@/lib/customFoodShare';
+import { closeSuggestionForDeletedFood, recordFixSuggestion } from '@/lib/catalogVerified';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -199,6 +200,7 @@ export const POST = withTelemetryHandler(
               ),
             },
           }));
+          await closeSuggestionForDeletedFood(foodId);
           return NextResponse.json({
             ok: true,
             myCoachCustomFoods: updatedMeta.coachCustomFoods?.[ownerCoachId] || [],
@@ -227,6 +229,7 @@ export const POST = withTelemetryHandler(
           customFoods: (prevTr.customFoods || []).filter((c) => c.id !== foodId),
         }));
         const nextTraineeFoods = next?.customFoods || [];
+        await closeSuggestionForDeletedFood(foodId);
         return NextResponse.json({
           ok: true,
           traineeId: targetTraineeId,
@@ -495,6 +498,10 @@ export const POST = withTelemetryHandler(
           },
           ...(isSuperAdmin(session) ? { globalCustomFoods: nextGlobal } : {}),
         }));
+        // A "fix values" copy goes to the super admin's review queue (best effort, never fails the save).
+        if (built.item.fixedFrom) {
+          await recordFixSuggestion(built.item, { id: coachId, kind: 'coach', name: session.name });
+        }
         return NextResponse.json({
           ok: true,
           item: built.item,
@@ -565,6 +572,10 @@ export const POST = withTelemetryHandler(
         );
       }
       const nextTraineeFoods = next?.customFoods || [];
+      // A "fix values" copy goes to the super admin's review queue (best effort, never fails the save).
+      if (built.item.fixedFrom) {
+        await recordFixSuggestion(built.item, { id: targetTraineeId, kind: 'trainee', name: trainee.name });
+      }
 
       return NextResponse.json({
         ok: true,

@@ -557,4 +557,9 @@ DONE (2026-12-20): lite meal histories. The windowed `/api/data` GET (trainee sy
 - DONE: "תקן ערכים" on any non-custom product sheet opens the personal-product form pre-filled (`catalogFoodToCustomPrefill`). The copy is a NEW personal product; the catalog row is never changed. Trainee: visible to them only. Coach/admin: the existing scope choice.
 - OPEN: in the meal editor, changing the grams of an item whose per-100 g values are all zero silently keeps 0 (macros are derived from per-100 g). Show a hint to type the values instead.
 - OPEN: after saving a fix, the portion sheet re-opens on the copy at 100 g; the unit the user had chosen (e.g. a generic 240 g cup) is not carried over.
-- OPEN: in text search both the original product and the personal copy are listed (in barcode search the personal copy is first via `compareExactMatches`). No "report to admin" path for a wrong catalog row yet.
+- OPEN: in text search both the original product and the personal copy are listed (in barcode search the personal copy is first via `compareExactMatches`).
+- DONE (2026-12-20): every saved "fix values" copy goes to the super admin's review queue (ARCHITECTURE §14): replace catalog values (locked against scrapers, undoable), publish as a new verified product, or dismiss.
+- OPEN: verified values reach offline client search and `mealTextFallback` only for DB rows; the 45 built-in products keep their shipped values there until the next release.
+- OPEN: dead push tokens are not pruned by the catalog review notifications (the coach alert path prunes them).
+- OPEN: legacy global products moved to the catalog by `migrate-globals` are no longer in the trainee's offline custom-food list and are no longer editable from the custom products panel (edit them from the review screen log instead). The admin's own new "global" products created in the form still go to meta until migrated again.
+- OPEN: a scraper image re-sync may replace a photo the admin published for a replaced row.

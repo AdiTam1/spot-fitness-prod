@@ -56,8 +56,9 @@ export function sanitizeFixSource(raw: unknown, nowIso: string): CustomFoodFixSo
   const name = sanitizeText(obj.name, 140);
   const m = (obj.per100g && typeof obj.per100g === 'object' ? obj.per100g : null) as Record<string, unknown> | null;
   if (!catalogId || !name || !m) return undefined;
-  // Custom products are edited in place, never "fixed" by a copy.
-  if (/^(cfood|gcfood)/.test(catalogId)) return undefined;
+  // Personal products are edited in place, never "fixed" by a copy. (gcfood- ids are allowed: legacy global
+  // products migrated to the catalog keep their id and can be corrected like any catalog row.)
+  if (/^cfood/.test(catalogId)) return undefined;
   const per100g: MacroTargets = {
     calories: Math.round(sanitizeNumber(m.calories, 0, 950, 0)),
     protein: Math.round(sanitizeNumber(m.protein, 0, 100, 0) * 100) / 100,

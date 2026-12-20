@@ -445,7 +445,9 @@ export async function reviewAiRow(
   id: string,
   action: AiReviewAction,
   admin: { id: string },
-  edit?: AiReviewEdit
+  edit?: AiReviewEdit,
+  /** Catalog review: a trainee's fix of an AI product that was never flagged may still be applied by the admin. */
+  opts?: { allowUnflagged?: boolean }
 ): Promise<AiReviewResult> {
   const m = mem();
   let row: AiBarcodeRow | undefined = m.rows.get(id);
@@ -462,7 +464,7 @@ export async function reviewAiRow(
     }
   }
   if (!row) return { ok: false, code: 'not_found', message: 'המוצר לא נמצא' };
-  if (row.reviewStatus !== 'flagged') {
+  if (row.reviewStatus !== 'flagged' && !(opts?.allowUnflagged && action !== 'block')) {
     return { ok: false, code: 'not_flagged', message: 'המוצר אינו ממתין לבדיקה' };
   }
 

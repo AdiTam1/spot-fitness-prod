@@ -4303,6 +4303,25 @@ export async function recordUserFoodHistorySql(
   }
 }
 
+/** One catalog row by id (admin review: the row a trainee corrected). */
+export async function getFoodCatalogItemByIdSql(
+  id: string
+): Promise<{ item: FoodCatalogItem | null; tableReady: boolean }> {
+  const clean = String(id || '').trim().slice(0, 120);
+  if (!supabase || !clean) return { item: null, tableReady: Boolean(supabase) };
+  try {
+    const { data, error } = await supabase
+      .from('food_catalog_items')
+      .select(FOOD_CATALOG_SELECT_COLS)
+      .eq('id', clean)
+      .maybeSingle();
+    if (error) return { item: null, tableReady: !isMissingFoodTableError(error) };
+    return { item: data ? mapSqlRowToFoodCatalogItem(data as Record<string, unknown>) : null, tableReady: true };
+  } catch {
+    return { item: null, tableReady: false };
+  }
+}
+
 export async function findFoodByBarcodeSql(
   barcode: string
 ): Promise<{ item: FoodCatalogItem | null; tableReady: boolean }> {

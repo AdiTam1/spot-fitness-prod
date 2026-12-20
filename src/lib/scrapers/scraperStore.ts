@@ -1,3 +1,4 @@
+import { applyVerifiedOverrides, getBuiltInCatalogWithOverrides } from '@/lib/catalogVerifiedIndex';
 import fs from 'fs';
 import path from 'path';
 import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
@@ -1071,7 +1072,7 @@ export async function searchSqlAndCachedCatalog(opts: {
     : { items: [], tableReady: false, usedHybridRpc: false, usedSemanticRrf: false };
 
   return {
-    items: sqlRes.items,
+    items: await applyVerifiedOverrides(sqlRes.items),
     sqlCount: sqlRes.items.length,
     usedHybridRpc: sqlRes.usedHybridRpc,
     usedSemanticRrf: sqlRes.usedSemanticRrf,
@@ -1092,7 +1093,8 @@ export async function lookupAllBarcodesUnified(barcode: string): Promise<FoodCat
     found.set(item.id, item);
   };
 
-  for (const item of ISRAELI_FOOD_CATALOG) {
+  const builtIn = await getBuiltInCatalogWithOverrides();
+  for (const item of builtIn) {
     if (!barcodesEqual(item.barcode, barcode)) continue;
     add({
       ...item,
@@ -1102,7 +1104,7 @@ export async function lookupAllBarcodesUnified(barcode: string): Promise<FoodCat
   }
 
   const sqlMatches = await findFoodsByBarcodeSql(barcode);
-  sqlMatches.items.forEach(add);
+  (await applyVerifiedOverrides(sqlMatches.items)).forEach(add);
 
   const warmCatalog = globalThis.__spotScraperCache?.catalog;
   if (Array.isArray(warmCatalog) && warmCatalog.length > 0) {

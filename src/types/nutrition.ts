@@ -57,7 +57,9 @@ export type FoodCatalogSourceId =
   /** Found on the web by the AI from a reliable source (badge "AI"). */
   | 'ai_web'
   /** Estimated by the AI, no reliable source (badge "השערת AI"). */
-  | 'ai_estimate';
+  | 'ai_estimate'
+  /** Published or corrected by a super admin (food_catalog_items.values_locked), see catalogReview.ts. */
+  | 'spot_verified';
 
 export interface SqlFoodCatalogStats {
   available: boolean;
@@ -232,6 +234,8 @@ export interface FoodCatalogItem {
   /** AI values that failed the plausibility checks: shown with a badge, not addable until an admin reviews them. */
   aiReview?: 'flagged';
   aiReviewReason?: string;
+  /** A super admin set or confirmed these values (food_catalog_items.values_locked): trusted like a personal product. */
+  adminVerified?: boolean;
 }
 
 export type CustomFoodScope =
