@@ -205,6 +205,7 @@ import {
 } from '@/lib/telemetry/clientTracker';
 import { barcodesEqual, isGtinLength, normalizeBarcodeInput } from '@/lib/barcode';
 import { aiBadgeFor, aiOriginOf, sourceHost } from '@/lib/aiBadge';
+import { mergeEnrichedFood, shouldEnrichCatalogFood } from '@/lib/foodEnrichClient';
 
 function areMacrosEquivalent(
   a: MacroTargets | undefined,
@@ -2771,10 +2772,7 @@ export function AddMealDrawer({
     // Opening the portion sheet is only a preview: nothing is written to the personal history and
     // no popularity counter moves until the item is actually added to the meal (addSelectedFoodToMeal).
 
-    const needsEnrich =
-      Boolean(food.sourceUrl) &&
-      (!food.barcode || !food.units.some((u) => Math.round(u.grams) !== 100));
-    if (needsEnrich) {
+    if (shouldEnrichCatalogFood(food)) {
       enrichAbortRef.current?.abort();
       const enrichCtrl = new AbortController();
       enrichAbortRef.current = enrichCtrl;
@@ -2800,9 +2798,10 @@ export function AddMealDrawer({
           const data = (await res.json().catch(() => null)) as { item?: FoodCatalogItem } | null;
           if (enrichCtrl.signal.aborted || !data?.item) return;
           if (data.item) {
-            const enriched = data.item;
+            // The answer adds units/barcode/image; it never replaces the nutrition values the user sees.
+            const enriched = mergeEnrichedFood(food, data.item);
             setRemoteResults((prev) =>
-              prev.map((x) => (x.id === enriched.id ? enriched : x))
+              prev.map((x) => (x.id === enriched.id ? mergeEnrichedFood(x, enriched) : x))
             );
             // Refresh the stored data of an item that is ALREADY in the history; never create an
             // entry or bump its use count just because the user opened it.

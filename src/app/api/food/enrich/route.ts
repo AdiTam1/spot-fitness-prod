@@ -52,6 +52,11 @@ export const POST = withTelemetryHandler('/api/food/enrich', async (request: Nex
     if (!rawId || (!rawName && !body?.itemId)) {
       return NextResponse.json({ item: body?.item || null, improved: false });
     }
+    // AI-resolved products (ai_barcode_products) are not catalog rows: the fallback below would rebuild one from
+    // its name with zero nutrition values and the client would show those zeros. Nothing to enrich here.
+    if (/^ai-/.test(rawId)) {
+      return NextResponse.json({ item: null, improved: false });
+    }
 
     // עדיפות לשליפת המוצר וה-source_url האמין מה-DB במקום לסמוך על הלקוח (וגם חוסך שליחת אובייקט מלא מהלקוח!)
     const dbItem = await fetchFoodCatalogItemByIdSql(rawId);
