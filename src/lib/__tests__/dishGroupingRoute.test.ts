@@ -118,3 +118,29 @@ describe('saved meals cap (app)', () => {
     assert.equal(edit.status, 200, await edit.clone().text());
   });
 });
+
+describe('pot plate saved through the app', () => {
+  it('keeps the plate weight (the server re-sum used to store the raw weight)', async () => {
+    const { computeYieldPortionDish } = await import('../compositeDishes');
+    const plate = computeYieldPortionDish({ title: 'קציצות', rawIngredients: [it0('m', 'בשר', 2500), { ...it0('s', 'רוטב', 500), grams: 700 }].map((x, i) => (i === 0 ? { ...x, grams: 1500 } : x)), cookedYieldGrams: 2000, servingGrams: 200 });
+    const save = await data.POST(mk('/api/data', 'POST', tc, { action: 'upsert-meal-slot', date: DATE, mealSlotId: 'l', meal: { mealSlotId: 'l', items: [plate], updatedAt: '13:00' } }));
+    assert.equal(save.status, 200, await save.clone().text());
+    const got = (await store.getSingleTraineeFromServer(tid))!.logs[DATE].meals.l.items[0];
+    assert.equal(got.grams, 200);
+    assert.equal(got.macros.calories, 300);
+    assert.equal(got.potCookedPerRawGram, 0.9091);
+    assert.ok(got.components!.every((c) => c.potIngredient === true));
+  });
+});
+
+describe('saved pot turned back into a plain saved meal (app)', () => {
+  it('recipeYieldGrams 0 clears the flag on the saved meal and on its dish', async () => {
+    const dish = { ...it0('pd', 'קציצות', 3000), grams: 2200, recipeYieldGrams: 2000, components: [it0('m', 'בשר', 2500), it0('s', 'רוטב', 500)] };
+    await store.updateTraineeAtomic(tid, (t) => ({ ...t, savedMeals: [{ id: 'sm-pot', title: 'קציצות', presetKind: 'dish', recipeYieldGrams: 2000, items: [dish], createdAt: new Date().toISOString() }] as never }));
+    const res = await data.POST(mk('/api/data', 'POST', tc, { action: 'trainee-manage-saved-meals', op: 'upsert', preset: { id: 'sm-pot', title: 'קציצות', recipeYieldGrams: 0 } }));
+    assert.equal(res.status, 200, await res.clone().text());
+    const sm = (await store.getSingleTraineeFromServer(tid))!.savedMeals!.find((m) => m.id === 'sm-pot')!;
+    assert.equal(sm.recipeYieldGrams, undefined);
+    assert.equal(sm.items[0].recipeYieldGrams, undefined);
+  });
+});

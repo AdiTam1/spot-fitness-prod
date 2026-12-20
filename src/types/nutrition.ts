@@ -371,6 +371,14 @@ export interface LoggedFoodItem {
   catalogRef?: CatalogValueRef;
   sourcePresetId?: string;
   recipeYieldGrams?: number;
+  /**
+   * A plate from a home pot: cooked grams per raw gram of the pot's ingredients (cooked pot / raw pot). The plate's
+   * components are RAW-relative amounts, so the plate weight is (pot ingredients × this) + any other component.
+   * Set by `computeYieldPortionDish`; without it a re-sum would show the raw weight as the plate weight.
+   */
+  potCookedPerRawGram?: number;
+  /** A component of a pot plate that is a share of the pot's raw ingredients (vs. something added on the plate). */
+  potIngredient?: boolean;
   /** חיווי זמני לעריכת מאמן שטרם נצפתה ע"י המתאמן עצמו */
   coachBadge?: 'new' | 'edited';
   coachPrevSummary?: string;

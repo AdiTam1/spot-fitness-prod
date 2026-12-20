@@ -93,7 +93,7 @@ import {
   type PlanChangeNotice,
 } from '@/lib/traineeMealPushNotifier';
 import { DEFAULT_TEMPLATES, getTodayIso } from '@/data/israeliFoodCatalog';
-import { filterUnacceptedSuggestedExtras, recalculateParentDish } from '@/lib/compositeDishes';
+import { filterUnacceptedSuggestedExtras, MAX_POT_COOKED_PER_RAW, MIN_POT_COOKED_PER_RAW, recalculateParentDish } from '@/lib/compositeDishes';
 import { mergeTraineeActiveDateRange, sanitizeMetricsScheduleConfig } from '@/lib/dateUtils';
 import { normalizePendingAiJobs } from '@/lib/aiJobs';
 import {
@@ -857,6 +857,11 @@ function sanitizeSingleLoggedItem(
     ...(obj.recipeYieldGrams !== undefined && Number(obj.recipeYieldGrams) > 0
       ? { recipeYieldGrams: sanitizeNumber(obj.recipeYieldGrams, 1, MAX_RECIPE_YIELD_GRAMS, 0) }
       : {}),
+    // A pot plate's cooked/raw ratio: without it the re-sum below shows the raw weight as the plate weight.
+    ...(sanitizedComponents && Number(obj.potCookedPerRawGram) >= MIN_POT_COOKED_PER_RAW && Number(obj.potCookedPerRawGram) <= MAX_POT_COOKED_PER_RAW
+      ? { potCookedPerRawGram: Number(obj.potCookedPerRawGram) }
+      : {}),
+    ...(!allowComponents && obj.potIngredient === true ? { potIngredient: true } : {}),
     ...(sanitizedComponents ? { components: sanitizedComponents } : {}),
   };
 

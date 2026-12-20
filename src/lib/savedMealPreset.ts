@@ -17,10 +17,30 @@ export function buildSanitizedSavedPreset(
   sanitizeItems: (raw: unknown) => LoggedFoodItem[]
 ): SavedMealPreset | null {
   const title = sanitizeText(raw.title ?? existing?.title, 90);
-  const items =
+  // recipeYieldGrams: a positive number sets the pot's cooked weight, an explicit 0 turns the pot back into a plain
+  // saved meal, anything else keeps the stored value.
+  const yieldRaw = raw.recipeYieldGrams;
+  const clearsPot = yieldRaw !== undefined && yieldRaw !== null && Number(yieldRaw) === 0;
+  const recipeYieldGrams =
+    yieldRaw !== undefined && Number(yieldRaw) > 0
+      ? sanitizeNumber(yieldRaw, 1, MAX_RECIPE_YIELD_GRAMS, 0)
+      : clearsPot
+        ? undefined
+        : existing?.recipeYieldGrams;
+  const sanitizedItems =
     raw.items !== undefined
       ? sanitizeItems(raw.items)
       : existing?.items || [];
+  // The pot's dish carries the yield too (the library sets both); left there, a dish logged from the saved meal would
+  // still count as a pot plate. A logged plate kept in a saved meal (it has its cooked/raw ratio) keeps its own.
+  const items = clearsPot
+    ? sanitizedItems.map((it) => {
+        if (it.recipeYieldGrams === undefined || it.potCookedPerRawGram) return it;
+        const { recipeYieldGrams: _y, ...rest } = it;
+        void _y;
+        return rest as LoggedFoodItem;
+      })
+    : sanitizedItems;
   if (!title || items.length === 0) return null;
 
   const totals = items.reduce(
@@ -54,10 +74,7 @@ export function buildSanitizedSavedPreset(
       raw.presetKind === 'dish' || raw.presetKind === 'meal'
         ? raw.presetKind
         : existing?.presetKind,
-    recipeYieldGrams:
-      raw.recipeYieldGrams !== undefined && Number(raw.recipeYieldGrams) > 0
-        ? sanitizeNumber(raw.recipeYieldGrams, 1, MAX_RECIPE_YIELD_GRAMS, 0)
-        : existing?.recipeYieldGrams,
+    ...(recipeYieldGrams !== undefined ? { recipeYieldGrams } : {}),
     items,
     totalCalories: Math.round(totals.calories),
     totalProtein: Math.round(totals.protein * 10) / 10,

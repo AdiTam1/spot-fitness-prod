@@ -78,13 +78,19 @@ export function recalculateParentDish(dish: LoggedFoodItem): LoggedFoodItem {
   if (!hasCompositeComponents(dish)) return dish;
 
   const cleanComponents = dish.components!.map(stripNestedComponents);
+  // A pot plate: its pot ingredients are RAW-relative grams; the plate weighs their cooked equivalent.
+  const cookedPerRaw = potPlateFactor(dish);
   const totalGrams = round1(
-    cleanComponents.reduce((acc, c) => acc + clampGrams(c.grams, 0), 0)
+    cleanComponents.reduce(
+      (acc, c) => acc + clampGrams(c.grams, 0) * (cookedPerRaw && c.potIngredient ? cookedPerRaw : 1),
+      0
+    )
   );
   const safeGrams = Math.max(0.1, totalGrams);
   const totalMacros = sumMacros(cleanComponents.map((c) => c.macros));
   const per100g = derivePer100gSafe(totalMacros, safeGrams);
   const count = cleanComponents.length;
+  const yieldG = Number(dish.recipeYieldGrams) || 0;
 
   const { per100g: _staleParentPer100g, ...dishWithoutPer100g } = dish;
   void _staleParentPer100g;
@@ -93,9 +99,21 @@ export function recalculateParentDish(dish: LoggedFoodItem): LoggedFoodItem {
     grams: safeGrams,
     macros: totalMacros,
     ...(per100g ? { per100g } : {}),
-    unitLabel: `מנה (${Math.round(safeGrams)} גרם · ${count} מרכיבים)`,
+    unitLabel:
+      cookedPerRaw && yieldG > 0
+        ? `מנה מהסיר (${Math.round(safeGrams)} גרם · מתוך ${Math.round(yieldG)}g)`
+        : `מנה (${Math.round(safeGrams)} גרם · ${count} מרכיבים)`,
     components: cleanComponents,
   };
+}
+
+/** Bounds of a pot's cooked/raw ratio (water boiled off, or rice/pasta that soaks it up). */
+export const MIN_POT_COOKED_PER_RAW = 0.05;
+export const MAX_POT_COOKED_PER_RAW = 20;
+
+function potPlateFactor(dish: LoggedFoodItem): number {
+  const f = Number(dish.potCookedPerRawGram);
+  return Number.isFinite(f) && f >= MIN_POT_COOKED_PER_RAW && f <= MAX_POT_COOKED_PER_RAW ? f : 0;
 }
 
 /**
@@ -195,7 +213,7 @@ export function scaleSimpleFoodItemGrams(
     grams,
     ...(per100g ? { per100g } : {}),
     macros,
-    unitLabel: `${grams % 1 === 0 ? Math.round(grams) : grams} גרם`,
+    unitLabel: `${grams % 1 === 0 ? Math.round(grams) : grams} גרם${item.potIngredient ? ' (גלם יחסי)' : ''}`,
   };
 }
 
@@ -255,6 +273,9 @@ export function computeYieldPortionDish(params: {
   const yieldG = clampYieldGrams(params.cookedYieldGrams, 100);
   const serveG = clampGrams(params.servingGrams, yieldG);
   const ratio = serveG / yieldG;
+  const rawPotGrams = params.rawIngredients.reduce((acc, r) => acc + (Number(r.grams) || 0), 0);
+  const cookedPerRaw = rawPotGrams > 0 ? yieldG / rawPotGrams : 0;
+  const factorOk = cookedPerRaw >= MIN_POT_COOKED_PER_RAW && cookedPerRaw <= MAX_POT_COOKED_PER_RAW;
 
   const portionComponents = params.rawIngredients.map((raw, idx) => {
     const clean = stripNestedComponents(raw);
@@ -273,6 +294,7 @@ export function computeYieldPortionDish(params: {
       ...(derivedPer100 ? { per100g: derivedPer100 } : {}),
       macros: scaledMacros,
       unitLabel: `${scaledRawGrams % 1 === 0 ? Math.round(scaledRawGrams) : scaledRawGrams} גרם (גלם יחסי)`,
+      ...(factorOk ? { potIngredient: true } : {}),
     };
   });
 
@@ -290,6 +312,7 @@ export function computeYieldPortionDish(params: {
     source: params.source || 'manual',
     ...(params.sourcePresetId ? { sourcePresetId: params.sourcePresetId } : {}),
     recipeYieldGrams: yieldG,
+    ...(factorOk ? { potCookedPerRawGram: Math.round(cookedPerRaw * 10000) / 10000 } : {}),
     components: portionComponents,
   };
 }

@@ -300,6 +300,8 @@ export function SavedMealsLibraryTab({
   const [manualIngCarb, setManualIngCarb] = useState<string>('0');
   const [manualIngFat, setManualIngFat] = useState<string>('0');
   const [editYieldGrams, setEditYieldGrams] = useState<string>('');
+  /** Edit mode: whether the saved dish is a home-pot recipe (raw ingredients of the whole pot + cooked weight). */
+  const [editIsPot, setEditIsPot] = useState(false);
   const [feedbackBanner, setFeedbackBanner] = useState<{
     msg: string;
     isError?: boolean;
@@ -717,20 +719,40 @@ export function SavedMealsLibraryTab({
       });
       return;
     }
+    const parsedYield = editYieldGrams.trim()
+      ? parseOptionalDecimal(editYieldGrams)
+      : undefined;
+    const potYield = editIsPot && parsedYield && parsedYield > 0 ? clampYieldGrams(parsedYield, 900) : undefined;
+    if (editIsPot && !potYield) {
+      setFeedbackBanner({ msg: 'נא להזין את משקל הסיר המוכן כולו (בגרם), או לכבות "מתכון סיר ביתי"', isError: true });
+      return;
+    }
+    const wasPot = Number(preset.recipeYieldGrams) > 0;
     setBusyId(preset.id);
     try {
-      const parsedYield = editYieldGrams.trim()
-        ? parseOptionalDecimal(editYieldGrams)
-        : undefined;
+      const nextItems = editItems.map((it) => {
+        const base = hasCompositeComponents(it) ? recalculateParentDish(it) : withDerivedPer100g(it);
+        // Like a new pot from the library: its one dish carries the yield as well. A logged plate keeps its own.
+        if (!hasCompositeComponents(base) || base.potCookedPerRawGram) return base;
+        if (potYield && editItems.length === 1) return { ...base, recipeYieldGrams: potYield };
+        if (!potYield && base.recipeYieldGrams !== undefined) {
+          const { recipeYieldGrams: _y, ...rest } = base;
+          void _y;
+          return rest as LoggedFoodItem;
+        }
+        return base;
+      });
+      const { recipeYieldGrams: _oldYield, ...presetRest } = preset;
+      void _oldYield;
       const res = await onSavedMealAction({
         op: 'upsert',
         preset: {
-          ...preset,
+          ...presetRest,
           title: editTitle.trim(),
-          ...(parsedYield && parsedYield > 0 ? { recipeYieldGrams: parsedYield } : {}),
-          items: editItems.map((it) =>
-            hasCompositeComponents(it) ? recalculateParentDish(it) : withDerivedPer100g(it)
-          ),
+          // 0 tells the server the pot became a plain saved meal (omitted = keep the stored value).
+          ...(potYield ? { recipeYieldGrams: potYield } : wasPot ? { recipeYieldGrams: 0 } : {}),
+          ...(potYield ? { presetKind: 'dish' as const } : {}),
+          items: nextItems,
         },
       });
       if (res.error) {
@@ -1860,6 +1882,7 @@ export function SavedMealsLibraryTab({
                             setEditYieldGrams(
                               preset.recipeYieldGrams ? String(preset.recipeYieldGrams) : ''
                             );
+                            setEditIsPot(Number(preset.recipeYieldGrams) > 0);
                             setEditItems(preset.items.map((x) => cloneFoodItemWithFreshIds(x, 'ed', { id: x.id })));
                             setEditGramsDrafts({});
                             const baseMap: Record<string, { grams: number; macros: { calories: number; protein: number; carbs: number; fat: number } }> = {};
@@ -2464,7 +2487,19 @@ export function SavedMealsLibraryTab({
                         value={editTitle}
                         onChange={(e) => setEditTitle(e.currentTarget.value)}
                       />
-                      {preset.recipeYieldGrams !== undefined && (
+                      {(preset.recipeYieldGrams !== undefined || preset.presetKind === 'dish') && (
+                        <Switch
+                          size="xs"
+                          checked={editIsPot}
+                          onChange={(e) => setEditIsPot(e.currentTarget.checked)}
+                          label={
+                            <span style={{ fontSize: 12.5 }}>
+                              מתכון סיר ביתי (המרכיבים הם הכמויות הגולמיות של כל הסיר)
+                            </span>
+                          }
+                        />
+                      )}
+                      {editIsPot && (
                         <TextInput
                           size="xs"
                           dir="ltr"
@@ -2472,6 +2507,11 @@ export function SavedMealsLibraryTab({
                           value={editYieldGrams}
                           onChange={(e) => setEditYieldGrams(e.currentTarget.value)}
                         />
+                      )}
+                      {!editIsPot && Number(preset.recipeYieldGrams) > 0 && (
+                        <div style={{ fontSize: 12, color: 'var(--text-2)' }}>
+                          אחרי השמירה זו תהיה מנה שמורה רגילה: הוספה תוסיף את כל הכמויות כפי שהן, בלי לשאול כמה שמת בצלחת.
+                        </div>
                       )}
                       {editItems.map((it, idx) => (
                         <div key={it.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
