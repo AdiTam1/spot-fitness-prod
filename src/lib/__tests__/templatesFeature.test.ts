@@ -534,6 +534,15 @@ describe('Nutrition Templates Feature — Security, Sanitization, Helpers & Rout
     assert.equal(dayCal(saved, tenAgo), 500);
     assert.equal(dayCal(saved, shiftDateKey(today, -3)), 400);
     assert.equal(dayCal(saved, today), 400);
+    // the trainee has no push target: the change still lands in the inbox, with numbers and the date
+    const notice = saved.pushHistory?.[0];
+    assert.ok(notice, 'plan change must reach the inbox without a push target');
+    assert.equal(notice!.inboxOnly, true);
+    assert.equal(notice!.targetScreen, 'journal');
+    assert.equal(notice!.targetDate, today);
+    assert.match(notice!.body, /400 קק״ל \(היה 500\)/);
+    const [, mm, dd] = shiftDateKey(today, -3).split('-');
+    assert.ok(notice!.body.includes(`החל מ־${dd}/${mm}.`), notice!.body);
 
     // no effective date (or a bad one) = from today
     assert.equal((await planAt(350, 'not-a-date')).status, 200);
@@ -547,6 +556,20 @@ describe('Nutrition Templates Feature — Security, Sanitization, Helpers & Rout
     assert.deepEqual((await all.json()).targetHistory, []);
     saved = (await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!;
     assert.equal(dayCal(saved, tenAgo), 300);
+    assert.ok(saved.pushHistory?.[0]?.body.includes('השינוי חל גם על הימים הקודמים.'));
+
+    // a change that starts later: the inbox opens on its first day, the body says when
+    const inbox = saved.pushHistory!.length;
+    const future = shiftDateKey(today, 5);
+    assert.equal((await planAt(320, future)).status, 200);
+    saved = (await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!;
+    assert.equal(saved.pushHistory!.length, inbox + 1);
+    assert.equal(saved.pushHistory![0].targetDate, future);
+    assert.equal(dayCal(saved, today), 300);
+    // saving the same targets again: no notice
+    assert.equal((await planAt(320)).status, 200);
+    saved = (await getServerDbState()).trainees.find((t) => t.id === createdTrainee.id)!;
+    assert.equal(saved.pushHistory!.length, inbox + 1);
 
     // also a library template assigned to the trainee's group
     const bulkAgain = await dataRoute.POST(
@@ -1267,6 +1290,8 @@ describe('Nutrition Templates Feature — Security, Sanitization, Helpers & Rout
     assert.equal(updatedTr.enableWorkoutRestSplit, false);
     assert.equal(updatedTr.restTemplate.name, 'Dormant Rest Plan');
     assert.equal(updatedTr.logs[todayIso]?.dayType, 'workout');
+    // merging changes the rest days' targets: the trainee is told
+    assert.match(updatedTr.pushHistory?.[0]?.body || '', /התפריט אוחד/);
 
     // Onboarding completion returns incremental templates/groups/myCoachProfile
     const echoCoachRes = await dataRoute.POST(

@@ -906,8 +906,10 @@ export function TraineeMobileView({
       setJournalSubTab('meals');
     }
     if (externalSectionRequest.date) {
-      setSelectedDate(externalSectionRequest.date);
-      const [cy, cm] = externalSectionRequest.date.split('-').map(Number);
+      const reqDate =
+        externalSectionRequest.date > todayIso ? todayIso : externalSectionRequest.date;
+      setSelectedDate(reqDate);
+      const [cy, cm] = reqDate.split('-').map(Number);
       if (Number.isFinite(cy) && Number.isFinite(cm)) {
         setCalendarCursor({ year: cy, month: cm - 1 });
       }
@@ -4135,8 +4137,10 @@ export function TraineeMobileView({
           setActiveMealSlot(fallbackSlot);
           setDrawerTab('saved-meals');
         }}
-        onOpenSection={async (section, date) => {
-          if (date && !latestTraineeRef.current.logs[date] && onLoadSpecificDate) {
+        onOpenSection={async (section, rawDate) => {
+          // a plan change that starts later opens today: the journal does not show future days
+          const date = rawDate && rawDate > todayIso ? todayIso : rawDate;
+          if (date && date !== todayIso && !latestTraineeRef.current.logs[date] && onLoadSpecificDate) {
             await onLoadSpecificDate(date);
           }
           setMobileSection(section);

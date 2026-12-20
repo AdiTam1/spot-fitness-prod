@@ -82,12 +82,15 @@ import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
 import { DEFAULT_WORKOUT_TYPES, catalogFor, dedupeWorkoutTypes, mergeWorkoutCatalog, stampRenamedWorkoutLogs, stampWorkoutLog } from '@/lib/workoutTypes';
 import { applyStepsPatch, mergeDayStepsForFullSave, STEPS_FIELDS } from '@/lib/stepsOverride';
 import { guardMeasurementsHistory, guardWeeklyCheckIns, guardWeightHistory, revertDisallowedTraineeLogChanges, stampWorkoutTypeIds, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
+import { shouldNotifyTraineeCoachMealChange } from '@/lib/pushDispatcher';
 import {
-  buildPlanMealChangeSummary,
+  buildPlanChangeNotice,
   detectCoachChangedLoggedMeals,
-  detectCoachChangedPlanMeals,
   dispatchCoachMealChangePushes,
+  planNoticePushItem,
+  prependTraineePushHistory,
   type CoachMealPushDispatchItem,
+  type PlanChangeNotice,
 } from '@/lib/traineeMealPushNotifier';
 import { DEFAULT_TEMPLATES, getTodayIso } from '@/data/israeliFoodCatalog';
 import { filterUnacceptedSuggestedExtras, recalculateParentDish } from '@/lib/compositeDishes';
@@ -3988,8 +3991,11 @@ async function handleDataPost(
           ? val.map((x) => sanitizeText(x, 80)).filter(Boolean).slice(0, 20)
           : fallback;
 
+      const splitToday = israelTodayKey();
+      let splitNotice: PlanChangeNotice | null = null;
       const { next: updated } = await updateTraineeAtomic(traineeId, (target) => {
         restInitialized = false;
+        splitNotice = null;
         const enableWorkoutRestSplit =
           typeof body.enableWorkoutRestSplit === 'boolean'
             ? body.enableWorkoutRestSplit
@@ -4112,7 +4118,7 @@ async function handleDataPost(
           restInitialized = true;
         }
 
-        return {
+        const nextT: TraineeProfile = {
           ...target,
           ...(nextLogs !== target.logs ? { logs: nextLogs } : {}),
           ...(nextRestTemplate !== target.restTemplate
@@ -4125,9 +4131,29 @@ async function handleDataPost(
           goal: nextGoal,
           onboarding: nextOnboarding,
         };
+        // splitting or merging changes the rest days' targets: tell the trainee (GAPS H58)
+        splitNotice = buildPlanChangeNotice(target, nextT, {
+          coachName: session.name,
+          today: splitToday,
+          inboxOnly: !shouldNotifyTraineeCoachMealChange(target),
+        });
+        return splitNotice
+          ? { ...nextT, pushHistory: prependTraineePushHistory(target.pushHistory, splitNotice.historyEntry) }
+          : nextT;
       });
 
       const out = updated || access.trainee;
+      const sentSplitNotice = splitNotice as PlanChangeNotice | null;
+      if (sentSplitNotice && updated) {
+        const pushTask = dispatchCoachMealChangePushes([
+          planNoticePushItem(sentSplitNotice, updated, session.name, splitToday, request.nextUrl.origin),
+        ]);
+        try {
+          waitUntil(pushTask);
+        } catch {
+          // ignore outside Vercel lifecycle
+        }
+      }
       return NextResponse.json({
         ok: true,
         enableWorkoutRestSplit: out.enableWorkoutRestSplit,
@@ -4493,7 +4519,8 @@ async function handleDataPost(
         customizedAfterAssign: !isLibraryAssign,
       };
 
-      let changedPlanSlots: string[] = [];
+      let planNotice: PlanChangeNotice | null = null;
+      const planToday = israelTodayKey();
       let updatedTraineeSnapshot: TraineeProfile | null = null;
       let planConflicted = false;
       let conflictLatestPlan: {
@@ -4503,6 +4530,7 @@ async function handleDataPost(
       } | null = null;
 
       const { next } = await updateTraineeAtomic(traineeId, (t) => {
+        planNotice = null;
         const nextSplit =
           requestedSplit !== undefined ? requestedSplit : t.enableWorkoutRestSplit;
         const prevTemplate =
@@ -4524,10 +4552,6 @@ async function handleDataPost(
           };
           return t;
         }
-        changedPlanSlots = detectCoachChangedPlanMeals(
-          prevTemplate,
-          cleanTemplate
-        );
         const mirrorUnifiedRest =
           !nextSplit && dayType === 'workout' && syncUnifiedRest
             ? {
@@ -4536,7 +4560,7 @@ async function handleDataPost(
                 ) as NutritionTemplate,
               }
             : {};
-        return {
+        const nextT: TraineeProfile = {
           ...t,
           tolerancePercent,
           ...(requestedSplit !== undefined
@@ -4546,6 +4570,15 @@ async function handleDataPost(
             ? { workoutTemplate: cleanTemplate, ...mirrorUnifiedRest }
             : { restTemplate: cleanTemplate }),
         };
+        planNotice = buildPlanChangeNotice(t, nextT, {
+          coachName: session.name,
+          today: planToday,
+          effectiveFrom: targetsEffectiveFrom,
+          inboxOnly: !shouldNotifyTraineeCoachMealChange(t),
+        });
+        return planNotice
+          ? { ...nextT, pushHistory: prependTraineePushHistory(t.pushHistory, planNotice.historyEntry) }
+          : nextT;
       }, undefined, { targetsEffectiveFrom });
       if (planConflicted && conflictLatestPlan) {
         return NextResponse.json(
@@ -4561,16 +4594,10 @@ async function handleDataPost(
       }
       updatedTraineeSnapshot = next;
 
-      if (changedPlanSlots.length > 0 && updatedTraineeSnapshot) {
+      const sentPlanNotice = planNotice as PlanChangeNotice | null;
+      if (sentPlanNotice && updatedTraineeSnapshot) {
         const pushTask = dispatchCoachMealChangePushes([
-          {
-            trainee: updatedTraineeSnapshot,
-            coachName: session.name,
-            title: `המאמן ${session.name} עדכן את התפריט שלך ✨`,
-            body: buildPlanMealChangeSummary(changedPlanSlots, dayType),
-            screen: 'journal',
-            origin: request.nextUrl.origin,
-          },
+          planNoticePushItem(sentPlanNotice, updatedTraineeSnapshot, session.name, planToday, request.nextUrl.origin),
         ]);
         try {
           waitUntil(pushTask);
@@ -5401,13 +5428,15 @@ async function handleDataPost(
         sanitizeNumber(baseTemplate.tolerancePercent, 1, 30, 10)
       );
 
+      const assignToday = israelTodayKey();
       await runBatched(groupTraineeIds, 6, async (tid) => {
-        let changedSlotsForTrainee: string[] = [];
+        let assignNotice: PlanChangeNotice | null = null;
         let didMutate = false;
         let wasSkippedCustomized = false;
         const { next } = await updateTraineeAtomic(tid, (t) => {
           didMutate = false;
           wasSkippedCustomized = false;
+          assignNotice = null;
           if (t.groupId !== groupId || !canCoachAccessTrainee(session, t)) {
             return t;
           }
@@ -5429,10 +5458,6 @@ async function handleDataPost(
           const cloned = JSON.parse(
             JSON.stringify(baseTemplate)
           ) as NutritionTemplate;
-          changedSlotsForTrainee = detectCoachChangedPlanMeals(
-            prevTemplate,
-            cloned
-          );
           didMutate = true;
           const nextSplit =
             dayType === 'rest' && enableSplitIfRest
@@ -5446,7 +5471,7 @@ async function handleDataPost(
                   ) as NutritionTemplate,
                 }
               : {};
-          return {
+          const nextT: TraineeProfile = {
             ...t,
             ...(applyTemplateTolerance ? { tolerancePercent: tplTolerance } : {}),
             ...(dayType === 'rest' && enableSplitIfRest
@@ -5456,6 +5481,15 @@ async function handleDataPost(
               ? { workoutTemplate: cloned, ...mirrorUnifiedRest }
               : { restTemplate: cloned }),
           };
+          assignNotice = buildPlanChangeNotice(t, nextT, {
+            coachName: session.name,
+            today: assignToday,
+            templateName: baseTemplate.name,
+            inboxOnly: !shouldNotifyTraineeCoachMealChange(t),
+          });
+          return assignNotice
+            ? { ...nextT, pushHistory: prependTraineePushHistory(t.pushHistory, assignNotice.historyEntry) }
+            : nextT;
         });
         if (wasSkippedCustomized) {
           skippedCount += 1;
@@ -5464,22 +5498,11 @@ async function handleDataPost(
           updatedCount += 1;
           updatedTraineeIds.push(tid);
         }
-        if (
-          didMutate &&
-          next &&
-          changedSlotsForTrainee.length > 0 &&
-          (dayType === 'workout' || Boolean(next.enableWorkoutRestSplit))
-        ) {
-          bulkPushItems.push({
-            trainee: next,
-            coachName: session.name,
-            title: `המאמן ${session.name} עדכן את התפריט שלך ✨`,
-            body: `הוקצה תפריט מעודכן (${baseTemplate.name}) עבור ${
-              dayType === 'workout' ? 'יום אימון' : 'יום מנוחה'
-            }`,
-            screen: 'journal',
-            origin: request.nextUrl.origin,
-          });
+        const sentAssignNotice = assignNotice as PlanChangeNotice | null;
+        if (didMutate && next && sentAssignNotice) {
+          bulkPushItems.push(
+            planNoticePushItem(sentAssignNotice, next, session.name, assignToday, request.nextUrl.origin)
+          );
         }
       });
 
@@ -5924,6 +5947,7 @@ async function handleDataPost(
           isSuperAdmin(session)
         );
         const syncPushItems: CoachMealPushDispatchItem[] = [];
+        const syncToday = israelTodayKey();
 
         await runBatched(candidateIds, 6, async (tid) => {
           let syncedDeltaEntry:
@@ -5974,50 +5998,28 @@ async function handleDataPost(
               ? makePlanClone('rest', t.restTemplate)
               : undefined;
 
-            if (nextWorkout) {
-              const changed = detectCoachChangedPlanMeals(
-                t.workoutTemplate,
-                nextWorkout
-              );
-              if (changed.length > 0) {
-                pendingPushes.push({
-                  trainee: t,
-                  coachName: session.name,
-                  title: `המאמן ${session.name} עדכן את התפריט שלך ✨`,
-                  body: buildPlanMealChangeSummary(changed, 'workout'),
-                  screen: 'journal',
-                  origin: request.nextUrl.origin,
-                });
-              }
-            }
-            if (restLinked && nextRest) {
-              const changed = detectCoachChangedPlanMeals(
-                t.restTemplate,
-                nextRest
-              );
-              if (changed.length > 0) {
-                pendingPushes.push({
-                  trainee: t,
-                  coachName: session.name,
-                  title: `המאמן ${session.name} עדכן את התפריט שלך ✨`,
-                  body: buildPlanMealChangeSummary(changed, 'rest'),
-                  screen: 'journal',
-                  origin: request.nextUrl.origin,
-                });
-              }
-            }
-
             syncedDeltaEntry = {
               traineeId: t.id,
               ...(nextWorkout ? { workoutTemplate: nextWorkout } : {}),
               ...(nextRest ? { restTemplate: nextRest } : {}),
             };
 
-            return {
+            const nextT: TraineeProfile = {
               ...t,
               ...(nextWorkout ? { workoutTemplate: nextWorkout } : {}),
               ...(nextRest ? { restTemplate: nextRest } : {}),
             };
+            // one notice for the whole sync (workout and rest together)
+            const syncNotice = buildPlanChangeNotice(t, nextT, {
+              coachName: session.name,
+              today: syncToday,
+              inboxOnly: !shouldNotifyTraineeCoachMealChange(t),
+            });
+            if (!syncNotice) return nextT;
+            pendingPushes.push(
+              planNoticePushItem(syncNotice, t, session.name, syncToday, request.nextUrl.origin)
+            );
+            return { ...nextT, pushHistory: prependTraineePushHistory(t.pushHistory, syncNotice.historyEntry) };
           });
 
           if (syncedDeltaEntry && next) {

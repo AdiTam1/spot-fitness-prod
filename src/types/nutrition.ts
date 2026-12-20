@@ -1284,6 +1284,8 @@ export interface TraineePushHistoryEntry {
   readAt?: string;
   sourceChatKey?: string;
   sourceAlertId?: string;
+  /** Written to the inbox only: the trainee had no push target or turned these pushes off. */
+  inboxOnly?: boolean;
 }
 
 export type CoachAlertEventKey = 'meals' | 'weight' | 'workouts' | 'water';

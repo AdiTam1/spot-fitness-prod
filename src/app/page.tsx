@@ -1780,7 +1780,8 @@ export default function HomePage() {
           nonce: Date.now(),
         });
       };
-      if (target.date && !matchedTrainee.logs?.[targetDate]) {
+      // today is always in the synced window: an empty today needs no extra fetch
+      if (target.date && targetDate < getLocalDateOffsetIso(0) && !matchedTrainee.logs?.[targetDate]) {
         void fetchAuthorizedData({ includeDate: targetDate }).finally(dispatchSectionOpen);
       } else {
         dispatchSectionOpen();
