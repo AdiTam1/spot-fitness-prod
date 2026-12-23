@@ -57,7 +57,9 @@ export type FoodCatalogSourceId =
   /** Found on the web by the AI from a reliable source (badge "AI"). */
   | 'ai_web'
   /** Estimated by the AI, no reliable source (badge "השערת AI"). */
-  | 'ai_estimate';
+  | 'ai_estimate'
+  /** Published or corrected by a super admin (food_catalog_items.values_locked), see catalogReview.ts. */
+  | 'spot_verified';
 
 export interface SqlFoodCatalogStats {
   available: boolean;
@@ -232,6 +234,8 @@ export interface FoodCatalogItem {
   /** AI values that failed the plausibility checks: shown with a badge, not addable until an admin reviews them. */
   aiReview?: 'flagged';
   aiReviewReason?: string;
+  /** A super admin set or confirmed these values (food_catalog_items.values_locked): trusted like a personal product. */
+  adminVerified?: boolean;
 }
 
 export type CustomFoodScope =
@@ -259,6 +263,22 @@ export interface CustomFoodItem {
   traineeId?: string;
   createdAt: string;
   updatedAt: string;
+  /**
+   * Set when the product was created with "fix values" from a catalog/AI product: which row it corrects and the
+   * values that row showed at that moment. Lets an admin apply the fix to the right row and see the difference.
+   */
+  fixedFrom?: CustomFoodFixSource;
+}
+
+export interface CustomFoodFixSource {
+  catalogId: string;
+  name: string;
+  brand?: string;
+  barcode?: string;
+  sourceSiteId?: string;
+  sourceSiteName?: string;
+  per100g: MacroTargets;
+  at: string;
 }
 
 export interface UserFoodHistoryItem extends FoodCatalogItem {
@@ -1367,6 +1387,8 @@ export interface TraineeProfile {
   targetHistory?: import('@/lib/targetHistory').TargetVersion[];
   /** Transport only (never stored): signature of the whole stored history, sent with the trimmed copy. */
   targetHistorySig?: string;
+  /** Signature of pushHistory as the server holds it (sent with syncs; pushHistory is left out when the client has it). */
+  pushHistorySig?: string;
   metricsSchedule?: TraineeMetricsScheduleConfig; // תזמון פתיחה נפרד לצ'ק-אין שבועי, שקילה והיקפי גוף ע"י המאמן
   mealCardShortcuts?: MealCardShortcutId[]; // עד 2 קיצורי דרך מותאמים בכרטיסיית הארוחה
   savedMeals?: SavedMealPreset[]; // ספריית ארוחות שמורות (מועדפים, נעיצה, פופולריות, התאמת AI, שאלות למאמן)

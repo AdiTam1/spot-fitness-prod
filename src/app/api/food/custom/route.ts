@@ -31,6 +31,14 @@ import {
 } from '@/types/nutrition';
 import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 import { buildSanitizedCustomFood } from '@/lib/customFoodBuild';
+import {
+  buildSharedCopy,
+  capReachedMessage,
+  findShareDuplicateIndex,
+  insertWithinCap,
+  shareIntegrityProblems,
+} from '@/lib/customFoodShare';
+import { closeSuggestionForDeletedFood, recordFixSuggestion } from '@/lib/catalogVerified';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -192,6 +200,7 @@ export const POST = withTelemetryHandler(
               ),
             },
           }));
+          await closeSuggestionForDeletedFood(foodId);
           return NextResponse.json({
             ok: true,
             myCoachCustomFoods: updatedMeta.coachCustomFoods?.[ownerCoachId] || [],
@@ -220,6 +229,7 @@ export const POST = withTelemetryHandler(
           customFoods: (prevTr.customFoods || []).filter((c) => c.id !== foodId),
         }));
         const nextTraineeFoods = next?.customFoods || [];
+        await closeSuggestionForDeletedFood(foodId);
         return NextResponse.json({
           ok: true,
           traineeId: targetTraineeId,
@@ -261,31 +271,30 @@ export const POST = withTelemetryHandler(
         const nowIso = new Date().toISOString();
         const ownerCoachId = session.id;
         const currentCoachFoods = [...(state.coachCustomFoods?.[ownerCoachId] || [])];
-        const existingIdx = currentCoachFoods.findIndex(
-          (c) =>
-            c.id === sourceItem!.id ||
-            (c.name.trim().toLowerCase() === sourceItem!.name.trim().toLowerCase() &&
-              c.per100g.calories === sourceItem!.per100g.calories)
-        );
+        const existingIdx = findShareDuplicateIndex(currentCoachFoods, sourceItem);
 
-        const sharedItem: CustomFoodItem = {
-          ...sourceItem,
+        const sharedItem = buildSharedCopy(sourceItem, {
           id: existingIdx >= 0 ? currentCoachFoods[existingIdx].id : generateSecureId('cfood'),
           scope: 'coach-trainees',
           ownerId: ownerCoachId,
           ownerRole: session.role,
           ownerName: session.name,
-          traineeId: undefined,
-          updatedAt: nowIso,
-        };
+          // A coach sharing to their own trainees keeps the photo (unchanged behaviour).
+          includeImage: true,
+          nowIso,
+        });
 
+        let trimmed: CustomFoodItem[];
         if (existingIdx >= 0) {
           currentCoachFoods[existingIdx] = sharedItem;
+          trimmed = currentCoachFoods;
         } else {
-          currentCoachFoods.unshift(sharedItem);
+          const ins = insertWithinCap(currentCoachFoods, sharedItem, MAX_COACH_CUSTOM_FOODS);
+          if (!ins.ok) {
+            return NextResponse.json({ error: capReachedMessage(ins.cap, 'coach') }, { status: 409 });
+          }
+          trimmed = ins.list;
         }
-
-        const trimmed = currentCoachFoods.slice(0, MAX_COACH_CUSTOM_FOODS);
         await updateServerMetaState((prev) => ({
           ...prev,
           coachCustomFoods: {
@@ -333,28 +342,39 @@ export const POST = withTelemetryHandler(
           return NextResponse.json({ error: 'המוצר המבוקש לא נמצא' }, { status: 404 });
         }
 
+        // Shared values reach every user's search and AI meal analysis: refuse impossible ones.
+        const problems = shareIntegrityProblems(sourceItem);
+        if (problems.length > 0) {
+          return NextResponse.json(
+            { error: `לא ניתן לשתף לכולם: ${problems.join(' · ')}. ערוך את הערכים ונסה שוב.`, problems },
+            { status: 422 }
+          );
+        }
+
         const nowIso = new Date().toISOString();
         const currentGlobal = [...(state.globalCustomFoods || [])];
-        const existingIdx = currentGlobal.findIndex(
-          (c) =>
-            c.id === sourceItem!.id ||
-            (c.name.trim().toLowerCase() === sourceItem!.name.trim().toLowerCase() &&
-              c.per100g.calories === sourceItem!.per100g.calories)
-        );
-        const globalItem: CustomFoodItem = {
-          ...sourceItem,
+        const existingIdx = findShareDuplicateIndex(currentGlobal, sourceItem);
+        const globalItem = buildSharedCopy(sourceItem, {
           id: existingIdx >= 0 ? currentGlobal[existingIdx].id : generateSecureId('gcfood'),
           scope: 'global',
           ownerId: 'coach-admin',
           ownerRole: 'admin',
           ownerName: session.name,
-          traineeId: undefined,
-          updatedAt: nowIso,
-        };
-        if (existingIdx >= 0) currentGlobal[existingIdx] = globalItem;
-        else currentGlobal.unshift(globalItem);
-
-        const trimmed = currentGlobal.slice(0, MAX_GLOBAL_CUSTOM_FOODS);
+          // The trainee's photo goes to everyone only when the admin saw it and chose to include it.
+          includeImage: body.includeImage === true,
+          nowIso,
+        });
+        let trimmed: CustomFoodItem[];
+        if (existingIdx >= 0) {
+          currentGlobal[existingIdx] = globalItem;
+          trimmed = currentGlobal;
+        } else {
+          const ins = insertWithinCap(currentGlobal, globalItem, MAX_GLOBAL_CUSTOM_FOODS);
+          if (!ins.ok) {
+            return NextResponse.json({ error: capReachedMessage(ins.cap, 'global') }, { status: 409 });
+          }
+          trimmed = ins.list;
+        }
         await updateServerMetaState((prev) => ({
           ...prev,
           globalCustomFoods: trimmed,
@@ -404,9 +424,16 @@ export const POST = withTelemetryHandler(
         if (!built.item) {
           return NextResponse.json({ error: built.error || 'נתונים לא תקינים' }, { status: 400 });
         }
-        const nextGlobal = existing
-          ? currentGlobal.map((c) => (c.id === built.item!.id ? built.item! : c))
-          : [built.item, ...currentGlobal].slice(0, MAX_GLOBAL_CUSTOM_FOODS);
+        let nextGlobal: CustomFoodItem[];
+        if (existing) {
+          nextGlobal = currentGlobal.map((c) => (c.id === built.item!.id ? built.item! : c));
+        } else {
+          const ins = insertWithinCap(currentGlobal, built.item, MAX_GLOBAL_CUSTOM_FOODS);
+          if (!ins.ok) {
+            return NextResponse.json({ error: capReachedMessage(ins.cap, 'global') }, { status: 409 });
+          }
+          nextGlobal = ins.list;
+        }
         // אם המוצר היה קודם ברשימת המאמן האדמין (שינוי היקף בעריכה) — נקה משם
         const adminCoachFoods = (state.coachCustomFoods?.['coach-admin'] || []).filter(
           (c) => c.id !== built.item!.id
@@ -449,9 +476,16 @@ export const POST = withTelemetryHandler(
         if (!built.item) {
           return NextResponse.json({ error: built.error || 'נתונים לא תקינים' }, { status: 400 });
         }
-        const nextList = existing
-          ? currentList.map((c) => (c.id === built.item!.id ? built.item! : c))
-          : [built.item, ...currentList].slice(0, MAX_COACH_CUSTOM_FOODS);
+        let nextList: CustomFoodItem[];
+        if (existing) {
+          nextList = currentList.map((c) => (c.id === built.item!.id ? built.item! : c));
+        } else {
+          const ins = insertWithinCap(currentList, built.item, MAX_COACH_CUSTOM_FOODS);
+          if (!ins.ok) {
+            return NextResponse.json({ error: capReachedMessage(ins.cap, 'coach') }, { status: 409 });
+          }
+          nextList = ins.list;
+        }
         const nextGlobal = isSuperAdmin(session)
           ? (state.globalCustomFoods || []).filter((c) => c.id !== built.item!.id)
           : state.globalCustomFoods;
@@ -464,6 +498,10 @@ export const POST = withTelemetryHandler(
           },
           ...(isSuperAdmin(session) ? { globalCustomFoods: nextGlobal } : {}),
         }));
+        // A "fix values" copy goes to the super admin's review queue (best effort, never fails the save).
+        if (built.item.fixedFrom) {
+          await recordFixSuggestion(built.item, { id: coachId, kind: 'coach', name: session.name });
+        }
         return NextResponse.json({
           ok: true,
           item: built.item,
@@ -512,16 +550,32 @@ export const POST = withTelemetryHandler(
         return NextResponse.json({ error: built.error || 'נתונים לא תקינים' }, { status: 400 });
       }
 
+      if (!existing && (trainee.customFoods || []).length >= MAX_TRAINEE_CUSTOM_FOODS) {
+        return NextResponse.json(
+          { error: capReachedMessage(MAX_TRAINEE_CUSTOM_FOODS, 'trainee') },
+          { status: 409 }
+        );
+      }
       const { next } = await updateTraineeAtomic(targetTraineeId, (prevTr) => {
         const list = [...(prevTr.customFoods || [])];
         const idx = list.findIndex((c) => c.id === built.item!.id);
+        // Re-checked inside the atomic update; a full list is left as it is (never trimmed).
+        if (idx < 0 && list.length >= MAX_TRAINEE_CUSTOM_FOODS) return prevTr;
         const nextList =
-          idx >= 0
-            ? list.map((c) => (c.id === built.item!.id ? built.item! : c))
-            : [built.item!, ...list].slice(0, MAX_TRAINEE_CUSTOM_FOODS);
+          idx >= 0 ? list.map((c) => (c.id === built.item!.id ? built.item! : c)) : [built.item!, ...list];
         return { ...prevTr, customFoods: nextList };
       });
+      if (!existing && !(next?.customFoods || []).some((c) => c.id === built.item!.id)) {
+        return NextResponse.json(
+          { error: capReachedMessage(MAX_TRAINEE_CUSTOM_FOODS, 'trainee') },
+          { status: 409 }
+        );
+      }
       const nextTraineeFoods = next?.customFoods || [];
+      // A "fix values" copy goes to the super admin's review queue (best effort, never fails the save).
+      if (built.item.fixedFrom) {
+        await recordFixSuggestion(built.item, { id: targetTraineeId, kind: 'trainee', name: trainee.name });
+      }
 
       return NextResponse.json({
         ok: true,

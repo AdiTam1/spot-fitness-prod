@@ -89,6 +89,50 @@ export function customFoodToCatalogItem(cf: CustomFoodItem): FoodCatalogItem {
   };
 }
 
+/** Form values for a personal copy of a catalog/AI product ("fix values"). */
+export interface CustomFoodPrefill {
+  name: string;
+  brand: string;
+  category: string;
+  barcode: string;
+  /** null when the source has no usable values (all zero / invalid): the user types them from the package. */
+  per100g: MacroTargets | null;
+  unitLabel: string;
+  unitGrams: number | null;
+}
+
+/**
+ * Builds the "fix values" form from a product the user sees. The copy is a NEW personal product; the
+ * original catalog row is never changed. A custom product is never a source (it is edited in place).
+ */
+export function catalogFoodToCustomPrefill(food: FoodCatalogItem): CustomFoodPrefill {
+  const m = food.per100g;
+  const nums = m ? [m.calories, m.protein, m.carbs, m.fat] : [];
+  const usable =
+    nums.length === 4 &&
+    nums.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0) &&
+    nums.some((n) => n > 0);
+  const unit = (food.units || []).find(
+    (u) => u?.label && Number.isFinite(u.grams) && Math.round(u.grams) !== 100 && u.grams > 0 && u.grams <= MAX_UNIT_GRAMS
+  );
+  return {
+    name: String(food.name || '').trim(),
+    brand: String(food.brand || '').trim(),
+    category: 'מוצרים אישיים',
+    barcode: String(food.barcode || '').trim(),
+    per100g: usable
+      ? {
+          calories: roundCal(m.calories),
+          protein: roundMacro2(m.protein),
+          carbs: roundMacro2(m.carbs),
+          fat: roundMacro2(m.fat),
+        }
+      : null,
+    unitLabel: unit ? unit.label : '',
+    unitGrams: unit ? Math.round(unit.grams) : null,
+  };
+}
+
 /**
  * אוסף את כל המוצרים האישיים הגלויים למתאמן (לפי סדר עדיפות: אישיים -> מאמן -> גלובלי).
  */

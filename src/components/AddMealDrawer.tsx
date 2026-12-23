@@ -212,6 +212,7 @@ import {
 } from '@/lib/telemetry/clientTracker';
 import { barcodesEqual, isGtinLength, normalizeBarcodeInput } from '@/lib/barcode';
 import { aiBadgeFor, aiOriginOf, sourceHost } from '@/lib/aiBadge';
+import { mergeEnrichedFood, shouldEnrichCatalogFood } from '@/lib/foodEnrichClient';
 
 function areMacrosEquivalent(
   a: MacroTargets | undefined,
@@ -562,6 +563,12 @@ const historyFetchedAt = new Map<string, number>();
 
 /** Saved-meal related matches per query + saved-meal list (this page session only). */
 const savedMealMatchCache = new Map<string, string[]>();
+
+/**
+ * Full meal histories loaded this session, by the drawer's history key (trainee | date | slot | event ids | count):
+ * a key changes whenever an event is added, so a cached copy is never stale.
+ */
+const FULL_HISTORY_CACHE = new Map<string, MealHistoryEntry[]>();
 
 export function AddMealDrawer({
   opened,
@@ -931,6 +938,8 @@ export function AddMealDrawer({
   const [customFoodInitialName, setCustomFoodInitialName] = useState('');
   const [customFoodInitialBarcode, setCustomFoodInitialBarcode] = useState('');
   const [editingCustomFood, setEditingCustomFood] = useState<CustomFoodItem | null>(null);
+  // "Fix values": a catalog/AI product copied into a NEW personal product (the original is never changed).
+  const [customFoodPrefill, setCustomFoodPrefill] = useState<FoodCatalogItem | null>(null);
   const [customFoodsManagerOpen, setCustomFoodsManagerOpen] = useState(false);
   const [savedMealsInitialFilter, setSavedMealsInitialFilter] = useState<'all' | 'history' | 'questions'>('all');
   const [correctionOpen, setCorrectionOpen] = useState(false);
@@ -961,13 +970,24 @@ export function AddMealDrawer({
       : '';
   useEffect(() => {
     if (!historyKey || fullHistory?.key === historyKey) return;
+    // Reopening a meal whose history did not change: no second download (Vercel transfer).
+    const cached = FULL_HISTORY_CACHE.get(historyKey);
+    if (cached) {
+      setFullHistory({ key: historyKey, history: cached });
+      return;
+    }
     const ctrl = new AbortController();
     const qs = new URLSearchParams({ mealHistory: '1', date: selectedDate!, slot: mealSlot!.id });
     if (traineeId) qs.set('traineeId', traineeId);
     fetch(`/api/data?${qs.toString()}`, { signal: ctrl.signal, cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((j: { history?: MealHistoryEntry[] } | null) => {
-        if (j && Array.isArray(j.history)) setFullHistory({ key: historyKey, history: j.history });
+        if (j && Array.isArray(j.history)) {
+          FULL_HISTORY_CACHE.set(historyKey, j.history);
+          // small and per session: the oldest entry goes first
+          if (FULL_HISTORY_CACHE.size > 30) FULL_HISTORY_CACHE.delete(FULL_HISTORY_CACHE.keys().next().value!);
+          setFullHistory({ key: historyKey, history: j.history });
+        }
       })
       .catch(() => {
         /* offline / aborted: the lite history stays */
@@ -2780,10 +2800,7 @@ export function AddMealDrawer({
     // Opening the portion sheet is only a preview: nothing is written to the personal history and
     // no popularity counter moves until the item is actually added to the meal (addSelectedFoodToMeal).
 
-    const needsEnrich =
-      Boolean(food.sourceUrl) &&
-      (!food.barcode || !food.units.some((u) => Math.round(u.grams) !== 100));
-    if (needsEnrich) {
+    if (shouldEnrichCatalogFood(food)) {
       enrichAbortRef.current?.abort();
       const enrichCtrl = new AbortController();
       enrichAbortRef.current = enrichCtrl;
@@ -2809,9 +2826,10 @@ export function AddMealDrawer({
           const data = (await res.json().catch(() => null)) as { item?: FoodCatalogItem } | null;
           if (enrichCtrl.signal.aborted || !data?.item) return;
           if (data.item) {
-            const enriched = data.item;
+            // The answer adds units/barcode/image; it never replaces the nutrition values the user sees.
+            const enriched = mergeEnrichedFood(food, data.item);
             setRemoteResults((prev) =>
-              prev.map((x) => (x.id === enriched.id ? enriched : x))
+              prev.map((x) => (x.id === enriched.id ? mergeEnrichedFood(x, enriched) : x))
             );
             // Refresh the stored data of an item that is ALREADY in the history; never create an
             // entry or bump its use count just because the user opened it.
@@ -10563,6 +10581,40 @@ export function AddMealDrawer({
 
               {(() => {
                 const matchedCustom = customFoodById.get(selectedFood.id);
+                if (!matchedCustom && selectedFood.source !== 'custom') {
+                  // Catalog / AI product: nobody can edit it here, but anyone can save a corrected personal copy.
+                  return (
+                    <button
+                      type="button"
+                      aria-label="תקן ערכים של המוצר"
+                      title="הערכים לא נכונים? שמור עותק מתוקן כמוצר אישי"
+                      data-agent-action="food.fix-values"
+                      onClick={() => {
+                        setEditingCustomFood(null);
+                        setCustomFoodInitialName('');
+                        setCustomFoodInitialBarcode('');
+                        setCustomFoodPrefill(selectedFood);
+                        setCustomFoodModalOpen(true);
+                      }}
+                      className="btn-surface"
+                      style={{
+                        height: 32,
+                        padding: '0 10px',
+                        borderRadius: 999,
+                        fontSize: 12,
+                        fontWeight: 700,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        cursor: 'pointer',
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Edit3 size={13} />
+                      <span>תקן ערכים</span>
+                    </button>
+                  );
+                }
                 if (!matchedCustom || !canEditCustomFood(matchedCustom)) return null;
                 return (
                   <button
@@ -11196,6 +11248,7 @@ export function AddMealDrawer({
         onClose={() => {
           setCustomFoodModalOpen(false);
           setEditingCustomFood(null);
+          setCustomFoodPrefill(null);
         }}
         actorRole={actorRole}
         traineeId={traineeId}
@@ -11203,6 +11256,7 @@ export function AddMealDrawer({
         initialFood={editingCustomFood}
         initialName={customFoodInitialName}
         initialBarcode={customFoodInitialBarcode}
+        prefillFrom={customFoodPrefill}
         defaultScope="trainee"
         zIndex={280}
         onSaved={(res) => {
@@ -11210,7 +11264,9 @@ export function AddMealDrawer({
           if (res.item) {
             const catItem = customFoodToCatalogItem(res.item);
             const wasEdit = Boolean(editingCustomFood && editingCustomFood.id === res.item.id);
+            const wasFix = !wasEdit && Boolean(customFoodPrefill);
             setEditingCustomFood(null);
+            setCustomFoodPrefill(null);
             if (wasEdit) {
               if (selectedFood?.id === res.item.id) {
                 setSelectedFood(catItem);
@@ -11219,6 +11275,24 @@ export function AddMealDrawer({
                 color: 'teal',
                 title: 'המוצר האישי עודכן',
                 message: `השינויים ב-"${res.item.name}" נשמרו!`,
+              });
+            } else if (wasFix) {
+              // Continue with the corrected copy: the portion sheet now shows the fixed values.
+              void handleSelectCatalogFood(catItem);
+              notifications.show({
+                color: 'teal',
+                title: 'התיקון נשמר',
+                message: `"${res.item.name}" נשמר עם הערכים המתוקנים. ${
+                  actorRole === 'trainee'
+                    ? 'רק אתה רואה אותו'
+                    : res.item.scope === 'trainee'
+                    ? `רק ${traineeName ? `המתאמן ${traineeName}` : 'המתאמן'} רואה אותו`
+                    : res.item.scope === 'coach-trainees'
+                    ? 'כל המתאמנים שלך רואים אותו'
+                    : res.item.scope === 'global'
+                    ? 'כל המשתמשים באפליקציה רואים אותו'
+                    : 'רק אתה רואה אותו'
+                }; המוצר במאגר לא השתנה.`,
               });
             } else {
               void handleSelectCatalogFood(catItem);

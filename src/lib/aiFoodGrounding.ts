@@ -9,6 +9,7 @@ import {
 import { getSemanticSearchEnabledFast } from '@/lib/serverStore';
 import { assessCatalogItemIntegrity, assessMacroIntegrity } from '@/lib/catalogIntegrity';
 import { getBlockedCatalogIds } from '@/lib/catalogGroundingBlocks';
+import { applyVerifiedOverridesSync, getVerifiedIndex } from '@/lib/catalogVerifiedIndex';
 import {
   getOrCreateQueryEmbeddingText,
   searchFoodCatalogSql,
@@ -578,6 +579,7 @@ export function getGroundingThresholds(): GroundingThresholds {
 
 export type CatalogAcceptReason =
   | 'custom'
+  | 'admin_verified'
   | 'agrees_with_model'
   | 'brand_match'
   | 'corroborated'
@@ -625,6 +627,8 @@ export function decideCatalogAcceptance(params: {
   const { queryName, geminiPer100g, candidate, others } = params;
   const t = params.thresholds ?? getGroundingThresholds();
   if (candidate.source === 'custom') return { accept: true, reason: 'custom' };
+  // Values a super admin set or confirmed are facts, like a personal product.
+  if (candidate.adminVerified) return { accept: true, reason: 'admin_verified' };
   const cal = candidate.per100g.calories;
   const g = geminiPer100g.calories;
   const ratio = cal / Math.max(1, g);
@@ -730,6 +734,8 @@ function isMacroDriftAnomalous(
 /** State shared by every item of ONE grounding request. */
 export interface GroundingShared {
   blockedIds?: ReadonlySet<string>;
+  /** Admin-verified catalog rows (id -> values): accepted directly, and they override built-in products. */
+  verified?: ReadonlyMap<string, MacroTargets>;
   /** Catalog lookups already started in this request, by normalised query (the same ingredient repeats a lot). */
   sqlCache: Map<string, Promise<{ items: FoodCatalogItem[]; usedSemanticRrf: boolean }>>;
   /** Caps parallel catalog / embedding lookups: items x components can otherwise be dozens at once. */
@@ -800,6 +806,9 @@ async function groundSingleFlatItemWithAudit(
   shared?: GroundingShared
 ): Promise<{ item: LoggedFoodItem; decision: AiGroundingDecisionRecord }> {
   const blockedIds = shared?.blockedIds;
+  const verified = shared?.verified;
+  const withVerified = (list: FoodCatalogItem[]): FoodCatalogItem[] =>
+    verified && verified.size > 0 ? applyVerifiedOverridesSync(list, verified as Map<string, MacroTargets>) : list;
   // Quality flags set while mapping the model answer are for the decision record only: they are not persisted.
   const { aiQualityFlags: qualityFlags, aiValueBasis, aiRefId, ...item } = rawItem;
   // The model saw catalog references and decided its own estimate (or a blend) is better for this item:
@@ -912,7 +921,7 @@ async function groundSingleFlatItemWithAudit(
   if (!matched && !modelOwnsValues) {
     const r = rankCandidates(
       item.name,
-      ISRAELI_FOOD_CATALOG,
+      withVerified(ISRAELI_FOOD_CATALOG),
       'local_catalog',
       validAiPer100g,
       false,
@@ -933,7 +942,7 @@ async function groundSingleFlatItemWithAudit(
     if (dbLookup.items.length > 0) {
       const r = rankCandidates(
         item.name,
-        dbLookup.items,
+        withVerified(dbLookup.items),
         dbLookup.usedSemanticRrf ? 'sql_semantic_rrf' : 'sql_lexical',
         validAiPer100g,
         false,
@@ -1146,9 +1155,13 @@ export async function groundAndNormalizeAiItemsWithAudit(
     };
   }
   const semanticEnabled = await getSemanticSearchEnabledFast().catch(() => false);
-  const blockedIds = await getBlockedCatalogIds().catch(() => new Set<string>());
+  const [blockedIds, verified] = await Promise.all([
+    getBlockedCatalogIds().catch(() => new Set<string>()),
+    getVerifiedIndex().catch(() => new Map<string, MacroTargets>()),
+  ]);
   const shared: GroundingShared = {
     blockedIds,
+    verified,
     sqlCache: new Map(),
     run: createLimiter(GROUNDING_MAX_PARALLEL),
   };

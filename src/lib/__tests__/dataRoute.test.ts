@@ -189,7 +189,8 @@ describe('GET ?dayOnly= (one day before the window)', () => {
     assert.ok(Buffer.byteLength(text) < 4000, `one day only, got ${Buffer.byteLength(text)} bytes`);
     const other = await (await getData(B.cookie, `?dayOnly=${date}`)).json();
     assert.equal(other.dayLog, null, "B never gets A's day");
-    const empty = await (await getData(A.cookie, `?dayOnly=${back(401)}`)).json();
+    // A fixed day no other test here writes to: `back(31)` collided with their hard-coded 2026-11 dates.
+    const empty = await (await getData(A.cookie, '?dayOnly=2025-01-01')).json();
     assert.equal(empty.dayLog, null);
     assert.equal((await getData(A.cookie, '?dayOnly=2026-13-99x')).status, 400);
     assert.equal((await getData('', `?dayOnly=${date}`)).status, 401);

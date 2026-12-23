@@ -95,6 +95,31 @@ describe('trainee sync by sections', () => {
     for (const k of Object.keys(shared1)) assert.deepEqual(rebuilt.extras[k], fresh[k], k);
   });
 
+  it('push history held by the client (phs) is left out of the sections, and the merge puts it back', async () => {
+    const store = await import('../serverStore');
+    const { mergeHydratedTraineeFieldsForRoster } = await import('../traineeSanitize');
+    const push = (id: string) => ({ id, title: 't', body: 'b', sentAt: '2026-12-20T10:00:00.000Z' });
+    const ask = async (manifest: string, phs = '') =>
+      (await (await data.GET(mk(`/api/data?t=${n}&windowDays=14${phs ? `&phs=${phs}` : ''}`, 'GET', tc, undefined, { [sd.SYNC_MANIFEST_HEADER]: manifest }))).json()) as Record<string, any>;
+    const id = (await sync()).json.trainees[0].id;
+    await store.updateTraineeAtomic(id, (t) => ({ ...t, pushHistory: [push('p1')] as never }));
+    const first = await ask(sd.encodeSyncManifest('w14', {}));
+    const self = first.trainees[0];
+    assert.equal(self.pushHistory.length, 1);
+    const memo = sd.memoAfterApply(first.sectionHashes, self, {});
+    const claims = () => sd.encodeSyncManifest('w14', sd.claimableHashes(memo, self, {}));
+
+    const held = await ask(claims(), self.pushHistorySig);
+    assert.equal(held.partial, true);
+    assert.ok(!('T:pushHistory' in held.sectionHashes));
+    const rebuilt = sd.rebuildFromPartial(held as never, self, {})!.trainee;
+    assert.deepEqual(mergeHydratedTraineeFieldsForRoster([rebuilt], [self])[0].pushHistory, self.pushHistory);
+
+    await store.updateTraineeAtomic(id, (t) => ({ ...t, pushHistory: [push('p2'), push('p1')] as never }));
+    const changed = await ask(claims(), self.pushHistorySig);
+    assert.equal(sd.rebuildFromPartial(changed as never, self, {})!.trainee.pushHistory!.length, 2, 'a new push arrives');
+  });
+
   it('a manifest for another window, or a malformed one, gets the full answer', async () => {
     assert.ok(Array.isArray((await sync('v1|w30|T:id~abcdef')).json.trainees));
     assert.ok(Array.isArray((await sync('garbage')).json.trainees));

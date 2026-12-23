@@ -64,7 +64,12 @@ export function liteMeal(meal: LoggedMealEntry): LoggedMealEntry {
 
 /** The trainee as the windowed sync sends it: every meal's history lite. */
 export function liteTraineeHistories(trainee: TraineeProfile): TraineeProfile {
-  const logs = trainee.logs || {};
+  return { ...trainee, logs: liteLogs(trainee.logs) };
+}
+
+/** Days as the sync endpoints send them (window, month range, one day): every meal's history lite. */
+export function liteLogs(logs: TraineeProfile['logs'] | undefined): TraineeProfile['logs'] {
+  if (!logs) return logs as unknown as TraineeProfile['logs'];
   const out: Record<string, DailyLog> = {};
   for (const [date, day] of Object.entries(logs)) {
     if (!day || typeof day !== 'object' || date === '__profile_meta' || !day.meals) {
@@ -77,7 +82,7 @@ export function liteTraineeHistories(trainee: TraineeProfile): TraineeProfile {
     }
     out[date] = { ...day, meals };
   }
-  return { ...trainee, logs: out };
+  return out;
 }
 
 function mealHasLite(meal: LoggedMealEntry | undefined): boolean {

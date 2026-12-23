@@ -1,3 +1,4 @@
+import { applyVerifiedOverridesSync, getVerifiedIndex, peekVerifiedIndex } from '@/lib/catalogVerifiedIndex';
 import { NextRequest, NextResponse } from 'next/server';
 import { waitUntil } from '@vercel/functions';
 import { ISRAELI_FOOD_CATALOG } from '@/data/israeliFoodCatalog';
@@ -208,22 +209,28 @@ function rankAndDedupeMatches(
   return picked;
 }
 
-const LOCAL_CATALOG_DECORATED: FoodCatalogItem[] = ISRAELI_FOOD_CATALOG.map((item) => ({
+const LOCAL_CATALOG_BASE: FoodCatalogItem[] = ISRAELI_FOOD_CATALOG.map((item) => ({
   ...item,
   source: item.source || 'local',
   sourceSiteName: item.source === 'moh' ? 'משרד הבריאות' : 'מאגר SPOT מקומי',
 }));
 
+/** The built-in list with admin-verified values (the GET handler warms the index before any use). */
+function localCatalogDecorated(): FoodCatalogItem[] {
+  return applyVerifiedOverridesSync(LOCAL_CATALOG_BASE, peekVerifiedIndex());
+}
+
 function filterLocalCatalog(sourceFilter: string): FoodCatalogItem[] {
-  if (!sourceFilter || sourceFilter === 'all') return LOCAL_CATALOG_DECORATED;
+  const local = localCatalogDecorated();
+  if (!sourceFilter || sourceFilter === 'all') return local;
   if (sourceFilter === 'local') {
-    return LOCAL_CATALOG_DECORATED.filter((i) => !i.sourceSiteId && i.source !== 'moh');
+    return local.filter((i) => !i.sourceSiteId && i.source !== 'moh');
   }
   if (sourceFilter === 'retail') {
-    return LOCAL_CATALOG_DECORATED.filter((i) => i.source !== 'moh');
+    return local.filter((i) => i.source !== 'moh');
   }
   if (sourceFilter === 'moh_gov') {
-    return LOCAL_CATALOG_DECORATED.filter((i) => i.source === 'moh');
+    return local.filter((i) => i.source === 'moh');
   }
   return [];
 }
@@ -296,7 +303,7 @@ async function buildSimilarForBarcode(opts: {
     ]);
   }
 
-  const pool = [...LOCAL_CATALOG_DECORATED, ...lexical.flatMap((r) => r.items), ...semanticItems];
+  const pool = [...localCatalogDecorated(), ...lexical.flatMap((r) => r.items), ...semanticItems];
   const exactIds = new Set(opts.exact.map((i) => i.id));
   const exactKeys = new Set(
     opts.exact.map((i) => `${normalizeFoodKey(i.name)}:${Math.round(i.per100g.calories)}`)
@@ -331,7 +338,10 @@ async function buildSimilarForBarcode(opts: {
 
 export const GET = withTelemetryHandler('/api/food/search', async (request: NextRequest, ctx) => {
   const startedAt = Date.now();
+  // Warmed in parallel with auth: the built-in list reads it synchronously (cached 5 min per instance).
+  const verifiedWarm = getVerifiedIndex().catch(() => null);
   const auth = await authenticateActiveSession(request);
+  await verifiedWarm;
   const authMs = Date.now() - startedAt;
   if (!auth.ok) {
     if (auth.diagUid) {

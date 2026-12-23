@@ -877,8 +877,16 @@ export default function HomePage() {
         }
         const rosterClaimed =
           useRosterSections && !opts?.force ? rosterClaimableHashes(rosterSectionMemoRef.current) : {};
+        // the inbox history comes only when it changed (the server compares this signature)
+        const heldSelf = isTraineeRole
+          ? traineesRef.current.find((t) => t.id === currentUserRef.current?.id)
+          : undefined;
+        const pushSigQuery =
+          heldSelf?.pushHistorySig && Array.isArray(heldSelf.pushHistory)
+            ? `&phs=${encodeURIComponent(heldSelf.pushHistorySig)}`
+            : '';
         const dataRes = await fetch(
-          `/api/data?t=${Date.now()}${previewQuery}${windowQuery}${includeDateQuery}${sinceQuery}`,
+          `/api/data?t=${Date.now()}${previewQuery}${windowQuery}${includeDateQuery}${sinceQuery}${pushSigQuery}`,
           {
             cache: 'no-store',
             headers: {
@@ -1940,7 +1948,7 @@ export default function HomePage() {
         });
       };
       // today is always in the synced window: an empty today needs no extra fetch
-      if (target.date && targetDate < getLocalDateOffsetIso(0) && !matchedTrainee.logs?.[targetDate]) {
+      if (target.date && targetDate < israelTodayKey() && !matchedTrainee.logs?.[targetDate]) {
         void fetchAuthorizedData({ includeDate: targetDate }).finally(dispatchSectionOpen);
       } else {
         dispatchSectionOpen();

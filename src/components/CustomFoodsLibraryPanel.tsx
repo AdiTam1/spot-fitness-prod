@@ -19,6 +19,7 @@ import {
   CustomFoodModal,
   CustomFoodsMutationResult,
 } from './CustomFoodModal';
+import { CatalogSuggestionReviewModal } from './AdminCatalogVerifiedCard';
 
 interface CustomFoodsLibraryPanelProps {
   mode: 'trainee-self' | 'trainee-inspector' | 'coach-library';
@@ -45,6 +46,34 @@ export function CustomFoodsLibraryPanel({
   const [modalOpen, setModalOpen] = useState(false);
   const [editingFood, setEditingFood] = useState<CustomFoodItem | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [reviewId, setReviewId] = useState<string | null>(null);
+
+  /**
+   * Super admin "share to everyone": opens the catalog review (photo opt-in, duplicates, replace a catalog row or
+   * publish a verified product) instead of copying the product into the per-sync global list.
+   */
+  const openForReview = async (item: CustomFoodItem) => {
+    setBusyId(`share-global-${item.id}`);
+    try {
+      const res = await fetch('/api/admin/catalog-verified', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'open',
+          foodId: item.id,
+          traineeId: item.traineeId || (item.scope === 'trainee' ? traineeId : undefined),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        notifications.show({ color: 'red', message: data?.error || 'לא ניתן לפתוח את המוצר לבדיקה' });
+        return;
+      }
+      setReviewId(String(data.id));
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -340,7 +369,7 @@ export function CustomFoodsLibraryPanel({
                     <button
                       type="button"
                       disabled={shareGlobalBusy}
-                      onClick={() => void handleShare(item, 'share-global')}
+                      onClick={() => void openForReview(item)}
                       className="btn-surface"
                       style={{
                         padding: '5px 10px',
@@ -434,6 +463,7 @@ export function CustomFoodsLibraryPanel({
         zIndex={285}
         onSaved={onMutated}
       />
+      <CatalogSuggestionReviewModal suggestionId={reviewId} onClose={() => setReviewId(null)} onDone={() => undefined} />
     </div>
   );
 }

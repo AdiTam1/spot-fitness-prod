@@ -23,7 +23,7 @@ export function isPromptReferencesEnabled(): boolean {
   return v !== '0' && v.toLowerCase() !== 'false' && v.toLowerCase() !== 'off';
 }
 
-export type ReferenceTrust = 'personal' | 'curated' | 'corroborated' | 'single';
+export type ReferenceTrust = 'personal' | 'verified' | 'curated' | 'corroborated' | 'single';
 export interface ReferenceCandidate {
   item: FoodCatalogItem;
   trust: ReferenceTrust;
@@ -67,6 +67,7 @@ export function selectReferenceCandidates(
   for (const { item } of scored) {
     let trust: ReferenceTrust;
     if (item.source === 'custom') trust = 'personal';
+    else if (item.adminVerified) trust = 'verified';
     else if (isCurated(item)) trust = 'curated';
     else if (
       scored.some(
@@ -99,6 +100,7 @@ export function selectTrustedReferences(
 
 const TRUST_LABEL_HE: Record<ReferenceTrust, string> = {
   personal: 'מוצר אישי של המשתמש',
+  verified: 'אומת ע״י מנהל SPOT',
   curated: 'מאגר מקורי/משרד הבריאות',
   corroborated: 'שני מקורות מסכימים',
   single: 'מקור יחיד לא מאומת',
@@ -174,6 +176,8 @@ export async function buildCatalogReferenceBlock(
     includeSingleSource?: boolean;
     /** Recent non-AI foods of the trainee, used when there is no typed text. */
     history?: HistoryRef[];
+    /** The built-in list with admin-verified values applied (default: the shipped list). */
+    builtIn?: FoodCatalogItem[];
   }
 ): Promise<{ block: string; items: FoodCatalogItem[]; phrases: string[]; codes: Record<string, string> }> {
   const phrases = splitMealPhrases(userText);
@@ -187,7 +191,7 @@ export async function buildCatalogReferenceBlock(
   const perPhrase = await Promise.all(
     phrases.map(async (phrase) => {
       const sql = await withTimeout(deps.search(phrase), [] as FoodCatalogItem[]);
-      const all = [...(deps.personal || []), ...ISRAELI_FOOD_CATALOG, ...sql];
+      const all = [...(deps.personal || []), ...(deps.builtIn || ISRAELI_FOOD_CATALOG), ...sql];
       return selectReferenceCandidates(
         phrase,
         deps.blockedIds ? all.filter((c) => !deps.blockedIds!.has(c.id)) : all,

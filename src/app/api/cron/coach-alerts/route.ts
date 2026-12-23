@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { flushDueCoachAlerts } from '@/lib/coachAlertQueue';
+import { notifyAdminCatalogReview } from '@/lib/catalogVerifiedNotify';
 import { withTelemetryHandler } from '@/lib/telemetry/withApiTelemetry';
 
 export const runtime = 'nodejs';
@@ -39,7 +40,9 @@ export const GET = withTelemetryHandler(
     }
     try {
       const res = await flushDueCoachAlerts({ limit: 100 });
-      return NextResponse.json({ ok: true, ...res });
+      // Catalog review notifications for the super admin (daily digest; one push per item at backlog >= 200).
+      const catalogReview = await notifyAdminCatalogReview().catch(() => null);
+      return NextResponse.json({ ok: true, ...res, catalogReview });
     } catch (e) {
       ctx.setErrorCode('FLUSH_ERROR', e instanceof Error ? e.message : 'flush failed');
       return NextResponse.json({ ok: false, error: 'flush failed' }, { status: 500 });
