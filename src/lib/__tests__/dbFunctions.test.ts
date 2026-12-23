@@ -476,3 +476,36 @@ describe('get_trainee_ai_context (slim read for AI meal analysis)', opts, () => 
     assert.ok(!grants.includes('anon') && !grants.includes('authenticated') && !grants.includes('PUBLIC'), grants.join(','));
   });
 });
+
+describe('get_trainees_roster_rows', opts, () => {
+  const ids = [`roster-a-${Date.now()}`, `roster-b-${Date.now()}`];
+  const logs = {
+    __profile_meta: { groupId: 'g' },
+    '2026-01-01': { meals: { m: { items: [] } } },
+    '2026-01-02': { meals: { m: { chat: [] }, n: { chat: [{ id: 'x' }] } } },
+    '2026-01-03': { meals: { m: { coachFeedback: ' ' } } },
+    '2026-01-04': { meals: { m: { coachFeedback: ' יפה' } } },
+    '2026-01-05': { waterCups: 1 },
+    '2026-12-20': { meals: {} },
+  };
+  before(async () => {
+    if (!enabled) return;
+    for (const id of ids)
+      await q(`insert into trainees (id, name, workout_template, rest_template, logs, updated_at) values ($1, 'n', '{}', '{}', $2, '2026-12-20T10:00:00.123Z')`, [id, JSON.stringify(id === ids[0] ? logs : {})]);
+  });
+  after(async () => {
+    if (enabled) await q('delete from trainees where id = any($1)', [ids]);
+  });
+  it('keeps recent days, older days with a conversation and non-date keys; every other column as stored', async () => {
+    const { rows } = await q('select to_jsonb(r) as r from get_trainees_roster_rows($1, $2) r order by id', [ids, '2026-12-10']);
+    assert.deepEqual(rows.map((x) => x.r.id), ids);
+    assert.deepEqual(Object.keys(rows[0].r.logs).sort(), ['2026-01-02', '2026-01-04', '2026-12-20', '__profile_meta']);
+    assert.deepEqual(rows[1].r.logs, {});
+    const stored = (await q('select to_jsonb(t) as r from trainees t where id = $1', [ids[0]])).rows[0].r;
+    assert.deepEqual({ ...rows[0].r, logs: 0 }, { ...stored, logs: 0 });
+  });
+  it('is not callable by the public roles', async () => {
+    for (const role of ['anon', 'authenticated'])
+      assert.equal((await q("select has_function_privilege($1, 'public.get_trainees_roster_rows(text[], text)', 'execute') as ok", [role])).rows[0].ok, false);
+  });
+});

@@ -21,6 +21,7 @@ import { notifications } from '@mantine/notifications';
 import {
   extractGranularTraineeMutation,
   mergeHydratedTraineeFieldsForRoster,
+  keepOlderLogs,
 } from '@/lib/traineeSanitize';
 import {
   applyPendingOutboxOverlayToTrainees,
@@ -352,6 +353,8 @@ export default function HomePage() {
 
   const currentUserRef = useRef<AuthSessionUser | null>(null);
   const coachPreviewTraineeIdRef = useRef<string | null>(null);
+  /** The trainee open in the coach's inspector: the roster sync carries that one whole, the others with recent days. */
+  const coachInspectedTraineeIdRef = useRef<string | null>(null);
   const traineesRef = useRef<TraineeProfile[]>([]);
   const syncingCountRef = useRef<number>(0);
   const liveBgJobIdsRef = useRef<string[]>([]);
@@ -437,6 +440,7 @@ export default function HomePage() {
       }
       abortAllPendingPostActions();
       clearKnownAuthSessionHint();
+      coachInspectedTraineeIdRef.current = null;
       hydratedTraineeSyncRef.current.clear();
       hydratingTraineeIdsRef.current.clear();
       traineeMutationQueueRef.current.clear();
@@ -820,8 +824,9 @@ export default function HomePage() {
       const reqStartedAt = Date.now();
       lastFetchAtRef.current = reqStartedAt;
       try {
-        const activePreviewId = coachPreviewTraineeIdRef.current;
         const isTraineeRole = currentUserRef.current?.role === 'trainee';
+        const activePreviewId =
+          coachPreviewTraineeIdRef.current || (isTraineeRole ? null : coachInspectedTraineeIdRef.current);
         const useWindowed = isTraineeRole && !opts?.fullHistory;
         const previewQuery =
           activePreviewId && !isTraineeRole
@@ -1010,9 +1015,10 @@ export default function HomePage() {
                 sectionHashes: _h,
                 rosterOldBefore: _o,
                 lastSeen: _s,
+                rosterLogsFrom: _f,
                 ...rosterShared
               } = remoteData as Record<string, unknown>;
-              void _t; void _v; void _r; void _e; void _h; void _o; void _s;
+              void _t; void _v; void _r; void _e; void _h; void _o; void _s; void _f;
               rosterSectionMemoRef.current = rosterMemoFromAnswer(
                 remoteData.sectionHashes as Record<string, string>,
                 remoteData.trainees as TraineeProfile[],
@@ -1066,6 +1072,14 @@ export default function HomePage() {
                 remoteData.trainees,
                 prev
               );
+              const openId = coachPreviewTraineeIdRef.current || coachInspectedTraineeIdRef.current;
+              if (!isTraineeRole && openId && openId !== activePreviewId && typeof remoteData.rosterLogsFrom === 'string') {
+                // opened while this answer was on its way: it does not carry that trainee's older days
+                const from = remoteData.rosterLogsFrom;
+                mergedRoster = mergedRoster.map((t) =>
+                  t.id === openId ? keepOlderLogs(t, prev.find((p) => p.id === openId), from) : t
+                );
+              }
               // A windowed answer leaves out days before its cutoff: keep the ones this client already holds (loaded
               // one by one, or once through the "load older" action). Days inside the window always come from the server.
               const windowCutoff =
@@ -1314,6 +1328,7 @@ export default function HomePage() {
       if (!id) return;
       const currentMatch = traineesRef.current.find((t) => t.id === id);
       if (!currentMatch) return;
+      coachInspectedTraineeIdRef.current = id;
       const syncTag =
         (currentMatch as { updatedAt?: string }).updatedAt ||
         lastSyncVersionRef.current ||
@@ -2770,6 +2785,7 @@ export default function HomePage() {
     traineeFullHistoryLoadedRef.current = false;
     setOlderLogsInfo(null);
     coachPreviewTraineeIdRef.current = null;
+    coachInspectedTraineeIdRef.current = null;
     setSessionNotice(null);
     setCurrentUser(user);
     setCoachPreviewTraineeId(null);

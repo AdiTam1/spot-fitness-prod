@@ -686,11 +686,48 @@ export async function loadRosterTraineeIndexFromSupabase(coachId?: string): Prom
   return out;
 }
 
-/** Full rows of the given trainees, each with the version it was read at. */
+let rosterRowsRpcMissingUntil = 0;
+
+/** Roster rows through `get_trainees_roster_rows` (old log days stay in the database); whole rows where it fails. */
+async function loadWindowedTraineeRowsFromSupabase(
+  ids: string[],
+  logsFrom: string
+): Promise<{ data: Record<string, unknown>[]; error: TraineeBatchErrorLike | null }> {
+  if (!supabase || ids.length === 0) return { data: [], error: null };
+  if (Date.now() < rosterRowsRpcMissingUntil) return loadTraineesByIdsBatchedFromSupabase(ids);
+  const BATCH_SIZE = 6;
+  const CONCURRENCY = 2;
+  const rows: Record<string, unknown>[] = [];
+  let firstError: TraineeBatchErrorLike | null = null;
+  const loadChunk = async (chunk: string[]) => {
+    const { data, error } = await supabase!.rpc('get_trainees_roster_rows', { p_ids: chunk, p_from: logsFrom });
+    if (!error && Array.isArray(data)) return { data: data as Record<string, unknown>[], error: null };
+    // migration not applied yet: do not ask again for every batch of every poll
+    if (error?.code === 'PGRST202' || error?.code === '42883') rosterRowsRpcMissingUntil = Date.now() + 5 * 60_000;
+    return loadTraineesByIdsBatchedFromSupabase(chunk);
+  };
+  for (let i = 0; i < ids.length; i += BATCH_SIZE * CONCURRENCY) {
+    const chunks: string[][] = [];
+    for (let c = 0; c < CONCURRENCY; c++) {
+      const chunk = ids.slice(i + c * BATCH_SIZE, i + (c + 1) * BATCH_SIZE);
+      if (chunk.length > 0) chunks.push(chunk);
+    }
+    for (const r of await Promise.all(chunks.map(loadChunk))) {
+      rows.push(...r.data);
+      firstError = firstError || r.error;
+    }
+  }
+  return { data: rows, error: firstError };
+}
+
+/** Rows of the given trainees, each with the version it was read at; `logsFrom` leaves old log days out. */
 export async function loadRosterTraineesByIdsFromSupabase(
-  ids: string[]
+  ids: string[],
+  logsFrom?: string
 ): Promise<{ rows: { trainee: TraineeProfile; version: string }[]; error?: string }> {
-  const res = await loadTraineesByIdsBatchedFromSupabase(ids);
+  const res = logsFrom
+    ? await loadWindowedTraineeRowsFromSupabase(ids, logsFrom)
+    : await loadTraineesByIdsBatchedFromSupabase(ids);
   return {
     rows: res.data.map((r) => ({ trainee: mapRowToTrainee(r), version: String(r.updated_at || '') })),
     ...(res.error ? { error: formatSupabaseError('trainees', res.error) } : {}),
@@ -881,9 +918,53 @@ export async function loadStateFromSupabase(): Promise<SupabaseLoadedState> {
   return loadSupabaseStateInternal(true);
 }
 
+/** Everything the roster answer needs besides the trainees; templates and shared foods are re-read only when changed. */
+export async function loadRosterMetaStateFromSupabase(): Promise<SupabaseLoadedState> {
+  return loadSupabaseStateInternal(false, undefined, true);
+}
+
+const templateRowCache = new Map<string, Record<string, unknown>>();
+
+/**
+ * Template rows (the system meta row with the shared foods is one of them) for the roster GET: ids and versions are
+ * read every time, a row itself only when this instance does not hold that version. Without the client-versions row,
+ * which moves all the time and which the roster does not use. READ ONLY: rows are shared between requests.
+ */
+async function loadTemplateRowsCached(): Promise<{ data: Record<string, unknown>[] | null; error: TraineeBatchErrorLike | null }> {
+  const all = async () => {
+    const res = await supabase!
+      .from('nutrition_templates')
+      .select('*')
+      .not('id', 'like', '__spot_system_food_%')
+      .neq('id', SYSTEM_CLIENT_VERSIONS_TEMPLATE_ID);
+    return { data: res.data as Record<string, unknown>[] | null, error: res.error as TraineeBatchErrorLike | null };
+  };
+  const index = await supabase!
+    .from('nutrition_templates')
+    .select('id, updated_at')
+    .not('id', 'like', '__spot_system_food_%')
+    .neq('id', SYSTEM_CLIENT_VERSIONS_TEMPLATE_ID);
+  if (index.error || !Array.isArray(index.data)) return all();
+  const indexed = index.data as { id: string; updated_at: string | null }[];
+  const held = (r: { id: string; updated_at: string | null }) =>
+    Boolean(r.updated_at) && templateRowCache.get(r.id)?.updated_at === r.updated_at;
+  const missing = indexed.filter((r) => !held(r)).map((r) => r.id);
+  if (missing.length > 0) {
+    const res =
+      missing.length > 40 ? await all() : await supabase!.from('nutrition_templates').select('*').in('id', missing);
+    if (res.error) return { data: null, error: res.error };
+    for (const row of (res.data || []) as Record<string, unknown>[]) templateRowCache.set(String(row.id), row);
+  }
+  const ids = new Set(indexed.map((r) => r.id));
+  for (const id of templateRowCache.keys()) if (!ids.has(id)) templateRowCache.delete(id);
+  const rows = indexed.map((r) => templateRowCache.get(r.id)).filter((r): r is Record<string, unknown> => Boolean(r));
+  return { data: rows, error: null };
+}
+
 async function loadSupabaseStateInternal(
   includeTrainees: boolean,
-  traineeScopeCoachId?: string
+  traineeScopeCoachId?: string,
+  cachedTemplates = false
 ): Promise<SupabaseLoadedState> {
   if (!supabase) {
     return {
@@ -907,10 +988,12 @@ async function loadSupabaseStateInternal(
   const [coachesRes, groupsRes, tplRes, trRes] = await Promise.all([
     supabase.from('coaches').select('*'),
     supabase.from('trainee_groups').select('*'),
-    supabase
-      .from('nutrition_templates')
-      .select('*')
-      .not('id', 'like', '__spot_system_food_%'),
+    cachedTemplates
+      ? loadTemplateRowsCached()
+      : supabase
+          .from('nutrition_templates')
+          .select('*')
+          .not('id', 'like', '__spot_system_food_%'),
     includeTrainees
       ? traineeScopeCoachId
         ? loadCoachTraineesRowsBatchedFromSupabase(traineeScopeCoachId)

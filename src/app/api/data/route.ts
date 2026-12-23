@@ -40,6 +40,7 @@ import {
   getRosterSyncStampPartsOnServer,
   getRosterTraineeIndexOnServer,
   getServerCoachRosterState,
+  getServerRosterMetaState,
   loadRosterTraineesOnServer,
   getServerDbState,
   getServerMetaAndCoachesState,
@@ -66,6 +67,7 @@ import {
   updateTraineeAtomic,
   getTraineeAiContextFromServer,
 } from '@/lib/serverStore';
+import { rosterLogsFrom } from '@/lib/traineeSanitize';
 import { getServerWebBuildId } from '@/lib/appVersionServer';
 import { israelTodayKey, normalizeTargetEffectiveFrom, targetHistorySignature, targetVersionForDate, type TargetVersion } from '@/lib/targetHistory';
 import { liteTraineeHistories } from '@/lib/mealHistoryLite';
@@ -1439,14 +1441,23 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
   const rosterIndex =
     rosterIndexRaw && new Set(rosterIndexRaw.map((r) => idHash(r.id))).size === rosterIndexRaw.length ? rosterIndexRaw : null;
   const rosterKeyOf = (id: string) => `${previewTraineeId && id === previewTraineeId ? 'V' : 'R'}:${idHash(id)}`;
-  const rosterHashOf = (version: string) => rosterRowHash(version, rosterToday, getServerWebBuildId());
+  // The opened trainee's sections are cut by date, so its hash moves with the day. A list entry's does not: one made
+  // on an earlier day only holds more days than needed.
+  const rosterHashOf = (id: string, version: string) =>
+    rosterRowHash(version, previewTraineeId && id === previewTraineeId ? rosterToday : '', getServerWebBuildId());
+  const rosterFrom = rosterLogsFrom(rosterToday);
   const rosterVersions = new Map<string, string>();
   let rosterRowsError: string | undefined;
 
   let state: Awaited<ReturnType<typeof getServerMetaAndCoachesState>>;
   if (rosterIndex) {
-    const missing = rosterIndex.filter((r) => rosterClaims.get(rosterKeyOf(r.id)) !== rosterHashOf(r.version)).map((r) => r.id);
-    const [metaState, loaded] = await Promise.all([getServerMetaAndCoachesState(), loadRosterTraineesOnServer(missing)]);
+    const missing = rosterIndex.filter((r) => rosterClaims.get(rosterKeyOf(r.id)) !== rosterHashOf(r.id, r.version)).map((r) => r.id);
+    const [metaState, listed, opened] = await Promise.all([
+      getServerRosterMetaState(),
+      loadRosterTraineesOnServer(missing.filter((id) => id !== previewTraineeId), rosterFrom),
+      loadRosterTraineesOnServer(missing.filter((id) => id === previewTraineeId)),
+    ]);
+    const loaded = { rows: [...listed.rows, ...opened.rows], error: listed.error || opened.error };
     const byId = new Map(loaded.rows.map((r) => [r.trainee.id, r]));
     for (const r of loaded.rows) rosterVersions.set(r.trainee.id, r.version);
     rosterRowsError = loaded.error;
@@ -1495,13 +1506,13 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
     for (const r of rosterIndex) {
       const key = rosterKeyOf(r.id);
       if (loadedIds.has(r.id)) {
-        sectionHashes[key] = rosterHashOf(rosterVersions.get(r.id) || r.version);
+        sectionHashes[key] = rosterHashOf(r.id, rosterVersions.get(r.id) || r.version);
         if (!isRow(key)) for (const [k, h] of Object.entries(contentHashes)) if (k.startsWith('P:')) sectionHashes[k] = h;
         continue;
       }
       const claimed = rosterClaims.get(key);
       // held by the client; or its new version could not be read now, and the client keeps the one it has
-      if (claimed && (claimed === rosterHashOf(r.version) || rosterRowsError)) {
+      if (claimed && (claimed === rosterHashOf(r.id, r.version) || rosterRowsError)) {
         sectionHashes[key] = claimed;
         if (r.lastSeenAt && Date.parse(r.lastSeenAt) >= seenSince) lastSeen[idHash(r.id)] = r.lastSeenAt;
       }
@@ -1510,11 +1521,11 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
     if (rosterClaims.size > 0) {
       const changed = diffSections(sections, sectionHashes, rosterClaims);
       return {
-        json: JSON.stringify({ partial: true, sectionHashes, changed, lastSeen, rosterOldBefore: oldBefore, syncVersion, role, dbError }),
+        json: JSON.stringify({ partial: true, sectionHashes, changed, lastSeen, rosterOldBefore: oldBefore, rosterLogsFrom: rosterFrom, syncVersion, role, dbError }),
         partialSections: Object.keys(changed).length,
       };
     }
-    return { json: JSON.stringify({ trainees, ...body, sectionHashes, rosterOldBefore: oldBefore }) };
+    return { json: JSON.stringify({ trainees, ...body, sectionHashes, rosterOldBefore: oldBefore, rosterLogsFrom: rosterFrom }) };
   };
 
   // 2. מאמן רגיל מחובר: מקבל אך ורק מתאמנים שלו או ששותפו איתו + טמפלייטים מותרים לו

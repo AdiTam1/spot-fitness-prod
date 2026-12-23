@@ -1,4 +1,5 @@
 import { sectionHash } from '@/lib/syncDelta';
+import { windowRosterLogs } from '@/lib/traineeSanitize';
 import fs from 'fs';
 import path from 'path';
 import { rehydrateLiteHistories } from '@/lib/mealHistoryLite';
@@ -62,6 +63,7 @@ import {
   getRosterSyncStampFromSupabase,
   getRosterSyncStampPartsFromSupabase,
   loadRosterTraineeIndexFromSupabase,
+  loadRosterMetaStateFromSupabase,
   loadRosterTraineesByIdsFromSupabase,
   type RosterTraineeIndexRow,
   getTraineeChatSyncStampFromSupabase,
@@ -339,7 +341,8 @@ function saveLocalServerFile(state: ServerDatabaseState) {
 
 async function loadServerStateInternal(
   includeTrainees: boolean,
-  traineeScopeCoachId?: string
+  traineeScopeCoachId?: string,
+  forRoster = false
 ): Promise<ServerDatabaseState> {
   const bootstrap = getBootstrapCoachConfig();
   const coachEmail = bootstrap.email;
@@ -347,7 +350,9 @@ async function loadServerStateInternal(
   const coachInviteCode = bootstrap.inviteCode;
 
   if (isSupabaseConfigured) {
-    const remote = !includeTrainees
+    const remote = forRoster
+      ? await loadRosterMetaStateFromSupabase()
+      : !includeTrainees
       ? await loadMetaCoachesGroupsTemplatesFromSupabase()
       : traineeScopeCoachId
       ? await loadCoachScopedStateFromSupabase(traineeScopeCoachId)
@@ -464,16 +469,29 @@ export async function getRosterTraineeIndexOnServer(coachId?: string): Promise<R
   });
 }
 
-/** Full profiles of the given roster ids only. A row that could not be read is missing, and `error` is set. */
+/** What the roster answer needs besides the trainees. READ ONLY (parts are shared between requests; no client versions). */
+export async function getServerRosterMetaState(): Promise<ServerDatabaseState> {
+  return loadServerStateInternal(false, undefined, true);
+}
+
+/**
+ * Profiles of the given roster ids only; with `logsFrom`, without old log days (see windowRosterLogs) — never write
+ * those back. A row that could not be read is missing, and `error` is set.
+ */
 export async function loadRosterTraineesOnServer(
-  ids: string[]
+  ids: string[],
+  logsFrom?: string
 ): Promise<{ rows: { trainee: TraineeProfile; version: string }[]; error?: string }> {
   if (ids.length === 0) return { rows: [] };
+  const windowed = (t: TraineeProfile) => (logsFrom ? windowRosterLogs(t, logsFrom) : t);
   if (isSupabaseConfigured) {
-    const res = await loadRosterTraineesByIdsFromSupabase(ids);
+    const res = await loadRosterTraineesByIdsFromSupabase(ids, logsFrom);
     return {
       ...res,
-      rows: res.rows.map((r) => ({ ...r, trainee: stripLegacySeededRecommendedOptionsFromTrainee(r.trainee).trainee })),
+      rows: res.rows.map((r) => ({
+        ...r,
+        trainee: windowed(stripLegacySeededRecommendedOptionsFromTrainee(r.trainee).trainee),
+      })),
     };
   }
   const wanted = new Set(ids);
@@ -484,7 +502,7 @@ export async function loadRosterTraineesOnServer(
       .map((t) => {
         const { lastSeenAt: _seen, ...content } = t;
         void _seen;
-        return { trainee: t, version: sectionHash(content) };
+        return { trainee: windowed(t), version: sectionHash(content) };
       }),
   };
 }

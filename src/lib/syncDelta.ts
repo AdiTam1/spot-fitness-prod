@@ -243,10 +243,10 @@ export function rosterSyncSections(
 
 /**
  * Hash of a roster row as sent: its stored version, plus what else shapes the entry (the build that shapes it, and
- * the day, which trims the target history).
+ * for the opened trainee the day, by which its sections are cut).
  */
-export const rosterRowHash = (version: string, todayIso: string, buildId: string) =>
-  sectionHash(['row', version, todayIso, buildId]);
+export const rosterRowHash = (version: string, dayIso: string, buildId: string) =>
+  sectionHash(['row', version, dayIso, buildId]);
 
 /**
  * The client keeps, per section, the hash and the value of its last answer. A hash stands for one content (of the

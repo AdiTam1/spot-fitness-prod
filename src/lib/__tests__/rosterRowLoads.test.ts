@@ -14,15 +14,19 @@ type Handler = (req: NextRequest) => Promise<Response> | Response;
 
 let clock = Date.parse('2026-12-20T08:00:00.000Z');
 const stamp = () => new Date((clock += 1000)).toISOString();
-const day = (kcal: number) => ({ date: '2026-12-19', dayType: 'workout', waterCups: 0, waterGoal: 12, meals: { m: { mealSlotId: 'm', items: [{ id: 'i', name: 'x', grams: 1, macros: { calories: kcal, protein: 0, carbs: 0, fat: 0 } }], updatedAt: '10:00' } } });
+const RECENT = new Date(Date.now() - 24 * 3600_000).toISOString().slice(0, 10);
+const day = (kcal: number) => ({ date: RECENT, dayType: 'workout', waterCups: 0, waterGoal: 12, meals: { m: { mealSlotId: 'm', items: [{ id: 'i', name: 'x', grams: 1, macros: { calories: kcal, protein: 0, carbs: 0, fat: 0 } }], updatedAt: '10:00' } } });
 const trainee = (id: string, coach: string): Row => ({
   id, email: `${id}@r.test`, password: 'x', status: 'active', name: id, primary_coach_id: coach, shared_coach_ids: [],
-  workout_template: {}, rest_template: {}, logs: { '2026-12-19': day(100), '2026-01-01': { ...day(50), date: '2026-01-01' } },
+  workout_template: {}, rest_template: {}, logs: { [RECENT]: day(100), '2026-01-01': { ...day(50), date: '2026-01-01' } },
   session_version: 1, last_seen_at: null, updated_at: stamp(),
 });
 const db: Record<string, Row[]> = { trainees: [], coaches: [], trainee_groups: [], nutrition_templates: [] };
 let wholeReads: string[] = [];
+let windowReads: string[] = [];
+let templateReads: string[] = [];
 let failWhole = new Set<string>();
+let rpcOn = true;
 
 const server = http.createServer((req, res) => {
   const u = new URL(req.url || '/', 'http://x');
@@ -39,12 +43,25 @@ const server = http.createServer((req, res) => {
     res.writeHead(code, { 'content-type': 'application/json' });
     res.end(JSON.stringify(body));
   };
+  if (table === 'get_trainees_roster_rows') {
+    let raw = '';
+    return void req.on('data', (c) => (raw += c)).on('end', () => {
+      const { p_ids, p_from } = JSON.parse(raw);
+      if (!rpcOn) return send(404, { code: 'PGRST202', message: 'no function' });
+      const hit = db.trainees.filter((r) => p_ids.includes(r.id));
+      if (hit.some((r) => failWhole.has(r.id))) return send(500, { code: '57014', message: 'statement timeout' });
+      windowReads.push(...hit.map((r) => r.id));
+      const chat = (d: any) => Object.values(d.meals || {}).some((m: any) => m.chat?.length || m.coachFeedback);
+      send(200, hit.map((r) => ({ ...r, logs: Object.fromEntries(Object.entries(r.logs).filter(([k, d]) => k >= p_from || chat(d))) })));
+    });
+  }
   if (req.method !== 'GET') return void req.resume().on('end', () => send(200, []));
   const select = u.searchParams.get('select') || '*';
   if (table === 'trainees' && select === '*') {
     if (rows.some((r) => failWhole.has(r.id))) return send(500, { code: '57014', message: 'statement timeout' });
     wholeReads.push(...rows.map((r) => r.id));
   }
+  if (table === 'nutrition_templates' && select === '*') templateReads.push(...rows.map((r) => r.id));
   const cols = select.split(',').map((c) => c.trim());
   const out = select === '*' ? rows : rows.map((r) => Object.fromEntries(cols.map((c) => [c, r[c] ?? null])));
   if (String(req.headers.accept).includes('vnd.pgrst.object')) return out.length === 1 ? send(200, out[0]) : send(406, { code: 'PGRST116', message: 'no rows' });
@@ -58,19 +75,21 @@ let n = 0;
 
 async function get(who: string, manifest?: string, preview = '') {
   wholeReads = [];
+  windowReads = [];
+  templateReads = [];
   const headers: Record<string, string> = { cookie: cookies[who], 'x-real-ip': `192.0.8.${(n++ % 250) + 1}` };
   if (manifest !== undefined) headers[sd.SYNC_MANIFEST_HEADER] = manifest;
   const res = await data.GET(new NextRequest(`http://localhost/api/data?t=${n}${preview ? `&previewTraineeId=${preview}` : ''}`, { headers }));
   const text = await res.text();
   assert.equal(res.status, 200, text);
-  return { json: JSON.parse(text) as Row, reads: wholeReads.slice().sort() };
+  return { json: JSON.parse(text) as Row, reads: [...wholeReads, ...windowReads].sort(), whole: wholeReads.slice().sort(), templates: templateReads.slice().sort() };
 }
-const NOT_SHARED = new Set(['trainees', 'syncVersion', 'role', 'dbError', 'sectionHashes', 'rosterOldBefore', 'partial', 'changed', 'lastSeen']);
+const NOT_SHARED = new Set(['trainees', 'syncVersion', 'role', 'dbError', 'sectionHashes', 'rosterOldBefore', 'partial', 'changed', 'lastSeen', 'rosterLogsFrom']);
 const sharedOf = (j: Row) => Object.fromEntries(Object.entries(j).filter(([k]) => !NOT_SHARED.has(k)));
 type Held = { memo: import('../syncDelta').RosterMemo; trainees: Row[] };
 /** One client poll: claims what it holds, rebuilds, and remembers. */
 async function poll(who: string, held?: Held, preview = '') {
-  const { json, reads } = await get(who, sd.encodeSyncManifest(sd.ROSTER_SCOPE, held ? sd.rosterClaimableHashes(held.memo) : {}), preview);
+  const { json, reads, whole, templates } = await get(who, sd.encodeSyncManifest(sd.ROSTER_SCOPE, held ? sd.rosterClaimableHashes(held.memo) : {}), preview);
   let trainees = json.trainees;
   let shared = sharedOf(json);
   let hashes = json.sectionHashes;
@@ -79,12 +98,12 @@ async function poll(who: string, held?: Held, preview = '') {
     assert.ok(r, 'rebuilt');
     ({ trainees, shared, sectionHashes: hashes } = r as never);
   }
-  return { json, reads, trainees: trainees as Row[], memo: sd.rosterMemoFromAnswer(hashes, trainees, preview, shared, json.rosterOldBefore) };
+  return { json, reads, whole, templates, trainees: trainees as Row[], memo: sd.rosterMemoFromAnswer(hashes, trainees, preview, shared, json.rosterOldBefore) };
 }
 const byId = (list: Row[]) => list.slice().sort((a, b) => a.id.localeCompare(b.id));
 const write = (id: string, kcal: number) => {
   const r = db.trainees.find((t) => t.id === id)!;
-  r.logs = { ...r.logs, '2026-12-19': day(kcal) };
+  r.logs = { ...r.logs, [RECENT]: day(kcal) };
   r.updated_at = stamp();
 };
 
@@ -110,6 +129,7 @@ after(() => {
 });
 beforeEach(() => {
   failWhole = new Set();
+  rpcOn = true;
   const coach = (id: string) => ({ id, name: id, email: `${id}@r.test`, status: 'active', session_version: 1, invite_code: id, updated_at: stamp() });
   db.coaches = [coach('coach-admin'), coach('c1'), coach('c2')];
   db.trainees = [trainee('t1', 'c1'), trainee('t2', 'c1'), trainee('t3', 'c1'), trainee('t4', 'c2')];
@@ -127,9 +147,9 @@ for (const [who, all] of [['c1', ['t1', 't2', 't3']], ['admin', ['t1', 't2', 't3
       const next = await poll(who, idle);
       assert.deepEqual(next.reads, ['t2']);
       assert.deepEqual(Object.keys(next.json.changed), [`R:${sd.idHash('t2')}`]);
-      const fresh = await get(who);
+      const fresh = await get(who, sd.encodeSyncManifest(sd.ROSTER_SCOPE, {}));
       assert.deepEqual(byId(next.trainees), byId(fresh.json.trainees));
-      assert.equal(next.trainees.find((t) => t.id === 't2')!.logs['2026-12-19'].meals.m.items[0].macros.calories, 777);
+      assert.equal(next.trainees.find((t) => t.id === 't2')!.logs[RECENT].meals.m.items[0].macros.calories, 777);
     });
 
     it('preview: opening it reads one row, an idle poll or a write by another trainee does not read it again', async () => {
@@ -140,15 +160,15 @@ for (const [who, all] of [['c1', ['t1', 't2', 't3']], ['admin', ['t1', 't2', 't3
       const other = await poll(who, open, 't1');
       assert.deepEqual(other.reads, ['t3']);
       assert.ok(!Object.keys(other.json.sectionHashes).some((k) => k.startsWith('P:')));
-      assert.deepEqual(byId(other.trainees), byId((await get(who, undefined, 't1')).json.trainees));
+      assert.deepEqual(byId(other.trainees), byId((await get(who, sd.encodeSyncManifest(sd.ROSTER_SCOPE, {}), 't1')).json.trainees));
       write('t1', 111);
       const own = await poll(who, other, 't1');
       assert.deepEqual(own.reads, ['t1']);
-      assert.ok(own.json.changed['P:2026-12-19'] && !own.json.changed['P:old'], 'older days are not sent again');
-      assert.deepEqual(byId(own.trainees), byId((await get(who, undefined, 't1')).json.trainees));
+      assert.ok(own.json.changed[`P:${RECENT}`] && !own.json.changed['P:old'], 'older days are not sent again');
+      assert.deepEqual(byId(own.trainees), byId((await get(who, sd.encodeSyncManifest(sd.ROSTER_SCOPE, {}), 't1')).json.trainees));
       const closed = await poll(who, own);
       assert.deepEqual(closed.reads, ['t1']);
-      assert.deepEqual(byId(closed.trainees), byId((await get(who)).json.trainees));
+      assert.deepEqual(byId(closed.trainees), byId((await get(who, sd.encodeSyncManifest(sd.ROSTER_SCOPE, {}))).json.trainees));
     });
 
     it('last seen moves without reading the row; a removed trainee disappears', async () => {
@@ -168,12 +188,12 @@ for (const [who, all] of [['c1', ['t1', 't2', 't3']], ['admin', ['t1', 't2', 't3
       failWhole = new Set(['t2']);
       const bad = await poll(who, first);
       assert.equal(bad.json.syncVersion, null);
-      assert.equal(bad.trainees.find((t) => t.id === 't2')!.logs['2026-12-19'].meals.m.items[0].macros.calories, 100);
+      assert.equal(bad.trainees.find((t) => t.id === 't2')!.logs[RECENT].meals.m.items[0].macros.calories, 100);
       failWhole = new Set();
       const good = await poll(who, bad);
       assert.deepEqual(good.reads, ['t2']);
       assert.equal(typeof good.json.syncVersion, 'string');
-      assert.equal(good.trainees.find((t) => t.id === 't2')!.logs['2026-12-19'].meals.m.items[0].macros.calories, 900);
+      assert.equal(good.trainees.find((t) => t.id === 't2')!.logs[RECENT].meals.m.items[0].macros.calories, 900);
     });
   });
 }
@@ -188,4 +208,49 @@ it('a coach never gets another coach\'s trainee, also when claiming it; a traine
   t1.updated_at = stamp();
   const next = await poll('c1', first);
   assert.ok(!next.trainees.some((t) => t.id === 't1'));
+});
+
+describe('roster entries hold recent days', () => {
+  const chatDay = () => {
+    const d = day(70) as Row;
+    d.meals.m.chat = [{ id: 'c', senderId: 't1', senderName: 't1', senderRole: 'trainee', text: 'שאלה', createdAt: '2026-02-01T10:00:00.000Z' }];
+    return d;
+  };
+  for (const on of [true, false]) {
+    it(`old days stay out, old conversations stay in, the opened trainee is whole (database function ${on ? 'present' : 'missing'})`, async () => {
+      rpcOn = on;
+      db.trainees.find((t) => t.id === 't1')!.logs['2026-02-01'] = chatDay();
+      const list = await poll('c1');
+      const of = (r: { trainees: Row[] }, id: string) => Object.keys(r.trainees.find((t) => t.id === id)!.logs).sort();
+      assert.deepEqual(of(list, 't1'), ['2026-02-01', RECENT]);
+      assert.equal(list.trainees.find((t) => t.id === 't1')!.logs['2026-02-01'].meals.m.chatSummary.unreadForCoach, 1);
+      assert.deepEqual(of(list, 't2'), [RECENT]);
+      if (on) assert.deepEqual(list.whole, [], 'no whole row is read for the list');
+      const open = await poll('c1', list, 't2');
+      assert.deepEqual(open.whole, ['t2']);
+      assert.deepEqual(of(open, 't2'), ['2026-01-01', RECENT]);
+    });
+  }
+
+  it('templates are read again only when changed; a removed one disappears', async () => {
+    const tpl = (id: string) => ({ id, name: id, description: '', day_type: 'workout', tolerance_percent: 10, owner_coach_id: 'coach-admin', meals: [], updated_at: stamp() });
+    db.nutrition_templates = [tpl('a'), tpl('b')];
+    const first = await poll('c1');
+    assert.deepEqual(first.templates, ['a', 'b']);
+    write('t2', 1);
+    assert.deepEqual((await poll('c1', first)).templates, []);
+    Object.assign(db.nutrition_templates[0], { name: 'renamed', updated_at: stamp() });
+    db.nutrition_templates.pop();
+    const next = await poll('c1', first);
+    assert.deepEqual(next.templates, ['a']);
+    assert.deepEqual(next.json.changed['@templates'].map((t: Row) => t.name), ['renamed']);
+    db.nutrition_templates = [];
+  });
+
+  it('an answer asked for before the trainee was opened does not drop the older days already loaded', async () => {
+    const { keepOlderLogs } = await import('../traineeSanitize');
+    const t = (logs: Row) => ({ id: 't', logs }) as never;
+    const kept = keepOlderLogs(t({ [RECENT]: { n: 2 } }), t({ '2026-01-01': { n: 1 }, [RECENT]: { n: 1 } }), RECENT);
+    assert.deepEqual(kept.logs, { '2026-01-01': { n: 1 }, [RECENT]: { n: 2 } });
+  });
 });
