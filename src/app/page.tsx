@@ -992,6 +992,7 @@ export default function HomePage() {
               delete remoteData.partial;
               delete remoteData.changed;
               remoteData.trainees = rebuiltRoster.trainees;
+              remoteData.sectionHashes = rebuiltRoster.sectionHashes;
               Object.assign(remoteData, rebuiltRoster.shared);
             }
             if (
@@ -1008,9 +1009,10 @@ export default function HomePage() {
                 dbError: _e,
                 sectionHashes: _h,
                 rosterOldBefore: _o,
+                lastSeen: _s,
                 ...rosterShared
               } = remoteData as Record<string, unknown>;
-              void _t; void _v; void _r; void _e; void _h; void _o;
+              void _t; void _v; void _r; void _e; void _h; void _o; void _s;
               rosterSectionMemoRef.current = rosterMemoFromAnswer(
                 remoteData.sectionHashes as Record<string, string>,
                 remoteData.trainees as TraineeProfile[],

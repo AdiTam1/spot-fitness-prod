@@ -652,6 +652,51 @@ async function loadCoachTraineesRowsBatchedFromSupabase(
   return loadTraineesByIdsBatchedFromSupabase(ids);
 }
 
+/** One roster row without its content: enough to tell whether a client already holds this version of it. */
+export interface RosterTraineeIndexRow {
+  id: string;
+  /** Changes with every write to the row (the CAS column); a `last_seen_at` touch does not change it. */
+  version: string;
+  lastSeenAt?: string;
+}
+
+/** The light index of the roster (no logs, no JSON blobs but the share list). Null = could not be read. */
+export async function loadRosterTraineeIndexFromSupabase(coachId?: string): Promise<RosterTraineeIndexRow[] | null> {
+  if (!supabase) return null;
+  const { data, error } = await supabase
+    .from('trainees')
+    .select('id, updated_at, last_seen_at, primary_coach_id, shared_coach_ids')
+    .order('id');
+  if (error || !Array.isArray(data)) return null;
+  const out: RosterTraineeIndexRow[] = [];
+  for (const r of data as Record<string, unknown>[]) {
+    const id = String(r.id || '').trim();
+    if (!id) continue;
+    if (typeof r.updated_at !== 'string' || !r.updated_at) return null;
+    if (coachId) {
+      const shared = Array.isArray(r.shared_coach_ids) ? r.shared_coach_ids : [];
+      if (String(r.primary_coach_id || 'coach-admin') !== coachId && !shared.includes(coachId)) continue;
+    }
+    out.push({
+      id,
+      version: r.updated_at,
+      ...(typeof r.last_seen_at === 'string' ? { lastSeenAt: r.last_seen_at } : {}),
+    });
+  }
+  return out;
+}
+
+/** Full rows of the given trainees, each with the version it was read at. */
+export async function loadRosterTraineesByIdsFromSupabase(
+  ids: string[]
+): Promise<{ rows: { trainee: TraineeProfile; version: string }[]; error?: string }> {
+  const res = await loadTraineesByIdsBatchedFromSupabase(ids);
+  return {
+    rows: res.data.map((r) => ({ trainee: mapRowToTrainee(r), version: String(r.updated_at || '') })),
+    ...(res.error ? { error: formatSupabaseError('trainees', res.error) } : {}),
+  };
+}
+
 export interface TraineeLoginCandidate {
   id: string;
   email: string;

@@ -1,3 +1,4 @@
+import { sectionHash } from '@/lib/syncDelta';
 import fs from 'fs';
 import path from 'path';
 import { rehydrateLiteHistories } from '@/lib/mealHistoryLite';
@@ -60,6 +61,9 @@ import {
   findTraineeLoginCandidateInSupabase,
   getRosterSyncStampFromSupabase,
   getRosterSyncStampPartsFromSupabase,
+  loadRosterTraineeIndexFromSupabase,
+  loadRosterTraineesByIdsFromSupabase,
+  type RosterTraineeIndexRow,
   getTraineeChatSyncStampFromSupabase,
   getTraineeSyncStampFromSupabase,
   isSupabaseConfigured,
@@ -448,6 +452,41 @@ export async function getServerCoachRosterState(
   coachId: string
 ): Promise<ServerDatabaseState> {
   return loadServerStateInternal(true, coachId);
+}
+
+/** Ids and versions of the roster (of one coach, or all), without loading the rows. Null = use the full load. */
+export async function getRosterTraineeIndexOnServer(coachId?: string): Promise<RosterTraineeIndexRow[] | null> {
+  if (isSupabaseConfigured) return loadRosterTraineeIndexFromSupabase(coachId);
+  const { trainees } = await loadServerStateInternal(true, coachId);
+  return trainees.map((t) => {
+    const { lastSeenAt, ...content } = t;
+    return { id: t.id, version: sectionHash(content), ...(lastSeenAt ? { lastSeenAt } : {}) };
+  });
+}
+
+/** Full profiles of the given roster ids only. A row that could not be read is missing, and `error` is set. */
+export async function loadRosterTraineesOnServer(
+  ids: string[]
+): Promise<{ rows: { trainee: TraineeProfile; version: string }[]; error?: string }> {
+  if (ids.length === 0) return { rows: [] };
+  if (isSupabaseConfigured) {
+    const res = await loadRosterTraineesByIdsFromSupabase(ids);
+    return {
+      ...res,
+      rows: res.rows.map((r) => ({ ...r, trainee: stripLegacySeededRecommendedOptionsFromTrainee(r.trainee).trainee })),
+    };
+  }
+  const wanted = new Set(ids);
+  const { trainees } = await loadServerStateInternal(true);
+  return {
+    rows: trainees
+      .filter((t) => wanted.has(t.id))
+      .map((t) => {
+        const { lastSeenAt: _seen, ...content } = t;
+        void _seen;
+        return { trainee: t, version: sectionHash(content) };
+      }),
+  };
 }
 
 export async function getServerDbState(): Promise<ServerDatabaseState> {

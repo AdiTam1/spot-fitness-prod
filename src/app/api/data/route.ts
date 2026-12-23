@@ -38,7 +38,9 @@ import {
   deleteTraineeOnServer,
   getRosterSyncStampOnServer,
   getRosterSyncStampPartsOnServer,
+  getRosterTraineeIndexOnServer,
   getServerCoachRosterState,
+  loadRosterTraineesOnServer,
   getServerDbState,
   getServerMetaAndCoachesState,
   getSingleCoachFromServer,
@@ -64,6 +66,7 @@ import {
   updateTraineeAtomic,
   getTraineeAiContextFromServer,
 } from '@/lib/serverStore';
+import { getServerWebBuildId } from '@/lib/appVersionServer';
 import { israelTodayKey, normalizeTargetEffectiveFrom, targetHistorySignature, targetVersionForDate, type TargetVersion } from '@/lib/targetHistory';
 import { liteTraineeHistories } from '@/lib/mealHistoryLite';
 import {
@@ -125,8 +128,10 @@ import {
   diffSections,
   hashSections,
   parseSyncManifest,
+  idHash,
   ROSTER_SCOPE,
   rosterOldBefore,
+  rosterRowHash,
   rosterSyncSections,
   SYNC_MANIFEST_HEADER,
   traineeSyncSections,
@@ -1415,15 +1420,53 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
     }
   }
 
+  // H60: a client that sends a section manifest names the row versions it holds. The light index (id + version) then
+  // tells which trainee rows to load at all; an unchanged row is never read. No header, or no index = the full load.
   const loadStartMs = Date.now();
-  const [preRosterStamp, state] = await Promise.all([
-    checkedRosterStamp !== undefined
-      ? Promise.resolve(checkedRosterStamp)
-      : getRosterSyncStampOnServer(previewTraineeId, rosterViewer),
-    session.role === 'coach'
-      ? getServerCoachRosterState(session.id)
-      : getServerDbState(),
-  ]);
+  const rosterManifestHeader = request.headers.get(SYNC_MANIFEST_HEADER);
+  const rosterToday = israelTodayKey();
+  const rosterCoachId = session.role === 'coach' ? session.id : undefined;
+  // read before the index and the rows: a write in between then only makes the next poll fetch again
+  let preRosterStamp =
+    checkedRosterStamp !== undefined || rosterManifestHeader === null
+      ? checkedRosterStamp
+      : await getRosterSyncStampOnServer(previewTraineeId, rosterViewer);
+  const parsedManifest = rosterManifestHeader !== null ? parseSyncManifest(rosterManifestHeader) : null;
+  const rosterClaims =
+    parsedManifest && parsedManifest.windowScope === ROSTER_SCOPE ? parsedManifest.hashes : new Map<string, string>();
+  const rosterIndexRaw = rosterManifestHeader !== null ? await getRosterTraineeIndexOnServer(rosterCoachId) : null;
+  // two ids with one short hash cannot be told apart in a manifest: full load
+  const rosterIndex =
+    rosterIndexRaw && new Set(rosterIndexRaw.map((r) => idHash(r.id))).size === rosterIndexRaw.length ? rosterIndexRaw : null;
+  const rosterKeyOf = (id: string) => `${previewTraineeId && id === previewTraineeId ? 'V' : 'R'}:${idHash(id)}`;
+  const rosterHashOf = (version: string) => rosterRowHash(version, rosterToday, getServerWebBuildId());
+  const rosterVersions = new Map<string, string>();
+  let rosterRowsError: string | undefined;
+
+  let state: Awaited<ReturnType<typeof getServerMetaAndCoachesState>>;
+  if (rosterIndex) {
+    const missing = rosterIndex.filter((r) => rosterClaims.get(rosterKeyOf(r.id)) !== rosterHashOf(r.version)).map((r) => r.id);
+    const [metaState, loaded] = await Promise.all([getServerMetaAndCoachesState(), loadRosterTraineesOnServer(missing)]);
+    const byId = new Map(loaded.rows.map((r) => [r.trainee.id, r]));
+    for (const r of loaded.rows) rosterVersions.set(r.trainee.id, r.version);
+    rosterRowsError = loaded.error;
+    state = {
+      ...metaState,
+      trainees: missing.flatMap((id) => (byId.has(id) ? [byId.get(id)!.trainee] : [])),
+      readErrors: [...(metaState.readErrors || []), ...(loaded.error ? [loaded.error] : [])],
+    };
+    // some rows could not be read: no stamp, so that the next poll asks again
+    if (loaded.error) preRosterStamp = null;
+  } else {
+    const [stamp, fullState] = await Promise.all([
+      preRosterStamp !== undefined
+        ? Promise.resolve(preRosterStamp)
+        : getRosterSyncStampOnServer(previewTraineeId, rosterViewer),
+      session.role === 'coach' ? getServerCoachRosterState(session.id) : getServerDbState(),
+    ]);
+    preRosterStamp = stamp;
+    state = fullState;
+  }
   const loadMs = Date.now() - loadStartMs;
 
   const sanitizeForRoster = (t: TraineeProfile) =>
@@ -1433,22 +1476,41 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
 
   // H60 (FOT): as for the trainee, a coach/admin client that sends a section manifest gets section hashes, and when
   // it claims any, only the roster entries, preview days and shared lists it lacks. No header = the full answer.
-  const rosterManifestHeader = request.headers.get(SYNC_MANIFEST_HEADER);
+  // `trainees` holds the loaded rows only; the index gives the order and the rows the client already has.
   const buildRosterBody = (
     trainees: TraineeProfile[],
     body: Record<string, unknown>
   ): { json: string; partialSections?: number } => {
-    if (rosterManifestHeader === null) return { json: JSON.stringify({ trainees, ...body }) };
+    if (!rosterIndex) return { json: JSON.stringify({ trainees, ...body }) };
     const { syncVersion, role, dbError, ...shared } = body;
-    const oldBefore = rosterOldBefore(israelTodayKey());
+    const oldBefore = rosterOldBefore(rosterToday);
     const sections = rosterSyncSections(trainees, previewTraineeId, shared, oldBefore);
     if (!sections) return { json: JSON.stringify({ trainees, ...body }) };
-    const sectionHashes = hashSections(sections);
-    const manifest = parseSyncManifest(rosterManifestHeader);
-    if (manifest && manifest.windowScope === ROSTER_SCOPE && manifest.hashes.size > 0) {
-      const changed = diffSections(sections, sectionHashes, manifest.hashes);
+    const isRow = (k: string) => k.startsWith('R:');
+    const contentHashes = hashSections(new Map([...sections].filter(([k]) => !isRow(k))));
+    const loadedIds = new Set(trainees.map((t) => t.id));
+    const sectionHashes: Record<string, string> = {};
+    const lastSeen: Record<string, string> = {};
+    const seenSince = Date.now() - 24 * 60 * 60 * 1000;
+    for (const r of rosterIndex) {
+      const key = rosterKeyOf(r.id);
+      if (loadedIds.has(r.id)) {
+        sectionHashes[key] = rosterHashOf(rosterVersions.get(r.id) || r.version);
+        if (!isRow(key)) for (const [k, h] of Object.entries(contentHashes)) if (k.startsWith('P:')) sectionHashes[k] = h;
+        continue;
+      }
+      const claimed = rosterClaims.get(key);
+      // held by the client; or its new version could not be read now, and the client keeps the one it has
+      if (claimed && (claimed === rosterHashOf(r.version) || rosterRowsError)) {
+        sectionHashes[key] = claimed;
+        if (r.lastSeenAt && Date.parse(r.lastSeenAt) >= seenSince) lastSeen[idHash(r.id)] = r.lastSeenAt;
+      }
+    }
+    for (const [k, h] of Object.entries(contentHashes)) if (k.startsWith('@')) sectionHashes[k] = h;
+    if (rosterClaims.size > 0) {
+      const changed = diffSections(sections, sectionHashes, rosterClaims);
       return {
-        json: JSON.stringify({ partial: true, sectionHashes, changed, rosterOldBefore: oldBefore, syncVersion, role, dbError }),
+        json: JSON.stringify({ partial: true, sectionHashes, changed, lastSeen, rosterOldBefore: oldBefore, syncVersion, role, dbError }),
         partialSections: Object.keys(changed).length,
       };
     }
@@ -1521,7 +1583,8 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
         authMs,
         loadMs,
         payloadKB,
-        traineesCount: visibleTrainees.length,
+        traineesCount: rosterIndex ? rosterIndex.length : visibleTrainees.length,
+        rowsLoaded: state.trainees.length,
         hasPreviewTrainee: Boolean(previewTraineeId),
       },
     });
@@ -1597,7 +1660,8 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       authMs,
       loadMs,
       payloadKB,
-      traineesCount: rosterTrainees.length,
+      traineesCount: rosterIndex ? rosterIndex.length : rosterTrainees.length,
+      rowsLoaded: state.trainees.length,
       hasPreviewTrainee: Boolean(previewTraineeId),
     },
   });

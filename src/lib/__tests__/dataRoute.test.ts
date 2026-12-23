@@ -174,7 +174,8 @@ describe('GET ?dayOnly= (one day before the window)', () => {
     return d.toISOString().slice(0, 10);
   };
   it('answers only that day of the caller, nothing else, and null for a day without a log', async () => {
-    const date = back(30);
+    // far from the fixed dates other tests here write to (31 days back was one of them on 2026-12-23)
+    const date = back(400);
     const meal = { mealSlotId: 's1', items: [{ id: 'd1', name: 'יום ישן', grams: 100, macros: { calories: 120, protein: 5, carbs: 10, fat: 4 } }] };
     assert.equal((await postData(A.cookie, { action: 'upsert-meal-slot', date, mealSlotId: 's1', meal })).status, 200);
     const res = await getData(A.cookie, `?dayOnly=${date}`);
@@ -188,10 +189,17 @@ describe('GET ?dayOnly= (one day before the window)', () => {
     assert.ok(Buffer.byteLength(text) < 4000, `one day only, got ${Buffer.byteLength(text)} bytes`);
     const other = await (await getData(B.cookie, `?dayOnly=${date}`)).json();
     assert.equal(other.dayLog, null, "B never gets A's day");
-    const empty = await (await getData(A.cookie, `?dayOnly=${back(31)}`)).json();
+    const empty = await (await getData(A.cookie, `?dayOnly=${back(401)}`)).json();
     assert.equal(empty.dayLog, null);
     assert.equal((await getData(A.cookie, '?dayOnly=2026-13-99x')).status, 400);
     assert.equal((await getData('', `?dayOnly=${date}`)).status, 401);
+    // leave no such old day behind: later tests count target versions from the first logged day
+    const store = await import('../serverStore');
+    await store.updateTraineeAtomic(A.id, (t) => {
+      const { [date]: _old, ...logs } = t.logs;
+      void _old;
+      return { ...t, logs };
+    });
   });
 });
 
