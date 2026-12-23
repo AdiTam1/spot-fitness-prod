@@ -391,6 +391,14 @@ export interface LoggedFoodItem {
   catalogRef?: CatalogValueRef;
   sourcePresetId?: string;
   recipeYieldGrams?: number;
+  /**
+   * A plate from a home pot: cooked grams per raw gram of the pot's ingredients (cooked pot / raw pot). The plate's
+   * components are RAW-relative amounts, so the plate weight is (pot ingredients × this) + any other component.
+   * Set by `computeYieldPortionDish`; without it a re-sum would show the raw weight as the plate weight.
+   */
+  potCookedPerRawGram?: number;
+  /** A component of a pot plate that is a share of the pot's raw ingredients (vs. something added on the plate). */
+  potIngredient?: boolean;
   /** חיווי זמני לעריכת מאמן שטרם נצפתה ע"י המתאמן עצמו */
   coachBadge?: 'new' | 'edited';
   coachPrevSummary?: string;
@@ -478,6 +486,17 @@ export interface MealHistoryItemChange {
   summary: string;
   prevSummary?: string;
   removedItem?: LoggedFoodItem;
+  /**
+   * The item left the top level because it was grouped into this dish (it is now one of its components), so it was
+   * not deleted: no `removedItem`, no "deleted by coach" notice, nothing to restore. `changeKind` stays 'removed'.
+   */
+  movedIntoItemId?: string;
+  movedIntoName?: string;
+  /** 'added': the item was a component of this dish and was taken out of it (ungroup / "הוצא מהמנה"), not a new food. */
+  movedOutOfItemId?: string;
+  movedOutOfName?: string;
+  /** 'removed': the dish was split into its components (they are now top-level items); nothing to restore. */
+  ungrouped?: boolean;
 }
 
 /** The AI's own free-text explanation of one scan: its summary and why it chose each item (visualReason). */

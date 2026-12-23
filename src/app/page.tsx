@@ -21,6 +21,7 @@ import { notifications } from '@mantine/notifications';
 import {
   extractGranularTraineeMutation,
   mergeHydratedTraineeFieldsForRoster,
+  keepOlderLogs,
 } from '@/lib/traineeSanitize';
 import {
   applyPendingOutboxOverlayToTrainees,
@@ -37,6 +38,21 @@ import {
   subscribeOfflineOutboxChanges,
   subscribeOutboxEvictions,
 } from '@/lib/offlineOutbox';
+import {
+  claimableHashes,
+  encodeSyncManifest,
+  localSectionValue,
+  memoAfterApply,
+  rebuildFromPartial,
+  rebuildRosterFromPartial,
+  ROSTER_SCOPE,
+  rosterClaimableHashes,
+  rosterMemoFromAnswer,
+  type RosterMemo,
+  SYNC_MANIFEST_HEADER,
+  type PartialSyncAnswer,
+  type SyncSectionMemo,
+} from '@/lib/syncDelta';
 import {
   Crown,
   LogOut,
@@ -337,6 +353,8 @@ export default function HomePage() {
 
   const currentUserRef = useRef<AuthSessionUser | null>(null);
   const coachPreviewTraineeIdRef = useRef<string | null>(null);
+  /** The trainee open in the coach's inspector: the roster sync carries that one whole, the others with recent days. */
+  const coachInspectedTraineeIdRef = useRef<string | null>(null);
   const traineesRef = useRef<TraineeProfile[]>([]);
   const syncingCountRef = useRef<number>(0);
   const liveBgJobIdsRef = useRef<string[]>([]);
@@ -346,6 +364,14 @@ export default function HomePage() {
   const inFlightDataFetchRef = useRef<Promise<void> | null>(null);
   const lastSyncVersionRef = useRef<string | null>(null);
   const lastSyncUserKeyRef = useRef<string | null>(null);
+  /** H60: per section of the trainee sync, the server's hash and the local object that stood for it (syncDelta.ts). */
+  const syncSectionMemoRef = useRef<SyncSectionMemo>(new Map());
+  const syncSectionMemoKeyRef = useRef<string>('');
+  /** The shared lists of the trainee sync as they are in state now (claimed in the manifest only while unchanged). */
+  const syncSharedListsRef = useRef<Record<string, unknown>>({});
+  /** H60: per section of the coach/admin roster sync, the server's hash and the value last received (content-addressed). */
+  const rosterSectionMemoRef = useRef<RosterMemo>(new Map());
+  const rosterSectionMemoKeyRef = useRef<string>('');
   const traineeFullHistoryLoadedRef = useRef<boolean>(false);
   const previewLoadingTraineeIdRef = useRef<string | null>(null);
   const hydratedTraineeSyncRef = useRef<Map<string, string>>(new Map());
@@ -369,6 +395,15 @@ export default function HomePage() {
   useEffect(() => {
     traineesRef.current = trainees;
   }, [trainees]);
+  useEffect(() => {
+    syncSharedListsRef.current = {
+      globalQuickChips,
+      groupQuickChips: traineeGroupQuickChips,
+      globalCustomFoods,
+      sharedCoachCustomFoods,
+      semanticSearchEnabled,
+    };
+  }, [globalQuickChips, traineeGroupQuickChips, globalCustomFoods, sharedCoachCustomFoods, semanticSearchEnabled]);
   useEffect(() => {
     liveBgJobIdsRef.current = liveBgJobIds;
   }, [liveBgJobIds]);
@@ -405,6 +440,7 @@ export default function HomePage() {
       }
       abortAllPendingPostActions();
       clearKnownAuthSessionHint();
+      coachInspectedTraineeIdRef.current = null;
       hydratedTraineeSyncRef.current.clear();
       hydratingTraineeIdsRef.current.clear();
       traineeMutationQueueRef.current.clear();
@@ -788,8 +824,9 @@ export default function HomePage() {
       const reqStartedAt = Date.now();
       lastFetchAtRef.current = reqStartedAt;
       try {
-        const activePreviewId = coachPreviewTraineeIdRef.current;
         const isTraineeRole = currentUserRef.current?.role === 'trainee';
+        const activePreviewId =
+          coachPreviewTraineeIdRef.current || (isTraineeRole ? null : coachInspectedTraineeIdRef.current);
         const useWindowed = isTraineeRole && !opts?.fullHistory;
         const previewQuery =
           activePreviewId && !isTraineeRole
@@ -821,6 +858,25 @@ export default function HomePage() {
         const sinceQuery = canUseSince
           ? `&since=${encodeURIComponent(lastSyncVersionRef.current!)}`
           : '';
+        // H60 (FOT): the windowed self-sync sends the hashes of the sections it still holds unchanged, so the server
+        // answers with only what changed. A forced fetch sends an empty manifest: a full answer, with fresh hashes.
+        const useSectionSync = useWindowed && !includeDateParam && Boolean(curUserKey);
+        const selfAtFetch = traineesRef.current.find((p) => p.id === actorIdAtFetch);
+        const sharedAtFetch = syncSharedListsRef.current;
+        const claimed =
+          useSectionSync && !opts?.force && syncSectionMemoKeyRef.current === curUserKey
+            ? claimableHashes(syncSectionMemoRef.current, selfAtFetch, sharedAtFetch)
+            : {};
+        // Coach/admin roster: claims the sections of earlier answers (hashes are of content, so any of them still
+        // matching on the server can be rebuilt from what was received). A forced fetch claims nothing.
+        const rosterMemoKey = currentUserRef.current ? `${currentUserRef.current.id}:${currentUserRef.current.role}` : '';
+        const useRosterSections = !isTraineeRole && Boolean(rosterMemoKey);
+        if (useRosterSections && rosterSectionMemoKeyRef.current !== rosterMemoKey) {
+          rosterSectionMemoRef.current = new Map();
+          rosterSectionMemoKeyRef.current = rosterMemoKey;
+        }
+        const rosterClaimed =
+          useRosterSections && !opts?.force ? rosterClaimableHashes(rosterSectionMemoRef.current) : {};
         // the inbox history comes only when it changed (the server compares this signature)
         const heldSelf = isTraineeRole
           ? traineesRef.current.find((t) => t.id === currentUserRef.current?.id)
@@ -833,7 +889,12 @@ export default function HomePage() {
           `/api/data?t=${Date.now()}${previewQuery}${windowQuery}${includeDateQuery}${sinceQuery}${pushSigQuery}`,
           {
             cache: 'no-store',
-            headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+            headers: {
+              'Cache-Control': 'no-cache',
+              Pragma: 'no-cache',
+              ...(useSectionSync ? { [SYNC_MANIFEST_HEADER]: encodeSyncManifest('w14', claimed) } : {}),
+              ...(useRosterSections ? { [SYNC_MANIFEST_HEADER]: encodeSyncManifest(ROSTER_SCOPE, rosterClaimed) } : {}),
+            },
           }
         );
         const durationMs = Math.max(0, Date.now() - reqStartedAt);
@@ -931,6 +992,82 @@ export default function HomePage() {
             lastDataFetchDiagRef.current = { ok: true, status: dataRes.status, durationMs, payloadKB: resolvedPayloadKB };
             return;
           }
+          if (useRosterSections) {
+            const rosterMemo = rosterSectionMemoRef.current;
+            if (remoteData.partial === true) {
+              const rebuiltRoster = rebuildRosterFromPartial(remoteData as PartialSyncAnswer, rosterMemo);
+              if (!rebuiltRoster) {
+                rosterSectionMemoRef.current = new Map();
+                lastDataFetchDiagRef.current = { ok: true, status: dataRes.status, durationMs, payloadKB: resolvedPayloadKB };
+                void fetchAuthorizedData({ force: true });
+                return;
+              }
+              delete remoteData.partial;
+              delete remoteData.changed;
+              remoteData.trainees = rebuiltRoster.trainees;
+              remoteData.sectionHashes = rebuiltRoster.sectionHashes;
+              Object.assign(remoteData, rebuiltRoster.shared);
+            }
+            if (
+              Array.isArray(remoteData.trainees) &&
+              remoteData.sectionHashes &&
+              typeof remoteData.sectionHashes === 'object' &&
+              typeof remoteData.rosterOldBefore === 'string' &&
+              rosterSectionMemoKeyRef.current === rosterMemoKey
+            ) {
+              const {
+                trainees: _t,
+                syncVersion: _v,
+                role: _r,
+                dbError: _e,
+                sectionHashes: _h,
+                rosterOldBefore: _o,
+                lastSeen: _s,
+                rosterLogsFrom: _f,
+                ...rosterShared
+              } = remoteData as Record<string, unknown>;
+              void _t; void _v; void _r; void _e; void _h; void _o; void _s; void _f;
+              rosterSectionMemoRef.current = rosterMemoFromAnswer(
+                remoteData.sectionHashes as Record<string, string>,
+                remoteData.trainees as TraineeProfile[],
+                activePreviewId || '',
+                rosterShared,
+                remoteData.rosterOldBefore
+              );
+            } else {
+              rosterSectionMemoRef.current = new Map();
+            }
+          }
+          if (remoteData.partial === true) {
+            // Rebuild a full answer: changed sections from the server, the others from the local objects the
+            // manifest claimed (the state may have moved on since the request: rebuild only from what was claimed).
+            const selfNow = traineesRef.current.find((p) => p.id === actorIdAtFetch);
+            const stillClaimed =
+              selfNow === selfAtFetch ||
+              Object.keys(claimed).every(
+                (k) => localSectionValue(selfNow, k, syncSharedListsRef.current) === localSectionValue(selfAtFetch, k, sharedAtFetch)
+              );
+            const rebuilt = stillClaimed
+              ? rebuildFromPartial(remoteData as PartialSyncAnswer, selfAtFetch, sharedAtFetch)
+              : null;
+            if (!rebuilt) {
+              syncSectionMemoRef.current = new Map();
+              syncSectionMemoKeyRef.current = '';
+              lastDataFetchDiagRef.current = { ok: true, status: dataRes.status, durationMs, payloadKB: resolvedPayloadKB };
+              void fetchAuthorizedData({ force: true });
+              return;
+            }
+            remoteData.trainees = [rebuilt.trainee];
+            Object.assign(remoteData, rebuilt.extras);
+          }
+          const answerHashes =
+            useSectionSync && remoteData.sectionHashes && typeof remoteData.sectionHashes === 'object'
+              ? (remoteData.sectionHashes as Record<string, string>)
+              : null;
+          if (useSectionSync && !answerHashes) {
+            syncSectionMemoRef.current = new Map();
+            syncSectionMemoKeyRef.current = '';
+          }
           if (Array.isArray(remoteData.trainees)) {
             const freshPending = actorIdAtFetch
               ? await getOfflineOutboxItems({
@@ -943,6 +1080,14 @@ export default function HomePage() {
                 remoteData.trainees,
                 prev
               );
+              const openId = coachPreviewTraineeIdRef.current || coachInspectedTraineeIdRef.current;
+              if (!isTraineeRole && openId && openId !== activePreviewId && typeof remoteData.rosterLogsFrom === 'string') {
+                // opened while this answer was on its way: it does not carry that trainee's older days
+                const from = remoteData.rosterLogsFrom;
+                mergedRoster = mergedRoster.map((t) =>
+                  t.id === openId ? keepOlderLogs(t, prev.find((p) => p.id === openId), from) : t
+                );
+              }
               // A windowed answer leaves out days before its cutoff: keep the ones this client already holds (loaded
               // one by one, or once through the "load older" action). Days inside the window always come from the server.
               const windowCutoff =
@@ -985,6 +1130,19 @@ export default function HomePage() {
                   const withHistory = mergedHistory !== rt.targetHistory ? { targetHistory: mergedHistory } : {};
                   return augmentedLogs || mergedHistory !== rt.targetHistory ? { ...rt, ...withHistory, ...(augmentedLogs ? { logs: augmentedLogs } : {}) } : rt;
                 });
+              }
+              if (answerHashes && curUserKey) {
+                // recorded before the offline overlay: a day it changes is not claimed, so it is sent again
+                const shared: Record<string, unknown> = {};
+                for (const k of ['globalQuickChips', 'groupQuickChips', 'globalCustomFoods', 'sharedCoachCustomFoods', 'semanticSearchEnabled']) {
+                  if (remoteData[k] !== undefined) shared[k] = remoteData[k];
+                }
+                syncSectionMemoRef.current = memoAfterApply(
+                  answerHashes,
+                  mergedRoster.find((p) => p.id === actorIdAtFetch),
+                  shared
+                );
+                syncSectionMemoKeyRef.current = curUserKey;
               }
               return freshPending.length > 0 && actorIdAtFetch
                 ? applyPendingOutboxOverlayToTrainees(
@@ -1178,6 +1336,7 @@ export default function HomePage() {
       if (!id) return;
       const currentMatch = traineesRef.current.find((t) => t.id === id);
       if (!currentMatch) return;
+      coachInspectedTraineeIdRef.current = id;
       const syncTag =
         (currentMatch as { updatedAt?: string }).updatedAt ||
         lastSyncVersionRef.current ||
@@ -2634,6 +2793,7 @@ export default function HomePage() {
     traineeFullHistoryLoadedRef.current = false;
     setOlderLogsInfo(null);
     coachPreviewTraineeIdRef.current = null;
+    coachInspectedTraineeIdRef.current = null;
     setSessionNotice(null);
     setCurrentUser(user);
     setCoachPreviewTraineeId(null);
@@ -3203,6 +3363,8 @@ export default function HomePage() {
         traineeId,
         ...payload,
         ...(isCompactOp ? { compact: true } : {}),
+        // upsert/delete: answer with the changed saved meal only, not the whole list (Vercel FOT)
+        ...(payload.op === 'upsert' || payload.op === 'delete' ? { compactSaved: true } : {}),
       });
     if (!res || !res.ok) {
       const errInfo = await parseApiErrorDetails(
@@ -3240,7 +3402,29 @@ export default function HomePage() {
       return { error: errInfo.message };
     }
     const json = await res.json().catch(() => null);
-    if (json?.compact && json?.updatedPreset) {
+    if (json?.compactSaved && json?.upsertedPreset?.id) {
+      const up = json.upsertedPreset as SavedMealPreset;
+      setTrainees((prev) =>
+        prev.map((t) => {
+          if (t.id !== traineeId) return t;
+          const list = t.savedMeals || [];
+          return {
+            ...t,
+            savedMeals: list.some((m) => m.id === up.id)
+              ? list.map((m) => (m.id === up.id ? up : m))
+              : [up, ...list],
+          };
+        })
+      );
+    } else if (json?.compactSaved && typeof json?.deletedPresetId === 'string') {
+      setTrainees((prev) =>
+        prev.map((t) =>
+          t.id === traineeId
+            ? { ...t, savedMeals: (t.savedMeals || []).filter((m) => m.id !== json.deletedPresetId) }
+            : t
+        )
+      );
+    } else if (json?.compact && json?.updatedPreset) {
       setTrainees((prev) =>
         prev.map((t) =>
           t.id === traineeId
@@ -5060,6 +5244,11 @@ export default function HomePage() {
       action: 'restore-coach-deleted-item',
       ...params,
     });
+    if (res && res.status === 409) {
+      // ITEM_ALREADY_IN_MEAL: the item was grouped into a dish, not deleted; the server dropped the stale notice.
+      const json = await res.clone().json().catch(() => null);
+      if (json?.meal) applyServerMeal(json);
+    }
     if (!res || !res.ok) {
       const errMsg = await extractApiError(res, 'שגיאה בשחזור הפריט שנמחק');
       notifications.show({

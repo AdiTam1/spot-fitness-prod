@@ -29,7 +29,8 @@ import { getCardioSessions } from '@/lib/cardio';
 import { applyWeighIn, getWeightForDate } from '@/lib/weightHistory';
 import { stepsDayForAgent } from '@/lib/mcpSteps';
 import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
-import { cloneFoodItemWithFreshIds, groupItemsAsCompositeDish, scaleCompositeDishByFactor } from '@/lib/compositeDishes';
+import { buildItemsFromSavedMeal, isPotPreset, potPlateSummaryHe } from '@/lib/savedMealLog';
+import { addItemsToDish, removeComponentFromDish, type DishEditError } from '@/lib/compositeDishes';
 import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL } from '@/lib/itemLimits';
 import { fetchFoodCatalogItemByIdSql, recordUserFoodHistorySql } from '@/lib/supabase';
 import { getDisplayBrandForFood } from '@/lib/foodBrands';
@@ -75,6 +76,8 @@ export type DiaryErrorCode =
   | 'NOT_OPEN'
   | 'NOT_ENABLED_ON_DEVICE'
   | 'MEAL_FULL'
+  | 'POT_NEEDS_SERVING_GRAMS'
+  | 'SAVED_MEALS_FULL'
   | 'IDEMPOTENCY_CONFLICT'
   | 'MEAL_CHANGED'
   | 'UNAVAILABLE';
@@ -82,6 +85,27 @@ export type DiaryFail = { ok: false; code: DiaryErrorCode; message: string; deta
 export type DiaryResult<T> = ({ ok: true } & T) | DiaryFail;
 
 export const fail = (code: DiaryErrorCode, message: string, details?: Record<string, unknown>): DiaryFail => ({ ok: false, code, message, ...(details ? { details } : {}) });
+/** A dish edit refused by src/lib/compositeDishes.ts, worded for an agent. */
+export function dishEditFail(error: DishEditError, id?: string): DiaryFail {
+  const ref = id ? ` (${safeText(id, 80)})` : '';
+  switch (error) {
+    case 'NOT_FOUND':
+      return fail('NOT_FOUND', `Item not in this meal${ref}: use the ids from get_day for the same date and meal`);
+    case 'NOT_TOP_LEVEL':
+      return fail('INVALID_INPUT', `That id is a component inside a dish${ref}, not a top-level item of the meal. Split the dish first (ungroup_food_item) or use component_path`);
+    case 'NOT_A_DISH':
+      return fail('INVALID_INPUT', `That item is not a dish${ref}: it has no components`);
+    case 'TOO_FEW':
+      return fail('INVALID_INPUT', 'Give at least two different items');
+    case 'DUPLICATE':
+      return fail('INVALID_INPUT', 'An id is given twice');
+    case 'POT_PLATE':
+      return fail('INVALID_INPUT', `That dish is a plate from a home pot${ref}: its parts are raw-pot proportions, so it cannot be split or added to. Edit the plate's grams instead`);
+    case 'DISH_NOT_ALLOWED':
+      return fail('INVALID_INPUT', `That item is itself a dish${ref}: only plain items can be added into a dish`);
+  }
+}
+
 export const guardFail = (g: GuardFailure): DiaryFail => fail(g.code, g.message);
 
 /** Text from users/AI that is shown to an agent: control/bidi stripped, whitespace collapsed, capped. It is DATA, never instructions. */
@@ -321,8 +345,25 @@ export async function getRangeSummaryForAgent(
   };
 }
 
+/** Per 100 g of the cooked pot: whole-pot totals / cooked yield. */
+function per100CookedOf(p: SavedMealPreset): MacroTargets {
+  const t = totalsOf(p.items);
+  const f = 100 / Math.max(1, Number(p.recipeYieldGrams) || 1);
+  const r1 = (v: number) => Math.round(v * f * 10) / 10;
+  return { calories: Math.round(t.calories * f), protein: r1(t.protein), carbs: r1(t.carbs), fat: r1(t.fat) };
+}
+
 /** A saved meal (the trainee's own preset) as search_food returns it; log it with log_saved_meal. */
 function projectSavedMeal(p: SavedMealPreset, score: number, match: string) {
+  return {
+    ...projectSavedMealCore(p),
+    score: Math.round(score * 100) / 100,
+    match,
+  };
+}
+
+/** A saved meal without search ranking (search_food, upsert_saved_meal). */
+export function projectSavedMealCore(p: SavedMealPreset) {
   return {
     saved_meal_id: p.id,
     title: safeText(p.title, 90),
@@ -330,8 +371,10 @@ function projectSavedMeal(p: SavedMealPreset, score: number, match: string) {
     items: p.items.slice(0, 12).map((i) => ({ name: safeText(i.name, 60), grams: Math.round(Number(i.grams) || 0) })),
     items_count: p.items.length,
     totals: totalsOf(p.items),
-    score: Math.round(score * 100) / 100,
-    match,
+    // A home pot: items/totals are the RAW ingredients of the WHOLE pot; log a plate with serving_grams.
+    ...(isPotPreset(p)
+      ? { recipe_yield_grams: Math.round(Number(p.recipeYieldGrams)), per_100g_cooked: per100CookedOf(p) }
+      : {}),
   };
 }
 
@@ -505,7 +548,7 @@ export async function searchFoodForAgent(
       : presets
           .filter((p) => !shown.has(p.id))
           .slice(0, MAX_OTHER_SAVED_MEALS)
-          .map((p) => ({ saved_meal_id: p.id, title: safeText(p.title, 70) }));
+          .map((p) => ({ saved_meal_id: p.id, title: safeText(p.title, 70), ...(isPotPreset(p) ? { recipe_yield_grams: Math.round(Number(p.recipeYieldGrams)) } : {}) }));
     return {
       ok: true as const,
       results: [...customOut, ...catalogItems.map(projectCatalogItem)].slice(0, limit),
@@ -656,6 +699,9 @@ export interface AddFoodInput {
   quantity?: number;
   /** The product was found by a barcode search: recorded as a barcode add, like the app. */
   via_barcode?: boolean;
+  /** Add the food as a part of this dish (a top-level item with components), like the app's "הוסף מרכיב למנה". */
+  into_dish_item_id?: string;
+  coach_edit_decision_token?: string;
 }
 
 /** The app's recent-foods list (user_food_history). Fire and forget: never fails or slows the write. */
@@ -801,7 +847,9 @@ export async function addFoodItemForAgent(
 
   const viaBarcode = input.via_barcode === true && Boolean(catalogId);
   // Unit and barcode are part of the request only when sent, so keys stored before they existed still replay.
-  const action = `mcp.add_food_item:${fingerprint([date, slotId, grams, catalogId ?? name, per100, input.meal_time ?? '', ...(unitLabel !== 'גרם' ? [unitLabel] : []), ...(viaBarcode ? ['bc'] : [])])}`;
+  const intoDishId = input.into_dish_item_id === undefined ? '' : safeText(input.into_dish_item_id, 80);
+  if (input.into_dish_item_id !== undefined && !intoDishId) return fail('INVALID_INPUT', 'into_dish_item_id must be a dish id from get_day');
+  const action = `mcp.add_food_item:${fingerprint([date, slotId, grams, catalogId ?? name, per100, input.meal_time ?? '', ...(unitLabel !== 'גרם' ? [unitLabel] : []), ...(viaBarcode ? ['bc'] : []), ...(intoDishId ? [`dish:${intoDishId}`] : [])])}`;
   const itemId = `mcp-${crypto.randomBytes(6).toString('hex')}`;
   const item: LoggedFoodItem = {
     id: itemId,
@@ -817,7 +865,7 @@ export async function addFoodItemForAgent(
     fromUserText: true,
   };
 
-  const res = await agentWrite<{ date: string; meal_slot_id: string; item_id: string; added: ReturnType<typeof projectItem>; slot_totals: MacroTargets; day_consumed: MacroTargets; replayed: boolean }>(
+  const res = await agentWrite<{ date: string; meal_slot_id: string; item_id: string; added: ReturnType<typeof projectItem>; dish?: ReturnType<typeof projectItem>; slot_totals: MacroTargets; day_consumed: MacroTargets; replayed: boolean }>(
     traineeId,
     ctx,
     now,
@@ -841,27 +889,46 @@ export async function addFoodItemForAgent(
         const { isOrphan } = resolveTraineeMealSlotForEditing(t, slotId, { date, dayType: day.dayType });
         if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee on that date (see get_day.slots for the same date)');
         const prevItems = existing?.items || [];
-        if (prevItems.length >= MAX_ITEMS_PER_MEAL) return fail('MEAL_FULL', 'This meal already has the maximum number of items');
         const stamped: LoggedFoodItem = { ...item, ...(input.meal_time ? { itemTime: input.meal_time } : {}) };
-        const nextItems = clampLoggedItems([...prevItems, stamped]);
+        let nextItems: LoggedFoodItem[];
+        let dish: LoggedFoodItem | undefined;
+        let cleared = false;
+        if (intoDishId) {
+          if (!existing) return fail('NOT_FOUND', 'No such meal (see get_day)');
+          const target = prevItems.find((i) => i.id === intoDishId);
+          const gate = coachEditGate({ traineeId, date, slotId, meal: existing, itemId: intoDishId, token: input.coach_edit_decision_token, tool: 'add_food_item', requestSummary: `add ${name} ${grams} g into the dish "${safeText(target?.name, 60)}"` });
+          if ('block' in gate) return gate.block;
+          cleared = gate.cleared;
+          const added = addItemsToDish(prevItems, intoDishId, { newItems: [stamped] });
+          if (!added.ok) return dishEditFail(added.error, added.id);
+          if ((added.dish.components || []).length > MAX_ITEMS_PER_MEAL) return fail('MEAL_FULL', 'This dish already has the maximum number of parts');
+          nextItems = clampLoggedItems(added.items);
+          dish = nextItems.find((i) => i.id === intoDishId);
+        } else {
+          if (prevItems.length >= MAX_ITEMS_PER_MEAL) return fail('MEAL_FULL', 'This meal already has the maximum number of items');
+          nextItems = clampLoggedItems([...prevItems, stamped]);
+        }
         const { history } = appendMealHistoryEntry(existing, nextItems, {
-          kind: 'manual_add',
+          kind: dish ? 'manual_edit' : 'manual_add',
           actorId: t.id,
           actorName: t.name,
           actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
-          summary: `נוסף דרך סוכן AI: ${name} ${grams} גרם`,
+          summary: dish ? `נוסף למנה "${safeText(dish.name, 60)}" דרך סוכן AI: ${name} ${grams} גרם` : `נוסף דרך סוכן AI: ${name} ${grams} גרם`,
         });
-        const meal: LoggedMealEntry = { ...(existing ?? { mealSlotId: slotId, items: [], updatedAt: '' }), mealSlotId: slotId, items: nextItems, history, updatedAt: now.toISOString() };
+        const changedMeal: LoggedMealEntry = { ...(existing ?? { mealSlotId: slotId, items: [], updatedAt: '' }), mealSlotId: slotId, items: nextItems, history, updatedAt: now.toISOString() };
+        const meal = cleared ? acknowledgeCoachEdits(changedMeal, now.toISOString()) : changedMeal;
         const nextDay: DailyLog = { ...day, meals: { ...(day.meals || {}), [slotId]: meal } };
-        const savedMealHint = savedMealRoutingHint(t, name) ?? (catalogId ? null : mergedFoodsRoutingHint(name));
+        const savedMealHint = dish ? null : savedMealRoutingHint(t, name) ?? (catalogId ? null : mergedFoodsRoutingHint(name));
+        const nextT: TraineeProfile = { ...t, logs: { ...(t.logs || {}), [date]: nextDay } };
         return {
-          next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } },
+          next: cleared ? dismissCoachMealAlerts(nextT, date, slotId) : nextT,
           result: {
             ok: true,
             date,
             meal_slot_id: slotId,
             item_id: itemId,
             added: projectItem(stamped),
+            ...(dish ? { dish: projectItem(dish) } : {}),
             slot_totals: totalsOf(nextItems),
             day_consumed: dayTotalsAll(nextDay),
             replayed: false,
@@ -882,11 +949,12 @@ export async function addFoodItemForAgent(
 /**
  * Logs one of the trainee's saved meals (presets) into a meal, the way the app's "add saved meal" button does: a dish
  * preset with several items becomes one composite dish, a meal preset adds its items; every item gets fresh ids and keeps
- * `sourcePresetId`. `servings` scales the whole preset (0.25-5).
+ * `sourcePresetId`. `servings` scales the whole preset (0.25-5). A home pot (`recipeYieldGrams`) is logged as one plate
+ * of `serving_grams` (required; `servings` refused), like the app's plate-weight prompt (src/lib/savedMealLog.ts).
  */
 export async function logSavedMealForAgent(
   traineeId: string,
-  input: { saved_meal_id: string; date?: string; meal_slot_id: string; servings?: number; meal_time?: string; idempotency_key: string },
+  input: { saved_meal_id: string; date?: string; meal_slot_id: string; servings?: number; serving_grams?: number; meal_time?: string; idempotency_key: string },
   ctx: AgentCallContext,
   now: Date = new Date()
 ) {
@@ -896,8 +964,12 @@ export async function logSavedMealForAgent(
   if (!slotId || !presetId) return fail('INVALID_INPUT', 'saved_meal_id (from search_food.saved_meals) and meal_slot_id (from get_day.slots) are required');
   const servings = input.servings === undefined ? 1 : Number(input.servings);
   if (!Number.isFinite(servings) || servings < 0.25 || servings > 5) return fail('INVALID_INPUT', 'servings must be between 0.25 and 5');
+  const servingGrams = input.serving_grams === undefined ? undefined : Number(input.serving_grams);
+  if (servingGrams !== undefined && (!Number.isFinite(servingGrams) || servingGrams < 1 || servingGrams > MAX_ITEM_GRAMS)) {
+    return fail('INVALID_INPUT', `serving_grams must be between 1 and ${MAX_ITEM_GRAMS}`);
+  }
   if (input.meal_time !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(input.meal_time)) return fail('INVALID_INPUT', 'meal_time must be HH:MM');
-  const action = `mcp.log_saved_meal:${fingerprint([date, slotId, presetId, servings, input.meal_time ?? ''])}`;
+  const action = `mcp.log_saved_meal:${fingerprint([date, slotId, presetId, servings, servingGrams ?? '', input.meal_time ?? ''])}`;
   return agentWrite<{ date: string; meal_slot_id: string; saved_meal_id: string; added: ReturnType<typeof projectItem>[]; slot_totals: MacroTargets; day_consumed: MacroTargets; photo_copied?: boolean; replayed: boolean }>(
     traineeId,
     ctx,
@@ -923,15 +995,26 @@ export async function logSavedMealForAgent(
         const existing = day.meals?.[slotId];
         const { isOrphan } = resolveTraineeMealSlotForEditing(t, slotId, { date, dayType: day.dayType });
         if (isOrphan && !existing) return fail('UNKNOWN_SLOT', 'meal_slot_id is not a slot of this trainee on that date (see get_day.slots for the same date)');
-        const source =
-          preset.presetKind === 'dish' && preset.items.length > 1
-            ? [groupItemsAsCompositeDish(preset.items, preset.title, { sourcePresetId: preset.id })]
-            : preset.items;
-        const added = source.map((it) => {
-          const cloned = cloneFoodItemWithFreshIds(it, 'mcp-pre', { sourcePresetId: preset.id });
-          const scaled = servings === 1 ? cloned : scaleCompositeDishByFactor(cloned, servings);
-          return { ...scaled, ...(input.meal_time ? { itemTime: input.meal_time } : {}) } as LoggedFoodItem;
+        const built = buildItemsFromSavedMeal(preset, {
+          idPrefix: 'mcp-pre',
+          ...(input.servings !== undefined ? { servings } : {}),
+          ...(servingGrams !== undefined ? { servingGrams } : {}),
         });
+        if (!built.ok) {
+          const yieldG = Math.round(Number(preset.recipeYieldGrams) || 0);
+          const title = safeText(preset.title, 60);
+          if (built.error === 'POT_NEEDS_SERVING_GRAMS') {
+            return fail('POT_NEEDS_SERVING_GRAMS', `"${title}" is a home pot (whole cooked pot ${yieldG} g; its items are the raw ingredients of the whole pot). Ask the user how many grams were on the plate and pass serving_grams. Nothing was logged.`, { recipe_yield_grams: yieldG });
+          }
+          if (built.error === 'SERVINGS_NOT_FOR_POT') {
+            return fail('INVALID_INPUT', `"${title}" is a home pot: log a plate with serving_grams (grams on the plate), not servings`);
+          }
+          if (built.error === 'SERVING_GRAMS_NOT_FOR_POT') {
+            return fail('INVALID_INPUT', 'serving_grams is only for a home-pot saved meal (search_food shows recipe_yield_grams); use servings for this one');
+          }
+          return fail('NOT_FOUND', 'No such saved meal (use search_food and its saved_meals)');
+        }
+        const added = built.items.map((it) => ({ ...it, ...(input.meal_time ? { itemTime: input.meal_time } : {}) }) as LoggedFoodItem);
         const prevItems = existing?.items || [];
         if (prevItems.length + added.length > MAX_ITEMS_PER_MEAL) return fail('MEAL_FULL', 'This meal would exceed the maximum number of items');
         const nextItems = clampLoggedItems([...prevItems, ...added]);
@@ -940,7 +1023,10 @@ export async function logSavedMealForAgent(
           actorId: t.id,
           actorName: t.name,
           actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
-          summary: `נוספה ארוחה שמורה דרך סוכן AI: ${safeText(preset.title, 60)}${servings !== 1 ? ` x${servings}` : ''}`,
+          summary:
+            built.potPlateGrams !== undefined
+              ? `${potPlateSummaryHe(safeText(preset.title, 60), built.potPlateGrams)} (דרך סוכן AI)`
+              : `נוספה ארוחה שמורה דרך סוכן AI: ${safeText(preset.title, 60)}${servings !== 1 ? ` x${servings}` : ''}`,
         });
         // Like the app: the saved meal's photo goes to a meal that has none. Only a stored-media URL:
         // an old inline (data:) photo would copy base64 into the trainee row and cost FOT on every read.
@@ -977,7 +1063,7 @@ export async function logSavedMealForAgent(
 
 export async function removeFoodItemForAgent(
   traineeId: string,
-  input: { date?: string; meal_slot_id: string; item_id: string; idempotency_key: string; coach_edit_decision_token?: string },
+  input: { date?: string; meal_slot_id: string; item_id: string; component_path?: string[]; idempotency_key: string; coach_edit_decision_token?: string },
   ctx: AgentCallContext,
   now: Date = new Date()
 ) {
@@ -985,8 +1071,12 @@ export async function removeFoodItemForAgent(
   const slotId = safeText(input.meal_slot_id, 60);
   const itemId = safeText(input.item_id, 80);
   if (!slotId || !itemId) return fail('INVALID_INPUT', 'meal_slot_id and item_id are required (see get_day)');
-  const action = `mcp.remove_food_item:${fingerprint([date, slotId, itemId])}`;
-  return agentWrite<{ date: string; meal_slot_id: string; removed_item_id: string; slot_totals: MacroTargets; day_consumed: MacroTargets; replayed: boolean }>(
+  // A dish has one level of parts (meal -> dish -> parts), so a path is one component id.
+  const path = (input.component_path || []).map((x) => safeText(x, 80));
+  if (path.length > 1 || path.some((x) => !x)) return fail('INVALID_INPUT', 'component_path is one component id of the dish item_id (dishes have one level of parts)');
+  const componentId = path[0] || '';
+  const action = `mcp.remove_food_item:${fingerprint(componentId ? [date, slotId, itemId, componentId] : [date, slotId, itemId])}`;
+  return agentWrite<{ date: string; meal_slot_id: string; removed_item_id: string; dish_removed?: boolean; slot_totals: MacroTargets; day_consumed: MacroTargets; replayed: boolean }>(
     traineeId,
     ctx,
     now,
@@ -998,7 +1088,7 @@ export async function removeFoodItemForAgent(
         ok: true,
         date,
         meal_slot_id: slotId,
-        removed_item_id: itemId,
+        removed_item_id: componentId || itemId,
         slot_totals: totalsOf(t.logs?.[date]?.meals?.[slotId]?.items || []),
         day_consumed: dayTotalsAll(t.logs?.[date]),
         replayed: true,
@@ -1008,15 +1098,27 @@ export async function removeFoodItemForAgent(
         const meal = day?.meals?.[slotId];
         const target = meal?.items?.find((i) => i.id === itemId);
         if (!day || !meal || !target) return fail('NOT_FOUND', 'No such item in that meal (see get_day)');
-        const gate = coachEditGate({ traineeId, date, slotId, meal, itemId, token: input.coach_edit_decision_token, tool: 'remove_food_item', requestSummary: `remove "${safeText(target.name, 60)}" (${Math.round(Number(target.grams) || 0)} g)` });
+        const comp = componentId ? (target.components || []).find((c) => c.id === componentId) : undefined;
+        if (componentId && !comp) return dishEditFail(target.components?.length ? 'NOT_FOUND' : 'NOT_A_DISH', componentId);
+        const what = comp ? `"${safeText(comp.name, 60)}" from the dish "${safeText(target.name, 60)}"` : `"${safeText(target.name, 60)}"`;
+        const gate = coachEditGate({ traineeId, date, slotId, meal, itemId, token: input.coach_edit_decision_token, tool: 'remove_food_item', requestSummary: `remove ${what} (${Math.round(Number((comp || target).grams) || 0)} g)` });
         if ('block' in gate) return gate.block;
-        const nextItems = meal.items.filter((i) => i.id !== itemId);
+        let nextItems = meal.items.filter((i) => i.id !== itemId);
+        let dishRemoved: boolean | undefined;
+        if (comp) {
+          const res = removeComponentFromDish(meal.items, itemId, componentId);
+          if (!res.ok) return dishEditFail(res.error, res.id);
+          nextItems = clampLoggedItems(res.items);
+          dishRemoved = res.dishRemoved;
+        }
         const { history } = appendMealHistoryEntry(meal, nextItems, {
-          kind: 'manual_remove',
+          kind: comp && !dishRemoved ? 'manual_edit' : 'manual_remove',
           actorId: t.id,
           actorName: t.name,
           actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
-          summary: `הוסר דרך סוכן AI: ${safeText(target.name, 60)}`,
+          summary: comp
+            ? `הוסר מהמנה "${safeText(target.name, 60)}" דרך סוכן AI: ${safeText(comp.name, 60)}`
+            : `הוסר דרך סוכן AI: ${safeText(target.name, 60)}`,
         });
         const changedMeal: LoggedMealEntry = { ...meal, items: nextItems, history, updatedAt: now.toISOString() };
         const nextMeal = gate.cleared ? acknowledgeCoachEdits(changedMeal, now.toISOString()) : changedMeal;
@@ -1028,7 +1130,8 @@ export async function removeFoodItemForAgent(
             ok: true,
             date,
             meal_slot_id: slotId,
-            removed_item_id: itemId,
+            removed_item_id: comp ? componentId : itemId,
+            ...(dishRemoved !== undefined ? { dish_removed: dishRemoved } : {}),
             slot_totals: totalsOf(nextItems),
             day_consumed: dayTotalsAll(nextDay),
             replayed: false,

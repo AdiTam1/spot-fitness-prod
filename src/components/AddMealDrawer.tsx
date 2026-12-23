@@ -157,6 +157,8 @@ import { ImageLightbox } from './ui/ImageLightbox';
 import { ItemTimePill } from './ui/ItemTimePill';
 import { SegmentedPill } from './ui/SegmentedPill';
 import { SavedMealsLibraryTab } from './SavedMealsLibraryTab';
+import { PotPortionModal } from './PotPortionModal';
+import { buildItemsFromSavedMeal, isPotPreset, potPlateSummaryHe } from '@/lib/savedMealLog';
 import { AiQuickContextPanel } from './AiQuickContextPanel';
 import { AiClarificationCard } from './AiClarificationCard';
 import { MealHistoryPanel } from './MealHistoryPanel';
@@ -176,7 +178,12 @@ import {
   extractSelectedItemsForPreset,
   filterUnacceptedSuggestedExtras,
   groupItemsAsCompositeDish,
+  addItemsToDish,
+  extractComponentFromDish,
+  groupSelectedInMeal,
   hasCompositeComponents,
+  isPotPlate,
+  ungroupDishInMeal,
   normalizeSuggestedExtraName,
   recalculateParentDish,
   removeSelectedFromItems,
@@ -1094,6 +1101,8 @@ export function AddMealDrawer({
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [groupModalOpen, setGroupModalOpen] = useState(false);
+  /** home pot waiting for its plate weight (PotPortionModal) */
+  const [potPromptPreset, setPotPromptPreset] = useState<SavedMealPreset | null>(null);
   const [groupDishTitle, setGroupDishTitle] = useState('');
   const [correctionHistory, setCorrectionHistory] = useState<
     { beforeNames?: string[]; prompt: string; at?: string }[]
@@ -3894,23 +3903,83 @@ export function AddMealDrawer({
     });
   };
 
+  /** "פרק מנה" (spec B1): the dish's components replace it in place; ids are kept, so history records a split. */
+  const handleUngroupDish = (dishId: string) => {
+    const dish = items.find((it) => it.id === dishId);
+    const res = ungroupDishInMeal(items, dishId);
+    if (!res.ok) return;
+    setItems(res.items);
+    setEditingItemId(null);
+    notifications.show({
+      title: 'המנה פורקה',
+      message: `"${dish?.name || 'המנה'}" פורקה ל-${res.released.length} פריטים נפרדים.`,
+      color: 'teal',
+    });
+  };
+
+  /** "הוצא מהמנה" (spec B2): one component becomes a separate item right after its dish. */
+  const handleExtractComponent = (dishId: string, componentId: string) => {
+    const res = extractComponentFromDish(items, dishId, componentId);
+    if (!res.ok) return;
+    setItems(res.items);
+    notifications.show({
+      title: 'הוצא מהמנה',
+      message: `"${res.extracted.name}" הוא עכשיו פריט נפרד בארוחה.`,
+      color: 'teal',
+    });
+  };
+
+  /** "הוסף למנה" (spec B2): exactly one selected dish receives the other selected (plain) items. */
+  const addToDishTarget = (() => {
+    const sel = items.filter((it) => selectedIds.has(it.id));
+    const dishes = sel.filter((it) => hasCompositeComponents(it));
+    if (dishes.length !== 1 || sel.length < 2 || isPotPlate(dishes[0])) return null;
+    return { dish: dishes[0], others: sel.filter((it) => it.id !== dishes[0].id) };
+  })();
+  const handleAddSelectedToDish = () => {
+    if (!addToDishTarget) return;
+    const res = addItemsToDish(items, addToDishTarget.dish.id, { itemIds: addToDishTarget.others.map((it) => it.id) });
+    if (!res.ok) return;
+    setItems(res.items);
+    setEditingItemId(res.dish.id);
+    setSelectedIds(new Set());
+    setSelectionMode(false);
+    notifications.show({
+      title: 'נוסף למנה',
+      message: `${addToDishTarget.others.length} פריטים נוספו למנה "${res.dish.name}".`,
+      color: 'teal',
+    });
+  };
+
+  /**
+   * Quick-add of a saved meal (hub row, search row). A home pot asks for the plate weight first (PotPortionModal);
+   * adding its items as they are would log the whole raw pot.
+   */
+  const addSavedPresetToMeal = (preset: SavedMealPreset, idPrefix: string, servingGrams?: number) => {
+    if (isPotPreset(preset) && servingGrams === undefined) {
+      setPotPromptPreset(preset);
+      return;
+    }
+    const res = buildItemsFromSavedMeal(preset, { idPrefix, ...(servingGrams !== undefined ? { servingGrams } : {}) });
+    if (!res.ok) return;
+    appendItemsSmart(res.items);
+    if (preset.photoDataUrl && !photoDataUrl) {
+      setPhotoDataUrl(preset.photoDataUrl);
+    }
+    setAiSummary({
+      msg: res.potPlateGrams !== undefined ? potPlateSummaryHe(preset.title, res.potPlateGrams) : `נוספה המנה "${preset.title}"`,
+    });
+  };
+
   const handleConfirmGroupSelected = () => {
     const title = groupDishTitle.trim();
     if (!title || selectedIds.size === 0) return;
-    const selectedTop = items.filter((it) => selectedIds.has(it.id));
-    if (selectedTop.length < 2) return;
+    const selectedTopIds = items.filter((it) => selectedIds.has(it.id)).map((it) => it.id);
+    const res = groupSelectedInMeal(items, selectedTopIds, title);
+    if (!res.ok) return;
+    const grouped = res.dish;
 
-    const firstIdx = items.findIndex((it) => selectedIds.has(it.id));
-    const grouped = groupItemsAsCompositeDish(selectedTop, title);
-    const remaining = items.filter((it) => !selectedIds.has(it.id));
-    const insertAt = Math.min(Math.max(0, firstIdx), remaining.length);
-    const nextList = [
-      ...remaining.slice(0, insertAt),
-      grouped,
-      ...remaining.slice(insertAt),
-    ];
-
-    setItems(nextList);
+    setItems(res.items);
     setEditingItemId(grouped.id);
     setSelectedIds(new Set());
     setSelectionMode(false);
@@ -3927,6 +3996,16 @@ export function AddMealDrawer({
     if (!dish.sourcePresetId || !onSavedMealAction) return;
     const targetPreset = savedMeals.find((p) => p.id === dish.sourcePresetId);
     if (!targetPreset) return;
+    if (isPotPreset(targetPreset)) {
+      // A plate holds (plate / yield) of each raw ingredient. Writing it back as the recipe would shrink the whole
+      // pot to one plate while the cooked yield stays, so every later plate would be far too low.
+      notifications.show({
+        title: 'לא עודכן',
+        message: `"${targetPreset.title}" הוא מתכון סיר ביתי. כדי לשנות אותו ערוך את המתכון בספריית הארוחות השמורות.`,
+        color: 'orange',
+      });
+      return;
+    }
 
     const clonedDish = cloneFoodItemWithFreshIds(dish, 'sync', {
       sourcePresetId: targetPreset.id,
@@ -6289,18 +6368,7 @@ export function AddMealDrawer({
                 })
               );
 
-            const addPreset = (preset: SavedMealPreset) => {
-              const sourceItems =
-                preset.presetKind === 'dish' && preset.items.length > 1
-                  ? [groupItemsAsCompositeDish(preset.items, preset.title, { sourcePresetId: preset.id })]
-                  : preset.items;
-              const cloned = cloneItemsWithPer100g(sourceItems, 'hub-pre', preset.id);
-              appendItemsSmart(cloned);
-              if (preset.photoDataUrl && !photoDataUrl) {
-                setPhotoDataUrl(preset.photoDataUrl);
-              }
-              setAiSummary({ msg: `נוספה המנה "${preset.title}"` });
-            };
+            const addPreset = (preset: SavedMealPreset) => addSavedPresetToMeal(preset, 'hub-pre');
             const topSaved = [...savedMeals]
               .sort((a, b) => {
                 if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
@@ -6745,20 +6813,7 @@ export function AddMealDrawer({
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      const srcList =
-                        preset.presetKind === 'dish' && preset.items.length > 1
-                          ? [groupItemsAsCompositeDish(preset.items, preset.title, { sourcePresetId: preset.id })]
-                          : preset.items;
-                      const cloned = srcList.map((it) =>
-                        cloneFoodItemWithFreshIds(it, 'srch-pre', { sourcePresetId: preset.id })
-                      );
-                      appendItemsSmart(cloned);
-                      if (preset.photoDataUrl && !photoDataUrl) {
-                        setPhotoDataUrl(preset.photoDataUrl);
-                      }
-                      setAiSummary({ msg: `נוספה המנה "${preset.title}"` });
-                    }}
+                    onClick={() => addSavedPresetToMeal(preset, 'srch-pre')}
                     className="btn-volt"
                     style={{ padding: '6px 11px', fontSize: 12.5, cursor: 'pointer', flexShrink: 0 }}
                   >
@@ -9631,6 +9686,8 @@ export function AddMealDrawer({
                           setTargetDishIdForAdd(dishId);
                           navigateTab('catalog');
                         }}
+                        onUngroupDish={handleUngroupDish}
+                        onExtractComponent={handleExtractComponent}
                         canSyncBackPreset={Boolean(
                           item.sourcePresetId &&
                             onSavedMealAction &&
@@ -10144,6 +10201,27 @@ export function AddMealDrawer({
                   >
                     <Layers size={15} />
                     <span>אחד למנה</span>
+                  </button>
+                )}
+                {addToDishTarget && (
+                  <button
+                    type="button"
+                    onClick={handleAddSelectedToDish}
+                    className="glass"
+                    style={{
+                      height: 50,
+                      padding: '0 14px',
+                      borderRadius: 999,
+                      fontSize: 13.5,
+                      fontWeight: 700,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Plus size={15} />
+                    <span>הוסף ל&quot;{addToDishTarget.dish.name.slice(0, 14)}&quot;</span>
                   </button>
                 )}
                 {onSendChatMessage && traineeId && selectedDate && (
@@ -11251,6 +11329,16 @@ export function AddMealDrawer({
         />
       </Modal>
 
+      <PotPortionModal
+        preset={potPromptPreset}
+        onClose={() => setPotPromptPreset(null)}
+        onConfirm={(_, grams) => {
+          const p = potPromptPreset;
+          setPotPromptPreset(null);
+          if (p) addSavedPresetToMeal(p, 'pot', grams);
+        }}
+      />
+
       <Modal
         opened={groupModalOpen}
         onClose={() => setGroupModalOpen(false)}
@@ -11258,6 +11346,19 @@ export function AddMealDrawer({
         zIndex={275}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {(() => {
+            // A4: grouping a dish flattens it into the new one (max depth 3); say so before it happens
+            const flattenedNames = items
+              .filter((it) => selectedIds.has(it.id) && hasCompositeComponents(it))
+              .map((it) => `"${it.name}"`);
+            return flattenedNames.length > 0 ? (
+              <span style={{ fontSize: 12.5, color: 'var(--warn-text, var(--text-2))', fontWeight: 600 }}>
+                {flattenedNames.length === 1
+                  ? `המנה ${flattenedNames[0]} תפורק למרכיבים שלה בתוך המנה החדשה.`
+                  : `המנות ${flattenedNames.join(', ')} יפורקו למרכיבים שלהן בתוך המנה החדשה.`}
+              </span>
+            ) : null;
+          })()}
           <span style={{ fontSize: 12.5, color: 'var(--text-2)' }}>
             תן שם למנה המאוחדת (לדוגמה: &quot;קפה&quot; או &quot;סלט קצוץ&quot;). הפריטים שסימנת יהפכו למרכיבים פנימיים שניתן להרחיב, להכפיל או לערוך.
           </span>

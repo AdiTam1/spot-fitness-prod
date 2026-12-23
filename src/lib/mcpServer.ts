@@ -6,7 +6,8 @@
 import { buildMcpServerInstructions } from '@/lib/agentPrompt';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { MAX_ITEM_GRAMS, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
+import { MAX_ITEM_GRAMS, MAX_RECIPE_YIELD_GRAMS, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
+import { MAX_SAVED_MEALS } from '@/lib/savedMealPreset';
 import {
   deleteCustomFoodForAgent,
   deleteCustomUnitForAgent,
@@ -57,6 +58,8 @@ import {
   markCoachEditsSeenForAgent, markMealChatReadForAgent, sendMealChatMessageForAgent,
 } from '@/lib/mcpChat';
 import { addMealPhotoForAgent, getMealPhotoForAgent, getMealPhotosForAgent, removeMealPhotoForAgent, setMealPhotoNoteForAgent } from '@/lib/mcpPhotos';
+import { groupFoodItemsForAgent, ungroupFoodItemForAgent } from '@/lib/mcpDishes';
+import { deleteSavedMealForAgent, upsertSavedMealForAgent } from '@/lib/mcpSavedMeals';
 import { analyzeMealForAgent, commitAiAnalysisForAgent, correctMealAnalysisForAgent, learnFoodPreferenceForAgent, recommendMealForAgent, searchFoodByBarcodePhotoForAgent } from '@/lib/mcpAi';
 
 export type McpToolName =
@@ -66,6 +69,10 @@ export type McpToolName =
   | 'search_food'
   | 'add_food_item'
   | 'remove_food_item'
+  | 'group_food_items'
+  | 'ungroup_food_item'
+  | 'upsert_saved_meal'
+  | 'delete_saved_meal'
   | 'log_saved_meal'
   | 'log_metrics'
   | 'set_day_type'
@@ -444,7 +451,7 @@ function registerDiaryTools(
       'upsert_custom_food',
       {
         title: 'Create or edit a personal food',
-        description: 'Save a food for reuse that only this user sees (sharing is a coach feature): typically a product missing from search_food, with values from its nutrition label. input_mode "per100g": calories/protein/carbs/fat are per 100 g. input_mode "serving": per ONE serving of serving_grams (serving_label e.g. "bar"). Edit by id (from get_preferences): fields you omit keep their current value (units, barcode, brand, category, serving); send an empty string to clear brand or barcode. Then log it with add_food_item using its id as catalog_id. For a one-off food the user will not eat again, add_food_item with name + per_100g is enough. A dish of several foods the user eats often is a saved meal (created in the app), not a personal food.',
+        description: 'Save a food for reuse that only this user sees (sharing is a coach feature): typically a product missing from search_food, with values from its nutrition label. input_mode "per100g": calories/protein/carbs/fat are per 100 g. input_mode "serving": per ONE serving of serving_grams (serving_label e.g. "bar"). Edit by id (from get_preferences): fields you omit keep their current value (units, barcode, brand, category, serving); send an empty string to clear brand or barcode. Then log it with add_food_item using its id as catalog_id. For a one-off food the user will not eat again, add_food_item with name + per_100g is enough. A dish of several foods the user eats often is a saved meal (upsert_saved_meal, from the logged items), not a personal food.',
         inputSchema: {
           id: z.string().max(80).optional().describe('Omit to create'),
           name: z.string().min(2).max(140),
@@ -510,7 +517,7 @@ function registerDiaryTools(
       {
         title: 'Add a food item to a meal',
         description:
-          'Add ONE food item to a meal slot (today or a past date; more than 14 days back needs the user\'s confirmation: OLD_DATE_CONFIRM). One food per call: never merge several foods into one item or sum their grams or values yourself; a meal of several foods is several calls, or analyze_meal. Which tool: a saved meal of the user fits (search_food.saved_meals or other_saved_meals) -> log_saved_meal, not this; a whole meal described in free text or a photo, or a dish without known grams -> analyze_meal then commit_ai_analysis; one known food with grams -> this tool, with catalog_id from search_food (the server computes the macros); name + per_100g only when nothing in search_food fits. To change an item already logged use update_food_item, not remove + add. Confirm the food, grams and meal with the user first. Undo-able from the meal history. A routing_hint in the result means a better tool fitted: follow its message.',
+          'Add ONE food item to a meal slot (today or a past date; more than 14 days back needs the user\'s confirmation: OLD_DATE_CONFIRM). One food per call: never merge several foods into one item or sum their grams or values yourself; a meal of several foods is several calls, or analyze_meal. Which tool: a saved meal of the user fits (search_food.saved_meals or other_saved_meals) -> log_saved_meal, not this; a whole meal described in free text or a photo, or a dish without known grams -> analyze_meal then commit_ai_analysis; one known food with grams -> this tool, with catalog_id from search_food (the server computes the macros); name + per_100g only when nothing in search_food fits. To change an item already logged use update_food_item, not remove + add. A part of a dish already logged (e.g. butter in the toast): into_dish_item_id = the dish id. Several logged foods that are one dish: group_food_items. Confirm the food, grams and meal with the user first. Undo-able from the meal history. A routing_hint in the result means a better tool fitted: follow its message.',
         inputSchema: {
           meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots'),
           grams: z.number().min(1).max(MAX_ITEM_GRAMS).describe('Weight of the portion in grams, as eaten'),
@@ -526,6 +533,8 @@ function registerDiaryTools(
           unit_name: z.string().max(60).optional().describe('Optional, with catalog_id: the unit the user said (a label from search_food units[]); grams must equal unit grams x quantity'),
           quantity: z.number().gt(0).max(50).optional().describe('How many of unit_name (default 1)'),
           via_barcode: z.boolean().optional().describe('true when the product came from a barcode search'),
+          into_dish_item_id: z.string().max(80).optional().describe('Optional: add the food as a part of this dish (an item with components in get_day)'),
+          coach_edit_decision_token: z.string().max(600).optional().describe('Only with into_dish_item_id, after the user decided on a COACH_EDIT_UNSEEN dilemma'),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       },
@@ -541,13 +550,14 @@ function registerDiaryTools(
       {
         title: 'Log one of the user\'s saved meals',
         description:
-          'Add one of the user\'s saved meals (saved_meal_id from search_food.saved_meals or other_saved_meals) to a meal slot, like the app\'s "add saved meal" button: a saved dish becomes one composite item, a saved meal adds all its items. servings scales it (0.5 = half). Prefer this over add_food_item and analyze_meal whenever a saved meal fits: it has the user\'s own foods and portions. Confirm the saved meal, portion and meal with the user first; the change is added to the meal history.',
+          'Add one of the user\'s saved meals (saved_meal_id from search_food.saved_meals or other_saved_meals) to a meal slot, like the app\'s "add saved meal" button: a saved dish becomes one composite item, a saved meal adds all its items. servings scales it (0.5 = half). A home pot (search_food shows recipe_yield_grams: its items are the raw ingredients of the WHOLE pot) is logged as one plate: ask how many grams were on the plate and pass serving_grams (servings is refused); without it nothing is logged (POT_NEEDS_SERVING_GRAMS). Prefer this over add_food_item and analyze_meal whenever a saved meal fits: it has the user\'s own foods and portions. Confirm the saved meal, portion and meal with the user first; the change is added to the meal history.',
         inputSchema: {
           saved_meal_id: z.string().min(1).max(60).describe('saved_meal_id from search_food.saved_meals or other_saved_meals'),
           meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots'),
           idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC), old_date_confirm_token: OLD_DATE_TOKEN,
           date: z.string().optional().describe(DATE_DESC),
-          servings: z.number().min(0.25).max(5).optional().describe('Portion of the saved meal (default 1)'),
+          servings: z.number().min(0.25).max(5).optional().describe('Portion of the saved meal (default 1). Not for a home pot'),
+          serving_grams: z.number().min(1).max(MAX_ITEM_GRAMS).optional().describe('Home pot only (recipe_yield_grams in search_food): grams on the plate, as eaten'),
           meal_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional().describe('HH:MM it was eaten'),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -563,10 +573,11 @@ function registerDiaryTools(
       'remove_food_item',
       {
         title: 'Remove a food item from a meal',
-        description: 'Remove one item (by item_id from get_day) from a meal. To change grams or values use update_food_item instead. Confirm with the user first. The removal stays in the meal history, so the user can restore it in the app.',
+        description: 'Remove one item (by item_id from get_day) from a meal, or one part of a dish (item_id = the dish, component_path = [the part id]; the dish is re-summed, and removing its last part removes it). To change grams or values use update_food_item instead. To keep a part but take it out of its dish, use ungroup_food_item. Confirm with the user first. The removal stays in the meal history, so the user can restore it in the app.',
         inputSchema: {
           meal_slot_id: z.string().min(1).max(60),
           item_id: z.string().min(1).max(80),
+          component_path: z.array(z.string().max(80)).max(1).optional().describe('One component id of the dish item_id, to remove only that part'),
           idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC), old_date_confirm_token: OLD_DATE_TOKEN,
           date: z.string().optional().describe(DATE_DESC),
           coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error'),
@@ -577,6 +588,107 @@ function registerDiaryTools(
         guarded('remove_food_item', deps, async () =>
           asToolResult('remove_food_item', await removeFoodItemForAgent(traineeId, args, withOldDate(ctx, args)), deps, (r) =>
             r.replayed ? 'Already removed.' : `Removed. Meal total: ${(r.slot_totals as { calories: number }).calories} kcal.`
+          )
+        )
+    );
+    server.registerTool(
+      'group_food_items',
+      {
+        title: 'Group items of a meal into one dish',
+        description:
+          'Combine several top-level items of one meal into one dish with its own name, like the app\'s "אחד למנה" (e.g. bread + ketchup + cheese -> "טוסט"). The dish\'s grams and macros are the sum of its parts; the parts stay editable (update_food_item with component_path, ids in the answer). Use it when the user says logged items are one dish, or right after logging the parts of one dish. Confirm the dish name with the user first. A selected item that is already a dish is flattened into the new one (max depth: meal -> dish -> parts); the answer lists those in flattened: tell the user. Component ids cannot be grouped. Every change is in the meal history and can be undone there.',
+        inputSchema: {
+          meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots'),
+          item_ids: z.array(z.string().min(1).max(80)).min(2).max(20).describe('Top-level item ids from get_day, 2-20'),
+          title: z.string().min(2).max(60).describe('The dish name, in the user\'s language (usually Hebrew)'),
+          idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC), old_date_confirm_token: OLD_DATE_TOKEN,
+          date: z.string().optional().describe(DATE_DESC),
+          coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async (args) =>
+        guarded('group_food_items', deps, async () =>
+          asToolResult('group_food_items', await groupFoodItemsForAgent(traineeId, args, withOldDate(ctx, args)), deps, (r) =>
+            r.replayed ? 'Already recorded.' : `Grouped into "${(r.dish as { name: string }).name}". Meal total: ${(r.slot_totals as { calories: number }).calories} kcal.`
+          )
+        )
+    );
+    server.registerTool(
+      'ungroup_food_item',
+      {
+        title: 'Split a dish back into its items',
+        description:
+          'Split one dish of a meal into its parts, which become separate items of the meal in the dish\'s place (the app\'s "פרק מנה"). Totals do not change. Use it when the user wants the parts as separate items, or to group them differently. A plate from a home pot cannot be split (its parts are raw-pot proportions). Confirm with the user first. The change is in the meal history.',
+        inputSchema: {
+          meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots'),
+          item_id: z.string().min(1).max(80).describe('The dish id (an item with components in get_day)'),
+          idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC), old_date_confirm_token: OLD_DATE_TOKEN,
+          date: z.string().optional().describe(DATE_DESC),
+          coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async (args) =>
+        guarded('ungroup_food_item', deps, async () =>
+          asToolResult('ungroup_food_item', await ungroupFoodItemForAgent(traineeId, args, withOldDate(ctx, args)), deps, (r) =>
+            r.replayed ? 'Already recorded.' : `Split into ${(r.items as unknown[]).length} items. Meal total: ${(r.slot_totals as { calories: number }).calories} kcal.`
+          )
+        )
+    );
+    server.registerTool(
+      'upsert_saved_meal',
+      {
+        title: 'Create or edit a saved meal',
+        description:
+          'Save items already logged in the diary as a saved meal (the app\'s "ארוחות שמורות"), so log_saved_meal can log them again in one call; or edit one. Create: title + from_meal (the meal the items are in; item_ids picks some top-level items, omitted = the whole meal). kind \'dish\' saves them as ONE dish (logged as one dish with its parts); \'meal\' (default) keeps them as separate items. ' +
+          'Home pot (a whole pot cooked at home, eaten over several plates): log the RAW ingredients of the whole pot, save them with kind \'dish\' and recipe_yield_grams = the cooked weight of the whole pot; log_saved_meal then asks for the grams on the plate. ' +
+          'Edit: saved_meal_id (from search_food.saved_meals) and only the fields to change: title, kind, from_meal (replaces the items), recipe_yield_grams (0 = no longer a pot), pinned, favorite. ' +
+          'Save only when the user asks to save or agrees; never save a meal on your own. Use the user\'s name for it, in their language. A meal photo is copied when the meal has one. ' +
+          `At most ${MAX_SAVED_MEALS} saved meals: SAVED_MEALS_FULL means nothing was saved; ask the user which one to delete.`,
+        inputSchema: {
+          saved_meal_id: z.string().min(1).max(60).optional().describe('Edit this saved meal (from search_food.saved_meals); omit to create'),
+          title: z.string().min(2).max(90).optional().describe('Name, in the user\'s language; required to create'),
+          kind: z.enum(['dish', 'meal']).optional(),
+          from_meal: z
+            .object({
+              date: z.string().optional().describe(DATE_DESC),
+              meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots'),
+              item_ids: z.array(z.string().min(1).max(80)).min(1).max(35).optional().describe('Top-level item ids from get_day; omit for the whole meal'),
+            })
+            .optional()
+            .describe('Where the items come from: a meal already logged. Required to create'),
+          recipe_yield_grams: z.number().min(0).max(MAX_RECIPE_YIELD_GRAMS).optional().describe('Home pot only: cooked weight of the whole pot, in grams; 0 clears'),
+          pinned: z.boolean().optional(),
+          favorite: z.boolean().optional(),
+          idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async (args) =>
+        guarded('upsert_saved_meal', deps, async () =>
+          asToolResult('upsert_saved_meal', await upsertSavedMealForAgent(traineeId, args, ctx), deps, (r) =>
+            r.replayed ? 'Already saved.' : `${r.created ? 'Saved' : 'Updated'} "${(r.saved_meal as { title: string }).title}".`
+          )
+        )
+    );
+    server.registerTool(
+      'delete_saved_meal',
+      {
+        title: 'Delete a saved meal',
+        description:
+          'Delete one of the user\'s saved meals (search_food.saved_meals). Only when the user asked to delete that saved meal, by name: confirm which one first when more than one could match. The diary is not changed: meals already logged from it stay. Its coach chat thread, if any, is deleted with it.',
+        inputSchema: {
+          saved_meal_id: z.string().min(1).max(60).describe('From search_food.saved_meals'),
+          title: z.string().min(1).max(90).describe('Its title exactly as search_food shows it; a mismatch deletes nothing'),
+          idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+      },
+      async (args) =>
+        guarded('delete_saved_meal', deps, async () =>
+          asToolResult('delete_saved_meal', await deleteSavedMealForAgent(traineeId, args, ctx), deps, (r) =>
+            r.replayed ? 'Already deleted.' : `Deleted "${(r.deleted as { title: string }).title}".`
           )
         )
     );

@@ -1,5 +1,5 @@
 import { calculateMacrosForGrams, sumMacros } from '../data/israeliFoodCatalog';
-import { MAX_RECIPE_COMPONENT_GRAMS } from './itemLimits';
+import { MAX_RECIPE_COMPONENT_GRAMS, MAX_RECIPE_YIELD_GRAMS } from './itemLimits';
 import {
   FoodInputConfidence,
   LoggedFoodItem,
@@ -18,6 +18,16 @@ export function clampGrams(val: unknown, fallback = 100): number {
   const num = Number(val);
   if (!Number.isFinite(num) || num <= 0) return fallback;
   return Math.min(MAX_RECIPE_COMPONENT_GRAMS, Math.max(0.1, round1(num)));
+}
+
+/**
+ * The cooked weight of a whole home pot. Bounded by MAX_RECIPE_YIELD_GRAMS (the server's limit), not by the
+ * per-component limit of `clampGrams`: a 15 kg pot clamped to 10 kg made every plate 1.5x too high.
+ */
+export function clampYieldGrams(val: unknown, fallback = 100): number {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.min(MAX_RECIPE_YIELD_GRAMS, Math.max(0.1, round1(num)));
 }
 
 export function hasCompositeComponents(
@@ -68,13 +78,19 @@ export function recalculateParentDish(dish: LoggedFoodItem): LoggedFoodItem {
   if (!hasCompositeComponents(dish)) return dish;
 
   const cleanComponents = dish.components!.map(stripNestedComponents);
+  // A pot plate: its pot ingredients are RAW-relative grams; the plate weighs their cooked equivalent.
+  const cookedPerRaw = potPlateFactor(dish);
   const totalGrams = round1(
-    cleanComponents.reduce((acc, c) => acc + clampGrams(c.grams, 0), 0)
+    cleanComponents.reduce(
+      (acc, c) => acc + clampGrams(c.grams, 0) * (cookedPerRaw && c.potIngredient ? cookedPerRaw : 1),
+      0
+    )
   );
   const safeGrams = Math.max(0.1, totalGrams);
   const totalMacros = sumMacros(cleanComponents.map((c) => c.macros));
   const per100g = derivePer100gSafe(totalMacros, safeGrams);
   const count = cleanComponents.length;
+  const yieldG = Number(dish.recipeYieldGrams) || 0;
 
   const { per100g: _staleParentPer100g, ...dishWithoutPer100g } = dish;
   void _staleParentPer100g;
@@ -83,9 +99,21 @@ export function recalculateParentDish(dish: LoggedFoodItem): LoggedFoodItem {
     grams: safeGrams,
     macros: totalMacros,
     ...(per100g ? { per100g } : {}),
-    unitLabel: `מנה (${Math.round(safeGrams)} גרם · ${count} מרכיבים)`,
+    unitLabel:
+      cookedPerRaw && yieldG > 0
+        ? `מנה מהסיר (${Math.round(safeGrams)} גרם · מתוך ${Math.round(yieldG)}g)`
+        : `מנה (${Math.round(safeGrams)} גרם · ${count} מרכיבים)`,
     components: cleanComponents,
   };
+}
+
+/** Bounds of a pot's cooked/raw ratio (water boiled off, or rice/pasta that soaks it up). */
+export const MIN_POT_COOKED_PER_RAW = 0.05;
+export const MAX_POT_COOKED_PER_RAW = 20;
+
+function potPlateFactor(dish: LoggedFoodItem): number {
+  const f = Number(dish.potCookedPerRawGram);
+  return Number.isFinite(f) && f >= MIN_POT_COOKED_PER_RAW && f <= MAX_POT_COOKED_PER_RAW ? f : 0;
 }
 
 /**
@@ -185,7 +213,7 @@ export function scaleSimpleFoodItemGrams(
     grams,
     ...(per100g ? { per100g } : {}),
     macros,
-    unitLabel: `${grams % 1 === 0 ? Math.round(grams) : grams} גרם`,
+    unitLabel: `${grams % 1 === 0 ? Math.round(grams) : grams} גרם${item.potIngredient ? ' (גלם יחסי)' : ''}`,
   };
 }
 
@@ -242,9 +270,12 @@ export function computeYieldPortionDish(params: {
   source?: LoggedFoodItem['source'];
   sourcePresetId?: string;
 }): LoggedFoodItem {
-  const yieldG = clampGrams(params.cookedYieldGrams, 100);
+  const yieldG = clampYieldGrams(params.cookedYieldGrams, 100);
   const serveG = clampGrams(params.servingGrams, yieldG);
   const ratio = serveG / yieldG;
+  const rawPotGrams = params.rawIngredients.reduce((acc, r) => acc + (Number(r.grams) || 0), 0);
+  const cookedPerRaw = rawPotGrams > 0 ? yieldG / rawPotGrams : 0;
+  const factorOk = cookedPerRaw >= MIN_POT_COOKED_PER_RAW && cookedPerRaw <= MAX_POT_COOKED_PER_RAW;
 
   const portionComponents = params.rawIngredients.map((raw, idx) => {
     const clean = stripNestedComponents(raw);
@@ -263,6 +294,7 @@ export function computeYieldPortionDish(params: {
       ...(derivedPer100 ? { per100g: derivedPer100 } : {}),
       macros: scaledMacros,
       unitLabel: `${scaledRawGrams % 1 === 0 ? Math.round(scaledRawGrams) : scaledRawGrams} גרם (גלם יחסי)`,
+      ...(factorOk ? { potIngredient: true } : {}),
     };
   });
 
@@ -280,6 +312,7 @@ export function computeYieldPortionDish(params: {
     source: params.source || 'manual',
     ...(params.sourcePresetId ? { sourcePresetId: params.sourcePresetId } : {}),
     recipeYieldGrams: yieldG,
+    ...(factorOk ? { potCookedPerRawGram: Math.round(cookedPerRaw * 10000) / 10000 } : {}),
     components: portionComponents,
   };
 }
@@ -542,3 +575,150 @@ export {
   filterUnacceptedSuggestedExtras,
   normalizeSuggestedExtraName,
 } from './mealHistory';
+
+// ───────────── dish edits on a meal's item list (one implementation for the app and MCP) ─────────────
+// docs/specs/DISH_GROUPING_SPEC.md: group (C1), ungroup (B1/C2), extract a component / add into a dish (B2/C3).
+// Every helper keeps the ids of the items it moves, so the meal history records a move, not a delete + add.
+
+export type DishEditError =
+  | 'NOT_FOUND'
+  | 'NOT_TOP_LEVEL'
+  | 'NOT_A_DISH'
+  | 'TOO_FEW'
+  | 'DUPLICATE'
+  | 'POT_PLATE'
+  | 'DISH_NOT_ALLOWED';
+
+export type DishEditResult<T = Record<string, never>> =
+  | ({ ok: true; items: LoggedFoodItem[] } & T)
+  | { ok: false; error: DishEditError; id?: string };
+
+/**
+ * A plate from a home pot (`computeYieldPortionDish`): its grams are the COOKED plate weight while its components
+ * are raw-relative amounts. Splitting it or adding to it would mix the two, so those edits are refused.
+ */
+export function isPotPlate(item: LoggedFoodItem | undefined): boolean {
+  return Boolean(item && hasCompositeComponents(item) && Number(item.recipeYieldGrams) > 0);
+}
+
+function findTopLevel(items: LoggedFoodItem[], id: string): { idx: number; error?: DishEditError } {
+  const idx = items.findIndex((it) => it.id === id);
+  if (idx >= 0) return { idx };
+  const inside = items.some((it) => (it.components || []).some((c) => c.id === id));
+  return { idx: -1, error: inside ? 'NOT_TOP_LEVEL' : 'NOT_FOUND' };
+}
+
+/**
+ * The app's "אחד למנה": the selected top-level items become one dish at the first selected item's position.
+ * Selected dishes are flattened (max depth 3); `flattened` names them so the caller can say so.
+ */
+export function groupSelectedInMeal(
+  items: LoggedFoodItem[],
+  ids: string[],
+  title: string
+): DishEditResult<{ dish: LoggedFoodItem; flattened: string[] }> {
+  if (new Set(ids).size !== ids.length) return { ok: false, error: 'DUPLICATE' };
+  if (ids.length < 2) return { ok: false, error: 'TOO_FEW' };
+  for (const id of ids) {
+    const f = findTopLevel(items, id);
+    if (f.error) return { ok: false, error: f.error, id };
+  }
+  const sel = new Set(ids);
+  const selected = items.filter((it) => sel.has(it.id));
+  const firstIdx = items.findIndex((it) => sel.has(it.id));
+  const dish = groupItemsAsCompositeDish(selected, title);
+  const remaining = items.filter((it) => !sel.has(it.id));
+  const insertAt = Math.min(Math.max(0, firstIdx), remaining.length);
+  return {
+    ok: true,
+    items: [...remaining.slice(0, insertAt), dish, ...remaining.slice(insertAt)],
+    dish,
+    flattened: selected.filter((it) => hasCompositeComponents(it)).map((it) => it.name),
+  };
+}
+
+/** "פרק מנה": the dish is replaced by its components, in place. A dish-level time goes to components without one. */
+export function ungroupDishInMeal(
+  items: LoggedFoodItem[],
+  dishId: string
+): DishEditResult<{ released: LoggedFoodItem[] }> {
+  const f = findTopLevel(items, dishId);
+  if (f.error) return { ok: false, error: f.error, id: dishId };
+  const dish = items[f.idx];
+  if (!hasCompositeComponents(dish)) return { ok: false, error: 'NOT_A_DISH', id: dishId };
+  if (isPotPlate(dish)) return { ok: false, error: 'POT_PLATE', id: dishId };
+  const released = dish.components!.map((c) => {
+    const clean = stripNestedComponents(c);
+    return dish.itemTime && !clean.itemTime ? { ...clean, itemTime: dish.itemTime } : clean;
+  });
+  return { ok: true, items: [...items.slice(0, f.idx), ...released, ...items.slice(f.idx + 1)], released };
+}
+
+/** "הוצא מהמנה": one component becomes a top-level item right after its dish; the dish is re-summed (or dropped when empty). */
+export function extractComponentFromDish(
+  items: LoggedFoodItem[],
+  dishId: string,
+  componentId: string
+): DishEditResult<{ extracted: LoggedFoodItem }> {
+  const f = findTopLevel(items, dishId);
+  if (f.error) return { ok: false, error: f.error, id: dishId };
+  const dish = items[f.idx];
+  if (!hasCompositeComponents(dish)) return { ok: false, error: 'NOT_A_DISH', id: dishId };
+  if (isPotPlate(dish)) return { ok: false, error: 'POT_PLATE', id: dishId };
+  const comp = dish.components!.find((c) => c.id === componentId);
+  if (!comp) return { ok: false, error: 'NOT_FOUND', id: componentId };
+  const extracted = stripNestedComponents(dish.itemTime && !comp.itemTime ? { ...comp, itemTime: dish.itemTime } : comp);
+  const rest = dish.components!.filter((c) => c.id !== componentId);
+  const nextDish = rest.length > 0 ? [recalculateParentDish({ ...dish, components: rest })] : [];
+  return { ok: true, items: [...items.slice(0, f.idx), ...nextDish, extracted, ...items.slice(f.idx + 1)], extracted };
+}
+
+/**
+ * Adds plain items to an existing dish: top-level items of the meal (`itemIds`, "הוסף למנה") and/or new items
+ * (`newItems`, MCP add_food_item into_dish_item_id). Dishes are refused as additions: no silent flattening here.
+ */
+export function addItemsToDish(
+  items: LoggedFoodItem[],
+  dishId: string,
+  opts: { itemIds?: string[]; newItems?: LoggedFoodItem[] }
+): DishEditResult<{ dish: LoggedFoodItem }> {
+  const f = findTopLevel(items, dishId);
+  if (f.error) return { ok: false, error: f.error, id: dishId };
+  const dish = items[f.idx];
+  if (!hasCompositeComponents(dish)) return { ok: false, error: 'NOT_A_DISH', id: dishId };
+  if (isPotPlate(dish)) return { ok: false, error: 'POT_PLATE', id: dishId };
+  const ids = opts.itemIds || [];
+  if (new Set(ids).size !== ids.length || ids.includes(dishId)) return { ok: false, error: 'DUPLICATE' };
+  const moving: LoggedFoodItem[] = [];
+  for (const id of ids) {
+    const m = findTopLevel(items, id);
+    if (m.error) return { ok: false, error: m.error, id };
+    if (hasCompositeComponents(items[m.idx])) return { ok: false, error: 'DISH_NOT_ALLOWED', id };
+    moving.push(items[m.idx]);
+  }
+  for (const it of opts.newItems || []) {
+    if (hasCompositeComponents(it)) return { ok: false, error: 'DISH_NOT_ALLOWED', id: it.id };
+  }
+  const added = [...moving, ...(opts.newItems || [])].map(stripNestedComponents);
+  if (added.length === 0) return { ok: false, error: 'TOO_FEW' };
+  const nextDish = recalculateParentDish({ ...dish, components: [...dish.components!, ...added] });
+  const sel = new Set(ids);
+  return { ok: true, items: items.map((it) => (it.id === dishId ? nextDish : it)).filter((it) => !sel.has(it.id)), dish: nextDish };
+}
+
+/** Removes one component of a dish (the dish row's "הסר מרכיב מהמנה"); the last component takes the dish with it. */
+export function removeComponentFromDish(
+  items: LoggedFoodItem[],
+  dishId: string,
+  componentId: string
+): DishEditResult<{ removed: LoggedFoodItem; dishRemoved: boolean }> {
+  const f = findTopLevel(items, dishId);
+  if (f.error) return { ok: false, error: f.error, id: dishId };
+  const dish = items[f.idx];
+  if (!hasCompositeComponents(dish)) return { ok: false, error: 'NOT_A_DISH', id: dishId };
+  const removed = dish.components!.find((c) => c.id === componentId);
+  if (!removed) return { ok: false, error: 'NOT_FOUND', id: componentId };
+  const rest = dish.components!.filter((c) => c.id !== componentId);
+  const next = rest.length > 0 ? [recalculateParentDish({ ...dish, components: rest })] : [];
+  return { ok: true, items: [...items.slice(0, f.idx), ...next, ...items.slice(f.idx + 1)], removed, dishRemoved: rest.length === 0 };
+}

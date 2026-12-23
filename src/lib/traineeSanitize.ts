@@ -64,6 +64,39 @@ export function trimTargetHistoryForLogs(
   return trimTargetHistoryFrom(history, historyFrom);
 }
 
+/** Days of log a roster entry carries (the dashboard's list looks at today; the opened trainee is sent whole). */
+export const ROSTER_LOG_DAYS = 14;
+
+export const rosterLogsFrom = (todayIso: string): string => shiftDateKey(todayIso, -(ROSTER_LOG_DAYS - 1));
+
+/**
+ * The log days of a roster entry: from `from` on, plus older days with a conversation (the coach inbox lists them
+ * whatever their age). Twin of the SQL in `get_trainees_roster_rows`. The result is incomplete: never write it back.
+ */
+export function windowRosterLogs(trainee: TraineeProfile, from: string): TraineeProfile {
+  const logs: TraineeProfile['logs'] = {};
+  for (const [date, day] of Object.entries(trainee.logs || {})) {
+    if (
+      !isDateKey(date) ||
+      date >= from ||
+      Object.values(day?.meals || {}).some((m) => (getMealChatSummary(m, { date, trainee })?.count || 0) > 0)
+    ) {
+      logs[date] = day;
+    }
+  }
+  return { ...trainee, logs };
+}
+
+/**
+ * A roster answer asked for before the coach opened this trainee holds only its recent days: keep the older ones
+ * already loaded for it, until an answer that carries it whole.
+ */
+export function keepOlderLogs(incoming: TraineeProfile, prev: TraineeProfile | undefined, from: string): TraineeProfile {
+  if (!prev || prev === incoming) return incoming;
+  const older = Object.entries(prev.logs || {}).filter(([d]) => d < from && !incoming.logs?.[d]);
+  return older.length > 0 ? { ...incoming, logs: { ...Object.fromEntries(older), ...incoming.logs } } : incoming;
+}
+
 /**
  * Signature of the trainee's inbox entries (ids and read marks). A sync whose client already holds this signature
  * gets no `pushHistory` (it can be up to 60 entries of Hebrew text: the biggest field that changes rarely).

@@ -38,7 +38,10 @@ import {
   deleteTraineeOnServer,
   getRosterSyncStampOnServer,
   getRosterSyncStampPartsOnServer,
+  getRosterTraineeIndexOnServer,
   getServerCoachRosterState,
+  getServerRosterMetaState,
+  loadRosterTraineesOnServer,
   getServerDbState,
   getServerMetaAndCoachesState,
   getSingleCoachFromServer,
@@ -64,6 +67,8 @@ import {
   updateTraineeAtomic,
   getTraineeAiContextFromServer,
 } from '@/lib/serverStore';
+import { rosterLogsFrom } from '@/lib/traineeSanitize';
+import { getServerWebBuildId } from '@/lib/appVersionServer';
 import { israelTodayKey, normalizeTargetEffectiveFrom, targetHistorySignature, targetVersionForDate, type TargetVersion } from '@/lib/targetHistory';
 import { liteLogs, liteTraineeHistories } from '@/lib/mealHistoryLite';
 import {
@@ -94,7 +99,7 @@ import {
   type PlanChangeNotice,
 } from '@/lib/traineeMealPushNotifier';
 import { DEFAULT_TEMPLATES, getTodayIso } from '@/data/israeliFoodCatalog';
-import { filterUnacceptedSuggestedExtras, recalculateParentDish } from '@/lib/compositeDishes';
+import { filterUnacceptedSuggestedExtras, MAX_POT_COOKED_PER_RAW, MIN_POT_COOKED_PER_RAW, recalculateParentDish } from '@/lib/compositeDishes';
 import { mergeTraineeActiveDateRange, sanitizeMetricsScheduleConfig } from '@/lib/dateUtils';
 import { normalizePendingAiJobs } from '@/lib/aiJobs';
 import {
@@ -121,6 +126,19 @@ import {
   materializeLegacyPresetChatOnWrite,
 } from '@/lib/mealChat';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
+import { buildSanitizedSavedPreset as buildSavedPresetWith, MAX_SAVED_MEALS } from '@/lib/savedMealPreset';
+import {
+  diffSections,
+  hashSections,
+  parseSyncManifest,
+  idHash,
+  ROSTER_SCOPE,
+  rosterOldBefore,
+  rosterRowHash,
+  rosterSyncSections,
+  SYNC_MANIFEST_HEADER,
+  traineeSyncSections,
+} from '@/lib/syncDelta';
 import { MAX_RECIPE_YIELD_GRAMS } from '@/lib/itemLimits';
 import { sanitizeTraineeOnboarding } from '@/lib/traineeOnboardingSanitize';
 import { MAX_MEALS_PER_DAY, filterTraineePhotoUrls, guardItemCoachMarks, guardMealTime, guardPhotoStore, isAllowedTraineePhotoUrl } from '@/lib/traineeMealGuard';
@@ -275,7 +293,7 @@ function preserveSavedMealsChat(
 ): SavedMealPreset[] | undefined {
   if (!Array.isArray(incomingSaved)) return existingSaved;
   const prevById = new Map((existingSaved || []).map((m) => [m.id, m]));
-  return incomingSaved.slice(0, 120).map((preset) => {
+  return incomingSaved.slice(0, MAX_SAVED_MEALS).map((preset) => {
     if (!preset || typeof preset !== 'object') return preset;
     const prev = prevById.get(preset.id);
     const {
@@ -857,6 +875,11 @@ function sanitizeSingleLoggedItem(
     ...(obj.recipeYieldGrams !== undefined && Number(obj.recipeYieldGrams) > 0
       ? { recipeYieldGrams: sanitizeNumber(obj.recipeYieldGrams, 1, MAX_RECIPE_YIELD_GRAMS, 0) }
       : {}),
+    // A pot plate's cooked/raw ratio: without it the re-sum below shows the raw weight as the plate weight.
+    ...(sanitizedComponents && Number(obj.potCookedPerRawGram) >= MIN_POT_COOKED_PER_RAW && Number(obj.potCookedPerRawGram) <= MAX_POT_COOKED_PER_RAW
+      ? { potCookedPerRawGram: Number(obj.potCookedPerRawGram) }
+      : {}),
+    ...(!allowComponents && obj.potIngredient === true ? { potIngredient: true } : {}),
     ...(sanitizedComponents ? { components: sanitizedComponents } : {}),
   };
 
@@ -874,87 +897,7 @@ function buildSanitizedSavedPreset(
   raw: Partial<SavedMealPreset>,
   existing?: SavedMealPreset
 ): SavedMealPreset | null {
-  const title = sanitizeText(raw.title ?? existing?.title, 90);
-  const items =
-    raw.items !== undefined
-      ? sanitizeLoggedItems(raw.items)
-      : existing?.items || [];
-  if (!title || items.length === 0) return null;
-
-  const totals = items.reduce(
-    (acc, it) => ({
-      calories: acc.calories + (Number(it.macros?.calories) || 0),
-      protein: acc.protein + (Number(it.macros?.protein) || 0),
-      carbs: acc.carbs + (Number(it.macros?.carbs) || 0),
-      fat: acc.fat + (Number(it.macros?.fat) || 0),
-    }),
-    { calories: 0, protein: 0, carbs: 0, fat: 0 }
-  );
-
-  const rawPhotos = Array.isArray(raw.photoDataUrls)
-    ? raw.photoDataUrls
-        .filter((p): p is string => typeof p === 'string' && p.length > 0 && p.length < 400000)
-        .slice(0, 3)
-    : existing?.photoDataUrls;
-  const singlePhoto =
-    typeof raw.photoDataUrl === 'string' && raw.photoDataUrl.length < 400000
-      ? raw.photoDataUrl
-      : rawPhotos?.[0] || existing?.photoDataUrl;
-
-  const nowIso = new Date().toISOString();
-  return {
-    id: sanitizeText(raw.id, 60) || existing?.id || generateSecureId('mealpreset'),
-    title,
-    mealSlotId: raw.mealSlotId
-      ? sanitizeText(raw.mealSlotId, 50)
-      : existing?.mealSlotId,
-    presetKind:
-      raw.presetKind === 'dish' || raw.presetKind === 'meal'
-        ? raw.presetKind
-        : existing?.presetKind,
-    recipeYieldGrams:
-      raw.recipeYieldGrams !== undefined && Number(raw.recipeYieldGrams) > 0
-        ? sanitizeNumber(raw.recipeYieldGrams, 1, MAX_RECIPE_YIELD_GRAMS, 0)
-        : existing?.recipeYieldGrams,
-    items,
-    totalCalories: Math.round(totals.calories),
-    totalProtein: Math.round(totals.protein * 10) / 10,
-    totalCarbs: Math.round(totals.carbs * 10) / 10,
-    totalFat: Math.round(totals.fat * 10) / 10,
-    photoDataUrls: rawPhotos,
-    photoDataUrl: singlePhoto,
-    contextSummary:
-      raw.contextSummary !== undefined
-        ? sanitizeText(raw.contextSummary, 240)
-        : existing?.contextSummary,
-    contextParams: raw.contextParams || existing?.contextParams,
-    aiEngine:
-      raw.aiEngine !== undefined
-        ? sanitizeText(raw.aiEngine, 60)
-        : existing?.aiEngine,
-    isAiFallback:
-      raw.isAiFallback !== undefined ? Boolean(raw.isAiFallback) : existing?.isAiFallback,
-    fallbackReason:
-      raw.fallbackReason !== undefined
-        ? sanitizeText(raw.fallbackReason, 160)
-        : existing?.fallbackReason,
-    isFavorite:
-      raw.isFavorite !== undefined ? Boolean(raw.isFavorite) : existing?.isFavorite ?? false,
-    isPinned:
-      raw.isPinned !== undefined ? Boolean(raw.isPinned) : existing?.isPinned ?? false,
-    useCount:
-      raw.useCount !== undefined
-        ? sanitizeNumber(raw.useCount, 0, 100000, existing?.useCount ?? 1)
-        : existing?.useCount ?? 1,
-    lastUsedAt: raw.lastUsedAt || existing?.lastUsedAt || nowIso,
-    createdAt: existing?.createdAt || raw.createdAt || nowIso,
-    updatedAt: nowIso,
-    coachQuestion: existing?.coachQuestion,
-    ...(existing?.chat !== undefined ? { chat: existing.chat } : {}),
-    ...(existing?.chatReadState !== undefined
-      ? { chatReadState: existing.chatReadState }
-      : {}),
-  };
+  return buildSavedPresetWith(raw, existing, sanitizeLoggedItems);
 }
 
 export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
@@ -1308,27 +1251,55 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       scheduleSystemMetaCustomFoodsOffloadToR2();
     }
 
-    const responseBody = JSON.stringify({
-      trainees: [clientProfile],
-      templates: [],
-      groups: [],
-      coaches: [],
-      coachDirectory: [],
+    // H60 (FOT): a client that sends a section manifest gets the section hashes, and when its manifest is for this
+    // window, only the sections it lacks. No header = the full answer exactly as before.
+    const manifestHeader = request.headers.get(SYNC_MANIFEST_HEADER);
+    const sharedLists = {
       globalQuickChips: bundle.globalQuickChips,
       groupQuickChips: bundle.groupQuickChips,
       globalCustomFoods: bundle.globalCustomFoods,
       sharedCoachCustomFoods,
       semanticSearchEnabled: bundle.semanticSearchEnabled,
-      olderLogsInfo,
-      olderUnreadChatAlerts,
-      syncVersion,
-      role: 'trainee',
-    });
+    };
+    let sectionHashes: Record<string, string> | undefined;
+    let partialChanged: Record<string, unknown> | undefined;
+    if (manifestHeader !== null && effectiveWindowDays > 0) {
+      const sections = traineeSyncSections(clientProfile, sharedLists);
+      sectionHashes = hashSections(sections);
+      const manifest = parseSyncManifest(manifestHeader);
+      if (manifest && manifest.windowScope === windowScope && manifest.hashes.size > 0 && !includeDate) {
+        partialChanged = diffSections(sections, sectionHashes, manifest.hashes);
+      }
+    }
+    const responseBody = partialChanged
+      ? JSON.stringify({
+          partial: true,
+          sectionHashes,
+          changed: partialChanged,
+          olderLogsInfo,
+          olderUnreadChatAlerts,
+          syncVersion,
+          role: 'trainee',
+        })
+      : JSON.stringify({
+          trainees: [clientProfile],
+          templates: [],
+          groups: [],
+          coaches: [],
+          coachDirectory: [],
+          ...sharedLists,
+          olderLogsInfo,
+          olderUnreadChatAlerts,
+          syncVersion,
+          role: 'trainee',
+          ...(sectionHashes ? { sectionHashes } : {}),
+        });
     const payloadKB = Math.round(Buffer.byteLength(responseBody, 'utf8') / 1024);
 
-    ctx.setActionName('trainee_sync');
+    ctx.setActionName(partialChanged ? 'trainee_sync_partial' : 'trainee_sync');
     ctx.setAiUsage({
       diag: {
+        ...(partialChanged ? { partialSections: Object.keys(partialChanged).length } : {}),
         authMs,
         profileMs,
         extrasMs,
@@ -1467,21 +1438,111 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
     }
   }
 
+  // H60: a client that sends a section manifest names the row versions it holds. The light index (id + version) then
+  // tells which trainee rows to load at all; an unchanged row is never read. No header, or no index = the full load.
   const loadStartMs = Date.now();
-  const [preRosterStamp, state] = await Promise.all([
-    checkedRosterStamp !== undefined
-      ? Promise.resolve(checkedRosterStamp)
-      : getRosterSyncStampOnServer(previewTraineeId, rosterViewer),
-    session.role === 'coach'
-      ? getServerCoachRosterState(session.id)
-      : getServerDbState(),
-  ]);
+  const rosterManifestHeader = request.headers.get(SYNC_MANIFEST_HEADER);
+  const rosterToday = israelTodayKey();
+  const rosterCoachId = session.role === 'coach' ? session.id : undefined;
+  // read before the index and the rows: a write in between then only makes the next poll fetch again
+  let preRosterStamp =
+    checkedRosterStamp !== undefined || rosterManifestHeader === null
+      ? checkedRosterStamp
+      : await getRosterSyncStampOnServer(previewTraineeId, rosterViewer);
+  const parsedManifest = rosterManifestHeader !== null ? parseSyncManifest(rosterManifestHeader) : null;
+  const rosterClaims =
+    parsedManifest && parsedManifest.windowScope === ROSTER_SCOPE ? parsedManifest.hashes : new Map<string, string>();
+  const rosterIndexRaw = rosterManifestHeader !== null ? await getRosterTraineeIndexOnServer(rosterCoachId) : null;
+  // two ids with one short hash cannot be told apart in a manifest: full load
+  const rosterIndex =
+    rosterIndexRaw && new Set(rosterIndexRaw.map((r) => idHash(r.id))).size === rosterIndexRaw.length ? rosterIndexRaw : null;
+  const rosterKeyOf = (id: string) => `${previewTraineeId && id === previewTraineeId ? 'V' : 'R'}:${idHash(id)}`;
+  // The opened trainee's sections are cut by date, so its hash moves with the day. A list entry's does not: one made
+  // on an earlier day only holds more days than needed.
+  const rosterHashOf = (id: string, version: string) =>
+    rosterRowHash(version, previewTraineeId && id === previewTraineeId ? rosterToday : '', getServerWebBuildId());
+  const rosterFrom = rosterLogsFrom(rosterToday);
+  const rosterVersions = new Map<string, string>();
+  let rosterRowsError: string | undefined;
+
+  let state: Awaited<ReturnType<typeof getServerMetaAndCoachesState>>;
+  if (rosterIndex) {
+    const missing = rosterIndex.filter((r) => rosterClaims.get(rosterKeyOf(r.id)) !== rosterHashOf(r.id, r.version)).map((r) => r.id);
+    const [metaState, listed, opened] = await Promise.all([
+      getServerRosterMetaState(),
+      loadRosterTraineesOnServer(missing.filter((id) => id !== previewTraineeId), rosterFrom),
+      loadRosterTraineesOnServer(missing.filter((id) => id === previewTraineeId)),
+    ]);
+    const loaded = { rows: [...listed.rows, ...opened.rows], error: listed.error || opened.error };
+    const byId = new Map(loaded.rows.map((r) => [r.trainee.id, r]));
+    for (const r of loaded.rows) rosterVersions.set(r.trainee.id, r.version);
+    rosterRowsError = loaded.error;
+    state = {
+      ...metaState,
+      trainees: missing.flatMap((id) => (byId.has(id) ? [byId.get(id)!.trainee] : [])),
+      readErrors: [...(metaState.readErrors || []), ...(loaded.error ? [loaded.error] : [])],
+    };
+    // some rows could not be read: no stamp, so that the next poll asks again
+    if (loaded.error) preRosterStamp = null;
+  } else {
+    const [stamp, fullState] = await Promise.all([
+      preRosterStamp !== undefined
+        ? Promise.resolve(preRosterStamp)
+        : getRosterSyncStampOnServer(previewTraineeId, rosterViewer),
+      session.role === 'coach' ? getServerCoachRosterState(session.id) : getServerDbState(),
+    ]);
+    preRosterStamp = stamp;
+    state = fullState;
+  }
   const loadMs = Date.now() - loadStartMs;
 
   const sanitizeForRoster = (t: TraineeProfile) =>
     previewTraineeId && t.id === previewTraineeId
       ? liteTraineeHistories(sanitizeTraineeForClient(t))
       : sanitizeTraineeForRosterList(t);
+
+  // H60 (FOT): as for the trainee, a coach/admin client that sends a section manifest gets section hashes, and when
+  // it claims any, only the roster entries, preview days and shared lists it lacks. No header = the full answer.
+  // `trainees` holds the loaded rows only; the index gives the order and the rows the client already has.
+  const buildRosterBody = (
+    trainees: TraineeProfile[],
+    body: Record<string, unknown>
+  ): { json: string; partialSections?: number } => {
+    if (!rosterIndex) return { json: JSON.stringify({ trainees, ...body }) };
+    const { syncVersion, role, dbError, ...shared } = body;
+    const oldBefore = rosterOldBefore(rosterToday);
+    const sections = rosterSyncSections(trainees, previewTraineeId, shared, oldBefore);
+    if (!sections) return { json: JSON.stringify({ trainees, ...body }) };
+    const isRow = (k: string) => k.startsWith('R:');
+    const contentHashes = hashSections(new Map([...sections].filter(([k]) => !isRow(k))));
+    const loadedIds = new Set(trainees.map((t) => t.id));
+    const sectionHashes: Record<string, string> = {};
+    const lastSeen: Record<string, string> = {};
+    const seenSince = Date.now() - 24 * 60 * 60 * 1000;
+    for (const r of rosterIndex) {
+      const key = rosterKeyOf(r.id);
+      if (loadedIds.has(r.id)) {
+        sectionHashes[key] = rosterHashOf(r.id, rosterVersions.get(r.id) || r.version);
+        if (!isRow(key)) for (const [k, h] of Object.entries(contentHashes)) if (k.startsWith('P:')) sectionHashes[k] = h;
+        continue;
+      }
+      const claimed = rosterClaims.get(key);
+      // held by the client; or its new version could not be read now, and the client keeps the one it has
+      if (claimed && (claimed === rosterHashOf(r.id, r.version) || rosterRowsError)) {
+        sectionHashes[key] = claimed;
+        if (r.lastSeenAt && Date.parse(r.lastSeenAt) >= seenSince) lastSeen[idHash(r.id)] = r.lastSeenAt;
+      }
+    }
+    for (const [k, h] of Object.entries(contentHashes)) if (k.startsWith('@')) sectionHashes[k] = h;
+    if (rosterClaims.size > 0) {
+      const changed = diffSections(sections, sectionHashes, rosterClaims);
+      return {
+        json: JSON.stringify({ partial: true, sectionHashes, changed, lastSeen, rosterOldBefore: oldBefore, rosterLogsFrom: rosterFrom, syncVersion, role, dbError }),
+        partialSections: Object.keys(changed).length,
+      };
+    }
+    return { json: JSON.stringify({ trainees, ...body, sectionHashes, rosterOldBefore: oldBefore, rosterLogsFrom: rosterFrom }) };
+  };
 
   // 2. מאמן רגיל מחובר: מקבל אך ורק מתאמנים שלו או ששותפו איתו + טמפלייטים מותרים לו
   if (session.role === 'coach') {
@@ -1522,8 +1583,7 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       canCoachManageGroup(session, grp)
     );
 
-    const coachResponseBody = JSON.stringify({
-      trainees: visibleTrainees,
+    const coachBuilt = buildRosterBody(visibleTrainees, {
       templates: visibleTemplates,
       groups: visibleGroups,
       coaches: [], // מאמן רגיל לעולם לא מקבל את טבלת המאמנים המלאה
@@ -1541,14 +1601,17 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       syncVersion: preRosterStamp,
       role: 'coach',
     });
+    const coachResponseBody = coachBuilt.json;
     const payloadKB = Math.round(Buffer.byteLength(coachResponseBody, 'utf8') / 1024);
-    ctx.setActionName('coach_sync');
+    ctx.setActionName(coachBuilt.partialSections !== undefined ? 'coach_sync_partial' : 'coach_sync');
     ctx.setAiUsage({
       diag: {
+        ...(coachBuilt.partialSections !== undefined ? { partialSections: coachBuilt.partialSections } : {}),
         authMs,
         loadMs,
         payloadKB,
-        traineesCount: visibleTrainees.length,
+        traineesCount: rosterIndex ? rosterIndex.length : visibleTrainees.length,
+        rowsLoaded: state.trainees.length,
         hasPreviewTrainee: Boolean(previewTraineeId),
       },
     });
@@ -1570,8 +1633,7 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
 
   const adminSelfProfile = state.coaches.find((c) => c.id === 'coach-admin');
   const rosterTrainees = state.trainees.map(sanitizeForRoster);
-  const adminResponseBody = JSON.stringify({
-    trainees: rosterTrainees,
+  const adminBuilt = buildRosterBody(rosterTrainees, {
     templates: state.templates,
     groups: state.groups,
     coaches: state.coaches
@@ -1598,6 +1660,7 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
     role: 'admin',
     dbError,
   });
+  const adminResponseBody = adminBuilt.json;
   const payloadKB = Math.round(Buffer.byteLength(adminResponseBody, 'utf8') / 1024);
   if (payloadKB >= 500) {
     let scheduledTrainees = 0;
@@ -1617,13 +1680,15 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       scheduleSystemMetaCustomFoodsOffloadToR2();
     }
   }
-  ctx.setActionName('admin_sync');
+  ctx.setActionName(adminBuilt.partialSections !== undefined ? 'admin_sync_partial' : 'admin_sync');
   ctx.setAiUsage({
     diag: {
+      ...(adminBuilt.partialSections !== undefined ? { partialSections: adminBuilt.partialSections } : {}),
       authMs,
       loadMs,
       payloadKB,
-      traineesCount: rosterTrainees.length,
+      traineesCount: rosterIndex ? rosterIndex.length : rosterTrainees.length,
+      rowsLoaded: state.trainees.length,
       hasPreviewTrainee: Boolean(previewTraineeId),
     },
   });
@@ -2188,9 +2253,14 @@ async function handleDataPost(
       }
 
       let presetNotFound = false;
+      let savedMealsFull = false;
+      let upsertedPresetId = '';
       const { next: updatedSavedTrainee } = await updateTraineeAtomic(
         targetId,
         (prevTr) => {
+          presetNotFound = false; // reset per CAS attempt
+          savedMealsFull = false;
+          upsertedPresetId = '';
           const currentMeals = [...(prevTr.savedMeals || [])];
           let nextMeals = [...currentMeals];
 
@@ -2262,10 +2332,15 @@ async function handleDataPost(
               : undefined;
             const sanitized = buildSanitizedSavedPreset(rawPreset, existing);
             if (!sanitized) return prevTr;
+            upsertedPresetId = sanitized.id;
             if (existing) {
               nextMeals = currentMeals.map((m) => (m.id === existing.id ? sanitized : m));
+            } else if (currentMeals.length >= MAX_SAVED_MEALS) {
+              // was `.slice(0, 120)`: the 121st saved meal silently deleted the oldest one
+              savedMealsFull = true;
+              return prevTr;
             } else {
-              nextMeals = [sanitized, ...currentMeals].slice(0, 120);
+              nextMeals = [sanitized, ...currentMeals];
             }
           }
 
@@ -2279,6 +2354,12 @@ async function handleDataPost(
           { status: 404 }
         );
       }
+      if (savedMealsFull) {
+        return NextResponse.json(
+          { error: `אפשר לשמור עד ${MAX_SAVED_MEALS} ארוחות. מחק ארוחה שמורה שכבר לא בשימוש ונסה שוב.`, code: 'SAVED_MEALS_FULL' },
+          { status: 409 }
+        );
+      }
 
       if (body.compact && presetId) {
         const updatedPreset = (updatedSavedTrainee?.savedMeals || []).find(
@@ -2290,6 +2371,20 @@ async function handleDataPost(
           presetId,
           updatedPreset,
         });
+      }
+
+      // FOT: a client that asks for it gets only the saved meal that changed, not the whole list (up to
+      // MAX_SAVED_MEALS presets with all their items). Older clients do not send the flag and keep the full list.
+      if (body.compactSaved === true && updatedSavedTrainee) {
+        if (op === 'delete') {
+          return NextResponse.json({ ok: true, compactSaved: true, deletedPresetId: presetId });
+        }
+        const upsertedPreset = upsertedPresetId
+          ? (updatedSavedTrainee.savedMeals || []).find((m) => m.id === upsertedPresetId)
+          : undefined;
+        if (upsertedPreset) {
+          return NextResponse.json({ ok: true, compactSaved: true, upsertedPreset });
+        }
       }
 
       return NextResponse.json({
@@ -2718,7 +2813,15 @@ async function handleDataPost(
       });
 
       let notFoundForRestore = false;
+      /** the item is already in the meal inside a dish (it was grouped, not deleted): restoring would count it twice */
+      let alreadyInDish = '';
+      let alreadyInDishSplit = false;
       const { next: updated } = await updateTraineeAtomic(session.id, (t) => {
+        // The updater re-runs after a CAS conflict: a flag left from an earlier attempt would answer for a state that
+        // was not written (e.g. 409 "already in a dish" after the retry did restore the item).
+        notFoundForRestore = false;
+        alreadyInDish = '';
+        alreadyInDishSplit = false;
         if (t.status !== 'active') return null;
         const dayLog = t.logs[dateKey];
         const meal = dayLog?.meals?.[mealSlotId];
@@ -2760,6 +2863,35 @@ async function handleDataPost(
         if (!restoredItem) {
           notFoundForRestore = true;
           return t;
+        }
+        const restoredId = restoredItem.id;
+        const restoredCompIds = new Set((restoredItem.components || []).map((c) => c.id));
+        // still in the meal: the item inside a dish (grouped), or the parts of a split dish as top-level items
+        const ownerDish =
+          (meal.items || []).find((x) => (x.components || []).some((c) => c.id === restoredId)) ||
+          (meal.items || []).find((x) => restoredCompIds.has(x.id) || (x.components || []).some((c) => restoredCompIds.has(c.id)));
+        if (ownerDish) {
+          // Notices written before grouping was told apart from deleting can point at such an item: drop the stale
+          // notice, add nothing.
+          alreadyInDish = restoredCompIds.has(ownerDish.id) ? restoredItem.name || 'מנה' : ownerDish.name || 'מנה';
+          alreadyInDishSplit = restoredCompIds.size > 0;
+          return {
+            ...t,
+            logs: {
+              ...t.logs,
+              [dateKey]: {
+                ...dayLog,
+                meals: {
+                  ...dayLog.meals,
+                  [mealSlotId]: {
+                    ...meal,
+                    pendingCoachDeletedItems: nextNotices.length > 0 ? nextNotices : undefined,
+                    updatedAt: nowTime,
+                  },
+                },
+              },
+            },
+          };
         }
 
         const cleanRestored: LoggedFoodItem = {
@@ -2805,6 +2937,21 @@ async function handleDataPost(
         return NextResponse.json(
           { error: 'הפריט שנמחק לא נמצא בהיסטוריית הארוחה' },
           { status: 404 }
+        );
+      }
+      if (alreadyInDish) {
+        return NextResponse.json(
+          {
+            error: alreadyInDishSplit
+              ? `המנה "${alreadyInDish}" לא נמחקה: המרכיבים שלה כבר בארוחה. לא שוחזרה כדי שלא תיספר פעמיים.`
+              : `הפריט לא נמחק: הוא כבר בארוחה, בתוך המנה "${alreadyInDish}". לא שוחזר כדי שלא ייספר פעמיים.`,
+            code: 'ITEM_ALREADY_IN_MEAL',
+            traineeId: updated.id,
+            date: dateKey,
+            mealSlotId,
+            meal: updated.logs?.[dateKey]?.meals?.[mealSlotId] ?? null,
+          },
+          { status: 409 }
         );
       }
 

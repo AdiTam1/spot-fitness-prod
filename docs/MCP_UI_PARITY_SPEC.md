@@ -169,8 +169,9 @@ the item name, keeps the real unit label, and sets source `barcode` for barcode 
 
 ## Not in this round (kept in docs/GAPS.md)
 
-Saved-meal management from MCP, restoring a single coach-deleted item, grouping items into a dish, clearing sleep,
-photo cap 8 vs 16 and photo history entries, favorites cap, saved-meal `useCount`, `aiMealReady` default.
+Restoring a single coach-deleted item, clearing sleep, photo cap 8 vs 16 and photo history entries, favorites cap,
+saved-meal `useCount`, `aiMealReady` default. (Saved-meal management and grouping items into a dish were done later:
+docs/specs/DISH_GROUPING_SPEC.md, GAPS H59.)
 
 ## Order
 
