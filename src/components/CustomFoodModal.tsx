@@ -6,10 +6,11 @@ import { Camera, Check, Image as ImageIcon, Loader2, Sparkles, X } from 'lucide-
 import {
   CustomFoodItem,
   CustomFoodScope,
+  FoodCatalogItem,
   MacroTargets,
   UserRole,
 } from '@/types/nutrition';
-import { computePer100gFromServing } from '@/lib/customFoods';
+import { catalogFoodToCustomPrefill, computePer100gFromServing } from '@/lib/customFoods';
 import { sanitizeDecimalInput } from '@/lib/numericInput';
 import { compressProductImage } from '@/utils/imageCompression';
 import { uploadCompressedDataUrlToStorage } from '@/lib/mediaUploadClient';
@@ -32,6 +33,11 @@ interface CustomFoodModalProps {
   initialFood?: CustomFoodItem | null;
   initialName?: string;
   initialBarcode?: string;
+  /**
+   * "Fix values": a catalog/AI product to copy into a NEW personal product. The original product is never
+   * changed. Ignored when initialFood (edit of an existing personal product) is given.
+   */
+  prefillFrom?: FoodCatalogItem | null;
   defaultScope?: CustomFoodScope;
   zIndex?: number;
   onSaved: (res: CustomFoodsMutationResult) => void;
@@ -57,6 +63,7 @@ export function CustomFoodModal({
   initialFood,
   initialName,
   initialBarcode,
+  prefillFrom,
   defaultScope,
   zIndex = 280,
   onSaved,
@@ -138,6 +145,21 @@ export function CustomFoodModal({
     setFatInput('');
     setOptUnitLabel('');
     setOptUnitGrams('');
+    if (prefillFrom) {
+      const pre = catalogFoodToCustomPrefill(prefillFrom);
+      setName(pre.name);
+      setBrand(pre.brand);
+      setCategory(pre.category);
+      setBarcode(pre.barcode);
+      if (pre.per100g) {
+        setCaloriesInput(String(pre.per100g.calories));
+        setProteinInput(String(pre.per100g.protein));
+        setCarbsInput(String(pre.per100g.carbs));
+        setFatInput(String(pre.per100g.fat));
+      }
+      setOptUnitLabel(pre.unitLabel);
+      setOptUnitGrams(pre.unitGrams ? String(pre.unitGrams) : '');
+    }
     if (defaultScope) {
       setScope(defaultScope);
     } else if (actorRole === 'trainee') {
@@ -147,7 +169,7 @@ export function CustomFoodModal({
     } else {
       setScope('coach-trainees');
     }
-  }, [opened, initialFood, initialName, initialBarcode, defaultScope, actorRole, traineeId]);
+  }, [opened, initialFood, initialName, initialBarcode, prefillFrom, defaultScope, actorRole, traineeId]);
 
   const parseDecimal = (raw: string) => {
     const clean = raw.replace(',', '.').trim();
@@ -291,6 +313,20 @@ export function CustomFoodModal({
           defaultServingGrams: resolvedServingGrams > 0 ? resolvedServingGrams : undefined,
           scope: actorRole === 'trainee' ? 'trainee' : scope,
           traineeId: (actorRole === 'trainee' ? undefined : traineeId) || initialFood?.traineeId,
+          // "Fix values": which product this corrects and what it showed, so an admin can apply it to that row.
+          ...(!initialFood && prefillFrom
+            ? {
+                fixedFrom: {
+                  catalogId: prefillFrom.id,
+                  name: prefillFrom.name,
+                  brand: prefillFrom.brand,
+                  barcode: prefillFrom.barcode,
+                  sourceSiteId: prefillFrom.sourceSiteId,
+                  sourceSiteName: prefillFrom.sourceSiteName,
+                  per100g: prefillFrom.per100g,
+                },
+              }
+            : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -307,11 +343,18 @@ export function CustomFoodModal({
     }
   };
 
+  const isFixCopy = !initialFood && Boolean(prefillFrom);
+  const fixNoteText = !isFixCopy
+    ? ''
+    : actorRole === 'trainee'
+    ? 'התיקון יישמר כמוצר אישי שרק אתה רואה. המוצר המקורי במאגר לא משתנה, לא לך ולא לאף אחד אחר. בדוק את הערכים מול האריזה ותקן את מה שצריך.'
+    : 'התיקון יישמר כמוצר אישי חדש. המוצר המקורי במאגר לא משתנה. מי יראה את התיקון נקבע בבחירה למטה.';
+
   return (
     <Modal
       opened={opened}
       onClose={() => !saving && onClose()}
-      title={initialFood ? 'עריכת מוצר אישי' : 'יצירת מוצר אישי חדש'}
+      title={initialFood ? 'עריכת מוצר אישי' : isFixCopy ? 'תיקון ערכים של מוצר' : 'יצירת מוצר אישי חדש'}
       centered
       size="md"
       zIndex={zIndex}
@@ -320,6 +363,22 @@ export function CustomFoodModal({
       }}
     >
       <form noValidate onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        {isFixCopy && (
+          <div
+            data-testid="fix-values-note"
+            style={{
+              padding: '9px 12px',
+              borderRadius: 12,
+              background: 'rgba(56, 189, 248, 0.08)',
+              border: '1px solid rgba(56, 189, 248, 0.3)',
+              fontSize: 12.5,
+              lineHeight: 1.5,
+              color: 'var(--text)',
+            }}
+          >
+            {fixNoteText}
+          </div>
+        )}
         <TextInput
           label="שם המוצר"
           placeholder="למשל: אורז לבן יסמין מבושל"
@@ -774,7 +833,7 @@ export function CustomFoodModal({
           ) : (
             <>
               <Check size={16} />
-              <span>{initialFood ? 'שמור שינויים' : 'שמור מוצר אישי'}</span>
+              <span>{initialFood ? 'שמור שינויים' : isFixCopy ? 'שמור תיקון' : 'שמור מוצר אישי'}</span>
             </>
           )}
         </button>

@@ -1,5 +1,6 @@
 'use client';
 
+import { AdminCatalogVerifiedCard } from './AdminCatalogVerifiedCard';
 import { defaultActivityTargets } from '@/lib/activityDefaults';
 import { DEFAULT_WORKOUT_TYPES, DEFAULT_WORKOUT_TYPE_IDS, WORKOUT_TYPE_SUGGESTIONS, catalogFor, dedupeWorkoutTypes } from '@/lib/workoutTypes';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
@@ -3137,6 +3138,9 @@ export function CoachDashboardView({
             </span>
             <h1 style={{ margin: 0, fontSize: 28, fontWeight: 700, lineHeight: 1.2 }}>המתאמנים שלי</h1>
           </header>
+
+          {/* Super admin: catalog value fixes / source changes waiting for a decision (in-app inbox + badge) */}
+          {isSuperAdmin && <AdminCatalogVerifiedCard />}
 
           {/* שיחות ממתאמנים — אינבוקס מרכזי מאוחד על בסיס chatSummary מהרוסטר (0 קריאות נוספות) */}
           {(coachInboxItems.length > 0 || totalUnreadMessages > 0) && (() => {

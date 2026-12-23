@@ -12,6 +12,7 @@ import {
 } from '@/lib/prepState';
 import { waitUntil } from '@vercel/functions';
 import { ISRAELI_FOOD_CATALOG, calculateMacrosForGrams } from '@/data/israeliFoodCatalog';
+import { getBuiltInCatalogWithOverrides } from '@/lib/catalogVerifiedIndex';
 import { getBlockedCatalogIds } from '@/lib/catalogGroundingBlocks';
 import { smartHebrewMealParser } from '@/lib/mealTextFallback';
 import {
@@ -2931,6 +2932,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
             personal: priorityCustomCatalog,
             blockedIds: await getBlockedCatalogIds().catch(() => new Set<string>()),
             history,
+            builtIn: await getBuiltInCatalogWithOverrides().catch(() => undefined),
             search: async (phrase) =>
               (await searchSqlAndCachedCatalog({ query: phrase.slice(0, 40), limit: 12 })).items,
           }).catch(() => null);

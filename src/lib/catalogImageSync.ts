@@ -732,3 +732,52 @@ export async function disableSourceCatalogImages(
     deletedObjects,
   };
 }
+
+/**
+ * Admin catalog review: publish an uploaded product photo (a trainee's personal product, only when the admin
+ * saw it and chose to include it) as the public catalog image of `catalogId`. The image is re-encoded to the
+ * same small WebP as scraped images (strips EXIF/GPS), stored under verified/ and written to image_url.
+ */
+export async function publishUploadedCatalogImage(
+  catalogId: string,
+  rawBuf: Buffer
+): Promise<{ ok: true; imageUrl: string } | { ok: false; error: string }> {
+  const cfg = getR2Config();
+  if (!cfg.catalogConfigured) return { ok: false, error: 'R2 Catalog אינו מוגדר' };
+  if (!rawBuf || rawBuf.byteLength < 64 || rawBuf.byteLength > 5 * 1024 * 1024) {
+    return { ok: false, error: 'קובץ התמונה ריק או גדול מדי' };
+  }
+  if (!detectCatalogImageMagicMime(rawBuf)) return { ok: false, error: 'הקובץ אינו תמונה תקנית' };
+  let webp: Buffer;
+  try {
+    ensureSharpConfigured();
+    webp = await sharp(rawBuf, { limitInputPixels: CATALOG_IMAGE_MAX_PIXELS, failOn: 'none' })
+      .rotate()
+      .resize(CATALOG_IMAGE_WEBP_SIZE, CATALOG_IMAGE_WEBP_SIZE, { fit: 'inside', withoutEnlargement: true })
+      .webp({ quality: CATALOG_IMAGE_WEBP_QUALITY, effort: 4 })
+      .toBuffer();
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'דחיסת התמונה נכשלה' };
+  }
+  if (webp.byteLength < 64) return { ok: false, error: 'פלט התמונה המכווץ ריק' };
+  const hash = crypto.createHash('sha256').update(webp).digest('hex').slice(0, 12);
+  const safeId = catalogId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 100);
+  const key = `verified/${safeId}-${hash}.webp`;
+  const put = await uploadR2Object({
+    bucket: cfg.catalogBucket,
+    key,
+    body: webp,
+    contentType: 'image/webp',
+    cacheControl: 'public, max-age=31536000, immutable',
+  });
+  if (!put.ok) return { ok: false, error: put.error || 'העלאת התמונה נכשלה' };
+  const imageUrl = buildCatalogPublicUrl(key, cfg.publicCatalogBaseUrl);
+  if (supabase) {
+    const { error } = await supabase
+      .from('food_catalog_items')
+      .update({ image_url: imageUrl, image_status: 'synced', image_updated_at: new Date().toISOString() })
+      .eq('id', catalogId);
+    if (error) return { ok: false, error: error.message };
+  }
+  return { ok: true, imageUrl };
+}
