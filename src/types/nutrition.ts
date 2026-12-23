@@ -1368,6 +1368,8 @@ export interface TraineeProfile {
   targetHistory?: import('@/lib/targetHistory').TargetVersion[];
   /** Transport only (never stored): signature of the whole stored history, sent with the trimmed copy. */
   targetHistorySig?: string;
+  /** Signature of pushHistory as the server holds it (sent with syncs; pushHistory is left out when the client has it). */
+  pushHistorySig?: string;
   metricsSchedule?: TraineeMetricsScheduleConfig; // תזמון פתיחה נפרד לצ'ק-אין שבועי, שקילה והיקפי גוף ע"י המאמן
   mealCardShortcuts?: MealCardShortcutId[]; // עד 2 קיצורי דרך מותאמים בכרטיסיית הארוחה
   savedMeals?: SavedMealPreset[]; // ספריית ארוחות שמורות (מועדפים, נעיצה, פופולריות, התאמת AI, שאלות למאמן)

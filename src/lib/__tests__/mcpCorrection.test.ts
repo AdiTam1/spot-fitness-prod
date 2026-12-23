@@ -49,6 +49,8 @@ const geminiRequests: Part[][] = [];
 type StubItem = { name: string; grams: number; calories: number; protein?: number; carbs?: number; fat?: number; raw?: Record<string, unknown> };
 /** When set, Gemini answers with this exact text (e.g. a JSON cut in the middle). */
 let geminiRawText: string | null = null;
+/** When true, a raw (cut) answer comes back with no finishReason at all, as reported for some models. */
+let omitFinishReason = false;
 /** One-shot answers, used in order before geminiRawText (null = the normal stub answer). */
 const geminiRawQueue: Array<string | null> = [];
 /** generationConfig of the last Gemini request. */
@@ -139,7 +141,7 @@ before(async () => {
       }
       const raw = geminiRawQueue.length > 0 ? geminiRawQueue.shift()! : geminiRawText;
       return new Response(
-        JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: raw ?? JSON.stringify(geminiAnswer()) }] }, finishReason: raw ? 'MAX_TOKENS' : 'STOP' }] }),
+        JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: raw ?? JSON.stringify(geminiAnswer()) }] }, ...(raw && omitFinishReason ? {} : { finishReason: raw ? 'MAX_TOKENS' : 'STOP' }) }] }),
         { status: 200, headers: { 'content-type': 'application/json' } }
       );
     }
@@ -927,5 +929,22 @@ describe('proposal tokens: compressed, old tokens still valid, length checked be
     assert.ok(String(an.data!.analysis_id).startsWith('z~'));
     const c = await call(user.token, 'commit_ai_analysis', { analysis_id: an.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
     assert.equal(c.isError, false, c.raw);
+  });
+});
+
+describe('review hardening: cut answers without a finish reason', () => {
+  it('a cut answer that comes back with no finishReason is still salvaged and reported as cut', async () => {
+    const user = await makeUser();
+    geminiItems = [];
+    omitFinishReason = true;
+    geminiRawText =
+      '{"summary":"x","items":[{"name":"לחם","unitLabel":"גרם","quantity":60,"grams":60,"per100g":{"calories":250,"protein":9,"carbs":48,"fat":3},"macros":{"calories":150,"protein":5.4,"carbs":28.8,"fat":1.8}},{"name":"חומ';
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: 'לחם וחומוס' }));
+    const j = await res.json();
+    geminiRawText = null;
+    omitFinishReason = false;
+    assert.equal(res.status, 200, JSON.stringify(j).slice(0, 200));
+    assert.equal(j.truncated, true);
+    assert.equal((j.items as Array<{ name: string }>)[0].name, 'לחם');
   });
 });

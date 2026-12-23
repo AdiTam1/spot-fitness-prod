@@ -481,7 +481,10 @@ export async function callGeminiJson(
           parsed = safeParseGeminiJson(capturedRawText);
         } catch (parseErr) {
           // Cut off at the token limit: keep the complete items instead of discarding the whole (paid) answer.
-          const partial = finishReason === 'MAX_TOKENS' ? salvageTruncatedGeminiJson(capturedRawText) : null;
+          // Some models (reported for Gemini 2.5) end a cut answer with NO finishReason: unparsable text that does not
+          // end like JSON is treated as cut too. The salvage only ever keeps complete items.
+          const looksCut = !finishReason && !/[}\]]\s*(?:```)?\s*$/.test(capturedRawText.trim());
+          const partial = finishReason === 'MAX_TOKENS' || looksCut ? salvageTruncatedGeminiJson(capturedRawText) : null;
           if (!partial) throw parseErr;
           parsed = partial;
           salvaged = true;

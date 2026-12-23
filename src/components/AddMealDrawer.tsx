@@ -557,6 +557,12 @@ const historyFetchedAt = new Map<string, number>();
 /** Saved-meal related matches per query + saved-meal list (this page session only). */
 const savedMealMatchCache = new Map<string, string[]>();
 
+/**
+ * Full meal histories loaded this session, by the drawer's history key (trainee | date | slot | event ids | count):
+ * a key changes whenever an event is added, so a cached copy is never stale.
+ */
+const FULL_HISTORY_CACHE = new Map<string, MealHistoryEntry[]>();
+
 export function AddMealDrawer({
   opened,
   onClose,
@@ -957,13 +963,24 @@ export function AddMealDrawer({
       : '';
   useEffect(() => {
     if (!historyKey || fullHistory?.key === historyKey) return;
+    // Reopening a meal whose history did not change: no second download (Vercel transfer).
+    const cached = FULL_HISTORY_CACHE.get(historyKey);
+    if (cached) {
+      setFullHistory({ key: historyKey, history: cached });
+      return;
+    }
     const ctrl = new AbortController();
     const qs = new URLSearchParams({ mealHistory: '1', date: selectedDate!, slot: mealSlot!.id });
     if (traineeId) qs.set('traineeId', traineeId);
     fetch(`/api/data?${qs.toString()}`, { signal: ctrl.signal, cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((j: { history?: MealHistoryEntry[] } | null) => {
-        if (j && Array.isArray(j.history)) setFullHistory({ key: historyKey, history: j.history });
+        if (j && Array.isArray(j.history)) {
+          FULL_HISTORY_CACHE.set(historyKey, j.history);
+          // small and per session: the oldest entry goes first
+          if (FULL_HISTORY_CACHE.size > 30) FULL_HISTORY_CACHE.delete(FULL_HISTORY_CACHE.keys().next().value!);
+          setFullHistory({ key: historyKey, history: j.history });
+        }
       })
       .catch(() => {
         /* offline / aborted: the lite history stays */

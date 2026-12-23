@@ -486,9 +486,23 @@ function mergeCoalescedPayload(
       incoming.payload?.patch && typeof incoming.payload.patch === 'object'
         ? (incoming.payload.patch as Record<string, unknown>)
         : {};
+    // the OLDEST edit's base is what the server held before both: the merged patch is a change against it
+    // (water 17 -> 18 -> 19 sent as base 17 / 19, not base 18 / 19, which would drop a cup)
+    const oldBase =
+      existing.payload?.base && typeof existing.payload.base === 'object'
+        ? (existing.payload.base as Record<string, unknown>)
+        : undefined;
+    const newBase =
+      incoming.payload?.base && typeof incoming.payload.base === 'object'
+        ? (incoming.payload.base as Record<string, unknown>)
+        : undefined;
+    const mergedBase = oldBase || newBase ? { ...(newBase || {}), ...(oldBase || {}) } : undefined;
+    const { base: _incomingBase, ...incomingRest } = incoming.payload || {};
+    void _incomingBase;
     return {
-      ...incoming.payload,
+      ...incomingRest,
       patch: { ...oldPatch, ...newPatch },
+      ...(mergedBase ? { base: mergedBase } : {}),
     };
   }
   return incoming.payload;
@@ -540,7 +554,10 @@ export async function enqueueOfflineOutboxItem(input: {
         it.traineeId === record.traineeId &&
         it.action === record.action &&
         it.date === record.date &&
-        (it.action !== 'upsert-meal-slot' || it.mealSlotId === record.mealSlotId)
+        (it.action !== 'upsert-meal-slot' || it.mealSlotId === record.mealSlotId) &&
+        // a day patch that was already sent may have been applied (only its answer was lost): water goes in as a
+        // change against its base, so folding a new edit into it would count the first change twice on replay
+        (it.action !== 'patch-day-metrics' || !(it.attempts > 0))
     );
 
     const finalRecord: OfflineOutboxItem = coalesceTarget

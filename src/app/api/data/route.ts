@@ -65,7 +65,7 @@ import {
   getTraineeAiContextFromServer,
 } from '@/lib/serverStore';
 import { israelTodayKey, normalizeTargetEffectiveFrom, targetHistorySignature, targetVersionForDate, type TargetVersion } from '@/lib/targetHistory';
-import { liteTraineeHistories } from '@/lib/mealHistoryLite';
+import { liteLogs, liteTraineeHistories } from '@/lib/mealHistoryLite';
 import {
   applyPromotedOptionToTraineeTemplates,
   computeNutritionTemplateConflictHash,
@@ -83,6 +83,7 @@ import { DEFAULT_WORKOUT_TYPES, catalogFor, dedupeWorkoutTypes, mergeWorkoutCata
 import { applyStepsPatch, mergeDayStepsForFullSave, STEPS_FIELDS } from '@/lib/stepsOverride';
 import { guardMeasurementsHistory, guardWeeklyCheckIns, guardWeightHistory, revertDisallowedTraineeLogChanges, stampWorkoutTypeIds, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
 import { shouldNotifyTraineeCoachMealChange } from '@/lib/pushDispatcher';
+import { pushHistorySignature } from '@/lib/traineeSanitize';
 import {
   buildPlanChangeNotice,
   detectCoachChangedLoggedMeals,
@@ -1055,7 +1056,7 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       }
       const clean = sanitizeTraineeForClient(rangeProfile);
       const logs: TraineeProfile['logs'] = {};
-      for (const [k, v] of Object.entries(clean.logs || {})) if (isKey(k) && k >= from && k <= to && v) logs[k] = v;
+      for (const [k, v] of Object.entries(liteLogs(clean.logs) || {})) if (isKey(k) && k >= from && k <= to && v) logs[k] = v;
       // the plan versions in force over the range (an empty list = the live plan everywhere in it)
       const versions: TargetVersion[] = [];
       for (const v of rangeProfile.targetHistory || []) {
@@ -1097,7 +1098,8 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
         );
         return clearSessionCookie(res);
       }
-      const dayLog = sanitizeTraineeForClient(dayProfile).logs?.[dayOnly] ?? null;
+      // lite meal histories like the window sync: the meal page loads one meal's full history on open
+      const dayLog = liteLogs(sanitizeTraineeForClient(dayProfile).logs)?.[dayOnly] ?? null;
       // the plan version in force that day (null = the live plan), so an old day shows its own targets; the client
       // adds it to the versions it holds while the signature matches
       const body = JSON.stringify({
@@ -1259,6 +1261,20 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
     }
     // Meal histories go lite: the meal page loads one meal's full history when it opens (?mealHistory=1).
     clientProfile = liteTraineeHistories(clientProfile);
+    // the inbox history changes rarely and is the biggest text field: send it only when the client lacks this version
+    {
+      const pushSig = pushHistorySignature(clientProfile.pushHistory);
+      if (pushSig) {
+        const heldPushSig = sanitizeText(searchParams.get('phs') || '', 40);
+        if (heldPushSig === pushSig) {
+          const { pushHistory: _held, ...withoutPush } = clientProfile;
+          void _held;
+          clientProfile = { ...withoutPush, pushHistorySig: pushSig } as TraineeProfile;
+        } else {
+          clientProfile = { ...clientProfile, pushHistorySig: pushSig };
+        }
+      }
+    }
 
     const sentLogEntries = Object.values(clientProfile.logs || {});
     let approxPhotosCount = 0;
