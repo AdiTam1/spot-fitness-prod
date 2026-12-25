@@ -317,7 +317,7 @@ export function CardioLogCard({
           })}
           {sessions.length > 1 && (
             <li style={{ fontSize: 12, color: 'var(--text-2)' }}>
-              סה״כ היום:{' '}
+              סה״כ ליום:{' '}
               <bdi dir="ltr" className="num-mono ltr-num">
                 {dayMinutes}
               </bdi>{' '}

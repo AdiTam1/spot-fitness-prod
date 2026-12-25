@@ -96,6 +96,7 @@ import {
   TraineeProfile,
   TraineeServingTool,
   StepsOverride,
+  DailyCardioLog,
 } from '@/types/nutrition';
 import { CalendarSheet } from './journal/CalendarSheet';
 import {
@@ -110,8 +111,7 @@ import {
   sanitizeMetricsScheduleConfig,
 } from '@/lib/dateUtils';
 import { cardioTotalsForLogs, formatKm, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
-import { getDeviceSteps, getEffectiveStepsOverride } from '@/lib/stepsOverride';
-import { StepsOverrideEditor } from './StepsOverrideEditor';
+import { CoachDayActivityEditor } from './CoachDayActivityEditor';
 import {
   normalizeHhMmTime,
   parseOptionalDecimal,
@@ -304,6 +304,12 @@ interface CoachDashboardViewProps {
     traineeId: string,
     activityTargets: TraineeActivityTargets
   ) => Promise<{ error?: string }> | void;
+  /** Replace a day's walk / run sessions (any date; merged on the server with changes made elsewhere). */
+  onSetCardioLog?: (
+    traineeId: string,
+    date: string,
+    cardioLog: DailyCardioLog
+  ) => Promise<{ error?: string }>;
   /** Set (or clear with null) a trainee's step override for one day. */
   onSetStepsOverride?: (
     traineeId: string,
@@ -359,7 +365,8 @@ interface CoachDashboardViewProps {
   onUpdateAppPolicy?: (policy: AppReleasePolicy) => Promise<{ error?: string }> | void;
   onApkReleasePublished?: (policy: AppReleasePolicy) => void;
   onPreviewTraineeMobile: (traineeId: string) => void;
-  onInspectTraineeDetails?: (traineeId: string) => Promise<void> | void;
+  /** Resolves to false when the trainee's full diary could not be loaded. */
+  onInspectTraineeDetails?: (traineeId: string) => Promise<boolean | void> | boolean | void;
   globalQuickChips?: QuickContextChip[];
   myCoachCustomFoods?: CustomFoodItem[];
   globalCustomFoods?: CustomFoodItem[];
@@ -499,6 +506,7 @@ export function CoachDashboardView({
   onUpdateDayType,
   onUpdateActivityTargets,
   onSetStepsOverride,
+  onSetCardioLog,
   onUpdateAiNotesAndSplit,
   onOpenCoachOnboarding,
   onDeleteTrainee,
@@ -625,7 +633,7 @@ export function CoachDashboardView({
     'roster' | 'templates' | 'inspector' | 'users' | 'coaches' | 'scrapers' | 'monitoring'
   >('roster');
   const [mealExportOpen, setMealExportOpen] = useState(false);
-  const [stepsOverrideOpen, setStepsOverrideOpen] = useState(false);
+  const [dayActivityOpen, setDayActivityOpen] = useState(false);
   const [monitoringTabRequest, setMonitoringTabRequest] = useState<{
     tab: 'diagnostics' | 'ai';
     nonce: number;
@@ -4763,7 +4771,6 @@ export function CoachDashboardView({
               const todaySteps = selectedTrainee.logs[today]?.steps;
               const todayStepsSource = selectedTrainee.logs[today]?.stepsSource;
               const todayLog = selectedTrainee.logs[today];
-              const todayStepsOverride = getEffectiveStepsOverride(todayLog);
               const stepsOverrideModeText = todayLog?.stepsOverride
                 ? todayLog.stepsOverride.mode === 'fixed'
                   ? ' (קבוע ע״י מאמן)'
@@ -4870,11 +4877,11 @@ export function CoachDashboardView({
                         {stepsOverrideModeText ||
                           (todayStepsSource && todayStepsSource !== 'manual' ? ' (אוטומטי)' : '')}
                       </span>
-                      {onSetStepsOverride && (
+                      {onSetStepsOverride && onSetCardioLog && (
                         <button
                           type="button"
                           className="glass"
-                          onClick={() => setStepsOverrideOpen(true)}
+                          onClick={() => setDayActivityOpen(true)}
                           style={{
                             padding: '4px 10px',
                             borderRadius: 999,
@@ -4884,30 +4891,25 @@ export function CoachDashboardView({
                             fontFamily: 'inherit',
                           }}
                         >
-                          עדכון צעדים
+                          עדכון הליכה וצעדים
                         </button>
                       )}
-                      {onSetStepsOverride && (
+                      {onSetStepsOverride && onSetCardioLog && (
                         <Modal
-                          opened={stepsOverrideOpen}
-                          onClose={() => setStepsOverrideOpen(false)}
-                          title={`עדכון צעדים להיום — ${selectedTrainee.name}`}
+                          opened={dayActivityOpen}
+                          onClose={() => setDayActivityOpen(false)}
+                          title={`עדכון הליכה וצעדים — ${selectedTrainee.name}`}
                           centered
                           radius="lg"
                         >
-                          <StepsOverrideEditor
-                            deviceSteps={getDeviceSteps(todayLog)}
-                            override={todayStepsOverride}
-                            onSave={async (o) => {
-                              const out = await onSetStepsOverride(selectedTrainee.id, today, o);
-                              if (!out.error) setStepsOverrideOpen(false);
-                              return out;
-                            }}
-                            onClear={async () => {
-                              const out = await onSetStepsOverride(selectedTrainee.id, today, null);
-                              if (!out.error) setStepsOverrideOpen(false);
-                              return out;
-                            }}
+                          <CoachDayActivityEditor
+                            key={selectedTrainee.id}
+                            trainee={selectedTrainee}
+                            activityTargets={act}
+                            today={today}
+                            onSetCardioLog={onSetCardioLog}
+                            onSetStepsOverride={onSetStepsOverride}
+                            onLoadFullDiary={onInspectTraineeDetails}
                           />
                         </Modal>
                       )}
