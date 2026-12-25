@@ -375,7 +375,7 @@ export default function HomePage() {
   const traineeFullHistoryLoadedRef = useRef<boolean>(false);
   const previewLoadingTraineeIdRef = useRef<string | null>(null);
   const hydratedTraineeSyncRef = useRef<Map<string, string>>(new Map());
-  const hydratingTraineeIdsRef = useRef<Set<string>>(new Set());
+  const hydratingTraineeIdsRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const traineeMutationQueueRef = useRef<Map<string, Promise<void>>>(new Map());
   const traineeMutationDepthRef = useRef<Map<string, number>>(new Map());
   const lastHeartbeatAtRef = useRef<number>(0);
@@ -1294,55 +1294,63 @@ export default function HomePage() {
   }, [fetchAuthorizedData]);
 
   const fetchAndMergeSingleTrainee = useCallback(
-    async (id: string, opts?: { checkPreviewMatch?: boolean }) => {
-      if (!id || hydratingTraineeIdsRef.current.has(id)) return;
-      hydratingTraineeIdsRef.current.add(id);
-      try {
-        const res = await fetch(
-          `/api/data?traineeId=${encodeURIComponent(id)}&t=${Date.now()}`,
-          {
-            cache: 'no-store',
-            headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+    (id: string, opts?: { checkPreviewMatch?: boolean }): Promise<boolean> => {
+      if (!id) return Promise.resolve(false);
+      const running = hydratingTraineeIdsRef.current.get(id);
+      if (running) return running;
+      const run = (async (): Promise<boolean> => {
+        try {
+          const res = await fetch(
+            `/api/data?traineeId=${encodeURIComponent(id)}&t=${Date.now()}`,
+            {
+              cache: 'no-store',
+              headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+            }
+          );
+          if (!res.ok) return false;
+          const data = (await res.json().catch(() => null)) as {
+            trainee?: TraineeProfile;
+          } | null;
+          if (!data?.trainee) return false;
+          if (opts?.checkPreviewMatch && coachPreviewTraineeIdRef.current !== id) {
+            return false;
           }
-        );
-        if (!res.ok) return;
-        const data = (await res.json().catch(() => null)) as {
-          trainee?: TraineeProfile;
-        } | null;
-        if (!data?.trainee) return;
-        if (opts?.checkPreviewMatch && coachPreviewTraineeIdRef.current !== id) {
-          return;
+          const fullTrainee = data.trainee;
+          const hydratedKey =
+            (fullTrainee as { updatedAt?: string }).updatedAt ||
+            lastSyncVersionRef.current ||
+            '__loaded__';
+          hydratedTraineeSyncRef.current.set(id, hydratedKey);
+          setTrainees((prev) =>
+            prev.map((t) => (t.id === fullTrainee.id ? fullTrainee : t))
+          );
+          return true;
+        } catch {
+          // במקרה כשל רגעי הרוסטר כבר מוצג למאמן
+          return false;
         }
-        const fullTrainee = data.trainee;
-        const hydratedKey =
-          (fullTrainee as { updatedAt?: string }).updatedAt ||
-          lastSyncVersionRef.current ||
-          '__loaded__';
-        hydratedTraineeSyncRef.current.set(id, hydratedKey);
-        setTrainees((prev) =>
-          prev.map((t) => (t.id === fullTrainee.id ? fullTrainee : t))
-        );
-      } catch {
-        // במקרה כשל רגעי הרוסטר כבר מוצג למאמן
-      } finally {
-        hydratingTraineeIdsRef.current.delete(id);
-      }
+      })();
+      hydratingTraineeIdsRef.current.set(id, run);
+      void run.finally(() => {
+        if (hydratingTraineeIdsRef.current.get(id) === run) hydratingTraineeIdsRef.current.delete(id);
+      });
+      return run;
     },
     []
   );
 
   const ensureTraineeDetailsLoaded = useCallback(
-    async (id: string) => {
-      if (!id) return;
+    async (id: string): Promise<boolean> => {
+      if (!id) return false;
       const currentMatch = traineesRef.current.find((t) => t.id === id);
-      if (!currentMatch) return;
+      if (!currentMatch) return false;
       coachInspectedTraineeIdRef.current = id;
       const syncTag =
         (currentMatch as { updatedAt?: string }).updatedAt ||
         lastSyncVersionRef.current ||
         '__loaded__';
-      if (hydratedTraineeSyncRef.current.get(id) === syncTag) return;
-      await fetchAndMergeSingleTrainee(id);
+      if (hydratedTraineeSyncRef.current.get(id) === syncTag) return true;
+      return fetchAndMergeSingleTrainee(id);
     },
     [fetchAndMergeSingleTrainee]
   );
@@ -3057,6 +3065,7 @@ export default function HomePage() {
       setTrainees(prevTrainees);
       return { error: await extractApiError(res, 'שגיאה בעדכון הצעדים') };
     }
+    clearStepsHistoryCache();
     try {
       const saved = (await res.clone().json()) as { dayLog?: DailyLog };
       if (saved?.dayLog) {
@@ -3066,6 +3075,36 @@ export default function HomePage() {
       }
     } catch {
       /* the optimistic copy stays until the next refresh */
+    }
+    return {};
+  };
+
+  // Coach dashboard: replace one day's walk / run sessions. Sent as a patch carrying ONLY cardioLog (like the steps
+  // override above): the generic day save fills a day that is not held locally with default water / weight values.
+  // The base always goes along, empty when the day is not held, so sessions this client never saw are kept.
+  const handleSetCardioLog = async (
+    traineeId: string,
+    date: string,
+    cardioLog: DailyCardioLog
+  ): Promise<{ error?: string }> => {
+    if (!currentUser || currentUser.role === 'trainee') return { error: 'אין הרשאה' };
+    const localDay = traineesRef.current.find((t) => t.id === traineeId)?.logs?.[date];
+    const res = await postDataAction({
+      action: 'patch-day-metrics',
+      traineeId,
+      date,
+      patch: { cardioLog },
+      base: { cardio: buildDayBase(localDay).cardio ?? [] },
+    });
+    if (!res || !res.ok) return { error: await extractApiError(res, 'שגיאה בעדכון ההליכה') };
+    clearStepsHistoryCache();
+    const saved = (await res.json().catch(() => null)) as { dayLog?: DailyLog } | null;
+    const serverDay = saved?.dayLog;
+    if (serverDay) {
+      const applyDay = (list: TraineeProfile[]) =>
+        list.map((t) => (t.id === traineeId ? { ...t, logs: { ...t.logs, [date]: serverDay } } : t));
+      traineesRef.current = applyDay(traineesRef.current);
+      setTrainees(applyDay);
     }
     return {};
   };
@@ -7200,6 +7239,7 @@ export default function HomePage() {
             onUpdateDayType={handleUpdateDayType}
             onUpdateActivityTargets={handleUpdateActivityTargets}
             onSetStepsOverride={handleSetStepsOverride}
+            onSetCardioLog={handleSetCardioLog}
             onUpdateAiNotesAndSplit={handleUpdateAiNotesAndSplit}
             onOpenCoachOnboarding={() => setEditingCoachOnboarding(true)}
             onDeleteTrainee={handleDeleteTrainee}
