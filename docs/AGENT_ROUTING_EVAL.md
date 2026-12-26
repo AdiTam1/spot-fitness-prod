@@ -39,7 +39,7 @@ and a workout type list, and log (more than 10 minutes before the run) "שקשו
 ## Production signal
 Every MCP tool call is in the audit trail (admin: "ניטור ומערכת" -> "יומן פעילות", category `mcp`;
 table `audit_activity_events`, `action` = `mcp.<tool>`, `metadata.agentId`). When the server sees
-a better-fitting tool it adds `metadata.hint` (today: `SAVED_MEAL_AVAILABLE` on `add_food_item`).
+a better-fitting tool it adds `metadata.hint` (today: `SAVED_MEAL_AVAILABLE` and `SPLIT_FOODS` on `add_food_item`, `USE_REMOVE_FOOD_ITEM` on `correct_meal_analysis`).
 
 ```sql
 select created_at, action, metadata->>'agentName' as agent, metadata->>'hint' as hint, metadata->>'code' as code

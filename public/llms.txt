@@ -325,6 +325,16 @@ Adds water to a day's total (default today, Israel date). The amount is ADDED, n
   - Daily cap: 50 cups (12,500 ml) in total.
 - Verify by reading the water counter in "מדדים" (cups x 250 = ml).
 
+## What is new for agents (MCP)
+
+Newest first. This adds to what your user told you and does not replace it. If a tool or field below is missing in
+your tool list, your list is old: ask the user to refresh or reconnect the SPOT connection and start a new
+conversation. The connection instructions the user gave you do not have to be sent again.
+
+- 2026-12-26: `get_day` lists the parts of a dish with their ids (`components`). Taking one part out of a logged dish:
+  `remove_food_item` with `component_path`; the answer returns the updated `dish`. `correct_meal_analysis` on a logged
+  meal answers with a `routing_hint` (`USE_REMOVE_FOOD_ITEM`) when the request looks like a plain removal.
+
 ## Which MCP tool to use
 
 Several tools can look right for the same request. Use this order; the server also answers with a
