@@ -281,7 +281,7 @@ function registerDiaryTools(
       'get_day',
       {
         title: 'Get one day of the diary',
-        description: `Read ONE day of the user's diary: meals per slot (with item ids), water, weight, sleep, steps, workout, consumed totals and daily targets, plus the meal slots (slot_id) every food-logging tool needs. Use it before logging or editing food. Not for several days: totals per day -> get_range_summary; every item over several days -> export_meals. ${DATA_NOTE}`,
+        description: `Read ONE day of the user's diary: meals per slot (with item ids; a dish also lists its parts, with their ids, in components), water, weight, sleep, steps, workout, consumed totals and daily targets, plus the meal slots (slot_id) every food-logging tool needs. Use it before logging or editing food. Not for several days: totals per day -> get_range_summary; every item over several days -> export_meals. ${DATA_NOTE}`,
         inputSchema: { date: z.string().optional().describe(DATE_DESC) },
         annotations: readOnly,
       },
@@ -573,11 +573,11 @@ function registerDiaryTools(
       'remove_food_item',
       {
         title: 'Remove a food item from a meal',
-        description: 'Remove one item (by item_id from get_day) from a meal, or one part of a dish (item_id = the dish, component_path = [the part id]; the dish is re-summed, and removing its last part removes it). To change grams or values use update_food_item instead. To keep a part but take it out of its dish, use ungroup_food_item. Confirm with the user first. The removal stays in the meal history, so the user can restore it in the app.',
+        description: 'Remove one item (by item_id from get_day) from a meal, or ONE PART of a dish, e.g. only the cooking oil of a stuffed pepper: item_id = the dish, component_path = [the part id from the dish\'s components in get_day]. The other parts stay exactly as they are, the dish, meal and day are re-summed, and the answer returns the dish; removing its last part removes the dish. Without component_path the WHOLE dish is removed. Do not use correct_meal_analysis for this: it re-analyses the meal. To change grams or values use update_food_item instead. To keep a part but take it out of its dish, use ungroup_food_item. Confirm with the user first. The removal stays in the meal history, so the user can restore it in the app.',
         inputSchema: {
           meal_slot_id: z.string().min(1).max(60),
           item_id: z.string().min(1).max(80),
-          component_path: z.array(z.string().max(80)).max(1).optional().describe('One component id of the dish item_id, to remove only that part'),
+          component_path: z.array(z.string().max(80)).max(1).optional().describe('One component id of the dish item_id (get_day items[].components[].id), to remove only that part'),
           idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC), old_date_confirm_token: OLD_DATE_TOKEN,
           date: z.string().optional().describe(DATE_DESC),
           coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error'),
@@ -587,7 +587,7 @@ function registerDiaryTools(
       async (args) =>
         guarded('remove_food_item', deps, async () =>
           asToolResult('remove_food_item', await removeFoodItemForAgent(traineeId, args, withOldDate(ctx, args)), deps, (r) =>
-            r.replayed ? 'Already removed.' : `Removed. Meal total: ${(r.slot_totals as { calories: number }).calories} kcal.`
+            r.replayed ? 'Already removed.' : `Removed${r.dish ? ' one part, the dish keeps the others' : ''}. Meal total: ${(r.slot_totals as { calories: number }).calories} kcal.`
           )
         )
     );
@@ -737,7 +737,7 @@ function registerDiaryTools(
       {
         title: 'Edit an existing food item (or a component inside a group)',
         description:
-          'Change an item of a meal: name, grams, calories, protein, carbs, fat, item_time. Changing grams alone scales the macros proportionally (and every component of a group). Explicit calories/protein/carbs/fat override. To edit a part of a group give component_path (component ids from the top-level item down; ids are in get_day items/components). Editing a component re-sums its parent group. Use this, not remove_food_item + add_food_item, to fix an item. Confirm the change with the user first. Every edit is in the meal history and can be restored.',
+          'Change an item of a meal: name, grams, calories, protein, carbs, fat, item_time. Changing grams alone scales the macros proportionally (and every component of a group). Explicit calories/protein/carbs/fat override. To edit a part of a group give component_path (component ids from the top-level item down; ids are in get_day items/components). Editing a component re-sums its parent group. Use this, not remove_food_item + add_food_item, to fix an item. To take an item or a part out (0 grams) use remove_food_item. Confirm the change with the user first. Every edit is in the meal history and can be restored.',
         inputSchema: {
           meal_slot_id: z.string().min(1).max(60),
           item_id: z.string().min(1).max(80),
@@ -885,7 +885,7 @@ function registerAiMediaTools(
       {
         title: 'Correct an AI meal analysis',
         description:
-          'The app\'s "correct with AI" (same AI, grounding and daily quota as the correction dialog in the app): the user says what is wrong with an AI result and SPOT re-analyses it. Source, exactly one: analysis_id of a proposal not saved yet (from analyze_meal, recommend_meal or an earlier correction), or meal_slot_id (+ date) of a meal already in the diary. Give text (what is wrong, in the user\'s words: "the rice is 120 g", "that is liver, not beets", "no oil") and/or up to 4 NEW image_ids (upload_image), e.g. a missed item, another angle that shows the amount, a nutrition label. The original photos are sent along automatically. Optional: item_indexes (analysis_id) or item_ids (logged meal, from get_day) to change only those items; the rest stay locked. RETURNS a new proposal of the WHOLE meal; nothing is saved. Show it, and after the user agreed call commit_ai_analysis with the new analysis_id: for a proposal it adds the items as usual; for a logged meal it REPLACES that meal\'s items (same meal_slot_id and date; the old version stays in the meal history). Use it when the user disputes several items or the identification itself. Not for: one item with known new grams or values (update_food_item, no AI quota), removing one item (remove_food_item), a new meal (analyze_meal). Text up to 500 chars. AI results are estimates: say so.',
+          'The app\'s "correct with AI" (same AI, grounding and daily quota as the correction dialog in the app): the user says what is wrong with an AI result and SPOT re-analyses it. Source, exactly one: analysis_id of a proposal not saved yet (from analyze_meal, recommend_meal or an earlier correction), or meal_slot_id (+ date) of a meal already in the diary. Give text (what is wrong, in the user\'s words: "the rice is 120 g", "that is liver, not beets") and/or up to 4 NEW image_ids (upload_image), e.g. a missed item, another angle that shows the amount, a nutrition label. The original photos are sent along automatically. Optional: item_indexes (analysis_id) or item_ids (logged meal, from get_day) to change only those items; the rest stay locked. RETURNS a new proposal of the WHOLE meal; nothing is saved. Show it, and after the user agreed call commit_ai_analysis with the new analysis_id: for a proposal it adds the items as usual; for a logged meal it REPLACES that meal\'s items (same meal_slot_id and date; the old version stays in the meal history). Use it when the user disputes several items or the identification itself. Not for: one item with known new grams or values (update_food_item, no AI quota), taking an item or one part of a dish out of a meal already in the diary, e.g. "remove only the oil" (remove_food_item, with component_path for a part; no AI quota; on a proposal not saved yet correct it here), a new meal (analyze_meal). Text up to 500 chars. AI results are estimates: say so.',
         inputSchema: {
           analysis_id: z.string().min(20).max(60000).optional().describe('A proposal to correct (not saved yet). Omit when correcting a logged meal.'),
           meal_slot_id: z.string().min(1).max(60).optional().describe('slot_id (from get_day) of a logged meal to correct. Omit when correcting an analysis_id.'),

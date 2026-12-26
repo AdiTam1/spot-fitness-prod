@@ -204,6 +204,8 @@ day_consumed, replayed }`.
 
 - `remove_food_item`: optional `component_path` (as in `update_food_item`) to remove one component; the parent is
   re-summed; removing the last component removes the dish. Same history semantics as the app's "הסר מרכיב מהמנה".
+  The answer returns the updated `dish`; `get_day` lists the parts and their ids in `components` (2026-12-26: before
+  that only `export_meals` did, so agents could not find the id).
 - `add_food_item`: optional `into_dish_item_id` to add the new item as a component of an existing dish (app: "הוסף
   מרכיב למנה"). Refused when the target is not a dish.
 - Optional, after B2: `move_food_item` (`item_id`, `component_path?`, `to_dish_item_id | to_top_level: true`).
