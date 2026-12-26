@@ -408,6 +408,26 @@ export interface CorrectInput {
  * are marked as new for the model; the original photos are sent as context, like the app does. Nothing is saved: the
  * answer is a new analysis_id for commit_ai_analysis (which replaces the logged meal's items when that was the source).
  */
+/** Words that ask to take something out ("no oil", "תוריד את השמן"). Only decides whether the hint is shown. */
+const REMOVAL_WORDS_RE = /(?:^|\s)(?:בלי|ללא|תוריד|תורידי|להוריד|הורד|תסיר|תסירי|להסיר|הסר|תמחק|תמחקי|למחוק|מחק|לא הי(?:ה|תה|יתה|ו))(?=\s|$|[.,])|\b(?:no|without|remove|delete|take out)\b/i;
+
+const leafCount = (items: ReadonlyArray<{ components?: unknown[] }>): number =>
+  items.reduce((n, it) => n + (it.components?.length || 1), 0);
+
+/**
+ * A correction of a LOGGED meal that looks like a plain removal: remove_food_item does it without touching the rest.
+ * It travels in the result, so it also reaches agents that still hold old tool descriptions.
+ */
+export function removalRoutingHint(text: string, before: ReadonlyArray<{ components?: unknown[] }>, after: ReadonlyArray<{ components?: unknown[] }>) {
+  if (!REMOVAL_WORDS_RE.test(text) && leafCount(after) >= leafCount(before)) return undefined;
+  return {
+    code: 'USE_REMOVE_FOOD_ITEM',
+    tool: 'remove_food_item',
+    message:
+      'If the user only wants to take out an item or one part of a dish, do NOT commit this proposal (it replaces the whole meal and may change other items): use remove_food_item with item_id, and for a part also component_path = [the part id] (both ids are in get_day). If your remove_food_item has no component_path, ask the user to refresh the SPOT connection. For any other correction go on as usual.',
+  };
+}
+
 export async function correctMealAnalysisForAgent(
   traineeId: string,
   input: CorrectInput,
@@ -537,6 +557,7 @@ export async function correctMealAnalysisForAgent(
       ...(json.summary ? { sm: safeText(json.summary, MAX_EXPLANATION_SUMMARY) } : {}),
     });
   if (analysisId === null) return fail('INVALID_INPUT', TOO_LARGE_MSG);
+  const routingHint = replaceRef ? removalRoutingHint(text, baseItems, Array.isArray(json.items) ? (json.items as LoggedFoodItem[]) : []) : undefined;
   const replaces = replaceRef ? { date: replaceRef.d, meal_slot_id: replaceRef.s } : undefined;
   return {
     ok: true,
@@ -548,6 +569,7 @@ export async function correctMealAnalysisForAgent(
     analysis_id: analysisId,
     ...proposalExpiry(now),
     ...(replaces ? { replaces_meal: replaces } : {}),
+    ...(routingHint ? { routing_hint: routingHint } : {}),
     ...incompleteWarning(json),
     note: replaces
       ? `Nothing was saved. Show the user the corrected meal (it is the WHOLE meal). After they agree call commit_ai_analysis with this analysis_id, meal_slot_id ${replaces.meal_slot_id} and date ${replaces.date}: it REPLACES that meal's items; the old version stays in the meal history.`
