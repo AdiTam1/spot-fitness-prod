@@ -338,6 +338,9 @@ Several tools can look right for the same request. Use this order; the server al
   saved: `correct_meal_analysis` (with the user's words and any new photos), show the corrected meal,
   then `commit_ai_analysis` with the new `analysis_id`. Not remove + add by hand. One item with known
   new grams or values: `update_food_item` (no AI quota).
+- Taking one item, or one part of a dish ("remove only the oil"), out of a meal already in the diary:
+  `remove_food_item`, with `component_path` for a part (no AI quota, nothing else changes), also when the AI added it.
+  In a proposal not saved yet there is nothing to remove from the diary: `correct_meal_analysis`.
 - One known food with grams: `search_food`, then `add_food_item` with `catalog_id`. `name` +
   `per_100g` only when nothing in the search fits; a product the user will eat again with label
   values: `upsert_custom_food` first.
