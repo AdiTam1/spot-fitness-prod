@@ -31,6 +31,7 @@ import { AGENT_DEVICE_ID, appendMealHistoryEntry, dismissCoachMealAlerts, stripT
 import { acknowledgeCoachEdits, coachEditGate } from '@/lib/mcpCoachEdits';
 import { allowedWorkoutTypes, catalogFor } from '@/lib/workoutTypes';
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
+import { amountLabelForGrams, recalculateParentDish } from '@/lib/compositeDishes';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
 import { buildCardioLog, getCardioSessions, isCardioIntensity, newCardioSessionId } from '@/lib/cardio';
 import { isMetricScheduledForDate } from '@/lib/dateUtils';
@@ -71,6 +72,12 @@ function sumComponents(comps: LoggedFoodItem[]): { grams: number; macros: MacroT
   return { grams: Math.round(comps.reduce((a, c) => a + (Number(c.grams) || 0), 0) * 10) / 10, macros: m };
 }
 
+/** The label text carries the weight, so it follows the grams. A plain item's bare "גרם" unit has no number to update. */
+function withAmountLabel(it: LoggedFoodItem): LoggedFoodItem {
+  if (!it.components?.length && it.unitLabel === 'גרם') return it;
+  return { ...it, unitLabel: amountLabelForGrams(it, it.grams) };
+}
+
 function scaleItem(it: LoggedFoodItem, f: number): LoggedFoodItem {
   const next: LoggedFoodItem = {
     ...it,
@@ -84,7 +91,7 @@ function scaleItem(it: LoggedFoodItem, f: number): LoggedFoodItem {
     },
   };
   if (it.components?.length) next.components = it.components.map((c) => scaleItem(c, f));
-  return next;
+  return withAmountLabel(next);
 }
 
 /** Applies the patch to ONE item (leaf or group). Returns the new item or an error message. */
@@ -113,7 +120,7 @@ function patchOneItem(it: LoggedFoodItem, p: ItemPatch): LoggedFoodItem | string
     // grams change scales macros (and all components) proportionally; explicit macros below then override
     next = { ...scaleItem(it, g / oldGrams), name: next.name, ...(next.itemTime ? { itemTime: next.itemTime } : {}) };
     if (p.item_time === null) delete next.itemTime;
-    next.grams = Math.round(g * 10) / 10;
+    next = withAmountLabel({ ...next, grams: Math.round(g * 10) / 10 });
     if (it.unitLabel === 'גרם') next.quantity = next.grams;
   }
   if (explicit.length) {
@@ -166,8 +173,8 @@ function patchAtPath(items: LoggedFoodItem[], itemId: string, path: string[], p:
     const child = apply(comps[ci], rest.slice(1));
     if (typeof child === 'string') return child;
     const nextComps = comps.map((c, i) => (i === ci ? child : c));
-    const sum = sumComponents(nextComps);
-    return { ...node, components: nextComps, grams: sum.grams, macros: sum.macros };
+    // Same re-sum as the app: grams, macros, per100g and label together, and a pot plate keeps its cooked weight.
+    return { ...recalculateParentDish({ ...node, components: nextComps }), components: nextComps };
   };
   const out = apply(items[idx], path);
   if (typeof out === 'string') return out;

@@ -89,8 +89,6 @@ export function recalculateParentDish(dish: LoggedFoodItem): LoggedFoodItem {
   const safeGrams = Math.max(0.1, totalGrams);
   const totalMacros = sumMacros(cleanComponents.map((c) => c.macros));
   const per100g = derivePer100gSafe(totalMacros, safeGrams);
-  const count = cleanComponents.length;
-  const yieldG = Number(dish.recipeYieldGrams) || 0;
 
   const { per100g: _staleParentPer100g, ...dishWithoutPer100g } = dish;
   void _staleParentPer100g;
@@ -99,12 +97,37 @@ export function recalculateParentDish(dish: LoggedFoodItem): LoggedFoodItem {
     grams: safeGrams,
     macros: totalMacros,
     ...(per100g ? { per100g } : {}),
-    unitLabel:
-      cookedPerRaw && yieldG > 0
-        ? `מנה מהסיר (${Math.round(safeGrams)} גרם · מתוך ${Math.round(yieldG)}g)`
-        : `מנה (${Math.round(safeGrams)} גרם · ${count} מרכיבים)`,
+    unitLabel: amountLabelForGrams({ ...dish, components: cleanComponents }, safeGrams),
     components: cleanComponents,
   };
+}
+
+/**
+ * The stored `unitLabel` text of an item that now weighs `grams`. The diary prints `unitLabel` as is, so every
+ * code path that changes the grams must rebuild it, or the row keeps showing the old weight.
+ */
+export function amountLabelForGrams(item: LoggedFoodItem, grams: number): string {
+  if (hasCompositeComponents(item)) {
+    const yieldG = Number(item.recipeYieldGrams) || 0;
+    return potPlateFactor(item) && yieldG > 0
+      ? `מנה מהסיר (${Math.round(grams)} גרם · מתוך ${Math.round(yieldG)}g)`
+      : `מנה (${Math.round(grams)} גרם · ${item.components!.length} מרכיבים)`;
+  }
+  return `${grams % 1 === 0 ? Math.round(grams) : grams} גרם${item.potIngredient ? ' (גלם יחסי)' : ''}`;
+}
+
+/**
+ * The amount text to show for a logged item. Entries saved before the MCP edit rebuilt the label still carry the old
+ * weight in it ("מנה (305 גרם · 3 מרכיבים)" on a 274 g dish), and items logged by an agent carry a bare "גרם".
+ * Serving-unit labels of plain items are left alone: "2 × פרוסה (30 גרם)" is right for 60 g.
+ */
+export function displayAmountLabel(item: LoggedFoodItem): string {
+  const label = (item.unitLabel || '').trim();
+  const grams = Number(item.grams) || 0;
+  if (grams <= 0) return label;
+  if (!label || label === 'גרם') return amountLabelForGrams(item, grams);
+  const written = label.match(hasCompositeComponents(item) ? /(\d+(?:\.\d+)?)\s*גרם/ : /^(\d+(?:\.\d+)?)\s*גרם/);
+  return written && Math.abs(Number(written[1]) - grams) >= 1 ? amountLabelForGrams(item, grams) : label;
 }
 
 /** Bounds of a pot's cooked/raw ratio (water boiled off, or rice/pasta that soaks it up). */
@@ -213,7 +236,7 @@ export function scaleSimpleFoodItemGrams(
     grams,
     ...(per100g ? { per100g } : {}),
     macros,
-    unitLabel: `${grams % 1 === 0 ? Math.round(grams) : grams} גרם${item.potIngredient ? ' (גלם יחסי)' : ''}`,
+    unitLabel: amountLabelForGrams(item, grams),
   };
 }
 

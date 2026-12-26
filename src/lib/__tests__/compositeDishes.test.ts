@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  displayAmountLabel,
   applyManualMacroEdit,
   per100gMatchesMacros,
   recalculateParentDish,
@@ -112,5 +113,23 @@ describe('scaleLoggedItemToGrams on a whole dish', () => {
       components: [{ ...chicken(), grams: 10, macros: { calories: 900, protein: 0, carbs: 0, fat: 0 }, per100g: undefined } as unknown as LoggedFoodItem],
     });
     assert.equal(big.per100g, undefined);
+  });
+});
+
+describe('displayAmountLabel', () => {
+  const mk = (unitLabel: string, grams: number, components?: LoggedFoodItem[]): LoggedFoodItem => ({
+    id: 'x', name: 'x', unitLabel, quantity: 1, grams, macros: { calories: 1, protein: 0, carbs: 0, fat: 0 }, source: 'manual',
+    ...(components ? { components } : {}),
+  });
+  const three = [mk('גרם', 1), mk('גרם', 1), mk('גרם', 1)];
+  it('corrects a stale saved weight and a bare gram unit', () => {
+    assert.equal(displayAmountLabel(mk('מנה (305 גרם · 3 מרכיבים)', 274, three)), 'מנה (274 גרם · 3 מרכיבים)');
+    assert.equal(displayAmountLabel(mk('305 גרם', 274)), '274 גרם');
+    assert.equal(displayAmountLabel(mk('גרם', 45)), '45 גרם');
+  });
+  it('leaves correct labels and serving units as they are', () => {
+    assert.equal(displayAmountLabel(mk('קערה (274 גרם)', 274.3, three)), 'קערה (274 גרם)');
+    assert.equal(displayAmountLabel(mk('2 × פרוסה (30 גרם)', 60)), '2 × פרוסה (30 גרם)');
+    assert.equal(displayAmountLabel(mk('2 פרוסות', 60)), '2 פרוסות');
   });
 });

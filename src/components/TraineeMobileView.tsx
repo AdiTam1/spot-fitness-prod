@@ -80,7 +80,7 @@ import {
   resolveTraineeMealSlotForEditing,
 } from '@/lib/mealSlots';
 import { traineePlanForDate } from '@/lib/targetHistory';
-import { hasCompositeComponents } from '@/lib/compositeDishes';
+import { displayAmountLabel, hasCompositeComponents } from '@/lib/compositeDishes';
 import { getMealChatSummary } from '@/lib/mealChat';
 import { resolveMealPhotos } from '@/lib/mealHistory';
 import {
@@ -2863,7 +2863,7 @@ export function TraineeMobileView({
                                           )}
                                         </div>
                                         <div style={{ fontSize: 12, color: 'var(--text-3)' }}>
-                                          {item.unitLabel} · ח׳ {item.macros.protein}g · פ׳ {item.macros.carbs}g · ש׳ {item.macros.fat}g
+                                          {displayAmountLabel(item)} · ח׳ {item.macros.protein}g · פ׳ {item.macros.carbs}g · ש׳ {item.macros.fat}g
                                         </div>
                                       </div>
                                       <div
