@@ -619,7 +619,7 @@ function registerDiaryTools(
       {
         title: 'Split a dish back into its items',
         description:
-          'Split one dish of a meal into its parts, which become separate items of the meal in the dish\'s place (the app\'s "פרק מנה"). Totals do not change. Use it when the user wants the parts as separate items, or to group them differently. A plate from a home pot cannot be split (its parts are raw-pot proportions). Confirm with the user first. The change is in the meal history.',
+          'Split one dish of a meal into its parts, which become separate items of the meal in the dish\'s place (the app\'s "בטל קבוצה"). Totals do not change. Use it when the user wants the parts as separate items, or to group them differently. A plate from a home pot cannot be split (its parts are raw-pot proportions). Confirm with the user first. The change is in the meal history.',
         inputSchema: {
           meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots'),
           item_id: z.string().min(1).max(80).describe('The dish id (an item with components in get_day)'),

@@ -637,7 +637,7 @@ export function groupSelectedInMeal(
   };
 }
 
-/** "פרק מנה": the dish is replaced by its components, in place. A dish-level time goes to components without one. */
+/** "בטל קבוצה": the dish is replaced by its components, in place. A dish-level time goes to components without one. */
 export function ungroupDishInMeal(
   items: LoggedFoodItem[],
   dishId: string
@@ -652,6 +652,35 @@ export function ungroupDishInMeal(
     return dish.itemTime && !clean.itemTime ? { ...clean, itemTime: dish.itemTime } : clean;
   });
   return { ok: true, items: [...items.slice(0, f.idx), ...released, ...items.slice(f.idx + 1)], released };
+}
+
+/**
+ * Undo of `ungroupDishInMeal` (the "בטל" button of its toast). Parts still at the top level go back into the dish, at
+ * the place of the first one. Untouched parts give back the original dish; parts edited meanwhile keep their edits and
+ * the dish is re-summed; parts removed meanwhile stay removed.
+ */
+export function regroupReleasedDish(
+  items: LoggedFoodItem[],
+  dish: LoggedFoodItem,
+  released: LoggedFoodItem[]
+): LoggedFoodItem[] {
+  if (items.some((it) => it.id === dish.id)) return items;
+  const current = new Map(items.map((it) => [it.id, it]));
+  let untouched = true;
+  const components: LoggedFoodItem[] = [];
+  released.forEach((rel, i) => {
+    const now = current.get(rel.id);
+    if (now !== rel) untouched = false;
+    if (!now) return;
+    components.push(now === rel ? dish.components![i] : stripNestedComponents(now));
+  });
+  if (components.length === 0) return items;
+  const ids = new Set(components.map((c) => c.id));
+  const at = items.findIndex((it) => ids.has(it.id));
+  const restored = untouched ? dish : recalculateParentDish({ ...dish, components });
+  // nothing before `at` is a part, so the index is the same after the parts are filtered out
+  const rest = items.filter((it) => !ids.has(it.id));
+  return [...rest.slice(0, at), restored, ...rest.slice(at)];
 }
 
 /** "הוצא מהמנה": one component becomes a top-level item right after its dish; the dish is re-summed (or dropped when empty). */

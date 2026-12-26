@@ -183,6 +183,7 @@ import {
   groupSelectedInMeal,
   hasCompositeComponents,
   isPotPlate,
+  regroupReleasedDish,
   ungroupDishInMeal,
   normalizeSuggestedExtraName,
   recalculateParentDish,
@@ -640,6 +641,13 @@ export function AddMealDrawer({
   const barcodeStandaloneRef = useRef(false);
   const isDesignHeader = activeTab === 'ai-recommend' || activeTab === 'saved-meals';
   const [items, setItems] = useState<LoggedFoodItem[]>([]);
+  // The undo of "בטל קבוצה" edits this open meal only, so its toast goes when the drawer closes.
+  const ungroupToastIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (opened || !ungroupToastIdRef.current) return;
+    notifications.hide(ungroupToastIdRef.current);
+    ungroupToastIdRef.current = null;
+  }, [opened]);
 
   // Meal chat & VisualViewport keyboard state
   const [chatModuleOpen, setChatModuleOpen] = useState(false);
@@ -3903,17 +3911,38 @@ export function AddMealDrawer({
     });
   };
 
-  /** "פרק מנה" (spec B1): the dish's components replace it in place; ids are kept, so history records a split. */
+  /** "בטל קבוצה" (spec B1): the dish's components replace it in place; ids are kept, so history records a split. */
   const handleUngroupDish = (dishId: string) => {
     const dish = items.find((it) => it.id === dishId);
     const res = ungroupDishInMeal(items, dishId);
     if (!res.ok) return;
     setItems(res.items);
     setEditingItemId(null);
+    if (!dish) return;
+    const toastId = `ungroup-${dishId}`;
+    ungroupToastIdRef.current = toastId;
     notifications.show({
-      title: 'המנה פורקה',
-      message: `"${dish?.name || 'המנה'}" פורקה ל-${res.released.length} פריטים נפרדים.`,
+      id: toastId,
+      title: 'הקבוצה בוטלה',
+      message: (
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+          <span>{`"${dish.name}" הופרדה ל-${res.released.length} פריטים.`}</span>
+          <button
+            type="button"
+            className="btn-surface"
+            aria-label={`החזר את ${dish.name} כמנה אחת`}
+            style={{ height: 34, padding: '0 14px', borderRadius: 999, fontSize: 13, fontWeight: 700, flexShrink: 0, cursor: 'pointer', boxShadow: 'none', border: '1px solid var(--border-subtle)' }}
+            onClick={() => {
+              setItems((prev) => regroupReleasedDish(prev, dish, res.released));
+              notifications.hide(toastId);
+            }}
+          >
+            בטל
+          </button>
+        </div>
+      ),
       color: 'teal',
+      autoClose: 8000,
     });
   };
 

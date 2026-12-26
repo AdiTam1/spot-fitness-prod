@@ -80,7 +80,7 @@ interface CompositeDishRowProps {
   onUpdateItem: (nextItem: LoggedFoodItem) => void;
   onRemoveItem: (itemId: string) => void;
   onRequestAddIngredient?: (dishId: string) => void;
-  /** "פרק מנה": the dish becomes its components in place (not offered for a home-pot plate). */
+  /** "בטל קבוצה" (dish menu): the dish becomes its components in place (not offered for a home-pot plate). */
   onUngroupDish?: (dishId: string) => void;
   /** "הוצא מהמנה": one component becomes a separate item of the meal (not offered for a home-pot plate). */
   onExtractComponent?: (dishId: string, componentId: string) => void;
@@ -531,6 +531,14 @@ export function CompositeDishRow({
         void navigator.clipboard?.writeText(line);
       },
     });
+    if (!parent && canSplit && onUngroupDish) {
+      out.push({
+        id: 'ungroup-dish',
+        label: 'בטל קבוצה',
+        icon: <Ungroup size={16} />,
+        onSelect: () => onUngroupDish(target.id),
+      });
+    }
     out.push({
       id: 'delete-target',
       label: parent ? 'הסר מרכיב מהמנה' : 'מחק מהארוחה',
@@ -551,6 +559,7 @@ export function CompositeDishRow({
     });
     return out;
   }, [
+    canSplit,
     contextTarget,
     isComposite,
     item,
@@ -558,6 +567,7 @@ export function CompositeDishRow({
     onRemoveItem,
     onRequestEditWithAi,
     onSaveAsSavedMeal,
+    onUngroupDish,
     onUpdateItem,
   ]);
 
@@ -1568,29 +1578,6 @@ export function CompositeDishRow({
                 <Trash2 size={14} />
                 <span>הסר מנה שלמה</span>
               </button>
-              {canSplit && onUngroupDish && (
-                <button
-                  type="button"
-                  aria-label={`פרק את ${item.name} לפריטים נפרדים`}
-                  onClick={() => onUngroupDish(item.id)}
-                  style={{
-                    background: 'transparent',
-                    border: 0,
-                    padding: '4px 0',
-                    color: 'var(--info-text)',
-                    fontFamily: 'inherit',
-                    fontSize: 13,
-                    fontWeight: 700,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 5,
-                    cursor: 'pointer',
-                  }}
-                >
-                  <Ungroup size={14} />
-                  <span>פרק מנה</span>
-                </button>
-              )}
             </div>
           </div>
         ) : (
