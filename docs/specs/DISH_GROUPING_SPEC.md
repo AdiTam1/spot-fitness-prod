@@ -132,7 +132,7 @@ names "טוסט" and "סלט" are gone. No warning (AddMealDrawer.tsx:3879, moda
 
 ## B. App features
 
-### B1. Ungroup a dish ("פרק מנה") — DONE
+### B1. Ungroup a dish ("בטל קבוצה", formerly "פרק מנה") — DONE
 
 **Now.** The dish row can rename, edit/remove/add a component, remove the whole dish (CompositeDishRow.tsx ~1105–1536).
 A dish cannot be split back into items; the only way is delete + re-add.
@@ -147,7 +147,10 @@ A dish cannot be split back into items; the only way is delete + re-add.
 - Button "פרק מנה" in the dish row actions, next to "הסר מנה שלמה". Undo through the existing meal history.
 
 **Done.** `ungroupDishInMeal` (compositeDishes.ts). Pot plates are blocked (the recommended option): the button is not
-shown on a pot plate, and the helper refuses `POT_PLATE`. History records the split as `ungrouped` (no restore card).
+shown on a pot plate, and the helper refuses `POT_PLATE`.
+**Changed 2026-12-26 (owner decision).** The old name read as "show what the dish is made of", and the button sat next to
+"הסר מנה שלמה". It is now "בטל קבוצה" in the dish menu (long press / ⋮), and its toast has a "בטל" button
+(`regroupReleasedDish`). History records the split as `ungrouped` (no restore card).
 
 ### B2. Move a component out of a dish, or an item into an existing dish — DONE
 

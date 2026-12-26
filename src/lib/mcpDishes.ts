@@ -125,7 +125,7 @@ export async function groupFoodItemsForAgent(
   });
 }
 
-/** C2: a dish becomes its components again, in place (the app's "פרק מנה"). */
+/** C2: a dish becomes its components again, in place (the app's "בטל קבוצה"). */
 export async function ungroupFoodItemForAgent(
   traineeId: string,
   input: { date?: string; meal_slot_id: string; item_id: string; idempotency_key: string; coach_edit_decision_token?: string },

@@ -5,6 +5,7 @@ import {
   extractComponentFromDish,
   groupItemsAsCompositeDish,
   groupSelectedInMeal,
+  regroupReleasedDish,
   removeComponentFromDish,
   ungroupDishInMeal,
 } from '@/lib/compositeDishes';
@@ -55,6 +56,25 @@ describe('ungroup / extract / add / remove component', () => {
     assert.ok(r.released.every((x) => x.itemTime === '08:30'));
     assert.deepEqual(ungroupDishInMeal([egg], 'd'), { ok: false, error: 'NOT_A_DISH', id: 'd' });
     assert.deepEqual(ungroupDishInMeal([pot], pot.id), { ok: false, error: 'POT_PLATE', id: pot.id });
+  });
+
+  it('undo of ungroup: untouched gives the same dish back; edits kept, removed parts stay out', () => {
+    const r = ungroupDishInMeal([egg, toast, pot], toast.id);
+    assert.ok(r.ok);
+    const back = regroupReleasedDish(r.items, toast, r.released);
+    assert.deepEqual(back.map((i) => i.id), ['d', toast.id, pot.id]);
+    assert.equal(back[1], toast);
+    assert.equal(regroupReleasedDish(back, toast, r.released), back);
+
+    const changed = r.items
+      .filter((i) => i.id !== 'a')
+      .map((i) => (i.id === 'b' ? { ...i, macros: { ...i.macros, calories: 40 } } : i));
+    const partial = regroupReleasedDish(changed, toast, r.released);
+    assert.deepEqual(partial.map((i) => i.id), ['d', toast.id, pot.id]);
+    assert.deepEqual(partial[1].components!.map((x) => x.id), ['b', 'c']);
+    assert.equal(partial[1].macros.calories, 140);
+
+    assert.deepEqual(regroupReleasedDish([egg], toast, r.released), [egg]);
   });
 
   it('extract moves one part right after the dish and re-sums it', () => {
