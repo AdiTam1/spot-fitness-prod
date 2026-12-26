@@ -132,7 +132,7 @@ names "טוסט" and "סלט" are gone. No warning (AddMealDrawer.tsx:3879, moda
 
 ## B. App features
 
-### B1. Ungroup a dish ("פרק מנה") — DONE
+### B1. Ungroup a dish ("בטל קבוצה", formerly "פרק מנה") — DONE
 
 **Now.** The dish row can rename, edit/remove/add a component, remove the whole dish (CompositeDishRow.tsx ~1105–1536).
 A dish cannot be split back into items; the only way is delete + re-add.
@@ -147,7 +147,10 @@ A dish cannot be split back into items; the only way is delete + re-add.
 - Button "פרק מנה" in the dish row actions, next to "הסר מנה שלמה". Undo through the existing meal history.
 
 **Done.** `ungroupDishInMeal` (compositeDishes.ts). Pot plates are blocked (the recommended option): the button is not
-shown on a pot plate, and the helper refuses `POT_PLATE`. History records the split as `ungrouped` (no restore card).
+shown on a pot plate, and the helper refuses `POT_PLATE`.
+**Changed 2026-12-26 (owner decision).** The old name read as "show what the dish is made of", and the button sat next to
+"הסר מנה שלמה". It is now "בטל קבוצה" in the dish menu (long press / ⋮), and its toast has a "בטל" button
+(`regroupReleasedDish`). History records the split as `ungrouped` (no restore card).
 
 ### B2. Move a component out of a dish, or an item into an existing dish — DONE
 
@@ -204,6 +207,8 @@ day_consumed, replayed }`.
 
 - `remove_food_item`: optional `component_path` (as in `update_food_item`) to remove one component; the parent is
   re-summed; removing the last component removes the dish. Same history semantics as the app's "הסר מרכיב מהמנה".
+  The answer returns the updated `dish`; `get_day` lists the parts and their ids in `components` (2026-12-26: before
+  that only `export_meals` did, so agents could not find the id).
 - `add_food_item`: optional `into_dish_item_id` to add the new item as a component of an existing dish (app: "הוסף
   מרכיב למנה"). Refused when the target is not a dish.
 - Optional, after B2: `move_food_item` (`item_id`, `component_path?`, `to_dish_item_id | to_top_level: true`).

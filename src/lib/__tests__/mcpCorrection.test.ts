@@ -341,6 +341,7 @@ describe('MCP: correct_meal_analysis and photos on commit', () => {
     assert.equal(labels.length, 1, 'the meal photo is sent as context');
     assert.match(labels[0], /^תמונה מהארוחה 1/, 'no new photos: the route keeps the legacy label');
     assert.deepEqual(cor.data!.replaces_meal, { date: today(), meal_slot_id: slotId });
+    assert.equal(cor.data!.routing_hint, undefined, 'a changed food is a real correction');
 
     // Wrong target / partial save are refused.
     assert.match((await call(user.token, 'commit_ai_analysis', { analysis_id: cor.data!.analysis_id, meal_slot_id: 'slot-x', idempotency_key: key() })).text, /INVALID_INPUT/);
@@ -367,6 +368,8 @@ describe('MCP: correct_meal_analysis and photos on commit', () => {
     // A later correction of the same meal carries the earlier one as history (as the app does).
     const cor2 = await call(user.token, 'correct_meal_analysis', { meal_slot_id: slotId, text: 'בלי סלט' });
     assert.equal(cor2.isError, false, cor2.raw);
+    assert.equal(cor2.data!.routing_hint.code, 'USE_REMOVE_FOOD_ITEM');
+    assert.match(cor2.text, /remove_food_item/, 'also in the text, for clients that show only text');
     assert.match(textOf(lastRequest()), /היסטוריית תיקונים[\s\S]*הפסטה היא בעצם אורז 150 גרם/);
   });
 
@@ -423,6 +426,22 @@ describe('MCP: correct_meal_analysis and photos on commit', () => {
     const photoOnly = await call(user.token, 'correct_meal_analysis', { meal_slot_id: slotId, image_ids: [img] });
     assert.equal(photoOnly.isError, false, photoOnly.raw);
     assert.match(imageLabels(lastRequest())[0], /תמונה חדשה לתיקון/);
+  });
+
+  it('removal hint: by words or by a part that disappeared, only for a logged meal', async () => {
+    const { removalRoutingHint } = await import('../mcpAi');
+    const dish = [{ components: [{}, {}, {}] }];
+    for (const s of ['תוריד רק את השמן', 'בלי שמן', 'לא היה שמן', 'no oil', 'Remove the oil']) assert.ok(removalRoutingHint(s, dish, dish), s);
+    for (const s of ['השמן היה 5 גרם', 'the rice is 120 g', 'not sure, maybe noodles']) assert.equal(removalRoutingHint(s, dish, dish), undefined, s);
+    assert.ok(removalRoutingHint('השמן מיותר', dish, [{ components: [{}, {}] }]), 'one part fewer');
+
+    const user = await makeUser();
+    geminiItems = [{ name: 'פסטה', grams: 200, calories: 300 }, { name: 'סלט ירקות', grams: 100, calories: 40 }];
+    const an = await call(user.token, 'analyze_meal', { text: 'פסטה וסלט' });
+    geminiItems = [{ name: 'פסטה', grams: 200, calories: 300 }];
+    const cor = await call(user.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'בלי סלט' });
+    assert.equal(cor.isError, false, cor.raw);
+    assert.equal(cor.data!.routing_hint, undefined, 'nothing is in the diary yet');
   });
 
   it('input validation', async () => {

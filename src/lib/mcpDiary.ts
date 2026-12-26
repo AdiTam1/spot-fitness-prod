@@ -159,6 +159,15 @@ export function projectItem(it: LoggedFoodItem) {
   };
 }
 
+/** An item with its parts and their ids, so the agent can edit or remove one part next (component_path). */
+export function projectDish(it: LoggedFoodItem): ProjectedDish {
+  return {
+    ...projectItem(it),
+    ...(it.components?.length ? { components: it.components.slice(0, MAX_ITEMS_PER_MEAL).map(projectDish) } : {}),
+  };
+}
+export type ProjectedDish = ReturnType<typeof projectItem> & { components?: ProjectedDish[] };
+
 export function dayTotalsAll(day: DailyLog | undefined): MacroTargets {
   const items: LoggedFoodItem[] = [];
   for (const m of Object.values(day?.meals || {})) if (Array.isArray(m?.items)) items.push(...m.items);
@@ -243,7 +252,7 @@ export async function getDayForAgent(
       ...(timeHint ? { time_hint: safeText(timeHint, 5) } : {}),
       ...(entry?.mealTime ? { meal_time: safeText(entry.mealTime, 5) } : {}),
       ...(targets ? { targets: { calories: targets.calories, protein: targets.protein, carbs: targets.carbs, fat: targets.fat } } : {}),
-      items: items.map(projectItem),
+      items: items.map(projectDish),
       totals: totalsOf(items),
     });
   };
@@ -1076,7 +1085,7 @@ export async function removeFoodItemForAgent(
   if (path.length > 1 || path.some((x) => !x)) return fail('INVALID_INPUT', 'component_path is one component id of the dish item_id (dishes have one level of parts)');
   const componentId = path[0] || '';
   const action = `mcp.remove_food_item:${fingerprint(componentId ? [date, slotId, itemId, componentId] : [date, slotId, itemId])}`;
-  return agentWrite<{ date: string; meal_slot_id: string; removed_item_id: string; dish_removed?: boolean; slot_totals: MacroTargets; day_consumed: MacroTargets; replayed: boolean }>(
+  return agentWrite<{ date: string; meal_slot_id: string; removed_item_id: string; dish_removed?: boolean; dish?: ProjectedDish; slot_totals: MacroTargets; day_consumed: MacroTargets; replayed: boolean }>(
     traineeId,
     ctx,
     now,
@@ -1084,15 +1093,21 @@ export async function removeFoodItemForAgent(
       key: input.idempotency_key,
       action,
       date,
-      replay: (t) => ({
-        ok: true,
-        date,
-        meal_slot_id: slotId,
-        removed_item_id: componentId || itemId,
-        slot_totals: totalsOf(t.logs?.[date]?.meals?.[slotId]?.items || []),
-        day_consumed: dayTotalsAll(t.logs?.[date]),
-        replayed: true,
-      }),
+      replay: (t) => {
+        const items = t.logs?.[date]?.meals?.[slotId]?.items || [];
+        const dish = componentId ? items.find((i) => i.id === itemId) : undefined;
+        return {
+          ok: true,
+          date,
+          meal_slot_id: slotId,
+          removed_item_id: componentId || itemId,
+          ...(componentId ? { dish_removed: !dish } : {}),
+          ...(dish ? { dish: projectDish(dish) } : {}),
+          slot_totals: totalsOf(items),
+          day_consumed: dayTotalsAll(t.logs?.[date]),
+          replayed: true,
+        };
+      },
       apply: (t) => {
         const day = t.logs?.[date];
         const meal = day?.meals?.[slotId];
@@ -1105,11 +1120,13 @@ export async function removeFoodItemForAgent(
         if ('block' in gate) return gate.block;
         let nextItems = meal.items.filter((i) => i.id !== itemId);
         let dishRemoved: boolean | undefined;
+        let dishAfter: LoggedFoodItem | undefined;
         if (comp) {
           const res = removeComponentFromDish(meal.items, itemId, componentId);
           if (!res.ok) return dishEditFail(res.error, res.id);
           nextItems = clampLoggedItems(res.items);
           dishRemoved = res.dishRemoved;
+          dishAfter = nextItems.find((i) => i.id === itemId);
         }
         const { history } = appendMealHistoryEntry(meal, nextItems, {
           kind: comp && !dishRemoved ? 'manual_edit' : 'manual_remove',
@@ -1132,6 +1149,7 @@ export async function removeFoodItemForAgent(
             meal_slot_id: slotId,
             removed_item_id: comp ? componentId : itemId,
             ...(dishRemoved !== undefined ? { dish_removed: dishRemoved } : {}),
+            ...(dishAfter ? { dish: projectDish(dishAfter) } : {}),
             slot_totals: totalsOf(nextItems),
             day_consumed: dayTotalsAll(nextDay),
             replayed: false,
