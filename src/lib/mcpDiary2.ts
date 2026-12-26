@@ -20,6 +20,7 @@ import {
   rangeWindow,
   NO_DAYS,
   MAX_KCAL_PER_ITEM,
+  projectDish,
   projectItem,
   r1,
   safeText,
@@ -602,16 +603,12 @@ export async function exportMealsForAgent(traineeId: string, input: { from: stri
   const loaded = await loadForRead(traineeId, ctx, now, 'diary:read', rangeWindow(input.from, input.to));
   if (!loaded.ok) return loaded;
   const t = loaded.t;
-  const proj = (it: LoggedFoodItem): Record<string, unknown> => ({
-    ...projectItem(it),
-    ...(it.components?.length ? { components: it.components.slice(0, 30).map(proj) } : {}),
-  });
   const days = Array.from({ length: span }, (_, i) => {
     const date = addDays(input.from, i);
     const d = t.logs?.[date];
     const meals = Object.values(d?.meals || {})
       .filter((m) => Array.isArray(m?.items) && m.items.length > 0)
-      .map((m) => ({ slot_id: m.mealSlotId, ...(m.mealTime ? { meal_time: safeText(m.mealTime, 5) } : {}), items: m.items.map(proj), totals: totalsOf(m.items) }));
+      .map((m) => ({ slot_id: m.mealSlotId, ...(m.mealTime ? { meal_time: safeText(m.mealTime, 5) } : {}), items: m.items.map(projectDish), totals: totalsOf(m.items) }));
     return { date, consumed: dayTotalsAll(d), meals };
   }).filter((d) => d.meals.length > 0);
   return { ok: true as const, from: input.from, to: input.to, days };

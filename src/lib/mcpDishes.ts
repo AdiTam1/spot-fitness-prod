@@ -4,7 +4,7 @@
  * one meal-history entry. The item-list logic is the app's own (src/lib/compositeDishes.ts), not a second copy.
  */
 import type { AgentCallContext } from '@/lib/mcpGuard';
-import { agentWrite, dayTotalsAll, dishEditFail, fail, fingerprint, projectItem, safeText, totalsOf } from '@/lib/mcpDiary';
+import { agentWrite, dayTotalsAll, dishEditFail, fail, fingerprint, projectDish, projectItem, safeText, totalsOf } from '@/lib/mcpDiary';
 import { israelDateKey } from '@/lib/mcpWater';
 import { AGENT_DEVICE_ID, appendMealHistoryEntry, dismissCoachMealAlerts } from '@/lib/mealHistory';
 import { acknowledgeCoachEdits, coachEditGate, unseenCoachEdits } from '@/lib/mcpCoachEdits';
@@ -13,15 +13,6 @@ import { groupSelectedInMeal, ungroupDishInMeal, type DishEditResult } from '@/l
 import type { DailyLog, LoggedFoodItem, LoggedMealEntry, MacroTargets, TraineeProfile } from '@/types/nutrition';
 
 export const MAX_GROUP_ITEMS = 20;
-
-/** A dish with its component ids, so the agent can edit a part next (update_food_item component_path). */
-export function projectDish(it: LoggedFoodItem) {
-  return {
-    ...projectItem(it),
-    ...(it.components?.length ? { components: it.components.slice(0, 30).map(projectItem) } : {}),
-  };
-}
-
 
 type DishWriteResult = {
   date: string;

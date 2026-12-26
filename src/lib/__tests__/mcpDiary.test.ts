@@ -1186,6 +1186,61 @@ describe('MCP / app parity round (docs/MCP_UI_PARITY_SPEC.md)', () => {
     assert.equal((await store.getSingleTraineeFromServer(traineeId))!.logs[back(1)].meals['slot-l'].items.length, 0);
   });
 
+  it('C3: only the cooking oil comes out of a stuffed pepper: ids from get_day, other parts untouched, restorable', async () => {
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, agentTokens: [] }));
+    const D = await newToken('full_access');
+    T = D;
+    const date = back(1);
+    const mk = (id: string, name: string, grams: number, c: number, p: number, cb: number, f: number) => ({ id, name, unitLabel: 'גרם', quantity: grams, grams, macros: { calories: c, protein: p, carbs: cb, fat: f }, source: 'ai-text' as const });
+    const parts = [mk('p-pep', 'פלפל', 150, 40, 1.5, 9, 0.3), mk('p-meat', 'בשר טחון', 80, 180, 16, 0, 12.5), mk('p-oil', 'שמן בישול', 10, 88, 0, 0, 10), mk('p-rice', 'אורז', 60, 78, 1.6, 17, 0.2)];
+    await store.updateTraineeAtomic(traineeId, (t) => ({
+      ...t,
+      logs: { ...t.logs, [date]: { ...t.logs[date], meals: { 'slot-l': { mealSlotId: 'slot-l', updatedAt: '', items: [{ ...mk('d-pep', 'פלפל ממולא', 300, 386, 19.1, 26, 23), components: parts }, mk('i-salad', 'סלט', 100, 20, 1, 4, 0)] } } } },
+    }) as typeof t);
+    const stored = async () => (await store.getSingleTraineeFromServer(traineeId))!.logs[date].meals['slot-l'];
+    // any earlier recorded change gives the meal a snapshot that still has the oil
+    assert.equal((await call(D.token, 'update_food_item', { date, meal_slot_id: 'slot-l', item_id: 'i-salad', name: 'סלט ירקות', idempotency_key: key() })).isError, false);
+    const before = await stored();
+
+    const day = await call(D.token, 'get_day', { date });
+    const dish = day.data!.slots.find((s: any) => s.slot_id === 'slot-l').items[0];
+    const oil = dish.components.find((c: any) => c.name === 'שמן בישול');
+    assert.equal(oil.id, 'p-oil', 'get_day gives the part id');
+
+    const args = { date, meal_slot_id: 'slot-l', item_id: dish.id, component_path: [oil.id], idempotency_key: key() };
+    const rm = await call(D.token, 'remove_food_item', args);
+    assert.equal(rm.isError, false, rm.raw);
+    assert.equal(rm.data!.dish.grams, 290);
+    assert.equal(rm.data!.dish.calories, 298);
+    assert.equal(rm.data!.dish.components.length, 3);
+    assert.equal(rm.data!.slot_totals.calories, 318);
+    assert.equal(rm.data!.day_consumed.calories, 318);
+
+    const after = await stored();
+    assert.deepEqual(after.items[0].components, before.items[0].components!.filter((c) => c.id !== 'p-oil'), 'other parts untouched');
+    assert.deepEqual(after.items[1], before.items[1], 'other items untouched');
+    assert.match(after.history![0].summary, /שמן בישול/);
+
+    const again = await call(D.token, 'remove_food_item', args);
+    assert.equal(again.data!.replayed, true);
+    assert.equal(again.data!.dish_removed, false);
+    assert.equal(again.data!.dish.components.length, 3);
+    assert.equal((await stored()).history!.length, after.history!.length, 'a retry writes nothing');
+    assert.match((await call(D.token, 'remove_food_item', { ...args, component_path: ['p-rice'] })).text, /IDEMPOTENCY_CONFLICT/);
+
+    const R1 = await newToken('diary_read');
+    assert.equal((await call(R1.token, 'remove_food_item', { ...args, component_path: ['p-rice'], idempotency_key: key() })).isError, true, 'read-only token');
+
+    const hist = await call(D.token, 'get_meal_history', { date, meal_slot_id: 'slot-l' });
+    const events = hist.data!.events as any[];
+    assert.equal(events.length, 2, hist.raw);
+    const back1 = await call(D.token, 'restore_meal_history', { date, meal_slot_id: 'slot-l', history_entry_id: events[1].id, idempotency_key: key() });
+    assert.equal(back1.isError, false, back1.raw);
+    const restored = await stored();
+    assert.deepEqual(restored.items[0].components!.map((c) => c.id), ['p-pep', 'p-meat', 'p-oil', 'p-rice'], 'restore brings the oil back');
+    assert.equal(restored.items[0].macros.calories, 386);
+  });
+
   it('C4: upsert_saved_meal saves logged items (as a dish or a pot), edits it; delete_saved_meal; the cap refuses', async () => {
     // its own token: the MCP route allows 30 calls a minute per token
     await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, agentTokens: [] }));

@@ -281,7 +281,7 @@ function registerDiaryTools(
       'get_day',
       {
         title: 'Get one day of the diary',
-        description: `Read ONE day of the user's diary: meals per slot (with item ids), water, weight, sleep, steps, workout, consumed totals and daily targets, plus the meal slots (slot_id) every food-logging tool needs. Use it before logging or editing food. Not for several days: totals per day -> get_range_summary; every item over several days -> export_meals. ${DATA_NOTE}`,
+        description: `Read ONE day of the user's diary: meals per slot (with item ids; a dish also lists its parts, with their ids, in components), water, weight, sleep, steps, workout, consumed totals and daily targets, plus the meal slots (slot_id) every food-logging tool needs. Use it before logging or editing food. Not for several days: totals per day -> get_range_summary; every item over several days -> export_meals. ${DATA_NOTE}`,
         inputSchema: { date: z.string().optional().describe(DATE_DESC) },
         annotations: readOnly,
       },
@@ -573,11 +573,11 @@ function registerDiaryTools(
       'remove_food_item',
       {
         title: 'Remove a food item from a meal',
-        description: 'Remove one item (by item_id from get_day) from a meal, or one part of a dish (item_id = the dish, component_path = [the part id]; the dish is re-summed, and removing its last part removes it). To change grams or values use update_food_item instead. To keep a part but take it out of its dish, use ungroup_food_item. Confirm with the user first. The removal stays in the meal history, so the user can restore it in the app.',
+        description: 'Remove one item (by item_id from get_day) from a meal, or ONE PART of a dish, e.g. only the cooking oil of a stuffed pepper: item_id = the dish, component_path = [the part id from the dish\'s components in get_day]. The other parts stay exactly as they are, the dish, meal and day are re-summed, and the answer returns the dish; removing its last part removes the dish. Without component_path the WHOLE dish is removed. Do not use correct_meal_analysis for this: it re-analyses the meal. To change grams or values use update_food_item instead. To keep a part but take it out of its dish, use ungroup_food_item. Confirm with the user first. The removal stays in the meal history, so the user can restore it in the app.',
         inputSchema: {
           meal_slot_id: z.string().min(1).max(60),
           item_id: z.string().min(1).max(80),
-          component_path: z.array(z.string().max(80)).max(1).optional().describe('One component id of the dish item_id, to remove only that part'),
+          component_path: z.array(z.string().max(80)).max(1).optional().describe('One component id of the dish item_id (get_day items[].components[].id), to remove only that part'),
           idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC), old_date_confirm_token: OLD_DATE_TOKEN,
           date: z.string().optional().describe(DATE_DESC),
           coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error'),
@@ -587,7 +587,7 @@ function registerDiaryTools(
       async (args) =>
         guarded('remove_food_item', deps, async () =>
           asToolResult('remove_food_item', await removeFoodItemForAgent(traineeId, args, withOldDate(ctx, args)), deps, (r) =>
-            r.replayed ? 'Already removed.' : `Removed. Meal total: ${(r.slot_totals as { calories: number }).calories} kcal.`
+            r.replayed ? 'Already removed.' : `Removed${r.dish ? ' one part, the dish keeps the others' : ''}. Meal total: ${(r.slot_totals as { calories: number }).calories} kcal.`
           )
         )
     );
@@ -737,7 +737,7 @@ function registerDiaryTools(
       {
         title: 'Edit an existing food item (or a component inside a group)',
         description:
-          'Change an item of a meal: name, grams, calories, protein, carbs, fat, item_time. Changing grams alone scales the macros proportionally (and every component of a group). Explicit calories/protein/carbs/fat override. To edit a part of a group give component_path (component ids from the top-level item down; ids are in get_day items/components). Editing a component re-sums its parent group. Use this, not remove_food_item + add_food_item, to fix an item. Confirm the change with the user first. Every edit is in the meal history and can be restored.',
+          'Change an item of a meal: name, grams, calories, protein, carbs, fat, item_time. Changing grams alone scales the macros proportionally (and every component of a group). Explicit calories/protein/carbs/fat override. To edit a part of a group give component_path (component ids from the top-level item down; ids are in get_day items/components). Editing a component re-sums its parent group. Use this, not remove_food_item + add_food_item, to fix an item. To take an item or a part out (0 grams) use remove_food_item. Confirm the change with the user first. Every edit is in the meal history and can be restored.',
         inputSchema: {
           meal_slot_id: z.string().min(1).max(60),
           item_id: z.string().min(1).max(80),
