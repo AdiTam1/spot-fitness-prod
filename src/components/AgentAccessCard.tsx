@@ -6,11 +6,12 @@
  * The raw token exists only in component state while the creation sheet shows it once; it is never stored,
  * logged, or put in the URL, and it is cleared when the sheet closes.
  */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Bot, Check, Copy, Loader2, Plug, ShieldAlert, Trash2 } from 'lucide-react';
 import { Switch } from '@mantine/core';
 import { Sheet } from './ui/Sheet';
 import { broadestAgentPreset, buildAgentConnectionPrompt, type AgentPromptLang } from '@/lib/agentPrompt';
+import { AGENT_GUIDE_BODY, AGENT_GUIDE_TITLE, AGENT_GUIDE_VERSION } from '@/lib/agentGuide';
 
 interface AgentTokenView {
   id: string;
@@ -136,7 +137,19 @@ function LangToggle({ lang, onChange }: { lang: AgentPromptLang; onChange: (l: A
 const TOKEN_COPY_CONFIRM =
   'לפני ההעתקה: אסור להדביק את הטוקן בצ׳אט עם הסוכן (Claude, ChatGPT, Instinct או כל סוכן אחר).\nמדביקים אותו רק בשדה הסוד בהגדרות החיבור של הסוכן.\n\nאני מאשר/ת, להעתיק?';
 
-export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: boolean }) {
+interface AgentAccessCardProps {
+  isCoachPreview?: boolean;
+  /** Set when a connected agent has an older connection prompt. */
+  guideNoticeVersion?: number;
+  onGuideCopied?: (version: number) => void;
+  /** Opened from the notice: bring the instructions into view once the card has loaded. */
+  focused?: boolean;
+  onFocused?: () => void;
+}
+
+export function AgentAccessCard({ isCoachPreview = false, guideNoticeVersion, onGuideCopied, focused = false, onFocused }: AgentAccessCardProps) {
+  const guideRef = useRef<HTMLDivElement>(null);
+  const [guideJustCopied, setGuideJustCopied] = useState(false);
   const [state, setState] = useState<'loading' | 'hidden' | 'ready'>('loading');
   const [data, setData] = useState<ListResponse | null>(null);
   const [busy, setBusy] = useState(false);
@@ -173,6 +186,16 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
   useEffect(() => {
     if (!isCoachPreview) void load();
   }, [isCoachPreview, load]);
+
+  useEffect(() => {
+    if (!focused || state !== 'ready') return;
+    // after the notifications sheet has closed and given the focus back
+    const id = window.setTimeout(() => {
+      guideRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      onFocused?.();
+    }, 350);
+    return () => window.clearTimeout(id);
+  }, [focused, state, onFocused]);
 
   if (isCoachPreview || state !== 'ready' || !data) return null;
 
@@ -226,6 +249,7 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
         password,
         acknowledgedNoPaste: ack,
         promptSentToAgent: promptSent,
+        guideVersion: AGENT_GUIDE_VERSION,
         ...(expiry ? { expiresInDays: Number(expiry) } : {}),
       });
       setPassword(''); // never keep the password longer than the request
@@ -303,17 +327,30 @@ export function AgentAccessCard({ isCoachPreview = false }: { isCoachPreview?: b
 
       {error && <div role="alert" style={{ fontSize: 13, color: 'var(--danger, #e5484d)', marginBottom: 10 }}>{error}</div>}
 
-      <div style={{ background: 'var(--bg-surface-2)', padding: '10px 12px', borderRadius: 20, marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div ref={guideRef} style={{ background: 'var(--bg-surface-2)', padding: '10px 12px', borderRadius: 20, marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 8, border: guideNoticeVersion ? '1px solid var(--accent)' : '1px solid transparent' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
           <div style={{ fontSize: 14, fontWeight: 700 }}>הוראות חיבור לסוכן</div>
           <LangToggle lang={lang} onChange={setLang} />
         </div>
+        {guideNoticeVersion ? (
+          <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+            <b>{AGENT_GUIDE_TITLE}</b>
+            <div>{AGENT_GUIDE_BODY}{activeCount > 1 ? ' שלח אותן לכל אחד מהסוכנים.' : ''} אין צורך בטוקן חדש.</div>
+          </div>
+        ) : guideJustCopied ? (
+          <div role="status" style={{ fontSize: 13, lineHeight: 1.5 }}>ההוראות המעודכנות הועתקו. עכשיו הדבק אותן בשיחה עם הסוכן.</div>
+        ) : null}
         <div style={{ fontSize: 12, color: 'var(--text-2)', lineHeight: 1.5 }}>
           אפשר להעתיק בכל זמן ולשלוח לסוכן. ההוראות לא כוללות טוקן. את הטוקן עצמו אי אפשר להעתיק אחרי יצירתו (הוא נשמר רק כהצפנה חד-כיוונית); אם אבד, נתק את הסוכן וצור טוקן חדש.
         </div>
         {/* The prompt must describe what the connected agents can really do (it used to always say "water only"). */}
         <div style={{ fontSize: 12, color: 'var(--text-2)' }}>ההוראות מתאימות להרשאה: {PRESET_LABELS[cardPreset]}</div>
-        <div><CopyButton text={buildAgentConnectionPrompt(data.serverUrl, lang, cardPreset)} label="העתק הוראות לסוכן" /></div>
+        <div><CopyButton text={buildAgentConnectionPrompt(data.serverUrl, lang, cardPreset)} label="העתק הוראות לסוכן" onCopied={() => {
+          if (!guideNoticeVersion) return;
+          setGuideJustCopied(true);
+          // the version of the text this app really copied, which can be older than the server's
+          onGuideCopied?.(AGENT_GUIDE_VERSION);
+        }} /></div>
       </div>
 
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>

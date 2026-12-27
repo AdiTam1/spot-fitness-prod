@@ -1,3 +1,4 @@
+import { agentGuideNoticeFor, markAgentGuideSeen } from '@/lib/agentTokens';
 import { parseCatalogRefField, parseInedibleField, parsePrepFields, parseVariantField } from '@/lib/prepState';
 import { NextRequest, NextResponse } from 'next/server';
 import { waitUntil } from '@vercel/functions';
@@ -1162,7 +1163,11 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
       }
     }
 
-    const sanitizedFull = sanitizeTraineeForClient(myProfile);
+    const guideNotice = agentGuideNoticeFor(myProfile);
+    const sanitizedFull: TraineeProfile = {
+      ...sanitizeTraineeForClient(myProfile),
+      ...(guideNotice ? { agentGuideNotice: guideNotice } : {}),
+    };
     const totalLogEntries = Object.values(sanitizedFull.logs || {});
     let clientProfile = sanitizedFull;
     let olderLogsInfo = {
@@ -2758,9 +2763,14 @@ async function handleDataPost(
           }
         }
 
+        const nextAgentTokens =
+          body.agentGuideVersion !== undefined ? markAgentGuideSeen(t.agentTokens, body.agentGuideVersion) : t.agentTokens;
+        if (nextAgentTokens !== t.agentTokens) changed = true;
+
         if (!changed) return null;
         return {
           ...t,
+          ...(nextAgentTokens ? { agentTokens: nextAgentTokens } : {}),
           pushHistory: nextPushHistory,
           coachMealAlerts: nextAlerts,
           logs: nextLogs,

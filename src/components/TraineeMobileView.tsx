@@ -549,6 +549,7 @@ export function TraineeMobileView({
     trainee.logs,
     loadOldDay,
   ]);
+  const [focusAgentCard, setFocusAgentCard] = useState(false);
   const [notificationsSheetOpen, setNotificationsSheetOpen] = useState(false);
   const lastHeaderBellNonceRef = useRef(0);
   useEffect(() => {
@@ -3883,6 +3884,17 @@ export function TraineeMobileView({
           >
             <TraineeProfileView
               trainee={trainee}
+              focusAgentCard={focusAgentCard}
+              onAgentCardFocused={() => setFocusAgentCard(false)}
+              onAgentGuideCopied={(version) => void onMarkSingleNotificationRead?.({
+                id: `agent-guide:${version}`,
+                kind: 'agent_guide',
+                title: '',
+                body: '',
+                timestampIso: '',
+                unread: true,
+                agentGuideVersion: version,
+              })}
               todayIso={todayIso}
               isCoachPreview={isCoachPreview}
               onRenameProfile={
@@ -4154,7 +4166,8 @@ export function TraineeMobileView({
           setActiveMealSlot(fallbackSlot);
           setDrawerTab('saved-meals');
         }}
-        onOpenSection={async (section, rawDate) => {
+        onOpenSection={async (section, rawDate, focus) => {
+          setFocusAgentCard(focus === 'agents');
           // a plan change that starts later opens today: the journal does not show future days
           const date = rawDate && rawDate > todayIso ? todayIso : rawDate;
           if (date && date !== todayIso && !latestTraineeRef.current.logs[date] && onLoadSpecificDate) {

@@ -59,6 +59,10 @@ interface TraineeProfileViewProps {
   trainee: TraineeProfile;
   todayIso: string;
   isCoachPreview?: boolean;
+  /** Opened from the "new agent instructions" notice: scroll to the agents card. */
+  focusAgentCard?: boolean;
+  onAgentCardFocused?: () => void;
+  onAgentGuideCopied?: (version: number) => void;
   onRenameProfile: (name: string) => Promise<{ error?: string }>;
   onOpenMealFromHistory: (date: string, mealSlotId: string) => void;
   onOpenOnboarding?: () => void;
@@ -83,6 +87,9 @@ export function TraineeProfileView({
   trainee,
   todayIso,
   isCoachPreview = false,
+  focusAgentCard = false,
+  onAgentCardFocused,
+  onAgentGuideCopied,
   onRenameProfile,
   onOpenMealFromHistory,
   onOpenOnboarding,
@@ -1277,7 +1284,13 @@ export function TraineeProfileView({
       </div>
 
       {/* חיבור סוכנים (MCP): מוסתר אם הפיצ'ר כבוי בשרת */}
-      <AgentAccessCard isCoachPreview={isCoachPreview} />
+      <AgentAccessCard
+        isCoachPreview={isCoachPreview}
+        guideNoticeVersion={trainee.agentGuideNotice?.version}
+        onGuideCopied={onAgentGuideCopied}
+        focused={focusAgentCard}
+        onFocused={onAgentCardFocused}
+      />
 
       {/* 3.5 התאמת קיצורי דרך בכרטיסי הארוחה (עד 2 לבחירה) */}
       {onUpdateMealShortcuts && (

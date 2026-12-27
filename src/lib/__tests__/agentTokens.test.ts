@@ -400,3 +400,47 @@ describe('agent connection prompt: short, and asks only when the request is uncl
     assert.match(he, /בקשה ברורה \("אכלתי 200 גרם אורז"\): חפש בלי לשאול/);
   });
 });
+
+describe('notice about updated agent instructions (src/lib/agentGuide.ts)', () => {
+  it('only for a working agent that writes to the diary and has an older prompt', async () => {
+    const { AGENT_GUIDE_VERSION } = await import('../agentGuide');
+    const tk = (extra: Record<string, unknown> = {}) => ({ id: 'a', name: 'x', hash: 'h', scopes: ['diary:write'], preset: 'food_diary', sv: 1, createdAt: '', ...extra }) as never;
+    const notice = (tokens: never[], extra = {}) => lib.agentGuideNoticeFor({ agentTokens: tokens, sessionVersion: 1, ...extra });
+    process.env.MCP_AGENT_TOKENS_ENABLED = 'true';
+    assert.equal(notice([tk()])!.version, AGENT_GUIDE_VERSION);
+    assert.equal(notice([]), undefined);
+    assert.equal(notice([tk({ guideVersion: AGENT_GUIDE_VERSION })]), undefined);
+    assert.equal(notice([tk({ scopes: ['water:write'] })]), undefined, 'nothing new for a water-only agent');
+    assert.equal(notice([tk({ revokedAt: 'x' })]), undefined);
+    assert.equal(notice([tk({ expiresAt: '2020-01-01T00:00:00.000Z' })]), undefined);
+    assert.equal(notice([tk({ sv: 2 })]), undefined);
+    assert.equal(notice([tk()], { agentAccessDisabled: true }), undefined);
+    const seen = lib.markAgentGuideSeen([tk()], 999)!;
+    assert.equal(seen[0].guideVersion, AGENT_GUIDE_VERSION, 'never above the version the server knows');
+    assert.equal(lib.markAgentGuideSeen(seen, 1), seen, 'never goes back');
+  });
+
+  it('reaches the trainee\'s own sync, goes away once marked, and marks nothing else', async () => {
+    const store = await import('../serverStore');
+    const { AGENT_GUIDE_VERSION } = await import('../agentGuide');
+    process.env.MCP_AGENT_TOKENS_ENABLED = 'true';
+    const push = { id: 'p1', title: 't', body: 'b', sentAt: '2026-12-20T10:00:00.000Z' };
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, agentAccessDisabled: false, agentTokens: [], pushHistory: [push] }) as never);
+    const made = await lib.createAgentToken(traineeId, { name: 'Old', preset: 'food_diary' });
+    assert.ok(made.ok);
+    const boot = async () => (await (await data.GET(mk('/api/data', 'GET', { cookie }))).json()).trainees[0];
+    let me = await boot();
+    assert.equal(me.agentGuideNotice.version, AGENT_GUIDE_VERSION);
+    assert.equal(me.agentTokens, undefined, 'the tokens themselves never leave the server');
+    const mark = await data.POST(mk('/api/data', 'POST', { cookie }, { action: 'mark-notifications-read', agentGuideVersion: AGENT_GUIDE_VERSION, pushHistoryIds: [] }));
+    assert.equal(mark.status, 200);
+    me = await boot();
+    assert.equal(me.agentGuideNotice, undefined);
+    assert.equal(me.pushHistory[0].readAt, undefined, 'the other notifications stay unread');
+    const entry = (await store.getSingleTraineeFromServer(traineeId))!.agentTokens![0];
+    assert.ok(entry.hash && !entry.revokedAt, 'the agent stays connected');
+    const fresh = await lib.createAgentToken(traineeId, { name: 'New', preset: 'food_diary', guideVersion: AGENT_GUIDE_VERSION });
+    assert.ok(fresh.ok);
+    assert.equal((await boot()).agentGuideNotice, undefined, 'an agent connected with the current prompt gets no notice');
+  });
+});

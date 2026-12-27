@@ -12,6 +12,7 @@
 import crypto from 'node:crypto';
 import { getSingleTraineeFromServer, updateTraineeAtomic } from '@/lib/serverStore';
 import { isSupabaseConfigured, loadTraineeAgentAuthFromSupabase } from '@/lib/supabase';
+import { AGENT_GUIDE_UPDATED_AT, AGENT_GUIDE_VERSION, guideVersionFrom } from '@/lib/agentGuide';
 import type { AgentPreset, AgentScope, AgentTokenEntry, TraineeProfile } from '@/types/nutrition';
 
 export const AGENT_TOKEN_PREFIX = 'spot_pat_';
@@ -138,7 +139,7 @@ export type CreateAgentTokenResult =
 
 export async function createAgentToken(
   traineeId: string,
-  input: { name: string; preset: AgentPreset; expiresInDays?: number },
+  input: { name: string; preset: AgentPreset; expiresInDays?: number; guideVersion?: unknown },
   now = new Date()
 ): Promise<CreateAgentTokenResult> {
   const name = sanitizeAgentName(input.name);
@@ -158,6 +159,7 @@ export async function createAgentToken(
     preset: input.preset,
     sv: 1, // replaced with the trainee's real sessionVersion inside the transaction
     createdAt: now.toISOString(),
+    guideVersion: guideVersionFrom(input.guideVersion),
     ...(days ? { expiresAt: new Date(now.getTime() + days * 86400000).toISOString() } : {}),
   };
 
@@ -221,6 +223,26 @@ export async function setAgentAccessDisabled(traineeId: string, disabled: boolea
     (t.agentAccessDisabled === true) === disabled ? t : { ...t, agentAccessDisabled: disabled }
   );
   return Boolean(prev);
+}
+
+type GuideHolder = Pick<TraineeProfile, 'agentTokens' | 'agentAccessDisabled' | 'sessionVersion'>;
+
+/** Set when a working agent that may write to the diary still has an older connection prompt. */
+export function agentGuideNoticeFor(t: GuideHolder, now = Date.now()): TraineeProfile['agentGuideNotice'] {
+  if (!agentTokensEnabled() || t.agentAccessDisabled === true) return undefined;
+  const sv = sessionVersionOf(t);
+  const stale = (t.agentTokens || []).some(
+    (e) => entryIsLive(e, now) && e.sv === sv && e.scopes.includes('diary:write') && (e.guideVersion ?? 1) < AGENT_GUIDE_VERSION
+  );
+  return stale ? { version: AGENT_GUIDE_VERSION, at: AGENT_GUIDE_UPDATED_AT } : undefined;
+}
+
+/** The user copied (or dismissed) prompt `version`: same array back when nothing changes. */
+export function markAgentGuideSeen(tokens: TraineeProfile['agentTokens'], version: unknown): TraineeProfile['agentTokens'] {
+  const v = guideVersionFrom(version);
+  return tokens?.some((e) => (e.guideVersion ?? 1) < v)
+    ? tokens.map((e) => ((e.guideVersion ?? 1) < v ? { ...e, guideVersion: v } : e))
+    : tokens;
 }
 
 /** What the UI may see: never the hash. */

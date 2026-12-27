@@ -124,6 +124,7 @@ export function sanitizeTraineeForClient(
     agentTokens: _ignoredAgentTokens,
     agentAccessDisabled: _ignoredAgentAccess,
     agentUploads: _ignoredAgentUploads,
+    agentGuideNotice: _ignoredAgentGuideNotice, // derived for the trainee's own sync only
     ...publicFields
   } = trainee;
   return {

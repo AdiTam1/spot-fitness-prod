@@ -138,3 +138,9 @@ Worker (Dockerfile.worker, Hetzner) ──► same DB + R2 (scrapers, catalog im
 - A cut is two saves in a fixed order: the target first, then the source (`handleCompleteMealMove`). While the target waits in the offline outbox the source is left alone. Any failure leaves the food in both meals, never in none. Between trainees a cut is pasted as a copy.
 - MCP: `copy_food_items` / `move_food_items` (`src/lib/mcpClipboard.ts`) use the same rules without a clipboard; a move is one atomic write. See docs/specs/DISH_GROUPING_SPEC.md C6.
 - UI: `useMealCardClipboard.tsx` (journal cards of trainee and coach), `AddMealDrawer` (draft edits), `CoachSavedMealsPanel` (library of another trainee).
+
+## 16. Updated agent instructions notice
+- The prompt a user pasted to their agent does not update itself. `src/lib/agentGuide.ts` holds its version; each agent token stores the version its user has (`guideVersion`).
+- When a working token with `diary:write` is behind, the trainee's own sync carries a derived `agentGuideNotice` (`agentGuideNoticeFor`): one item in the bell and a highlighted "חיבור סוכנים" card. No push, no extra request, nothing for users without an agent, never sent to coaches.
+- It goes away when the instructions are copied or the item is marked as read (`mark-notifications-read` with `agentGuideVersion`). Opening it is not enough.
+- To announce new abilities: change `agentPrompt.ts`, then bump the version, date and text in `agentGuide.ts`.

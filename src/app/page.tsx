@@ -4087,6 +4087,7 @@ export default function HomePage() {
     const prevTrainees = traineesRef.current;
     const prevOlder = olderUnreadChatAlerts;
     const localIso = new Date().toISOString();
+    const guideVersion = prevTrainees.find((t) => t.id === actor.id)?.agentGuideNotice?.version;
 
     const applyReadAll = (list: TraineeProfile[]): TraineeProfile[] =>
       list.map((t) => {
@@ -4144,6 +4145,7 @@ export default function HomePage() {
           savedMeals: nextSaved,
           coachMealAlerts: nextAlerts,
           pushHistory: nextPush,
+          agentGuideNotice: undefined,
         };
       });
 
@@ -4155,7 +4157,11 @@ export default function HomePage() {
       const res = await fetch('/api/data', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'mark-notifications-read', includeChats: true }),
+        body: JSON.stringify({
+          action: 'mark-notifications-read',
+          includeChats: true,
+          ...(guideVersion ? { agentGuideVersion: guideVersion } : {}),
+        }),
       });
       if (!res.ok) {
         traineesRef.current = prevTrainees;
@@ -4180,6 +4186,7 @@ export default function HomePage() {
       presetId?: string;
       date?: string;
       mealSlotId?: string;
+      agentGuideVersion?: number;
     }) => {
       const actor = currentUserRef.current;
       if (!actor || actor.role !== 'trainee' || coachPreviewTraineeIdRef.current) return;
@@ -4312,6 +4319,7 @@ export default function HomePage() {
             savedMeals: nextSaved,
             coachMealAlerts: nextAlerts,
             pushHistory: nextPush,
+            ...(item.agentGuideVersion ? { agentGuideNotice: undefined } : {}),
           };
         });
 
@@ -4336,6 +4344,8 @@ export default function HomePage() {
             ...(resolvedChatKey ? { chatKeys: [resolvedChatKey] } : {}),
             ...(item.sourceAlertId ? { alertIds: [item.sourceAlertId] } : {}),
             ...(item.mealEditKey ? { mealEdits: [item.mealEditKey] } : {}),
+            // the empty id list keeps the call scoped: without any scope it would mark everything as read
+            ...(item.agentGuideVersion ? { agentGuideVersion: item.agentGuideVersion, pushHistoryIds: [] } : {}),
           }),
         });
         if (!res.ok) {
