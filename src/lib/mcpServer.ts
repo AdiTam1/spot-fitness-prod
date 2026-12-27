@@ -948,7 +948,7 @@ function registerAiMediaTools(
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },
-      async (a) => guarded('correct_meal_analysis', deps, async () => asToolResult('correct_meal_analysis', await correctMealAnalysisForAgent(traineeId, a, ctx), deps, (r) => `${(r.items as unknown[]).length} items in the corrected proposal. ${r.note}`))
+      async (a) => guarded('correct_meal_analysis', deps, async () => asToolResult('correct_meal_analysis', await correctMealAnalysisForAgent(traineeId, a, ctx), deps, (r) => `${(r.items as unknown[]).length} items in the corrected proposal. ${r.routing_hint ? `${(r.routing_hint as { message: string }).message} ` : ''}${r.note}`))
     );
     if (scopes.includes('foods:read')) {
       server.registerTool(

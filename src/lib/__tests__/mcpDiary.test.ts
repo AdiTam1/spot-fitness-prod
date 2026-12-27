@@ -619,6 +619,52 @@ describe('editing, history, cardio, steps, body, export', () => {
     assert.equal(t!.logs[today()].meals['slot-l'].history![0].kind, 'manual_edit');
   });
 
+  it('update_food_item keeps the stored amount label in step with the grams (the diary row prints it)', async () => {
+    const date = today();
+    const mk = (id: string, name: string, unitLabel: string, grams: number, c: number, p: number, cb: number, f: number) => ({ id, name, unitLabel, quantity: 1, grams, macros: { calories: c, protein: p, carbs: cb, fat: f }, source: 'manual' as const });
+    const toast = {
+      ...mk('g-toast', 'טוסט חלה', 'מנה (305 גרם · 3 מרכיבים)', 305, 814, 35.4, 114.9, 23.5),
+      components: [
+        mk('t-bread', 'חלה', '200 גרם', 200, 560, 18, 104, 8),
+        mk('t-cheese', 'גבינה צהובה', '2 פרוסות (60 גרם)', 60, 210, 17, 1, 15.5),
+        mk('t-ketchup', 'קטשופ', 'גרם', 45, 44, 0.4, 9.9, 0),
+      ],
+    };
+    // A plate from a home pot: the plate weighs 200 g cooked, its pot ingredients are raw-relative (x2).
+    const pot = {
+      ...mk('g-pot', 'תבשיל', 'מנה מהסיר (200 גרם · מתוך 2000g)', 200, 300, 20, 20, 10),
+      recipeYieldGrams: 2000,
+      potCookedPerRawGram: 2,
+      components: [{ ...mk('p-raw', 'עדשים', '100 גרם (גלם יחסי)', 100, 300, 20, 20, 10), potIngredient: true }],
+    };
+    await store.updateTraineeAtomic(traineeId, (t) => {
+      const day = t.logs[date];
+      return { ...t, logs: { ...t.logs, [date]: { ...day, meals: { ...day.meals, 'slot-l': { mealSlotId: 'slot-l', items: [toast, pot], updatedAt: '' } } } } };
+    });
+    const items = async () => (await store.getSingleTraineeFromServer(traineeId))!.logs[date].meals['slot-l'].items;
+
+    const scaled = await call(F.token, 'update_food_item', { meal_slot_id: 'slot-l', item_id: 'g-toast', grams: 274, idempotency_key: key() });
+    assert.equal(scaled.isError, false, scaled.raw);
+    let g = (await items())[0];
+    assert.equal(g.macros.calories, 731);
+    assert.equal(g.unitLabel, 'מנה (274 גרם · 3 מרכיבים)');
+    assert.deepEqual(g.components!.map((c) => [c.grams, c.unitLabel]), [[179.7, '179.7 גרם'], [53.9, '53.9 גרם'], [40.4, 'גרם']]);
+
+    const comp = await call(F.token, 'update_food_item', { meal_slot_id: 'slot-l', item_id: 'g-toast', component_path: ['t-bread'], grams: 100, idempotency_key: key() });
+    assert.equal(comp.isError, false, comp.raw);
+    g = (await items())[0];
+    assert.equal(g.grams, 194.3);
+    assert.equal(g.unitLabel, 'מנה (194 גרם · 3 מרכיבים)');
+
+    const potEdit = await call(F.token, 'update_food_item', { meal_slot_id: 'slot-l', item_id: 'g-pot', component_path: ['p-raw'], grams: 150, idempotency_key: key() });
+    assert.equal(potEdit.isError, false, potEdit.raw);
+    const plate = (await items())[1];
+    assert.equal(plate.grams, 300, 'the plate keeps its cooked weight, not the raw sum');
+    assert.equal(plate.unitLabel, 'מנה מהסיר (300 גרם · מתוך 2000g)');
+    assert.equal(plate.components![0].unitLabel, '150 גרם (גלם יחסי)');
+    await seedGroup(); // the export test below reads this meal
+  });
+
   it('update_food_item edits calories/macros of a leaf, rejects impossible values and unknown ids', async () => {
     const add = await call(F.token, 'add_food_item', { meal_slot_id: 'slot-b', grams: 100, name: 'Edit me', per_100g: { calories: 100, protein: 10, carbs: 10, fat: 2 }, idempotency_key: key() });
     const id = add.data!.item_id as string;

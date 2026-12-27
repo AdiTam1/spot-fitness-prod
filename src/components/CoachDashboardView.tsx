@@ -144,7 +144,7 @@ import { AdminApkUploadPanel } from './AdminApkUploadPanel';
 import { AdminAppVersionsAndPushPanel } from './AdminAppVersionsAndPushPanel';
 import { AdminMonitoringPanel } from './AdminMonitoringPanel';
 import { buildTraineeAiContextLines } from '@/lib/aiTraineeContext';
-import { hasCompositeComponents, isAiInvolvedItem } from '@/lib/compositeDishes';
+import { displayAmountLabel, hasCompositeComponents, isAiInvolvedItem } from '@/lib/compositeDishes';
 import { aiValuesLabel, itemStateSummary } from '@/lib/prepState';
 import {
   collectDayConsumedItems,
@@ -8133,7 +8133,7 @@ export function CoachDashboardView({
                               )}
                               <span>{it.name}</span>{' '}
                               <span style={{ color: 'var(--text-muted)' }}>
-                                ({it.unitLabel})
+                                ({displayAmountLabel(it)})
                               </span>
                               {/* How the trainee's weight is counted: cooked/raw, with bones, skinless... */}
                               {itemStateSummary(it) && (
@@ -11591,7 +11591,7 @@ export function CoachDashboardView({
                         >
                           <Reply size={11} color="var(--accent)" />
                           <span>
-                            {it.name} ({it.unitLabel} · {it.macros.calories} קק״ל)
+                            {it.name} ({displayAmountLabel(it)} · {it.macros.calories} קק״ל)
                           </span>
                         </button>
                       );

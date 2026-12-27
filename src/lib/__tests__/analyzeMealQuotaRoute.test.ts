@@ -124,6 +124,26 @@ describe('/api/ai/analyze-meal quota flow', () => {
     assert.equal(after2.remainingHour, remainingBefore - 2);
   });
 
+  it('a correction while the AI is down changes a clear request and refuses an unclear one', async () => {
+    // Own user: the tests above spent the minute window.
+    ({ cookie, userId } = await registerTrainee('fallback1@test.local', '198.51.100.11'));
+    const mk = (id: string, name: string, grams: number, calories: number, components?: unknown[]) => ({
+      id, name, grams, quantity: 1, unitLabel: `${grams} גרם`, source: 'manual', macros: { calories, protein: 5, carbs: 10, fat: 3 }, ...(components ? { components } : {}),
+    });
+    const baseItems = [mk('t', 'טוסט', 300, 800, [mk('a', 'חלה', 240, 600), mk('b', 'גבינה', 60, 200)]), mk('s', 'סלט', 200, 60)];
+    const ok = await analyze.POST(analyzeReq({ mode: 'adjust-meal', baseItems, adjustmentPrompt: 'הטוסט היה 150 גרם' }));
+    assert.equal(ok.status, 200);
+    const items = (await ok.json()).items;
+    assert.equal(items[0].grams, 150);
+    assert.equal(items[0].macros.calories, 400);
+    assert.deepEqual(items[0].components.map((c: { grams: number }) => c.grams), [120, 30]);
+    assert.equal(items[1].aiEngine, undefined, 'an untouched item is not marked as AI');
+
+    const unclear = await analyze.POST(analyzeReq({ mode: 'adjust-meal', baseItems, adjustmentPrompt: 'היה גם 30 גרם טחינה' }));
+    assert.equal(unclear.status, 422);
+    assert.match((await unclear.json()).error, /הארוחה לא שונתה/);
+  });
+
   it('returns 429 from inside the pipeline when the hour budget is exhausted, without calling Gemini', async () => {
     // Fresh user so the minute window (spent by the tests above) is not what blocks.
     const other = await registerTrainee('quota2@test.local', '198.51.100.10');

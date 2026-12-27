@@ -11,6 +11,7 @@ import {
   SavedMealPreset,
   TraineeProfile,
 } from '@/types/nutrition';
+import { displayAmountLabel } from '@/lib/compositeDishes';
 
 export const MAX_CHAT_PHOTOS_PER_USER_PER_THREAD = 10;
 export const MAX_CHAT_MESSAGE_LENGTH = 1200;
@@ -452,7 +453,7 @@ export function buildQuotedTargetFromItem(
     ...(Number.isFinite(caloriesRaw) && caloriesRaw >= 0
       ? { calories: Math.round(caloriesRaw) }
       : {}),
-    ...(item.unitLabel ? { unitLabel: String(item.unitLabel).trim().slice(0, 40) } : {}),
+    ...(item.unitLabel ? { unitLabel: displayAmountLabel(item).slice(0, 40) } : {}),
   };
 }
 
