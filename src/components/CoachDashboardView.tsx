@@ -128,7 +128,8 @@ import { MealChatSection } from './chat/MealChatSection';
 import { MealChatComposer } from './chat/MealChatComposer';
 import { ImageLightbox } from './ui/ImageLightbox';
 import { QuickChipsAdminPanel } from './QuickChipsAdminPanel';
-import { CoachSavedMealsPanel } from './CoachSavedMealsPanel';
+import { CoachSavedMealsPanel, type SavedMealActionFn } from './CoachSavedMealsPanel';
+import { CARD_PRESS_STYLE, useMealCardClipboard, type CompleteMealMoveFn, type SaveMealFn } from './useMealCardClipboard';
 import { CustomFoodsLibraryPanel } from './CustomFoodsLibraryPanel';
 import type { CustomFoodsMutationResult } from './CustomFoodModal';
 import {
@@ -387,6 +388,9 @@ interface CoachDashboardViewProps {
     chips?: Partial<QuickContextChip>[];
     chipId?: string;
   }) => Promise<{ error?: string }>;
+  onSavedMealAction?: SavedMealActionFn;
+  onSaveMeal?: SaveMealFn;
+  onCompleteMealMove?: CompleteMealMoveFn;
   onReplySavedMeal?: (
     traineeId: string,
     payload: { presetId: string; reply: string; promoteToSlotId?: string }
@@ -533,6 +537,9 @@ export function CoachDashboardView({
   onManageToolsAndUnits,
   onManageQuickChips,
   onReplySavedMeal,
+  onSavedMealAction,
+  onSaveMeal,
+  onCompleteMealMove,
   onSendChatMessage,
   onEditChatMessage,
   onDeleteChatMessage,
@@ -895,6 +902,7 @@ export function CoachDashboardView({
 
   const selectedTrainee: TraineeProfile | undefined =
     trainees.find((t) => t.id === selectedTraineeId) || trainees[0];
+  const mealClipboard = useMealCardClipboard({ trainee: selectedTrainee, date: coachJournalDate, onSaveMeal, onCompleteMealMove });
 
   useEffect(() => {
     if (activeSection !== 'inspector' || !selectedTrainee?.id) return;
@@ -6778,6 +6786,7 @@ export function CoachDashboardView({
                     : 0
                 }
                 onReplySavedMeal={onReplySavedMeal}
+                onSavedMealAction={onSavedMealAction}
                 onSendChatMessage={onSendChatMessage}
                 onEditChatMessage={onEditChatMessage}
                 onDeleteChatMessage={onDeleteChatMessage}
@@ -7779,6 +7788,7 @@ export function CoachDashboardView({
           </div>
           </div>
 
+          {mealClipboard.renderMenu(false)}
           <div className="pro-card" hidden={inspTab !== 'journal'} style={{ padding: 22 }}>
             <div
               style={{
@@ -8009,7 +8019,10 @@ export function CoachDashboardView({
                 return (
                   <div
                     key={slot.id}
+                    {...mealClipboard.cardProps(slot)}
                     style={{
+                      ...CARD_PRESS_STYLE,
+                      opacity: mealClipboard.isCutFrom(slot.id) ? 0.55 : 1,
                       background: 'var(--surface-2)',
                       border:
                         unreadChat > 0
@@ -8056,19 +8069,19 @@ export function CoachDashboardView({
                           </span>
                         )}
                       </div>
-                      <div
-                        className="num-mono"
-                        style={{
-                          fontSize: 13,
-                          fontWeight: 700,
-                          color:
-                            items.length > 0
-                              ? 'var(--text)'
-                              : 'var(--text-muted)',
-                        }}
-                      >
-                        <span dir="ltr">{mealTotals.calories} / {slot.targets.calories}</span> קק״ל · ח׳{' '}
-                        {mealTotals.protein}g
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                        <div
+                          className="num-mono"
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 700,
+                            color: items.length > 0 ? 'var(--text)' : 'var(--text-muted)',
+                          }}
+                        >
+                          <span dir="ltr">{mealTotals.calories} / {slot.targets.calories}</span> קק״ל · ח׳{' '}
+                          {mealTotals.protein}g
+                        </div>
+                        {mealClipboard.menuButton(slot, 34)}
                       </div>
                     </div>
 

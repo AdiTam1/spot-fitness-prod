@@ -10,6 +10,8 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  CopyPlus,
+  ClipboardPaste,
   CornerUpLeft,
   Layers,
   MessageSquare,
@@ -17,6 +19,7 @@ import {
   MoreVertical,
   Plus,
   RefreshCw,
+  Scissors,
   Trash2,
   Wand2,
   Info,
@@ -82,7 +85,7 @@ interface CompositeDishRowProps {
   onRequestAddIngredient?: (dishId: string) => void;
   /** "בטל קבוצה" (dish menu): the dish becomes its components in place (not offered for a home-pot plate). */
   onUngroupDish?: (dishId: string) => void;
-  /** "הוצא מהמנה": one component becomes a separate item of the meal (not offered for a home-pot plate). */
+  /** "הוצא מהמנה": one component becomes a separate item of the meal. */
   onExtractComponent?: (dishId: string, componentId: string) => void;
   canSyncBackPreset?: boolean;
   onSyncBackPreset?: (dish: LoggedFoodItem) => void;
@@ -92,6 +95,14 @@ interface CompositeDishRowProps {
   onQuoteToChat?: (target: MealChatQuotedTarget) => void;
   onRequestEditWithAi?: (targetId: string) => void;
   onSaveAsSavedMeal?: (targetId: string) => void;
+  /** Copy / cut / duplicate exactly this item or ingredient, whatever else is selected. */
+  onClipboardAction?: (action: 'copy' | 'cut' | 'duplicate', targetId: string) => void;
+  /** Paste the clipboard into this dish. */
+  onPasteIntoDish?: (dishId: string) => void;
+  /** The clipboard holds something that this dish can take. */
+  canPasteIntoDish?: boolean;
+  /** Items and ingredients cut from this meal and still waiting to be pasted: shown dimmed. */
+  cutIds?: Set<string>;
   /** Present when the meal has an AI explanation: an (i) next to "הערכת AI" opens it for this item. */
   onShowAiExplanation?: (itemName: string, item?: LoggedFoodItem) => void;
   /**
@@ -351,6 +362,10 @@ export function CompositeDishRow({
   onQuoteToChat,
   onRequestEditWithAi,
   onSaveAsSavedMeal,
+  onClipboardAction,
+  onPasteIntoDish,
+  canPasteIntoDish = false,
+  cutIds,
   onShowAiExplanation,
   hasAiExplanation,
 }: CompositeDishRowProps) {
@@ -498,6 +513,13 @@ export function CompositeDishRow({
     if (!contextTarget) return [];
     const { target, parent } = contextTarget;
     const out: WhatsAppContextMenuItem[] = [];
+    if (onClipboardAction) {
+      out.push(
+        { id: 'copy', label: 'העתק', icon: <Copy size={18} />, inRow: true, onSelect: () => onClipboardAction('copy', target.id) },
+        { id: 'cut', label: 'גזור', icon: <Scissors size={18} />, inRow: true, onSelect: () => onClipboardAction('cut', target.id) },
+        { id: 'duplicate', label: 'שכפל', icon: <CopyPlus size={18} />, inRow: true, onSelect: () => onClipboardAction('duplicate', target.id) }
+      );
+    }
     if (onQuoteToChat) {
       out.push({
         id: 'quote-chat',
@@ -522,15 +544,23 @@ export function CompositeDishRow({
         onSelect: () => onSaveAsSavedMeal(target.id),
       });
     }
-    out.push({
-      id: 'copy-name',
-      label: 'העתק',
-      icon: <Copy size={16} />,
-      onSelect: () => {
-        const line = `${target.name} (${Math.round(target.grams)}g · ${Math.round(target.macros.calories)} קק״ל)`;
-        void navigator.clipboard?.writeText(line);
-      },
-    });
+    if (!parent && isComposite && onPasteIntoDish) {
+      out.push({
+        id: 'paste',
+        label: 'הדבק בתוך המנה',
+        icon: <ClipboardPaste size={16} />,
+        disabled: !canPasteIntoDish,
+        onSelect: () => onPasteIntoDish(target.id),
+      });
+    }
+    if (parent && onExtractComponent && parent.components!.length > 1) {
+      out.push({
+        id: 'extract',
+        label: 'הוצא מהמנה',
+        icon: <LogOut size={16} />,
+        onSelect: () => onExtractComponent(parent.id, target.id),
+      });
+    }
     if (!parent && canSplit && onUngroupDish) {
       out.push({
         id: 'ungroup-dish',
@@ -559,8 +589,12 @@ export function CompositeDishRow({
     });
     return out;
   }, [
+    canPasteIntoDish,
     canSplit,
     contextTarget,
+    onClipboardAction,
+    onExtractComponent,
+    onPasteIntoDish,
     isComposite,
     item,
     onQuoteToChat,
@@ -784,6 +818,7 @@ export function CompositeDishRow({
     <div
       id={`spot-meal-item-${item.id}`}
       style={{
+        opacity: cutIds?.has(item.id) ? 0.5 : 1,
         borderBottom: '1px solid var(--line)',
         padding: '10px 2px',
         position: 'relative',
@@ -1212,6 +1247,7 @@ export function CompositeDishRow({
                     key={comp.id}
                     id={`spot-meal-item-${comp.id}`}
                     style={{
+                      opacity: cutIds?.has(comp.id) ? 0.5 : 1,
                       position: 'relative',
                       overflowX: 'clip',
                       padding: '8px 10px',
@@ -1505,7 +1541,7 @@ export function CompositeDishRow({
                           <Trash2 size={13} />
                           <span>הסר מרכיב מהמנה</span>
                         </button>
-                        {canSplit && onExtractComponent && item.components!.length > 1 && (
+                        {onExtractComponent && item.components!.length > 1 && (
                           <button
                             type="button"
                             onClick={() => onExtractComponent(item.id, comp.id)}

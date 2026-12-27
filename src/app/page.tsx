@@ -1,6 +1,8 @@
 'use client';
 
 import { clearLoggedFoodsCache } from '@/lib/loggedFoodsClient';
+import { setFoodClipboard } from '@/lib/foodClipboard';
+import { refsPresentInTarget, removeCutSources, type MealMove, type MealMoveOutcome } from '@/lib/mealClipboard';
 import { notifyAiCompleteness } from '@/lib/aiCompleteness';
 import { clearStepsHistoryCache } from '@/lib/stepsHistoryClient';
 import { applyWeighIn } from '@/lib/weightHistory';
@@ -605,6 +607,22 @@ export default function HomePage() {
     return pendingCnt;
   }, []);
 
+  // Cut food whose target meal still waits in the offline queue. Memory only: if the app closes first, the food simply
+  // stays in both meals (a visible duplicate, never a loss).
+  const pendingMealMovesRef = useRef<MealMove[]>([]);
+  const completeMealMoveRef = useRef<((move: MealMove, opts?: { retry?: boolean }) => Promise<MealMoveOutcome>) | null>(null);
+  const dropPendingMealMoves = (item: { traineeId: string; date: string; mealSlotId?: string }) => {
+    pendingMealMovesRef.current = pendingMealMovesRef.current.filter(
+      ({ target }) =>
+        target.traineeId !== item.traineeId || target.date !== item.date || target.mealSlotId !== item.mealSlotId
+    );
+  };
+  // The food clipboard belongs to the signed-in user: logout, session loss and account switch all empty it.
+  useEffect(() => {
+    setFoodClipboard(null);
+    pendingMealMovesRef.current = [];
+  }, [currentUser?.id]);
+
   const flushPendingOutboxNow = useCallback(
     async (opts?: { refreshAfter?: boolean; ignoreBackoff?: boolean }) => {
       const actorId = currentUserRef.current?.id;
@@ -619,6 +637,7 @@ export default function HomePage() {
         actorUserId: actorId,
         ignoreBackoff: opts?.ignoreBackoff,
         onPermanentReject: (item, errorMsg) => {
+          dropPendingMealMoves(item);
           notifications.show({
             title: `שמירת ${item.label || 'הנתונים'} מהתור המקומי נדחתה`,
             message: errorMsg,
@@ -649,7 +668,8 @@ export default function HomePage() {
             }),
           });
         },
-        onConflictResolved: (_item, outcome, code) => {
+        onConflictResolved: (item, outcome, code) => {
+          if (outcome !== 'kept_mine') dropPendingMealMoves(item);
           const other = otherSideLabel(editorForConflictCode(code));
           notifications.show({
             title: outcome === 'kept_mine' ? 'נשמרה הגרסה שלך' : `נטענה הגרסה של ${other}`,
@@ -662,6 +682,7 @@ export default function HomePage() {
           });
         },
         onDeadLetter: (item, errorMsg) => {
+          dropPendingMealMoves(item);
           notifications.show({
             title: `שמירת ${item.label || 'הנתונים'} נכשלה לאחר מספר ניסיונות`,
             message: `${errorMsg} — ניתן לנסות שוב או לבטל מהפס העליון.`,
@@ -708,6 +729,24 @@ export default function HomePage() {
         });
       }
 
+      // Cut food whose target has now reached the server leaves its source BEFORE the refresh is read; a refresh that
+      // was already on its way would put the food back on the screen. A caller that refreshes by itself may be inside
+      // the trainee's save queue, so it is never made to wait for another save: a second refresh follows instead.
+      if (res.remaining === 0 && pendingMealMovesRef.current.length > 0) {
+        const moves = pendingMealMovesRef.current;
+        pendingMealMovesRef.current = [];
+        const finishMoves = async () => {
+          for (const move of moves) await completeMealMoveRef.current?.(move, { retry: true });
+        };
+        if (opts?.refreshAfter !== false) await finishMoves();
+        else {
+          void finishMoves().then(() => {
+            lastSyncVersionRef.current = null;
+            if (currentUserRef.current) void fetchAuthorizedDataRef.current?.({ force: true });
+          });
+        }
+      }
+
       if (res.reconcileNeeded || (res.synced > 0 && res.remaining === 0)) {
         lastSyncVersionRef.current = null;
         if (opts?.refreshAfter !== false && currentUserRef.current) {
@@ -726,6 +765,7 @@ export default function HomePage() {
       void refreshOutboxCount();
     });
     const unsubscribeEvictions = subscribeOutboxEvictions((count) => {
+      pendingMealMovesRef.current = [];
       notifications.show({
         id: 'outbox-evicted',
         title: 'חלק מהשינויים המקומיים לא נשמרו',
@@ -4047,6 +4087,7 @@ export default function HomePage() {
     const prevTrainees = traineesRef.current;
     const prevOlder = olderUnreadChatAlerts;
     const localIso = new Date().toISOString();
+    const guideVersion = prevTrainees.find((t) => t.id === actor.id)?.agentGuideNotice?.version;
 
     const applyReadAll = (list: TraineeProfile[]): TraineeProfile[] =>
       list.map((t) => {
@@ -4104,6 +4145,7 @@ export default function HomePage() {
           savedMeals: nextSaved,
           coachMealAlerts: nextAlerts,
           pushHistory: nextPush,
+          agentGuideNotice: undefined,
         };
       });
 
@@ -4115,7 +4157,11 @@ export default function HomePage() {
       const res = await fetch('/api/data', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'mark-notifications-read', includeChats: true }),
+        body: JSON.stringify({
+          action: 'mark-notifications-read',
+          includeChats: true,
+          ...(guideVersion ? { agentGuideVersion: guideVersion } : {}),
+        }),
       });
       if (!res.ok) {
         traineesRef.current = prevTrainees;
@@ -4140,6 +4186,7 @@ export default function HomePage() {
       presetId?: string;
       date?: string;
       mealSlotId?: string;
+      agentGuideVersion?: number;
     }) => {
       const actor = currentUserRef.current;
       if (!actor || actor.role !== 'trainee' || coachPreviewTraineeIdRef.current) return;
@@ -4272,6 +4319,7 @@ export default function HomePage() {
             savedMeals: nextSaved,
             coachMealAlerts: nextAlerts,
             pushHistory: nextPush,
+            ...(item.agentGuideVersion ? { agentGuideNotice: undefined } : {}),
           };
         });
 
@@ -4296,6 +4344,8 @@ export default function HomePage() {
             ...(resolvedChatKey ? { chatKeys: [resolvedChatKey] } : {}),
             ...(item.sourceAlertId ? { alertIds: [item.sourceAlertId] } : {}),
             ...(item.mealEditKey ? { mealEdits: [item.mealEditKey] } : {}),
+            // the empty id list keeps the call scoped: without any scope it would mark everything as read
+            ...(item.agentGuideVersion ? { agentGuideVersion: item.agentGuideVersion, pushHistoryIds: [] } : {}),
           }),
         });
         if (!res.ok) {
@@ -5171,6 +5221,68 @@ export default function HomePage() {
       photoCount: savePhotoCount,
     });
   };
+
+  /**
+   * Second half of a cut between two meals: called after the TARGET meal was saved, takes the food out of the source.
+   * Never before the target is on the server, and never an item that is missing there or was edited since the cut.
+   */
+  const handleCompleteMealMove = async (move: MealMove, opts?: { retry?: boolean }): Promise<MealMoveOutcome> => {
+    const { source, target } = move;
+    const actorUserId = currentUserRef.current?.id;
+    if (!actorUserId) return 'kept';
+    const queued = await getOfflineOutboxItems({ actorUserId, traineeId: target.traineeId });
+    if (
+      queued.some(
+        (it) => it.action === 'upsert-meal-slot' && it.date === target.date && it.mealSlotId === target.mealSlotId
+      )
+    ) {
+      pendingMealMovesRef.current.push(move);
+      if (!opts?.retry) {
+        notifications.show({
+          title: 'הפריט יוסר מהמקור כשהחיבור יחזור',
+          message: 'עד שהארוחה החדשה תישמר בשרת, הפריט מופיע בשתי הארוחות.',
+          color: 'yellow',
+          autoClose: 7000,
+        });
+      }
+      return 'pending';
+    }
+    const logs = traineesRef.current.find((t) => t.id === target.traineeId)?.logs;
+    const refs = refsPresentInTarget(move, logs?.[target.date]?.meals?.[target.mealSlotId]?.items || []);
+    const sourceMeal = logs?.[source.date]?.meals?.[source.mealSlotId];
+    if (refs.length === 0 || !sourceMeal) return 'kept';
+    const res = removeCutSources(sourceMeal.items || [], refs);
+    let failed = false;
+    if (res.removed > 0) {
+      try {
+        await handleSaveMeal(
+          source.traineeId,
+          source.date,
+          source.mealSlotId,
+          res.items,
+          sourceMeal.photoDataUrl,
+          sourceMeal.photoNote,
+          sourceMeal.photoDataUrls,
+          sourceMeal.mealTime,
+          sourceMeal.aiSuggestedExtras
+        );
+      } catch {
+        failed = true; // the save error itself was already shown
+      }
+    }
+    if (failed || res.changed > 0) {
+      notifications.show({
+        title: 'הפריט נשאר גם בארוחת המקור',
+        message: failed
+          ? 'ההדבקה נשמרה, אבל ההסרה מהמקור נכשלה. אפשר למחוק אותו משם ידנית.'
+          : 'הוא השתנה מאז שנגזר, ולכן לא הוסר משם.',
+        color: 'orange',
+        autoClose: 8000,
+      });
+    }
+    return !failed && res.removed > 0 ? 'moved' : 'kept';
+  };
+  completeMealMoveRef.current = handleCompleteMealMove;
 
   const handleMarkCoachMealEditsRead = useCallback(
     async (params: {
@@ -7050,6 +7162,7 @@ export default function HomePage() {
             isCoachPreview={false}
             onUpdateDayType={handleUpdateDayType}
             onSaveMeal={handleSaveMeal}
+            onCompleteMealMove={handleCompleteMealMove}
             onUpdateMealTime={handleUpdateMealTime}
             onUpdateItemTime={handleUpdateMealItemTime}
             onUpdateWater={handleUpdateWater}
@@ -7117,6 +7230,7 @@ export default function HomePage() {
             onExitCoachPreview={() => setCoachPreviewTraineeId(null)}
             onUpdateDayType={handleUpdateDayType}
             onSaveMeal={handleSaveMeal}
+            onCompleteMealMove={handleCompleteMealMove}
             onUpdateMealTime={handleUpdateMealTime}
             onUpdateItemTime={handleUpdateMealItemTime}
             onUpdateWater={handleUpdateWater}
@@ -7198,6 +7312,9 @@ export default function HomePage() {
             onManageToolsAndUnits={handleManageToolsAndUnits}
             onManageQuickChips={handleManageQuickChips}
             onReplySavedMeal={handleReplySavedMeal}
+            onSavedMealAction={handleSavedMealAction}
+            onSaveMeal={handleSaveMeal}
+            onCompleteMealMove={handleCompleteMealMove}
             onSendChatMessage={handleSendChatMessage}
             onEditChatMessage={handleEditChatMessage}
             onDeleteChatMessage={handleDeleteChatMessage}

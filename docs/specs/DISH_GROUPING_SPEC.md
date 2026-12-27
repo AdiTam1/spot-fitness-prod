@@ -167,6 +167,10 @@ shown on a pot plate, and the helper refuses `POT_PLATE`.
 **Done (both).** `extractComponentFromDish` and `addItemsToDish` (compositeDishes.ts). "הוצא מהמנה" shows only when
 the dish has more than one component. The selection bar shows 'הוסף ל"<dish>"' when exactly one selected item is a
 dish; adding into a pot plate or adding a dish is refused. History: an extracted item is "moved out" (`movedOutOfItemId`).
+**Changed 2026-12-27 (owner decision).** "הוצא מהמנה" is also in the component menu (long press / ⋮), has "בטל", and works
+on a home-pot plate: the ingredient leaves with its raw weight (marked "גולמי") and the plate loses that share's cooked
+weight (`withPotFactor` works out the ratio for plates saved before it was stored). Paste into a pot plate or of a dish
+into a dish is allowed (ARCHITECTURE §15); `addItemsToDish` itself (selection bar, MCP) still refuses both.
 
 ### B3. Group components that belong to different dishes — NOT doing
 
@@ -203,7 +207,7 @@ day_consumed, replayed }`.
 
 `meal_slot_id`, `date?`, `item_id` (a dish), keys as above. Calls B1's helper. Same pot-plate rule as B1's DECISION.
 
-### C3. Component parity for existing tools — DONE (`move_food_item` deferred)
+### C3. Component parity for existing tools — DONE (`move_food_item` shipped as C6)
 
 - `remove_food_item`: optional `component_path` (as in `update_food_item`) to remove one component; the parent is
   re-summed; removing the last component removes the dish. Same history semantics as the app's "הסר מרכיב מהמנה".
@@ -247,6 +251,19 @@ app)". This closes that.
 - A new saved meal's id is derived from the idempotency key, so a retry returns the same saved meal.
 - Scope `diary:write` (the recommended option); reading the source meal also needs `diary:read`.
 - Meal-only marks (coach badges, `itemTime`) are dropped from copied items.
+
+### C6. `copy_food_items`, `move_food_items` — DONE
+
+The app's copy / cut / paste / duplicate / "הוצא מהמנה" for agents (`src/lib/mcpClipboard.ts`, rules shared with the app
+in `src/lib/mealClipboard.ts`). An agent has no clipboard: one call names `from_meal` and `to_meal`.
+
+- Without `to_meal`: copy = duplicate under the source, move = take parts out of their dish.
+- `to_meal.into_dish_ids`: paste inside dishes; a pasted dish becomes one part.
+- A move is one atomic trainee write, not the app's two saves: both meals are in the same row.
+- A move writes the source day too, so that day's lock, old-date confirmation and coach-edit gate apply. When both
+  dates are older than 14 days, one confirmation names both and its token covers exactly that pair.
+- Reading the source needs `diary:read` as well.
+- No copying between trainees: a token belongs to one trainee and there is no coach connection.
 
 ### C5. Discoverability
 

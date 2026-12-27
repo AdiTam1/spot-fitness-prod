@@ -35,7 +35,7 @@ export function agentDateDenial(t: TraineeProfile, date: string, today: string):
  * coach-edit dilemma.
  */
 export const AGENT_WRITE_DAYS_BACK = 14;
-export const OLD_DATE_CONFIRM_TTL_SECONDS = 30 * 60;
+export const OLD_DATE_CONFIRM_TTL_SECONDS = 6 * 60 * 60; // owner decision: 6 hours
 const OLD_DATE_SCOPE = 'mcp-old-date';
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
@@ -58,33 +58,41 @@ export type OldDateConfirmFail = { code: 'OLD_DATE_CONFIRM'; message: string; de
 
 /**
  * null = go ahead (recent date, or a valid confirmation token for this trainee, agent token and date).
+ * `alsoDate`: a second day the same call changes (a move). When both are old, one confirmation names both and its token
+ * covers exactly that pair.
  * Run it after agentDateDenial so the user is never asked to confirm a date the coach closed.
  */
 export function agentOldDateGate(p: {
   traineeId: string;
   agentTokenId?: string;
   date: string;
+  alsoDate?: string;
   today: string;
   token?: string;
   tool: string;
 }): OldDateConfirmFail | null {
-  if (p.date >= shiftDateKey(p.today, -AGENT_WRITE_DAYS_BACK)) return null;
-  const bind = { tr: p.traineeId, ag: p.agentTokenId ?? '', date: p.date };
+  const oldest = shiftDateKey(p.today, -AGENT_WRITE_DAYS_BACK);
+  const dates = [...new Set([p.date, ...(p.alsoDate ? [p.alsoDate] : [])])].filter((d) => d < oldest).sort();
+  if (dates.length === 0) return null;
+  const bind = { tr: p.traineeId, ag: p.agentTokenId ?? '', date: dates.join(',') };
   if (p.token) {
     const v = verifyScopedBlob<{ tr: string; ag: string; date: string }>(OLD_DATE_SCOPE, p.token);
     if (v && v.tr === bind.tr && v.ag === bind.ag && v.date === bind.date) return null;
   }
   const token = signScopedBlob(OLD_DATE_SCOPE, bind, OLD_DATE_CONFIRM_TTL_SECONDS);
-  const daysAgo = Math.round((Date.parse(`${p.today}T00:00:00Z`) - Date.parse(`${p.date}T00:00:00Z`)) / 86_400_000);
-  const weekday = WEEKDAYS[new Date(`${p.date}T00:00:00Z`).getUTCDay()];
-  const minutes = OLD_DATE_CONFIRM_TTL_SECONDS / 60;
+  const info = dates.map((date) => ({
+    date,
+    weekday: WEEKDAYS[new Date(`${date}T00:00:00Z`).getUTCDay()],
+    days_ago: Math.round((Date.parse(`${p.today}T00:00:00Z`) - Date.parse(`${date}T00:00:00Z`)) / 86_400_000),
+  }));
+  const hours = OLD_DATE_CONFIRM_TTL_SECONDS / 3600;
   return {
     code: 'OLD_DATE_CONFIRM',
     message:
-      `${p.date} (${weekday}, ${daysAgo} days ago) is more than ${AGENT_WRITE_DAYS_BACK} days back, so NOTHING was changed. ` +
-      `Ask the user, in their language, to confirm they mean ${weekday} ${p.date}, ${daysAgo} days ago, and wait for a clear yes. ` +
+      `${info.map((i) => `${i.date} (${i.weekday}, ${i.days_ago} days ago)`).join(' and ')} ${info.length > 1 ? 'are' : 'is'} more than ${AGENT_WRITE_DAYS_BACK} days back, so NOTHING was changed. ` +
+      `Ask the user, in their language, to confirm they mean ${info.map((i) => `${i.weekday} ${i.date}, ${i.days_ago} days ago`).join(', and ')}, and wait for a clear yes. ` +
       `Only after that, call ${p.tool} again with the same arguments plus old_date_confirm_token="${token}". ` +
-      `The token works for this date only, for ${minutes} minutes, in any write tool. If the user meant another date, use that date instead.`,
-    details: { date: p.date, weekday, days_ago: daysAgo, old_date_confirm_token: token, token_valid_minutes: minutes },
+      `The token works for ${info.length > 1 ? 'these two dates together' : 'this date'} only, for ${hours} hours, in any write tool. If the user meant another date, use that date instead.`,
+    details: { ...info[0], ...(info.length > 1 ? { dates: info } : {}), old_date_confirm_token: token, token_valid_minutes: hours * 60 },
   };
 }

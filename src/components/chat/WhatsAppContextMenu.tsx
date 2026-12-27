@@ -9,6 +9,8 @@ export interface WhatsAppContextMenuItem {
   icon: React.ReactNode;
   danger?: boolean;
   disabled?: boolean;
+  /** Consecutive items with `inRow` share one line, each as an icon with a small caption. */
+  inRow?: boolean;
   onSelect: () => void | Promise<void>;
 }
 
@@ -106,8 +108,8 @@ export function WhatsAppContextMenu({
     const el = menuRef.current;
     const vw = window.innerWidth;
     const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
-    const menuW = el ? el.offsetWidth || 228 : 228;
-    const menuH = el ? el.offsetHeight || items.length * 46 : items.length * 46;
+    const menuW = el ? el.offsetWidth || 190 : 190;
+    const menuH = el ? el.offsetHeight || items.length * 41 : items.length * 41;
 
     const marginX = 12;
     const marginTop = 16;
@@ -195,6 +197,65 @@ export function WhatsAppContextMenu({
     return null;
   }
 
+  const groups: WhatsAppContextMenuItem[][] = [];
+  for (const item of items) {
+    const last = groups[groups.length - 1];
+    if (item.inRow && last?.[0].inRow) last.push(item);
+    else groups.push([item]);
+  }
+
+  const renderItem = (item: WhatsAppContextMenuItem) => (
+    <button
+      key={item.id}
+      type="button"
+      role="menuitem"
+      disabled={item.disabled}
+      onClick={() => {
+        if (item.disabled) return;
+        onClose();
+        void item.onSelect();
+      }}
+      className="spot-wa-menu-item"
+      style={{
+        ...(item.inRow ? { flex: '1 1 0', minWidth: 0, borderTop: 0 } : { width: '100%' }),
+        minHeight: 40,
+        padding: item.inRow ? '7px 2px' : '6px 12px',
+        lineHeight: 1.3,
+        borderLeft: 0,
+        borderRight: 0,
+        borderBottom: 0,
+        background: 'transparent',
+        color: item.disabled
+          ? 'var(--text-3)'
+          : item.danger
+          ? 'var(--danger-text)'
+          : 'var(--text)',
+        display: 'flex',
+        flexDirection: item.inRow ? 'column-reverse' : 'row',
+        alignItems: 'center',
+        justifyContent: item.inRow ? 'center' : 'space-between',
+        gap: item.inRow ? 4 : 12,
+        fontFamily: 'inherit',
+        fontSize: item.inRow ? 12 : 13.5,
+        fontWeight: 600,
+        textAlign: 'right',
+        cursor: item.disabled ? 'not-allowed' : 'pointer',
+      }}
+    >
+      <span>{item.label}</span>
+      <span
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          opacity: item.danger ? 0.95 : 0.85,
+          flexShrink: 0,
+        }}
+      >
+        {item.icon}
+      </span>
+    </button>
+  );
+
   return createPortal(
     <div
       ref={menuRef}
@@ -207,11 +268,13 @@ export function WhatsAppContextMenu({
         position: 'fixed',
         top: pos.top,
         left: pos.left,
-        minWidth: 210,
+        minWidth: 184,
         maxWidth: 'min(264px, calc(100vw - 24px))',
         zIndex,
-        borderRadius: 16,
-        overflow: 'hidden',
+        borderRadius: 14,
+        overflowX: 'hidden',
+        overflowY: 'auto',
+        maxHeight: 'calc(100dvh - 32px)',
         opacity: pos.ready ? 1 : 0,
         transformOrigin: `${pos.originY} ${pos.originX}`,
         animation: pos.ready
@@ -231,55 +294,15 @@ export function WhatsAppContextMenu({
           }
         }
       `}</style>
-      {items.map((item) => (
-        <button
-          key={item.id}
-          type="button"
-          role="menuitem"
-          disabled={item.disabled}
-          onClick={() => {
-            if (item.disabled) return;
-            onClose();
-            void item.onSelect();
-          }}
-          className="spot-wa-menu-item"
-          style={{
-            width: '100%',
-            minHeight: 44,
-            padding: '10px 14px',
-            borderLeft: 0,
-            borderRight: 0,
-            borderBottom: 0,
-            background: 'transparent',
-            color: item.disabled
-              ? 'var(--text-3)'
-              : item.danger
-              ? 'var(--danger-text)'
-              : 'var(--text)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 14,
-            fontFamily: 'inherit',
-            fontSize: 14.5,
-            fontWeight: 600,
-            textAlign: 'right',
-            cursor: item.disabled ? 'not-allowed' : 'pointer',
-          }}
-        >
-          <span>{item.label}</span>
-          <span
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              opacity: item.danger ? 0.95 : 0.85,
-              flexShrink: 0,
-            }}
-          >
-            {item.icon}
-          </span>
-        </button>
-      ))}
+      {groups.map((g) =>
+        g[0].inRow ? (
+          <div key={g[0].id} role="group" className="spot-wa-menu-row" style={{ display: 'flex' }}>
+            {g.map(renderItem)}
+          </div>
+        ) : (
+          renderItem(g[0])
+        )
+      )}
     </div>,
     document.body
   );

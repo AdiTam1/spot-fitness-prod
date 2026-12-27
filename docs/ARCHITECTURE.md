@@ -131,3 +131,16 @@ Worker (Dockerfile.worker, Hetzner) ──► same DB + R2 (scrapers, catalog im
 - **Notifications:** `/api/cron/coach-alerts` (every minute) calls `notifyAdminCatalogReview`: one digest push a day from 09:00 Israel time when anything is pending; at a backlog >= `CATALOG_REVIEW_PUSH_BACKLOG` (200) one push per new item (max 10 per run). Targets: the `coach-admin` entry of `coachPushSettings` (phone + browser). The in-app "inbox" is the review card + badge on the admin dashboard.
 - **Legacy global products:** `migrate-globals` moves the meta `globalCustomFoods` (sent in every trainee sync, capped at 300) into the catalog as verified rows with the same ids, then removes them from meta.
 
+## 15. Copy / cut / paste of diary food
+- Rules: `src/lib/mealClipboard.ts` (pure, tested). Store: `src/lib/foodClipboard.ts`, in memory only; `page.tsx` empties it whenever the signed-in user changes. Nothing is persisted on the device or the server.
+- No endpoint of its own: a paste is a normal `upsert-meal-slot` save (or `trainee-manage-saved-meals` for a library), so authorization, coach badges, CAS and the offline outbox apply as usual.
+- A dish pasted into a dish becomes ONE ingredient with its totals (the model stays meal -> dish -> ingredient).
+- A cut is two saves in a fixed order: the target first, then the source (`handleCompleteMealMove`). While the target waits in the offline outbox the source is left alone. Any failure leaves the food in both meals, never in none. Between trainees a cut is pasted as a copy.
+- MCP: `copy_food_items` / `move_food_items` (`src/lib/mcpClipboard.ts`) use the same rules without a clipboard; a move is one atomic write. See docs/specs/DISH_GROUPING_SPEC.md C6.
+- UI: `useMealCardClipboard.tsx` (journal cards of trainee and coach), `AddMealDrawer` (draft edits), `CoachSavedMealsPanel` (library of another trainee).
+
+## 16. Updated agent instructions notice
+- The prompt a user pasted to their agent does not update itself. `src/lib/agentGuide.ts` holds its version; each agent token stores the version its user has (`guideVersion`).
+- When a working token with `diary:write` is behind, the trainee's own sync carries a derived `agentGuideNotice` (`agentGuideNoticeFor`): one item in the bell and a highlighted "חיבור סוכנים" card. No push, no extra request, nothing for users without an agent, never sent to coaches.
+- It goes away when the instructions are copied or the item is marked as read (`mark-notifications-read` with `agentGuideVersion`). Opening it is not enough.
+- To announce new abilities: change `agentPrompt.ts`, then bump the version, date and text in `agentGuide.ts`.

@@ -1415,6 +1415,8 @@ export interface TraineeProfile {
   agentTokens?: AgentTokenEntry[];
   /** Master switch: when true every agent token of this trainee is refused (instant "disconnect all"). */
   agentAccessDisabled?: boolean;
+  /** Derived for the trainee's own client, never stored: a connected agent has an older connection prompt. */
+  agentGuideNotice?: { version: number; at: string };
   /** Images an agent uploaded recently (path + time): lets the server delete unused ones later. Server-owned, never sent to clients. */
   agentUploads?: { path: string; at: string }[];
   createdAt?: string;
@@ -1457,4 +1459,6 @@ export interface AgentTokenEntry {
   expiresAt?: string;
   lastUsedAt?: string;
   revokedAt?: string;
+  /** Version of the connection prompt the user has for this agent (src/lib/agentGuide.ts). Missing = 1. */
+  guideVersion?: number;
 }

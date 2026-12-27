@@ -105,6 +105,7 @@ import { StepsHistoryChart } from '@/components/StepsHistoryChart';
 import { cardioTotalsForLogs, formatKm, getCardioSessions, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
 import { parseOptionalDecimal, sanitizeDecimalInput, normalizeHhMmTime } from '@/lib/numericInput';
 import { AddMealDrawer } from './AddMealDrawer';
+import { CARD_PRESS_STYLE, useMealCardClipboard, type CompleteMealMoveFn } from './useMealCardClipboard';
 import {
   buildTraineeNotificationFeed,
   type NormalizedTraineeNotification,
@@ -141,6 +142,8 @@ interface TraineeMobileViewProps {
     mealTime?: string,
     aiSuggestedExtras?: LoggedFoodItem[]
   ) => void | Promise<void>;
+  /** second half of a cut between two meals (page.tsx): takes the food out of the source once the target is saved */
+  onCompleteMealMove?: CompleteMealMoveFn;
   onUpdateMealTime?: (
     traineeId: string,
     date: string,
@@ -425,6 +428,7 @@ export function TraineeMobileView({
   onExitCoachPreview,
   onUpdateDayType,
   onSaveMeal,
+  onCompleteMealMove,
   onUpdateMealTime,
   onUpdateItemTime,
   onUpdateWater,
@@ -545,6 +549,7 @@ export function TraineeMobileView({
     trainee.logs,
     loadOldDay,
   ]);
+  const [focusAgentCard, setFocusAgentCard] = useState(false);
   const [notificationsSheetOpen, setNotificationsSheetOpen] = useState(false);
   const lastHeaderBellNonceRef = useRef(0);
   useEffect(() => {
@@ -964,6 +969,8 @@ export function TraineeMobileView({
   );
 
   // אם המתאמן מתחבר בפעם הראשונה וטרם השלים Onboarding -> מציג את אשף ה-Onboarding
+  const mealClipboard = useMealCardClipboard({ trainee, date: selectedDate, onSaveMeal, onCompleteMealMove });
+
   if (
     (!trainee.onboarding?.completed && !isCoachPreview) ||
     editingOnboarding
@@ -2530,6 +2537,7 @@ export function TraineeMobileView({
                       <article
                         key={slot.id}
                         className="pro-card"
+                        {...mealClipboard.cardProps(slot)}
                         onClick={(e) => {
                           if (!hasItems || isBlockedDay) return;
                           if (
@@ -2542,6 +2550,8 @@ export function TraineeMobileView({
                           openMealDrawer(slot, 'meal-items');
                         }}
                         style={{
+                          ...CARD_PRESS_STYLE,
+                          opacity: mealClipboard.isCutFrom(slot.id) ? 0.55 : 1,
                           padding: 14,
                           borderRadius: 24,
                           display: 'flex',
@@ -3056,7 +3066,7 @@ export function TraineeMobileView({
                         })()}
 
                         {/* Row 3: Time pill + 2 circular glass shortcuts + הצג / הזן ארוחה */}
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                           {(entry?.mealTime || slot.timeHint || onUpdateMealTime) && (
                             <button
                               type="button"
@@ -3167,6 +3177,7 @@ export function TraineeMobileView({
                             {!hasItems && <Plus size={14} strokeWidth={2.6} style={{ flexShrink: 0 }} />}
                             <span>{hasItems ? 'הצג' : 'הזן ארוחה'}</span>
                           </button>
+                          {mealClipboard.menuButton(slot)}
                         </div>
                       </article>
                     );
@@ -3199,13 +3210,18 @@ export function TraineeMobileView({
                         );
                         const itemCount = entry.items?.length || 0;
                         return (
-                          <button
+                          <div
                             key={slot.id}
+                            {...mealClipboard.cardProps(slot)}
+                            style={{ ...CARD_PRESS_STYLE, display: 'flex', alignItems: 'center', gap: 6, opacity: mealClipboard.isCutFrom(slot.id) ? 0.55 : 1 }}
+                          >
+                          <button
                             type="button"
                             disabled={isBlockedDay}
                             onClick={() => openMealDrawer(slot, 'meal-items')}
                             style={{
-                              width: '100%',
+                              flex: 1,
+                              minWidth: 0,
                               textAlign: 'start',
                               padding: '10px 12px',
                               borderRadius: 14,
@@ -3252,6 +3268,8 @@ export function TraineeMobileView({
                               עריכה / צפייה
                             </span>
                           </button>
+                          {mealClipboard.menuButton(slot)}
+                          </div>
                         );
                       })}
                     </div>
@@ -3866,6 +3884,17 @@ export function TraineeMobileView({
           >
             <TraineeProfileView
               trainee={trainee}
+              focusAgentCard={focusAgentCard}
+              onAgentCardFocused={() => setFocusAgentCard(false)}
+              onAgentGuideCopied={(version) => void onMarkSingleNotificationRead?.({
+                id: `agent-guide:${version}`,
+                kind: 'agent_guide',
+                title: '',
+                body: '',
+                timestampIso: '',
+                unread: true,
+                agentGuideVersion: version,
+              })}
               todayIso={todayIso}
               isCoachPreview={isCoachPreview}
               onRenameProfile={
@@ -4137,7 +4166,8 @@ export function TraineeMobileView({
           setActiveMealSlot(fallbackSlot);
           setDrawerTab('saved-meals');
         }}
-        onOpenSection={async (section, rawDate) => {
+        onOpenSection={async (section, rawDate, focus) => {
+          setFocusAgentCard(focus === 'agents');
           // a plan change that starts later opens today: the journal does not show future days
           const date = rawDate && rawDate > todayIso ? todayIso : rawDate;
           if (date && date !== todayIso && !latestTraineeRef.current.logs[date] && onLoadSpecificDate) {
@@ -4208,8 +4238,10 @@ export function TraineeMobileView({
         )}
       </Modal>
 
+      {mealClipboard.renderMenu(isBlockedDay)}
       <AddMealDrawer
         opened={Boolean(activeMealSlot)}
+        onCompleteMealMove={onCompleteMealMove}
         onAiJobStarted={() => setMobileSection('journal')}
         onClose={() => {
           setActiveMealSlot(null);

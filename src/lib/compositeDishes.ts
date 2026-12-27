@@ -633,6 +633,34 @@ export function isPotPlate(item: LoggedFoodItem | undefined): boolean {
   return Boolean(item && hasCompositeComponents(item) && Number(item.recipeYieldGrams) > 0);
 }
 
+/**
+ * A home-pot plate ready for adding / taking out ingredients: its cooked/raw ratio is known, so a re-sum keeps the
+ * plate's cooked weight. Plates saved before the ratio was stored get it from the plate and ingredient weights.
+ * Any other item is returned as is; null = a pot plate whose ratio cannot be worked out.
+ */
+export function withPotFactor(dish: LoggedFoodItem): LoggedFoodItem | null {
+  if (!isPotPlate(dish) || potPlateFactor(dish)) return dish;
+  const raw = dish.components!.reduce((acc, c) => acc + (Number(c.grams) || 0), 0);
+  const factor = raw > 0 ? Math.round((dish.grams / raw) * 10000) / 10000 : 0;
+  if (!(factor >= MIN_POT_COOKED_PER_RAW && factor <= MAX_POT_COOKED_PER_RAW)) return null;
+  return {
+    ...dish,
+    potCookedPerRawGram: factor,
+    components: dish.components!.map((c) => ({ ...c, potIngredient: true })),
+  };
+}
+
+/** A component outside its dish. One from a home pot keeps its RAW weight (its values refer to it) and says so. */
+export function asStandaloneItem(comp: LoggedFoodItem, dish: LoggedFoodItem): LoggedFoodItem {
+  const plain = stripNestedComponents(comp);
+  const isRawPotShare = isPotPlate(dish) && (plain.potIngredient || !potPlateFactor(dish));
+  const { potIngredient: _pot, ...rest } = plain;
+  void _pot;
+  if (!isRawPotShare) return rest;
+  const g = Math.round(rest.grams * 10) / 10;
+  return { ...rest, prepState: rest.prepState || 'גולמי', unitLabel: `${g} גרם (גולמי)` };
+}
+
 function findTopLevel(items: LoggedFoodItem[], id: string): { idx: number; error?: DishEditError } {
   const idx = items.findIndex((it) => it.id === id);
   if (idx >= 0) return { idx };
@@ -715,7 +743,10 @@ export function regroupReleasedDish(
   return [...rest.slice(0, at), restored, ...rest.slice(at)];
 }
 
-/** "הוצא מהמנה": one component becomes a top-level item right after its dish; the dish is re-summed (or dropped when empty). */
+/**
+ * "הוצא מהמנה": one component becomes a top-level item right after its dish; the dish is re-summed (or dropped when
+ * empty). From a home-pot plate it leaves with its raw weight and the plate loses that share's cooked weight.
+ */
 export function extractComponentFromDish(
   items: LoggedFoodItem[],
   dishId: string,
@@ -723,12 +754,12 @@ export function extractComponentFromDish(
 ): DishEditResult<{ extracted: LoggedFoodItem }> {
   const f = findTopLevel(items, dishId);
   if (f.error) return { ok: false, error: f.error, id: dishId };
-  const dish = items[f.idx];
-  if (!hasCompositeComponents(dish)) return { ok: false, error: 'NOT_A_DISH', id: dishId };
-  if (isPotPlate(dish)) return { ok: false, error: 'POT_PLATE', id: dishId };
+  if (!hasCompositeComponents(items[f.idx])) return { ok: false, error: 'NOT_A_DISH', id: dishId };
+  const dish = withPotFactor(items[f.idx]);
+  if (!dish) return { ok: false, error: 'POT_PLATE', id: dishId };
   const comp = dish.components!.find((c) => c.id === componentId);
   if (!comp) return { ok: false, error: 'NOT_FOUND', id: componentId };
-  const extracted = stripNestedComponents(dish.itemTime && !comp.itemTime ? { ...comp, itemTime: dish.itemTime } : comp);
+  const extracted = asStandaloneItem(dish.itemTime && !comp.itemTime ? { ...comp, itemTime: dish.itemTime } : comp, dish);
   const rest = dish.components!.filter((c) => c.id !== componentId);
   const nextDish = rest.length > 0 ? [recalculateParentDish({ ...dish, components: rest })] : [];
   return { ok: true, items: [...items.slice(0, f.idx), ...nextDish, extracted, ...items.slice(f.idx + 1)], extracted };

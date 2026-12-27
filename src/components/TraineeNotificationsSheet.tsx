@@ -4,6 +4,7 @@ import React, { useMemo, useState } from 'react';
 import { Modal } from '@mantine/core';
 import {
   Bell,
+  Bot,
   Bookmark,
   Check,
   CheckCheck,
@@ -28,10 +29,11 @@ import {
   LEGACY_NOTIFICATION_BASELINE_ISO,
 } from '@/lib/mealChat';
 import { resolveTraineeMealSlotLabel } from '@/lib/mealSlots';
+import { AGENT_GUIDE_SHORT, AGENT_GUIDE_TITLE } from '@/lib/agentGuide';
 
 export interface NormalizedTraineeNotification {
   id: string;
-  kind: 'meal_chat' | 'preset_chat' | 'meal_edit' | 'push';
+  kind: 'meal_chat' | 'preset_chat' | 'meal_edit' | 'push' | 'agent_guide';
   title: string;
   body: string;
   timestampIso: string;
@@ -48,6 +50,8 @@ export interface NormalizedTraineeNotification {
   highlightMessageId?: string;
   focusChat?: boolean;
   focusCoachEdits?: boolean;
+  /** agent_guide: the connection prompt version this notice is about */
+  agentGuideVersion?: number;
 }
 
 function findSlotName(trainee: TraineeProfile, slotId?: string, date?: string): string {
@@ -328,6 +332,20 @@ export function buildTraineeNotificationFeed(
     });
   }
 
+  // 6. A connected agent still has an older connection prompt (derived by the server, src/lib/agentGuide.ts)
+  if (trainee.agentGuideNotice) {
+    feed.push({
+      id: `agent-guide:${trainee.agentGuideNotice.version}`,
+      kind: 'agent_guide',
+      title: AGENT_GUIDE_TITLE,
+      body: AGENT_GUIDE_SHORT,
+      timestampIso: trainee.agentGuideNotice.at,
+      unread: true,
+      targetScreen: 'profile',
+      agentGuideVersion: trainee.agentGuideNotice.version,
+    });
+  }
+
   feed.sort((a, b) => {
     if (a.unread !== b.unread) return a.unread ? -1 : 1;
     return (b.timestampIso || '').localeCompare(a.timestampIso || '');
@@ -360,7 +378,8 @@ interface TraineeNotificationsSheetProps {
   }) => void;
   onOpenSection?: (
     section: 'journal' | 'metrics' | 'profile',
-    date?: string
+    date?: string,
+    focus?: 'agents'
   ) => Promise<void> | void;
   onMarkAllRead?: () => Promise<void> | void;
   onMarkSingleRead?: (item: NormalizedTraineeNotification) => Promise<void> | void;
@@ -401,7 +420,8 @@ export function TraineeNotificationsSheet({
     if (openingItemId) return;
     setOpeningItemId(item.id);
     try {
-      if (!isCoachPreview && item.unread && onMarkSingleRead) {
+      // The agent notice stays until the instructions are copied (or it is dismissed): opening it is not doing it.
+      if (!isCoachPreview && item.unread && onMarkSingleRead && item.kind !== 'agent_guide') {
         void onMarkSingleRead(item);
       }
       if (item.presetId || item.targetScreen === 'saved-meals') {
@@ -435,7 +455,7 @@ export function TraineeNotificationsSheet({
         item.targetScreen === 'profile' ||
         item.targetScreen === 'journal'
       ) {
-        await onOpenSection?.(item.targetScreen, item.date);
+        await onOpenSection?.(item.targetScreen, item.date, item.kind === 'agent_guide' ? 'agents' : undefined);
         onClose();
         return;
       }
@@ -565,6 +585,8 @@ export function TraineeNotificationsSheet({
                   ? Bookmark
                   : item.kind === 'meal_edit'
                   ? Utensils
+                  : item.kind === 'agent_guide'
+                  ? Bot
                   : Sparkles;
               return (
                 <div

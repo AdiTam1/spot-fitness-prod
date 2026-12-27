@@ -596,6 +596,8 @@ export async function agentWrite<T extends object>(
     alsoScopes?: AgentScope[];
     /** Omit for writes that are not tied to a day (preferences, custom foods...). */
     date?: string;
+    /** A second day this write changes (moving food between days): the same date rules apply to it. */
+    alsoDate?: string;
     /** false: a date older than 14 days needs no user confirmation (bookkeeping such as marking coach edits seen). */
     confirmOldDate?: false;
     apply: (t: TraineeProfile) => { next: TraineeProfile; result: DiaryResult<T> } | DiaryFail;
@@ -605,8 +607,9 @@ export async function agentWrite<T extends object>(
   if (typeof p.key !== 'string' || !MCP_IDEMPOTENCY_KEY_RE.test(p.key)) {
     return fail('INVALID_INPUT', 'idempotency_key is required: 8-64 chars of A-Z a-z 0-9 _ -');
   }
-  if (p.date !== undefined) {
-    const dateError = agentDateInputError(p.date, israelDateKey(now));
+  for (const d of [p.date, p.alsoDate]) {
+    if (d === undefined) continue;
+    const dateError = agentDateInputError(d, israelDateKey(now));
     if (dateError) return fail('INVALID_INPUT', dateError);
   }
   let outcome: TxOutcome<T> = null;
@@ -622,7 +625,8 @@ export async function agentWrite<T extends object>(
     }
     if (p.date !== undefined) {
       // Coach lock, coach window, observation-day lock: shared with log_water (mcpDateGuard).
-      const dateDenied = agentDateDenial(t, p.date, israelDateKey(now));
+      const today = israelDateKey(now);
+      const dateDenied = agentDateDenial(t, p.date, today) ?? (p.alsoDate ? agentDateDenial(t, p.alsoDate, today) : null);
       if (dateDenied) {
         outcome = fail(dateDenied.code, dateDenied.message);
         return t;
@@ -632,7 +636,8 @@ export async function agentWrite<T extends object>(
         traineeId,
         agentTokenId: ctx.agentToken?.id,
         date: p.date,
-        today: israelDateKey(now),
+        alsoDate: p.alsoDate,
+        today,
         token: ctx.oldDateConfirmToken,
         tool: /^mcp\.([a-z_]+)/.exec(p.action)?.[1] ?? 'the same tool',
       });

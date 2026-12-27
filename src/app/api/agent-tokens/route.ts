@@ -111,7 +111,7 @@ export const POST = withTelemetryHandler('/api/agent-tokens', async (request: Ne
         return json(403, { error: 'הסיסמה שגויה', code: 'BAD_PASSWORD' });
       }
       const days = b.expiresInDays === undefined || b.expiresInDays === null ? undefined : Number(b.expiresInDays);
-      const created = await createAgentToken(who.id, { name, preset, expiresInDays: days });
+      const created = await createAgentToken(who.id, { name, preset, expiresInDays: days, guideVersion: b.guideVersion });
       if (!created.ok) {
         audit('agent_token.create', 'denied', { reason: created.code });
         return json(created.code === 'LIMIT' ? 409 : 400, {
