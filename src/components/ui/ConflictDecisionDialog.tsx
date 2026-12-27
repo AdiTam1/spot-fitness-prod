@@ -8,7 +8,9 @@ import {
   type ConflictChangeLite,
   type ConflictEventLite,
   type ConflictItemLite,
+  liteToFood,
 } from '@/lib/conflictDetail';
+import { displayAmountLabel } from '@/lib/compositeDishes';
 
 const OVERLAY_Z = 9990;
 const TZ = 'Asia/Jerusalem';
@@ -175,10 +177,8 @@ function VersionPanel({
                   {kind === 'updated' && <span style={{ color: 'var(--accent-orange-bright)', fontSize: 11.5, fontWeight: 700 }}>שונה</span>}
                   <div style={{ color: 'var(--text-3)', fontSize: 12, display: 'flex', flexWrap: 'wrap', columnGap: 10, rowGap: 0 }}>
                     <bdi>{Math.round(it.grams)}g</bdi>
-                    {it.quantity && it.unitLabel ? (
-                      <bdi>
-                        {it.quantity} {it.unitLabel}
-                      </bdi>
+                    {it.unitLabel && it.unitLabel !== 'גרם' ? (
+                      <bdi>{displayAmountLabel(liteToFood(it))}</bdi>
                     ) : null}
                     {it.itemTime ? <bdi>שעה {it.itemTime}</bdi> : null}
                     <bdi>ח׳ {it.protein}g</bdi>

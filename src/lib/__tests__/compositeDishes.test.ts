@@ -126,6 +126,8 @@ describe('displayAmountLabel', () => {
     assert.equal(displayAmountLabel(mk('מנה (305 גרם · 3 מרכיבים)', 274, three)), 'מנה (274 גרם · 3 מרכיבים)');
     assert.equal(displayAmountLabel(mk('305 גרם', 274)), '274 גרם');
     assert.equal(displayAmountLabel(mk('גרם', 45)), '45 גרם');
+    assert.equal(displayAmountLabel(mk('2 פרוסות (60 גרם)', 45)), '45 גרם');
+    assert.equal(displayAmountLabel(mk('2 × פרוסה (30 גרם)', 45)), '45 גרם');
   });
   it('leaves correct labels and serving units as they are', () => {
     assert.equal(displayAmountLabel(mk('קערה (274 גרם)', 274.3, three)), 'קערה (274 גרם)');

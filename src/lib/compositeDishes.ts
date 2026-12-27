@@ -119,15 +119,24 @@ export function amountLabelForGrams(item: LoggedFoodItem, grams: number): string
 /**
  * The amount text to show for a logged item. Entries saved before the MCP edit rebuilt the label still carry the old
  * weight in it ("מנה (305 גרם · 3 מרכיבים)" on a 274 g dish), and items logged by an agent carry a bare "גרם".
- * Serving-unit labels of plain items are left alone: "2 × פרוסה (30 גרם)" is right for 60 g.
+ * `grams` is the source of truth: a label whose weight disagrees with it is replaced by the plain weight. In
+ * "2 × פרוסה (30 גרם)" the written weight is per unit, so it is compared as 60 g.
+ * The text is the whole amount: never print `quantity` next to it.
  */
 export function displayAmountLabel(item: LoggedFoodItem): string {
   const label = (item.unitLabel || '').trim();
   const grams = Number(item.grams) || 0;
   if (grams <= 0) return label;
   if (!label || label === 'גרם') return amountLabelForGrams(item, grams);
-  const written = label.match(hasCompositeComponents(item) ? /(\d+(?:\.\d+)?)\s*גרם/ : /^(\d+(?:\.\d+)?)\s*גרם/);
-  return written && Math.abs(Number(written[1]) - grams) >= 1 ? amountLabelForGrams(item, grams) : label;
+  const written = label.match(/(\d+(?:\.\d+)?)\s*גרם/);
+  if (!written) return label;
+  const units = label.match(/^(\d+(?:\.\d+)?)\s*×/);
+  const labelGrams = Number(written[1]) * (units ? Number(units[1]) : 1);
+  // Units may be off by the same margin add_food_item accepts (2 g / 5%); a plain weight only by rounding.
+  const agrees = units
+    ? Math.abs(labelGrams - grams) <= Math.max(2, labelGrams * 0.05)
+    : Math.abs(labelGrams - grams) < 1;
+  return agrees ? label : amountLabelForGrams(item, grams);
 }
 
 /** Bounds of a pot's cooked/raw ratio (water boiled off, or rice/pasta that soaks it up). */

@@ -21,6 +21,7 @@ import type {
   TraineeProfile,
   UserRole,
 } from '@/types/nutrition';
+import { displayAmountLabel } from '@/lib/compositeDishes';
 import { cardioTotalsForLogs, formatCardioSummary, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
 import { getEffectiveMealChat } from '@/lib/mealChat';
 import { displayWorkoutLabel } from '@/lib/workoutTypes';
@@ -321,7 +322,8 @@ export function macrosFromTargets(m?: MacroTargets): ExportMacros | undefined {
 export function toExportItem(item: LoggedFoodItem, depth = 0): ExportItem {
   const out: ExportItem = {
     name: String(item.name ?? '').slice(0, 120),
-    unit: String(item.unitLabel ?? '').slice(0, 40),
+    // A bare gram unit stays as is: `qty` is its number. Any other label is the whole amount text.
+    unit: (item.unitLabel === 'גרם' ? item.unitLabel : displayAmountLabel(item)).slice(0, 40),
     qty: r1(num(item.quantity)),
     grams: r1(num(item.grams)),
     kcal: Math.round(num(item.macros?.calories)),
