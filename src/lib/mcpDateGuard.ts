@@ -35,7 +35,7 @@ export function agentDateDenial(t: TraineeProfile, date: string, today: string):
  * coach-edit dilemma.
  */
 export const AGENT_WRITE_DAYS_BACK = 14;
-export const OLD_DATE_CONFIRM_TTL_SECONDS = 30 * 60;
+export const OLD_DATE_CONFIRM_TTL_SECONDS = 6 * 60 * 60; // owner decision: 6 hours
 const OLD_DATE_SCOPE = 'mcp-old-date';
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
@@ -85,14 +85,14 @@ export function agentOldDateGate(p: {
     weekday: WEEKDAYS[new Date(`${date}T00:00:00Z`).getUTCDay()],
     days_ago: Math.round((Date.parse(`${p.today}T00:00:00Z`) - Date.parse(`${date}T00:00:00Z`)) / 86_400_000),
   }));
-  const minutes = OLD_DATE_CONFIRM_TTL_SECONDS / 60;
+  const hours = OLD_DATE_CONFIRM_TTL_SECONDS / 3600;
   return {
     code: 'OLD_DATE_CONFIRM',
     message:
       `${info.map((i) => `${i.date} (${i.weekday}, ${i.days_ago} days ago)`).join(' and ')} ${info.length > 1 ? 'are' : 'is'} more than ${AGENT_WRITE_DAYS_BACK} days back, so NOTHING was changed. ` +
       `Ask the user, in their language, to confirm they mean ${info.map((i) => `${i.weekday} ${i.date}, ${i.days_ago} days ago`).join(', and ')}, and wait for a clear yes. ` +
       `Only after that, call ${p.tool} again with the same arguments plus old_date_confirm_token="${token}". ` +
-      `The token works for ${info.length > 1 ? 'these two dates together' : 'this date'} only, for ${minutes} minutes, in any write tool. If the user meant another date, use that date instead.`,
-    details: { ...info[0], ...(info.length > 1 ? { dates: info } : {}), old_date_confirm_token: token, token_valid_minutes: minutes },
+      `The token works for ${info.length > 1 ? 'these two dates together' : 'this date'} only, for ${hours} hours, in any write tool. If the user meant another date, use that date instead.`,
+    details: { ...info[0], ...(info.length > 1 ? { dates: info } : {}), old_date_confirm_token: token, token_valid_minutes: hours * 60 },
   };
 }

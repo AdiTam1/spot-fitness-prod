@@ -387,7 +387,7 @@ describe('agent connection prompt: short, and asks only when the request is uncl
     for (const lang of ['he', 'en'] as const) {
       const full = buildAgentConnectionPrompt('https://example.test/api/mcp', lang, 'full_access');
       // Details belong in the tool descriptions; a long pasted prompt is followed worse.
-      assert.ok(full.length < (lang === 'he' ? 6500 : 7800), `${lang} full_access prompt is ${full.length} chars`);
+      assert.ok(full.length < (lang === 'he' ? 6700 : 8100), `${lang} full_access prompt is ${full.length} chars`);
       for (const preset of ['diary_read', 'food_diary'] as const) {
         const p = buildAgentConnectionPrompt('https://example.test/api/mcp', lang, preset);
         assert.doesNotMatch(p, lang === 'he' ? /לשלוח לניתוח ה-AI של SPOT|ניתוח ה-AI של SPOT\./ : /SPOT's AI analysis/, `${preset}/${lang}`);

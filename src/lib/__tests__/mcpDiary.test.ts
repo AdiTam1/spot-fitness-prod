@@ -1466,6 +1466,7 @@ describe('MCP / app parity round (docs/MCP_UI_PARITY_SPEC.md)', () => {
       const args = { from_meal: { date: back(20), meal_slot_id: 'slot-b' }, to_meal: { meal_slot_id: 'slot-l' }, idempotency_key: key() };
       const held = await call(D.token, 'move_food_items', args);
       assert.match(held.text, /OLD_DATE_CONFIRM/);
+      assert.equal(held.data!.token_valid_minutes, 360);
       assert.equal((await meals(back(20)))['slot-b'].items.length, 1);
       const ok = await call(D.token, 'move_food_items', { ...args, old_date_confirm_token: held.data!.old_date_confirm_token });
       assert.equal(ok.isError, false, ok.raw);
