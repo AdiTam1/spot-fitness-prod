@@ -332,7 +332,7 @@ export function buildTraineeNotificationFeed(
     });
   }
 
-  // 6. A connected agent still has an older connection prompt (derived by the server, src/lib/agentGuide.ts)
+  // 6. News for a connected agent (derived by the server, src/lib/agentGuide.ts)
   if (trainee.agentGuideNotice) {
     feed.push({
       id: `agent-guide:${trainee.agentGuideNotice.version}`,
@@ -340,7 +340,7 @@ export function buildTraineeNotificationFeed(
       title: AGENT_GUIDE_TITLE,
       body: AGENT_GUIDE_SHORT,
       timestampIso: trainee.agentGuideNotice.at,
-      unread: true,
+      unread: !trainee.agentGuideNotice.read,
       targetScreen: 'profile',
       agentGuideVersion: trainee.agentGuideNotice.version,
     });
@@ -420,7 +420,7 @@ export function TraineeNotificationsSheet({
     if (openingItemId) return;
     setOpeningItemId(item.id);
     try {
-      // The agent notice stays until the instructions are copied (or it is dismissed): opening it is not doing it.
+      // The agent notice stays unread until the update is copied (or it is dismissed): opening it is not doing it.
       if (!isCoachPreview && item.unread && onMarkSingleRead && item.kind !== 'agent_guide') {
         void onMarkSingleRead(item);
       }

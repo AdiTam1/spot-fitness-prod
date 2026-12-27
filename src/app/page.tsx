@@ -4145,7 +4145,7 @@ export default function HomePage() {
           savedMeals: nextSaved,
           coachMealAlerts: nextAlerts,
           pushHistory: nextPush,
-          agentGuideNotice: undefined,
+          ...(t.agentGuideNotice ? { agentGuideNotice: { ...t.agentGuideNotice, read: true } } : {}),
         };
       });
 
@@ -4319,7 +4319,9 @@ export default function HomePage() {
             savedMeals: nextSaved,
             coachMealAlerts: nextAlerts,
             pushHistory: nextPush,
-            ...(item.agentGuideVersion ? { agentGuideNotice: undefined } : {}),
+            ...(item.agentGuideVersion && t.agentGuideNotice
+              ? { agentGuideNotice: { ...t.agentGuideNotice, read: true } }
+              : {}),
           };
         });
 

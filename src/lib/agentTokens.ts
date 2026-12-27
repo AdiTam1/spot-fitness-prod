@@ -227,14 +227,20 @@ export async function setAgentAccessDisabled(traineeId: string, disabled: boolea
 
 type GuideHolder = Pick<TraineeProfile, 'agentTokens' | 'agentAccessDisabled' | 'sessionVersion'>;
 
-/** Set when a working agent that may write to the diary still has an older connection prompt. */
+/**
+ * Set when a working agent that may write to the diary was connected before the latest news. It stays in the bell, as
+ * read, after the user copied or dismissed it: they may have forgotten to paste.
+ */
 export function agentGuideNoticeFor(t: GuideHolder, now = Date.now()): TraineeProfile['agentGuideNotice'] {
   if (!agentTokensEnabled() || t.agentAccessDisabled === true) return undefined;
   const sv = sessionVersionOf(t);
-  const stale = (t.agentTokens || []).some(
-    (e) => entryIsLive(e, now) && e.sv === sv && e.scopes.includes('diary:write') && (e.guideVersion ?? 1) < AGENT_GUIDE_VERSION
+  const behind = (e: AgentTokenEntry) => (e.guideVersion ?? 1) < AGENT_GUIDE_VERSION;
+  const older = (t.agentTokens || []).filter(
+    (e) =>
+      entryIsLive(e, now) && e.sv === sv && e.scopes.includes('diary:write') && (behind(e) || e.createdAt < AGENT_GUIDE_UPDATED_AT)
   );
-  return stale ? { version: AGENT_GUIDE_VERSION, at: AGENT_GUIDE_UPDATED_AT } : undefined;
+  if (older.length === 0) return undefined;
+  return { version: AGENT_GUIDE_VERSION, at: AGENT_GUIDE_UPDATED_AT, ...(older.some(behind) ? {} : { read: true }) };
 }
 
 /** The user copied (or dismissed) prompt `version`: same array back when nothing changes. */

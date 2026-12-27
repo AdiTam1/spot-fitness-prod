@@ -1286,7 +1286,7 @@ export function TraineeProfileView({
       {/* חיבור סוכנים (MCP): מוסתר אם הפיצ'ר כבוי בשרת */}
       <AgentAccessCard
         isCoachPreview={isCoachPreview}
-        guideNoticeVersion={trainee.agentGuideNotice?.version}
+        guideNoticeVersion={trainee.agentGuideNotice?.read ? undefined : trainee.agentGuideNotice?.version}
         onGuideCopied={onAgentGuideCopied}
         focused={focusAgentCard}
         onFocused={onAgentCardFocused}

@@ -11,7 +11,7 @@ import { Bot, Check, Copy, Loader2, Plug, ShieldAlert, Trash2 } from 'lucide-rea
 import { Switch } from '@mantine/core';
 import { Sheet } from './ui/Sheet';
 import { broadestAgentPreset, buildAgentConnectionPrompt, type AgentPromptLang } from '@/lib/agentPrompt';
-import { AGENT_GUIDE_BODY, AGENT_GUIDE_TITLE, AGENT_GUIDE_UPDATE, AGENT_GUIDE_VERSION } from '@/lib/agentGuide';
+import { AGENT_GUIDE_BODY, AGENT_GUIDE_TITLE, AGENT_GUIDE_UPDATE, AGENT_GUIDE_UPDATED_AT, AGENT_GUIDE_VERSION } from '@/lib/agentGuide';
 
 interface AgentTokenView {
   id: string;
@@ -139,7 +139,7 @@ const TOKEN_COPY_CONFIRM =
 
 interface AgentAccessCardProps {
   isCoachPreview?: boolean;
-  /** Set when a connected agent has an older connection prompt. */
+  /** Set while the news for a connected agent is unread. */
   guideNoticeVersion?: number;
   onGuideCopied?: (version: number) => void;
   /** Opened from the notice: bring the instructions into view once the card has loaded. */
@@ -201,6 +201,8 @@ export function AgentAccessCard({ isCoachPreview = false, guideNoticeVersion, on
 
   const shown = data.tokens.filter((t) => !t.revokedAt);
   const activeCount = shown.filter((t) => t.active).length;
+  // The update stays available after the notice is gone: the user may have copied it and never pasted it.
+  const offerUpdate = Boolean(guideNoticeVersion) || shown.some((t) => t.active && t.scopes.includes('diary:write'));
   const cardPreset = broadestAgentPreset(shown.filter((t) => t.active).map((t) => t.preset));
 
   const guideCopied = () => {
@@ -346,16 +348,18 @@ export function AgentAccessCard({ isCoachPreview = false, guideNoticeVersion, on
           </div>
         ) : guideJustCopied ? (
           <div role="status" style={{ fontSize: 13, lineHeight: 1.5 }}>ההעתקה הצליחה. עכשיו הדבק בשיחה עם הסוכן.</div>
+        ) : offerUpdate ? (
+          <div style={{ fontSize: 13, lineHeight: 1.5 }}>העדכון האחרון לסוכן מחובר ({fmtDate(AGENT_GUIDE_UPDATED_AT)}): רק מה שהתחדש.</div>
         ) : null}
-        {(guideNoticeVersion || guideJustCopied) && (
+        {offerUpdate && (
           <div><CopyButton text={AGENT_GUIDE_UPDATE[lang]} label="העתק עדכון לסוכן" onCopied={guideCopied} /></div>
         )}
         <div style={{ fontSize: 12, color: 'var(--text-2)', lineHeight: 1.5 }}>
-          {guideNoticeVersion || guideJustCopied ? 'ההוראות המלאות, לסוכן חדש או לשיחה חדשה שלא מכירה את SPOT: ' : ''}אפשר להעתיק בכל זמן ולשלוח לסוכן. ההוראות לא כוללות טוקן. את הטוקן עצמו אי אפשר להעתיק אחרי יצירתו (הוא נשמר רק כהצפנה חד-כיוונית); אם אבד, נתק את הסוכן וצור טוקן חדש.
+          {offerUpdate ? 'ההוראות המלאות, לסוכן חדש או לשיחה חדשה שלא מכירה את SPOT: ' : ''}אפשר להעתיק בכל זמן ולשלוח לסוכן. ההוראות לא כוללות טוקן. את הטוקן עצמו אי אפשר להעתיק אחרי יצירתו (הוא נשמר רק כהצפנה חד-כיוונית); אם אבד, נתק את הסוכן וצור טוקן חדש.
         </div>
         {/* The prompt must describe what the connected agents can really do (it used to always say "water only"). */}
         <div style={{ fontSize: 12, color: 'var(--text-2)' }}>ההוראות מתאימות להרשאה: {PRESET_LABELS[cardPreset]}</div>
-        <div><CopyButton text={buildAgentConnectionPrompt(data.serverUrl, lang, cardPreset)} label={guideNoticeVersion || guideJustCopied ? 'העתק הוראות מלאות' : 'העתק הוראות לסוכן'} onCopied={guideCopied} /></div>
+        <div><CopyButton text={buildAgentConnectionPrompt(data.serverUrl, lang, cardPreset)} label={offerUpdate ? 'העתק הוראות מלאות' : 'העתק הוראות לסוכן'} onCopied={guideCopied} /></div>
       </div>
 
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
