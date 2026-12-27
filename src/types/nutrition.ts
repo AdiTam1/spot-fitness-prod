@@ -1415,8 +1415,8 @@ export interface TraineeProfile {
   agentTokens?: AgentTokenEntry[];
   /** Master switch: when true every agent token of this trainee is refused (instant "disconnect all"). */
   agentAccessDisabled?: boolean;
-  /** Derived for the trainee's own client, never stored: a connected agent has an older connection prompt. */
-  agentGuideNotice?: { version: number; at: string };
+  /** Derived for the trainee's own client, never stored: news for an agent connected before it. `read` once copied or dismissed. */
+  agentGuideNotice?: { version: number; at: string; read?: boolean };
   /** Images an agent uploaded recently (path + time): lets the server delete unused ones later. Server-owned, never sent to clients. */
   agentUploads?: { path: string; at: string }[];
   createdAt?: string;

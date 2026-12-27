@@ -422,12 +422,15 @@ describe('notice about updated agent instructions (src/lib/agentGuide.ts)', () =
 
   it('only for a working agent that writes to the diary and has an older prompt', async () => {
     const { AGENT_GUIDE_VERSION } = await import('../agentGuide');
-    const tk = (extra: Record<string, unknown> = {}) => ({ id: 'a', name: 'x', hash: 'h', scopes: ['diary:write'], preset: 'food_diary', sv: 1, createdAt: '', ...extra }) as never;
+    const tk = (extra: Record<string, unknown> = {}) => ({ id: 'a', name: 'x', hash: 'h', scopes: ['diary:write'], preset: 'food_diary', sv: 1, createdAt: '2026-01-01T00:00:00.000Z', ...extra }) as never;
     const notice = (tokens: never[], extra = {}) => lib.agentGuideNoticeFor({ agentTokens: tokens, sessionVersion: 1, ...extra });
     process.env.MCP_AGENT_TOKENS_ENABLED = 'true';
     assert.equal(notice([tk()])!.version, AGENT_GUIDE_VERSION);
     assert.equal(notice([]), undefined);
-    assert.equal(notice([tk({ guideVersion: AGENT_GUIDE_VERSION })]), undefined);
+    assert.equal(notice([tk()])!.read, undefined, 'unread');
+    assert.equal(notice([tk({ guideVersion: AGENT_GUIDE_VERSION })])!.read, true, 'copied or dismissed: stays as read');
+    assert.equal(notice([tk({ guideVersion: AGENT_GUIDE_VERSION, createdAt: '2099-01-01T00:00:00.000Z' })]), undefined, 'connected after the news');
+    assert.equal(notice([tk({ guideVersion: AGENT_GUIDE_VERSION }), tk()])!.read, undefined, 'one agent is still behind');
     assert.equal(notice([tk({ scopes: ['water:write'] })]), undefined, 'nothing new for a water-only agent');
     assert.equal(notice([tk({ revokedAt: 'x' })]), undefined);
     assert.equal(notice([tk({ expiresAt: '2020-01-01T00:00:00.000Z' })]), undefined);
@@ -438,7 +441,7 @@ describe('notice about updated agent instructions (src/lib/agentGuide.ts)', () =
     assert.equal(lib.markAgentGuideSeen(seen, 1), seen, 'never goes back');
   });
 
-  it('reaches the trainee\'s own sync, goes away once marked, and marks nothing else', async () => {
+  it('reaches the trainee\'s own sync, stays as read once marked, and marks nothing else', async () => {
     const store = await import('../serverStore');
     const { AGENT_GUIDE_VERSION } = await import('../agentGuide');
     process.env.MCP_AGENT_TOKENS_ENABLED = 'true';
@@ -446,6 +449,7 @@ describe('notice about updated agent instructions (src/lib/agentGuide.ts)', () =
     await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, agentAccessDisabled: false, agentTokens: [], pushHistory: [push] }) as never);
     const made = await lib.createAgentToken(traineeId, { name: 'Old', preset: 'food_diary' });
     assert.ok(made.ok);
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, agentTokens: t.agentTokens!.map((e) => ({ ...e, createdAt: '2026-01-01T00:00:00.000Z' })) }));
     const boot = async () => (await (await data.GET(mk('/api/data', 'GET', { cookie }))).json()).trainees[0];
     let me = await boot();
     assert.equal(me.agentGuideNotice.version, AGENT_GUIDE_VERSION);
@@ -453,12 +457,14 @@ describe('notice about updated agent instructions (src/lib/agentGuide.ts)', () =
     const mark = await data.POST(mk('/api/data', 'POST', { cookie }, { action: 'mark-notifications-read', agentGuideVersion: AGENT_GUIDE_VERSION, pushHistoryIds: [] }));
     assert.equal(mark.status, 200);
     me = await boot();
-    assert.equal(me.agentGuideNotice, undefined);
+    assert.equal(me.agentGuideNotice.read, true);
     assert.equal(me.pushHistory[0].readAt, undefined, 'the other notifications stay unread');
     const entry = (await store.getSingleTraineeFromServer(traineeId))!.agentTokens![0];
     assert.ok(entry.hash && !entry.revokedAt, 'the agent stays connected');
+    await lib.revokeAllAgentTokens(traineeId);
     const fresh = await lib.createAgentToken(traineeId, { name: 'New', preset: 'food_diary', guideVersion: AGENT_GUIDE_VERSION });
     assert.ok(fresh.ok);
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, agentTokens: t.agentTokens!.map((e) => (e.revokedAt ? e : { ...e, createdAt: '2099-01-01T00:00:00.000Z' })) }));
     assert.equal((await boot()).agentGuideNotice, undefined, 'an agent connected with the current prompt gets no notice');
   });
 });
