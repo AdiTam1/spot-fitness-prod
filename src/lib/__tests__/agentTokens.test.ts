@@ -402,6 +402,24 @@ describe('agent connection prompt: short, and asks only when the request is uncl
 });
 
 describe('notice about updated agent instructions (src/lib/agentGuide.ts)', () => {
+  it('the update text is short, names only real tools and holds no connection steps', async () => {
+    const { AGENT_GUIDE_UPDATE } = await import('../agentGuide');
+    process.env.MCP_AGENT_TOKENS_ENABLED = 'true';
+    const store = await import('../serverStore');
+    await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, agentTokens: [], agentAccessDisabled: false }));
+    const made = await lib.createAgentToken(traineeId, { name: 'Tools', preset: 'food_diary' });
+    assert.ok(made.ok);
+    const listed = ((await (await rpc('tools/list', {}, made.ok ? made.token : null)).json()).result.tools as { name: string }[]).map((t) => t.name);
+    for (const lang of ['he', 'en'] as const) {
+      const text = AGENT_GUIDE_UPDATE[lang];
+      assert.ok(text.length < 1300, `${lang} ${text.length}`);
+      const named = text.match(/[a-z]+(?:_[a-z]+)+/g) || [];
+      assert.ok(named.length >= 2);
+      for (const t of named) assert.ok(listed.includes(t), `${lang}: ${t} is not a tool of a diary agent`);
+      assert.doesNotMatch(text, /spot_pat_|https?:/);
+    }
+  });
+
   it('only for a working agent that writes to the diary and has an older prompt', async () => {
     const { AGENT_GUIDE_VERSION } = await import('../agentGuide');
     const tk = (extra: Record<string, unknown> = {}) => ({ id: 'a', name: 'x', hash: 'h', scopes: ['diary:write'], preset: 'food_diary', sv: 1, createdAt: '', ...extra }) as never;

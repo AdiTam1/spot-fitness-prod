@@ -142,5 +142,6 @@ Worker (Dockerfile.worker, Hetzner) ──► same DB + R2 (scrapers, catalog im
 ## 16. Updated agent instructions notice
 - The prompt a user pasted to their agent does not update itself. `src/lib/agentGuide.ts` holds its version; each agent token stores the version its user has (`guideVersion`).
 - When a working token with `diary:write` is behind, the trainee's own sync carries a derived `agentGuideNotice` (`agentGuideNoticeFor`): one item in the bell and a highlighted "חיבור סוכנים" card. No push, no extra request, nothing for users without an agent, never sent to coaches.
-- It goes away when the instructions are copied or the item is marked as read (`mark-notifications-read` with `agentGuideVersion`). Opening it is not enough.
-- To announce new abilities: change `agentPrompt.ts`, then bump the version, date and text in `agentGuide.ts`.
+- What the notice offers to copy is `AGENT_GUIDE_UPDATE`: only the news. The full connection prompt stays a second button, for a new agent or a conversation that does not know SPOT.
+- It goes away when either text is copied or the item is marked as read (`mark-notifications-read` with `agentGuideVersion`). Opening it is not enough.
+- To announce new abilities: change `agentPrompt.ts`, then bump the version, date and texts (including `AGENT_GUIDE_UPDATE`) in `agentGuide.ts`.
