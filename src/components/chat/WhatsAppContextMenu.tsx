@@ -108,8 +108,8 @@ export function WhatsAppContextMenu({
     const el = menuRef.current;
     const vw = window.innerWidth;
     const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
-    const menuW = el ? el.offsetWidth || 228 : 228;
-    const menuH = el ? el.offsetHeight || items.length * 46 : items.length * 46;
+    const menuW = el ? el.offsetWidth || 190 : 190;
+    const menuH = el ? el.offsetHeight || items.length * 41 : items.length * 41;
 
     const marginX = 12;
     const marginTop = 16;
@@ -218,8 +218,9 @@ export function WhatsAppContextMenu({
       className="spot-wa-menu-item"
       style={{
         ...(item.inRow ? { flex: '1 1 0', minWidth: 0, borderTop: 0 } : { width: '100%' }),
-        minHeight: 44,
-        padding: item.inRow ? '9px 2px' : '10px 14px',
+        minHeight: 40,
+        padding: item.inRow ? '7px 2px' : '6px 12px',
+        lineHeight: 1.3,
         borderLeft: 0,
         borderRight: 0,
         borderBottom: 0,
@@ -233,9 +234,9 @@ export function WhatsAppContextMenu({
         flexDirection: item.inRow ? 'column-reverse' : 'row',
         alignItems: 'center',
         justifyContent: item.inRow ? 'center' : 'space-between',
-        gap: item.inRow ? 5 : 14,
+        gap: item.inRow ? 4 : 12,
         fontFamily: 'inherit',
-        fontSize: item.inRow ? 12.5 : 14.5,
+        fontSize: item.inRow ? 12 : 13.5,
         fontWeight: 600,
         textAlign: 'right',
         cursor: item.disabled ? 'not-allowed' : 'pointer',
@@ -267,10 +268,10 @@ export function WhatsAppContextMenu({
         position: 'fixed',
         top: pos.top,
         left: pos.left,
-        minWidth: 210,
+        minWidth: 184,
         maxWidth: 'min(264px, calc(100vw - 24px))',
         zIndex,
-        borderRadius: 16,
+        borderRadius: 14,
         overflowX: 'hidden',
         overflowY: 'auto',
         maxHeight: 'calc(100dvh - 32px)',
