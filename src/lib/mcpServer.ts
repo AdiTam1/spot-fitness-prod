@@ -59,6 +59,7 @@ import {
 } from '@/lib/mcpChat';
 import { addMealPhotoForAgent, getMealPhotoForAgent, getMealPhotosForAgent, removeMealPhotoForAgent, setMealPhotoNoteForAgent } from '@/lib/mcpPhotos';
 import { groupFoodItemsForAgent, ungroupFoodItemForAgent } from '@/lib/mcpDishes';
+import { copyFoodItemsForAgent, moveFoodItemsForAgent } from '@/lib/mcpClipboard';
 import { deleteSavedMealForAgent, upsertSavedMealForAgent } from '@/lib/mcpSavedMeals';
 import { analyzeMealForAgent, commitAiAnalysisForAgent, correctMealAnalysisForAgent, learnFoodPreferenceForAgent, recommendMealForAgent, searchFoodByBarcodePhotoForAgent } from '@/lib/mcpAi';
 
@@ -71,6 +72,8 @@ export type McpToolName =
   | 'remove_food_item'
   | 'group_food_items'
   | 'ungroup_food_item'
+  | 'copy_food_items'
+  | 'move_food_items'
   | 'upsert_saved_meal'
   | 'delete_saved_meal'
   | 'log_saved_meal'
@@ -635,6 +638,54 @@ function registerDiaryTools(
             r.replayed ? 'Already recorded.' : `Split into ${(r.items as unknown[]).length} items. Meal total: ${(r.slot_totals as { calories: number }).calories} kcal.`
           )
         )
+    );
+    const copyMoveInput = {
+      from_meal: z
+        .object({
+          date: z.string().optional().describe(DATE_DESC),
+          meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots'),
+          item_ids: z.array(z.string().min(1).max(80)).min(1).max(100).optional().describe('Ids from get_day: items, dishes, or parts of a dish (components[].id). Omit for the whole meal'),
+        })
+        .describe('Where the food is now'),
+      to_meal: z
+        .object({
+          date: z.string().optional().describe('YYYY-MM-DD (Israel time). Defaults to TODAY, not to the source date'),
+          meal_slot_id: z.string().min(1).max(60).describe('slot_id from get_day.slots of the target date'),
+          into_dish_ids: z.array(z.string().min(1).max(80)).min(1).max(20).optional().describe('Put it inside these dishes of the target meal instead of next to them. A dish put into a dish becomes ONE part with its totals'),
+        })
+        .optional(),
+      idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE).describe(IDEM_DESC), old_date_confirm_token: OLD_DATE_TOKEN,
+      coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error'),
+    };
+    const copyMoveText = (verb: string) => (r: Record<string, unknown>) =>
+      r.replayed ? 'Already recorded.' : `${verb} Meal total: ${(r.slot_totals as { calories: number }).calories} kcal.`;
+    server.registerTool(
+      'copy_food_items',
+      {
+        title: 'Copy or duplicate logged food',
+        description:
+          'Copy food already in the diary, with its exact grams and values, into another meal or day, or into a dish: "same breakfast as yesterday", "add yesterday\'s salad to today\'s lunch". Better than logging it again item by item. It ADDS to what the target already has. ' +
+          'Duplicate ("I had another one"): omit to_meal; every item_id gets a twin right under it (a part of a dish: inside that dish). ' +
+          'A dish keeps its parts; parts picked from a dish arrive as separate items. Photos, chat and times are not copied. It counts as eaten on the target date: confirm the items, meal and date with the user first. To keep food for later use upsert_saved_meal.',
+        inputSchema: copyMoveInput,
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async (args) =>
+        guarded('copy_food_items', deps, async () => asToolResult('copy_food_items', await copyFoodItemsForAgent(traineeId, args, withOldDate(ctx, args)), deps, copyMoveText('Copied.')))
+    );
+    server.registerTool(
+      'move_food_items',
+      {
+        title: 'Move logged food, or take a part out of a dish',
+        description:
+          'Move food that was logged in the wrong place to another meal or day, or into a dish (cut and paste). It leaves the source and is added to the target in one step, so never use copy + remove for this. ' +
+          'Take parts out of a dish: omit to_meal and give the parts\' ids; they become separate items of the same meal, right after the dish (the app\'s "הוצא מהמנה"). A part of a home-pot plate comes out with its RAW weight; the meal\'s calories do not change. ' +
+          'Confirm the items, meal and date with the user first. Both meals keep the change in their history.',
+        inputSchema: copyMoveInput,
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async (args) =>
+        guarded('move_food_items', deps, async () => asToolResult('move_food_items', await moveFoodItemsForAgent(traineeId, args, withOldDate(ctx, args)), deps, copyMoveText('Moved.')))
     );
     server.registerTool(
       'upsert_saved_meal',

@@ -106,7 +106,7 @@ describe('scope gating', () => {
     const [w, r, f] = [W, R, F];
     assert.deepEqual(await toolNames(w.token), ['log_water']);
     assert.deepEqual(await toolNames(r.token), ['export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'list_logged_foods', 'search_food']);
-    assert.deepEqual(await toolNames(f.token), ['add_cardio_session', 'add_food_item', 'delete_saved_meal', 'export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'group_food_items', 'list_logged_foods', 'log_body', 'log_metrics', 'log_saved_meal', 'log_water', 'remove_cardio_session', 'remove_food_item', 'restore_meal_history', 'search_food', 'set_day_type', 'set_meal_time', 'ungroup_food_item', 'update_food_item', 'upsert_saved_meal']);
+    assert.deepEqual(await toolNames(f.token), ['add_cardio_session', 'add_food_item', 'copy_food_items', 'delete_saved_meal', 'export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'group_food_items', 'list_logged_foods', 'log_body', 'log_metrics', 'log_saved_meal', 'log_water', 'move_food_items', 'remove_cardio_session', 'remove_food_item', 'restore_meal_history', 'search_food', 'set_day_type', 'set_meal_time', 'ungroup_food_item', 'update_food_item', 'upsert_saved_meal']);
   });
 
   it('a read-only token cannot call a write tool even by name', async () => {
@@ -1365,5 +1365,126 @@ describe('MCP / app parity round (docs/MCP_UI_PARITY_SPEC.md)', () => {
     assert.equal(item.quantity, 2);
     assert.equal(item.source, 'barcode');
     assert.match((await call(T.token, 'add_food_item', { idempotency_key: key(), meal_slot_id: 'slot-l', name: 'x', per_100g: { calories: 1, protein: 0, carbs: 0, fat: 0 }, grams: 10, unit_name: 'כוס' })).text, /INVALID_INPUT/);
+  });
+
+  describe('copy_food_items / move_food_items', () => {
+    const it0 = (id: string, name: string, grams: number, c: number, extra: Record<string, unknown> = {}) => ({ id, name, unitLabel: 'גרם', quantity: grams, grams, macros: { calories: c, protein: 1, carbs: 2, fat: 3 }, source: 'manual' as const, ...extra });
+    const salad = () => ({ ...it0('d-salad', 'סלט', 210, 121), components: [it0('c-tom', 'עגבנייה', 100, 18), it0('c-cuc', 'מלפפון', 100, 15), it0('c-oil', 'שמן', 10, 88)] });
+    const meals = async (date: string) => (await store.getSingleTraineeFromServer(traineeId))!.logs[date].meals;
+    const seed = async (byDate: Record<string, Record<string, unknown[]>>, extra: Record<string, unknown> = {}) => {
+      await store.updateTraineeAtomic(traineeId, (t) => {
+        const logs = { ...t.logs } as Record<string, any>;
+        for (const [d, slots] of Object.entries(byDate)) {
+          logs[d] = { date: d, dayType: 'workout', waterCups: 0, waterGoal: 12, ...(logs[d] || {}), meals: Object.fromEntries(Object.entries(slots).map(([m, items]) => [m, { mealSlotId: m, updatedAt: '', items }])) };
+        }
+        return { ...t, logs, agentTokens: [], blockedDates: [], ...extra } as typeof t;
+      });
+      return newToken('full_access');
+    };
+    const kcal = (items: { macros: { calories: number } }[]) => items.reduce((n, i) => n + i.macros.calories, 0);
+
+    it('copies a whole meal to another day, a picked part as its own item, and replays once', async () => {
+      const D = await seed({ [back(1)]: { 'slot-b': [it0('i-egg', 'ביצה', 60, 90, { itemTime: '08:00', coachBadge: 'new' }), salad()] }, [back(0)]: { 'slot-l': [it0('i-old', 'לחם', 50, 120)] } });
+      const args = { from_meal: { date: back(1), meal_slot_id: 'slot-b' }, to_meal: { meal_slot_id: 'slot-l' }, idempotency_key: key() };
+      const r = await call(D.token, 'copy_food_items', args);
+      assert.equal(r.isError, false, r.raw);
+      assert.equal(r.data!.date, back(0), 'the target defaults to today');
+      assert.equal((await call(D.token, 'copy_food_items', args)).data!.replayed, true);
+      let m = await meals(back(0));
+      assert.deepEqual(m['slot-l'].items.map((i) => i.name), ['לחם', 'ביצה', 'סלט'], 'added once, nothing replaced');
+      assert.equal(m['slot-l'].items[2].components!.length, 3);
+      assert.ok(!m['slot-l'].items.some((i) => ['i-egg', 'd-salad'].includes(i.id)), 'fresh ids');
+      assert.equal(m['slot-l'].items[1].coachBadge, undefined);
+      assert.equal(m['slot-l'].items[1].itemTime, undefined);
+      assert.equal((await meals(back(1)))['slot-b'].items.length, 2, 'the source stays');
+
+      await call(D.token, 'copy_food_items', { from_meal: { date: back(1), meal_slot_id: 'slot-b', item_ids: ['c-tom'] }, to_meal: { meal_slot_id: 'slot-b' }, idempotency_key: key() });
+      m = await meals(back(0));
+      assert.deepEqual(m['slot-b'].items.map((i) => i.name), ['עגבנייה']);
+      assert.match((await call(D.token, 'copy_food_items', { ...args, idempotency_key: key(), to_meal: { meal_slot_id: 'nope' } })).text, /UNKNOWN_SLOT/);
+      assert.match((await call(D.token, 'copy_food_items', { from_meal: { date: back(1), meal_slot_id: 'slot-b', item_ids: ['zz'] }, to_meal: { meal_slot_id: 'slot-l' }, idempotency_key: key() })).text, /NOT_FOUND/);
+    });
+
+    it('a dish put into a dish is one part; a plain item is refused as a target', async () => {
+      const plate = { ...it0('d-plate', 'צלחת', 100, 200), components: [it0('c-rice', 'אורז', 100, 200)] };
+      const D = await seed({ [back(0)]: { 'slot-b': [salad(), it0('i-egg', 'ביצה', 60, 90)], 'slot-l': [plate] } });
+      const into = (id: string, slot: string) => call(D.token, 'copy_food_items', { from_meal: { meal_slot_id: 'slot-b', item_ids: ['d-salad'] }, to_meal: { meal_slot_id: slot, into_dish_ids: [id] }, idempotency_key: key() });
+      const r = await into('d-plate', 'slot-l');
+      assert.equal(r.isError, false, r.raw);
+      const dish = (await meals(back(0)))['slot-l'].items[0];
+      assert.deepEqual(dish.components!.map((c) => [c.name, c.grams, c.components]), [['אורז', 100, undefined], ['סלט', 210, undefined]]);
+      assert.equal(dish.macros.calories, 321);
+      assert.match((await into('i-egg', 'slot-b')).text, /not a dish/);
+    });
+
+    it('moves between meals and days in one write; the food is in exactly one place', async () => {
+      const D = await seed({ [back(1)]: { 'slot-b': [salad(), it0('i-egg', 'ביצה', 60, 90)] }, [back(0)]: { 'slot-l': [] } });
+      const r = await call(D.token, 'move_food_items', { from_meal: { date: back(1), meal_slot_id: 'slot-b', item_ids: ['i-egg', 'c-oil'] }, to_meal: { meal_slot_id: 'slot-l' }, idempotency_key: key() });
+      assert.equal(r.isError, false, r.raw);
+      const src = (await meals(back(1)))['slot-b'];
+      const dst = (await meals(back(0)))['slot-l'];
+      assert.deepEqual(dst.items.map((i) => i.name).sort(), ['ביצה', 'שמן'].sort());
+      assert.deepEqual(src.items.map((i) => i.name), ['סלט']);
+      assert.equal(src.items[0].components!.length, 2);
+      assert.equal(kcal(src.items) + kcal(dst.items), 121 + 90);
+      assert.equal(r.data!.source.slot_totals.calories, 33);
+      assert.ok(src.history!.length > 0 && dst.history!.length > 0);
+    });
+
+    it('duplicates under the source and takes a part out of its dish', async () => {
+      const D = await seed({ [back(0)]: { 'slot-b': [salad(), it0('i-egg', 'ביצה', 60, 90)] } });
+      const from = (ids: string[]) => ({ from_meal: { meal_slot_id: 'slot-b', item_ids: ids }, idempotency_key: key() });
+      assert.equal((await call(D.token, 'copy_food_items', from(['d-salad']))).isError, false);
+      let items = (await meals(back(0)))['slot-b'].items;
+      assert.deepEqual(items.map((i) => i.name), ['סלט', 'סלט', 'ביצה']);
+      const out = await call(D.token, 'move_food_items', from(['c-tom', 'c-cuc']));
+      assert.equal(out.isError, false, out.raw);
+      items = (await meals(back(0)))['slot-b'].items;
+      assert.deepEqual(items.map((i) => i.name), ['סלט', 'עגבנייה', 'מלפפון', 'סלט', 'ביצה']);
+      assert.equal((out.data!.items as unknown[]).length, 2);
+      assert.equal(kcal(items), 121 * 2 + 90, 'the calories do not change');
+      assert.match((await call(D.token, 'move_food_items', from(['c-oil']))).text, /at least one part/);
+      assert.match((await call(D.token, 'move_food_items', from(['i-egg']))).text, /already a separate item/);
+      assert.match((await call(D.token, 'copy_food_items', { from_meal: { meal_slot_id: 'slot-b' }, idempotency_key: key() })).text, /INVALID_INPUT/);
+    });
+
+    it('a locked day can be copied from, never moved from; a full meal changes nothing', async () => {
+      const many = Array.from({ length: 100 }, (_, i) => it0(`m${i}`, `פריט ${i}`, 10, 10));
+      const D = await seed({ [back(1)]: { 'slot-b': [it0('i-egg', 'ביצה', 60, 90)] }, [back(0)]: { 'slot-b': many, 'slot-l': [] } }, { blockedDates: [back(1)] });
+      const args = (slot: string) => ({ from_meal: { date: back(1), meal_slot_id: 'slot-b' }, to_meal: { meal_slot_id: slot }, idempotency_key: key() });
+      assert.match((await call(D.token, 'move_food_items', args('slot-l'))).text, /DATE_BLOCKED/);
+      assert.equal((await call(D.token, 'copy_food_items', args('slot-l'))).isError, false);
+      assert.match((await call(D.token, 'copy_food_items', { from_meal: { meal_slot_id: 'slot-l' }, to_meal: { date: back(1), meal_slot_id: 'slot-b' }, idempotency_key: key() })).text, /DATE_BLOCKED/);
+      await store.updateTraineeAtomic(traineeId, (t) => ({ ...t, blockedDates: [] }));
+      assert.match((await call(D.token, 'move_food_items', args('slot-b'))).text, /MEAL_FULL/);
+      assert.equal((await meals(back(1)))['slot-b'].items.length, 1, 'a refused move leaves the source alone');
+      assert.equal((await meals(back(0)))['slot-b'].items.length, 100);
+    });
+
+    it('moving an old day out needs the user to confirm that date; two old dates are refused', async () => {
+      const D = await seed({ [back(20)]: { 'slot-b': [it0('i-egg', 'ביצה', 60, 90)] }, [back(0)]: { 'slot-l': [] } });
+      const args = { from_meal: { date: back(20), meal_slot_id: 'slot-b' }, to_meal: { meal_slot_id: 'slot-l' }, idempotency_key: key() };
+      const held = await call(D.token, 'move_food_items', args);
+      assert.match(held.text, /OLD_DATE_CONFIRM/);
+      assert.equal((await meals(back(20)))['slot-b'].items.length, 1);
+      const ok = await call(D.token, 'move_food_items', { ...args, old_date_confirm_token: held.data!.old_date_confirm_token });
+      assert.equal(ok.isError, false, ok.raw);
+      assert.equal((await meals(back(20)))['slot-b'].items.length, 0);
+      assert.match((await call(D.token, 'move_food_items', { ...args, to_meal: { date: back(21), meal_slot_id: 'slot-b' }, idempotency_key: key() })).text, /Both dates/);
+    });
+
+    it('moving food the coach changed waits for the user; copying it does not', async () => {
+      const D = await seed({ [back(0)]: { 'slot-b': [it0('i-egg', 'ביצה', 60, 90, { coachBadge: 'edited', coachEditedAt: new Date().toISOString(), coachEditedBy: 'Dan' })], 'slot-l': [] } });
+      const args = () => ({ from_meal: { meal_slot_id: 'slot-b' }, to_meal: { meal_slot_id: 'slot-l' }, idempotency_key: key() });
+      const held = await call(D.token, 'move_food_items', args());
+      assert.match(held.text, /COACH_EDIT_UNSEEN/);
+      assert.equal((await meals(back(0)))['slot-l'].items.length, 0);
+      assert.equal((await call(D.token, 'copy_food_items', args())).isError, false);
+      const ok = await call(D.token, 'move_food_items', { ...args(), coach_edit_decision_token: held.data!.coach_edit_decision_token });
+      assert.equal(ok.isError, false, ok.raw);
+      const m = await meals(back(0));
+      assert.equal(m['slot-b'].items.length, 0);
+      assert.deepEqual(m['slot-l'].items.map((i) => i.coachBadge), [undefined, undefined]);
+    });
   });
 });

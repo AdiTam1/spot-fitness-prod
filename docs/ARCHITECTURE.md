@@ -136,4 +136,5 @@ Worker (Dockerfile.worker, Hetzner) ──► same DB + R2 (scrapers, catalog im
 - No endpoint of its own: a paste is a normal `upsert-meal-slot` save (or `trainee-manage-saved-meals` for a library), so authorization, coach badges, CAS and the offline outbox apply as usual.
 - A dish pasted into a dish becomes ONE ingredient with its totals (the model stays meal -> dish -> ingredient).
 - A cut is two saves in a fixed order: the target first, then the source (`handleCompleteMealMove`). While the target waits in the offline outbox the source is left alone. Any failure leaves the food in both meals, never in none. Between trainees a cut is pasted as a copy.
+- MCP: `copy_food_items` / `move_food_items` (`src/lib/mcpClipboard.ts`) use the same rules without a clipboard; a move is one atomic write. See docs/specs/DISH_GROUPING_SPEC.md C6.
 - UI: `useMealCardClipboard.tsx` (journal cards of trainee and coach), `AddMealDrawer` (draft edits), `CoachSavedMealsPanel` (library of another trainee).
