@@ -539,9 +539,9 @@ export function CompositeDishRow({
     }
     if (onClipboardAction) {
       out.push(
-        { id: 'copy', label: 'העתק', icon: <Copy size={16} />, onSelect: () => onClipboardAction('copy', target.id) },
-        { id: 'cut', label: 'גזור', icon: <Scissors size={16} />, onSelect: () => onClipboardAction('cut', target.id) },
-        { id: 'duplicate', label: 'שכפל', icon: <CopyPlus size={16} />, onSelect: () => onClipboardAction('duplicate', target.id) }
+        { id: 'copy', label: 'העתק', icon: <Copy size={18} />, inRow: true, onSelect: () => onClipboardAction('copy', target.id) },
+        { id: 'cut', label: 'גזור', icon: <Scissors size={18} />, inRow: true, onSelect: () => onClipboardAction('cut', target.id) },
+        { id: 'duplicate', label: 'שכפל', icon: <CopyPlus size={18} />, inRow: true, onSelect: () => onClipboardAction('duplicate', target.id) }
       );
     }
     if (!parent && isComposite && onPasteIntoDish) {
