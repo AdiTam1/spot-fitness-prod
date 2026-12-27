@@ -1461,7 +1461,7 @@ describe('MCP / app parity round (docs/MCP_UI_PARITY_SPEC.md)', () => {
       assert.equal((await meals(back(0)))['slot-b'].items.length, 100);
     });
 
-    it('moving an old day out needs the user to confirm that date; two old dates are refused', async () => {
+    it('moving an old day out needs the user to confirm that date; two old dates take one confirmation for both', async () => {
       const D = await seed({ [back(20)]: { 'slot-b': [it0('i-egg', 'ביצה', 60, 90)] }, [back(0)]: { 'slot-l': [] } });
       const args = { from_meal: { date: back(20), meal_slot_id: 'slot-b' }, to_meal: { meal_slot_id: 'slot-l' }, idempotency_key: key() };
       const held = await call(D.token, 'move_food_items', args);
@@ -1470,7 +1470,19 @@ describe('MCP / app parity round (docs/MCP_UI_PARITY_SPEC.md)', () => {
       const ok = await call(D.token, 'move_food_items', { ...args, old_date_confirm_token: held.data!.old_date_confirm_token });
       assert.equal(ok.isError, false, ok.raw);
       assert.equal((await meals(back(20)))['slot-b'].items.length, 0);
-      assert.match((await call(D.token, 'move_food_items', { ...args, to_meal: { date: back(21), meal_slot_id: 'slot-b' }, idempotency_key: key() })).text, /Both dates/);
+
+      const E = await seed({ [back(20)]: { 'slot-b': [it0('i-egg', 'ביצה', 60, 90)] }, [back(21)]: { 'slot-b': [] } });
+      const two = { ...args, to_meal: { date: back(21), meal_slot_id: 'slot-b' }, idempotency_key: key() };
+      const heldTwo = await call(E.token, 'move_food_items', two);
+      assert.match(heldTwo.text, /OLD_DATE_CONFIRM/);
+      assert.ok(heldTwo.text.includes(back(20)) && heldTwo.text.includes(back(21)), 'the user is asked about both dates');
+      const one = await call(E.token, 'move_food_items', { ...args, idempotency_key: key() });
+      assert.match((await call(E.token, 'move_food_items', { ...two, old_date_confirm_token: one.data!.old_date_confirm_token })).text, /OLD_DATE_CONFIRM/, 'a token for one date does not cover the other');
+      assert.equal((await meals(back(20)))['slot-b'].items.length, 1);
+      const okTwo = await call(E.token, 'move_food_items', { ...two, old_date_confirm_token: heldTwo.data!.old_date_confirm_token });
+      assert.equal(okTwo.isError, false, okTwo.raw);
+      assert.equal((await meals(back(20)))['slot-b'].items.length, 0);
+      assert.equal((await meals(back(21)))['slot-b'].items.length, 1);
     });
 
     it('moving food the coach changed waits for the user; copying it does not', async () => {

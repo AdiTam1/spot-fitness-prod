@@ -6,10 +6,9 @@
  */
 import type { AgentCallContext } from '@/lib/mcpGuard';
 import {
-  addDays, agentWrite, dayTotalsAll, dishEditFail, emptyDay, fail, fingerprint, isValidDateKey, projectDish, safeText, totalsOf,
+  agentWrite, dayTotalsAll, dishEditFail, emptyDay, fail, fingerprint, isValidDateKey, projectDish, safeText, totalsOf,
   type DiaryFail, type ProjectedDish,
 } from '@/lib/mcpDiary';
-import { AGENT_WRITE_DAYS_BACK, agentDateDenial, agentDateInputError, agentOldDateGate } from '@/lib/mcpDateGuard';
 import { israelDateKey } from '@/lib/mcpWater';
 import { AGENT_DEVICE_ID, appendMealHistoryEntry, dismissCoachMealAlerts } from '@/lib/mealHistory';
 import { acknowledgeCoachEdits, coachEditGate, unseenCoachEdits } from '@/lib/mcpCoachEdits';
@@ -69,21 +68,14 @@ async function copyOrMove(mode: 'copy' | 'move', traineeId: string, input: CopyM
   }
   if (!to && !ids) return fail('INVALID_INPUT', 'Give to_meal, or item_ids to work inside the same meal');
   const sameMeal = srcDate === date && srcSlot === slotId;
-  if (mode === 'move') {
-    const dateError = agentDateInputError(srcDate, today);
-    if (dateError) return fail('INVALID_INPUT', dateError);
-    const oldest = addDays(today, -AGENT_WRITE_DAYS_BACK);
-    if (srcDate !== date && srcDate < oldest && date < oldest) {
-      // one confirmation token covers one date
-      return fail('INVALID_INPUT', `Both dates are more than ${AGENT_WRITE_DAYS_BACK} days back, so nothing was changed. Use copy_food_items into the target, then remove_food_item in the source: the user confirms each date.`);
-    }
-  }
 
   return agentWrite<CopyMoveResult>(traineeId, ctx, now, {
     key: input.idempotency_key,
     action: `mcp.${tool}:${fingerprint([srcDate, srcSlot, ids ?? '', to ? [date, slotId, dishIds ?? ''] : ''])}`,
     alsoScopes: ['diary:read'],
     date,
+    // a move writes the source day too, so it answers to the same date rules
+    ...(mode === 'move' && srcDate !== date ? { alsoDate: srcDate } : {}),
     replay: (t) => ({
       ok: true,
       date,
@@ -94,13 +86,6 @@ async function copyOrMove(mode: 'copy' | 'move', traineeId: string, input: CopyM
       replayed: true,
     }),
     apply: (t) => {
-      if (mode === 'move' && srcDate !== date) {
-        // the source day is written too, so it answers to the same date rules as the target
-        const denied = agentDateDenial(t, srcDate, today);
-        if (denied) return fail(denied.code, denied.message);
-        const old = agentOldDateGate({ traineeId, agentTokenId: ctx.agentToken?.id, date: srcDate, today, token: ctx.oldDateConfirmToken, tool });
-        if (old) return fail(old.code, old.message, old.details);
-      }
       const srcMeal = t.logs?.[srcDate]?.meals?.[srcSlot];
       const srcItems = srcMeal?.items || [];
       if (!srcMeal || srcItems.length === 0) return fail('NOT_FOUND', 'The source meal has no items on that date (see get_day for the same date)');

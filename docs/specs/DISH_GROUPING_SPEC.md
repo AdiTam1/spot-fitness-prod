@@ -260,8 +260,8 @@ in `src/lib/mealClipboard.ts`). An agent has no clipboard: one call names `from_
 - Without `to_meal`: copy = duplicate under the source, move = take parts out of their dish.
 - `to_meal.into_dish_ids`: paste inside dishes; a pasted dish becomes one part.
 - A move is one atomic trainee write, not the app's two saves: both meals are in the same row.
-- A move writes the source day too, so that day's lock, old-date confirmation and coach-edit gate apply. Two different
-  dates that are both older than 14 days are refused (one confirmation token covers one date).
+- A move writes the source day too, so that day's lock, old-date confirmation and coach-edit gate apply. When both
+  dates are older than 14 days, one confirmation names both and its token covers exactly that pair.
 - Reading the source needs `diary:read` as well.
 - No copying between trainees: a token belongs to one trainee and there is no coach connection.
 
