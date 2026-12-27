@@ -1,5 +1,8 @@
 'use client';
 
+import { clipboardText, clipboardTitle, collectClipboardEntries } from '@/lib/mealClipboard';
+import { setFoodClipboard, writeSystemClipboard } from '@/lib/foodClipboard';
+import { showClipboardToast } from './ui/undoToast';
 import { matchesByStem } from '@/lib/hebrewMatch';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Collapse, NumberInput, Switch, TextInput, Textarea } from '@mantine/core';
@@ -3019,14 +3022,15 @@ export function SavedMealsLibraryTab({
             }
             items.push({
               id: 'copy',
-              label: 'העתק שם וערכים',
+              label: 'העתק',
               icon: <Copy size={16} />,
               onSelect: () => {
-                const target = presetItemCtx.component || presetItemCtx.item;
-                const txt = `${target.name} (${target.grams}g · ${Math.round(
-                  target.macros.calories
-                )} קק״ל)`;
-                void navigator.clipboard?.writeText(txt).catch(() => {});
+                const { item, component, preset } = presetItemCtx;
+                const entry = collectClipboardEntries([item], new Set([component?.id || item.id])).map((e) => ({ item: e.item }));
+                if (entry.length === 0) return;
+                setFoodClipboard({ mode: 'copy', traineeId: traineeId || '', title: clipboardTitle(entry), entries: entry });
+                writeSystemClipboard(clipboardText(entry.map((e) => e.item)));
+                showClipboardToast('הועתק', `"${clipboardTitle(entry)}" מתוך "${preset.title}" מוכן להדבקה.`);
               },
             });
             return items;

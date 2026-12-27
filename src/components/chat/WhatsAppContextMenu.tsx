@@ -211,7 +211,9 @@ export function WhatsAppContextMenu({
         maxWidth: 'min(264px, calc(100vw - 24px))',
         zIndex,
         borderRadius: 16,
-        overflow: 'hidden',
+        overflowX: 'hidden',
+        overflowY: 'auto',
+        maxHeight: 'calc(100dvh - 32px)',
         opacity: pos.ready ? 1 : 0,
         transformOrigin: `${pos.originY} ${pos.originX}`,
         animation: pos.ready

@@ -12,6 +12,8 @@ import {
   Ruler,
   Send,
   Utensils,
+  ClipboardPaste,
+  Copy,
 } from 'lucide-react';
 import {
   MealChatMessage,
@@ -34,10 +36,18 @@ import { MealChatComposer } from './chat/MealChatComposer';
 import { ImageLightbox } from './ui/ImageLightbox';
 import { ServingToolsManagerModal } from './ServingToolsManagerModal';
 import { CustomFoodsLibraryPanel } from './CustomFoodsLibraryPanel';
+import { PASTE_ERROR_HE, clipboardFromPreset, clipboardText, presetFromClipboard } from '@/lib/mealClipboard';
+import { setFoodClipboard, useFoodClipboard, writeSystemClipboard } from '@/lib/foodClipboard';
 import type { CustomFoodsMutationResult } from './CustomFoodModal';
 import { getCombinedTraineeMealSlots } from '@/lib/mealSlots';
 
+export type SavedMealActionFn = (
+  traineeId: string,
+  payload: { op: 'upsert' | 'delete'; preset?: Partial<SavedMealPreset>; presetId?: string }
+) => Promise<{ error?: string }>;
+
 interface CoachSavedMealsPanelProps {
+  onSavedMealAction?: SavedMealActionFn;
   trainee: TraineeProfile;
   currentUserId: string;
   actorRole?: UserRole;
@@ -109,6 +119,7 @@ export function CoachSavedMealsPanel({
   initialExpandedPresetId = null,
   focusChatNonce = 0,
   onReplySavedMeal,
+  onSavedMealAction,
   onSendChatMessage,
   onEditChatMessage,
   onDeleteChatMessage,
@@ -278,6 +289,41 @@ export function CoachSavedMealsPanel({
     ];
   }, [combinedSlots]);
 
+  // Copy a saved meal here and paste it into another trainee's library (or diary). The food only: no photo, chat or
+  // notes. The server checks that this coach may edit the trainee (trainee-manage-saved-meals).
+  const clip = useFoodClipboard();
+  const [pasting, setPasting] = useState(false);
+  const handleCopyPreset = (m: SavedMealPreset) => {
+    setFoodClipboard(clipboardFromPreset(m, trainee.id));
+    writeSystemClipboard(clipboardText(m.items, m.title));
+    setBanner({ msg: `"${m.title}" הועתקה. פתח מתאמן אחר ולחץ "הדבק לספרייה", או הדבק אותה ביומן.` });
+  };
+  const handlePasteToLibrary = async () => {
+    if (!clip || !onSavedMealAction || pasting) return;
+    const res = presetFromClipboard(clip, trainee.id);
+    if (!res.ok) {
+      setBanner({
+        msg: res.error === 'FULL' ? 'גדול מדי לארוחה שמורה: עד 35 פריטים, ועד 30 מרכיבים במנה.' : PASTE_ERROR_HE[res.error],
+        isError: true,
+      });
+      return;
+    }
+    setPasting(true);
+    try {
+      const saved = await onSavedMealAction(trainee.id, {
+        op: 'upsert',
+        preset: { ...res.preset, isFavorite: false, isPinned: false, useCount: 0 },
+      });
+      setBanner(
+        saved.error
+          ? { msg: saved.error, isError: true }
+          : { msg: `"${res.preset.title}" נוספה לספריית הארוחות של ${trainee.name}.` }
+      );
+    } finally {
+      setPasting(false);
+    }
+  };
+
   const handleLegacySendReply = async (presetId: string) => {
     if (!onReplySavedMeal) return;
     const reply = (replyDrafts[presetId] || '').trim();
@@ -345,6 +391,19 @@ export function CoachSavedMealsPanel({
         </div>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          {clip && onSavedMealAction && (
+            <button
+              type="button"
+              disabled={pasting}
+              onClick={() => void handlePasteToLibrary()}
+              className="btn-volt"
+              title={`הדבק את "${clip.title}"`}
+              style={{ padding: '7px 12px', fontSize: 13, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}
+            >
+              {pasting ? <Loader2 size={13} className="spot-spinner" /> : <ClipboardPaste size={13} />}
+              <span>הדבק לספרייה</span>
+            </button>
+          )}
           {onCustomFoodsUpdated && (
             <button
               type="button"
@@ -450,7 +509,7 @@ export function CoachSavedMealsPanel({
                     flexWrap: 'wrap',
                   }}
                 >
-                  <div style={{ display: 'flex', gap: 10, alignItems: 'center', minWidth: 0, flex: 1 }}>
+                  <div style={{ display: 'flex', gap: 10, alignItems: 'center', minWidth: 0, flex: '1 1 190px' }}>
                     {m.photoDataUrl && (
                       <img
                         src={m.photoDataUrl}
@@ -503,6 +562,16 @@ export function CoachSavedMealsPanel({
                     </div>
                   </div>
 
+                  <button
+                    type="button"
+                    aria-label={`העתק את ${m.title}`}
+                    onClick={() => handleCopyPreset(m)}
+                    className="btn-surface"
+                    style={{ height: 34, padding: '0 12px', borderRadius: 999, fontSize: 12.5, fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}
+                  >
+                    <Copy size={13} />
+                    <span>העתק</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() =>

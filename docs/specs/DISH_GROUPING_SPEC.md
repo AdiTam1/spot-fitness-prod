@@ -167,6 +167,10 @@ shown on a pot plate, and the helper refuses `POT_PLATE`.
 **Done (both).** `extractComponentFromDish` and `addItemsToDish` (compositeDishes.ts). "הוצא מהמנה" shows only when
 the dish has more than one component. The selection bar shows 'הוסף ל"<dish>"' when exactly one selected item is a
 dish; adding into a pot plate or adding a dish is refused. History: an extracted item is "moved out" (`movedOutOfItemId`).
+**Changed 2026-12-27 (owner decision).** "הוצא מהמנה" is also in the component menu (long press / ⋮), has "בטל", and works
+on a home-pot plate: the ingredient leaves with its raw weight (marked "גולמי") and the plate loses that share's cooked
+weight (`withPotFactor` works out the ratio for plates saved before it was stored). Paste into a pot plate or of a dish
+into a dish is allowed (ARCHITECTURE §15); `addItemsToDish` itself (selection bar, MCP) still refuses both.
 
 ### B3. Group components that belong to different dishes — NOT doing
 

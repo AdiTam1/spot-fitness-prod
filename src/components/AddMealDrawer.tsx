@@ -51,6 +51,11 @@ import {
   RefreshCw,
   Layers,
   CheckSquare,
+  ClipboardPaste,
+  Copy,
+  CopyPlus,
+  ListChecks,
+  Scissors,
   Minimize2,
   RotateCcw,
   AlertTriangle,
@@ -158,6 +163,27 @@ import { ItemTimePill } from './ui/ItemTimePill';
 import { SegmentedPill } from './ui/SegmentedPill';
 import { SavedMealsLibraryTab } from './SavedMealsLibraryTab';
 import { PotPortionModal } from './PotPortionModal';
+import {
+  PASTE_ERROR_HE,
+  buildMealMove,
+  clipboardText,
+  clipboardTitle,
+  collectClipboardEntries,
+  dishPasteError,
+  duplicateSelected,
+  isMove,
+  needsPlateWeight,
+  pasteIntoDishes,
+  pasteIntoMeal,
+  presetFromClipboard,
+  sameMeal,
+  selectedDishTargets,
+  type MealClipboard,
+  type PasteResult,
+} from '@/lib/mealClipboard';
+import { getFoodClipboard, setFoodClipboard, useFoodClipboard, writeSystemClipboard } from '@/lib/foodClipboard';
+import { showClipboardToast, showUndoToast } from './ui/undoToast';
+import type { CompleteMealMoveFn } from './useMealCardClipboard';
 import { buildItemsFromSavedMeal, isPotPreset, potPlateSummaryHe } from '@/lib/savedMealLog';
 import { AiQuickContextPanel } from './AiQuickContextPanel';
 import { AiClarificationCard } from './AiClarificationCard';
@@ -401,6 +427,8 @@ interface AddMealDrawerProps {
     mealTime?: string,
     aiSuggestedExtras?: LoggedFoodItem[]
   ) => void | Promise<void>;
+  /** takes cut food out of its source meal, once this meal was saved */
+  onCompleteMealMove?: CompleteMealMoveFn;
   geminiApiKey?: string;
   initialTab?: string;
   isObservationDay?: boolean;
@@ -591,6 +619,7 @@ export function AddMealDrawer({
   savedMeals = [],
   mealSlotOptions = [],
   onChangeMealSlot,
+  onCompleteMealMove,
   customServingTools = [],
   customFoodUnits = [],
   recentContextChips = [],
@@ -1320,6 +1349,9 @@ export function AddMealDrawer({
   const prefLockRef = useRef(false);
   const saveLockRef = useRef(false);
   const deletedLocalIdsRef = useRef<Set<string>>(new Set());
+  // Ids of the server items this draft already received. A later sync adds only items that are NEW on the server: one
+  // the draft knew and no longer lists was moved into a dish, split, cut or deleted here, and must not come back.
+  const knownServerIdsRef = useRef<Set<string>>(new Set());
   const activeSearchAbortRef = useRef<AbortController | null>(null);
   const liveExpandAbortRef = useRef<AbortController | null>(null);
   const searchAbortedByUserRef = useRef(false);
@@ -1493,6 +1525,7 @@ export function AddMealDrawer({
           openHead?.kind === 'rollback_snapshot' ? openHead.id : null;
         serverExtraIdsRef.current = new Set((existingEntry?.aiSuggestedExtras || []).map((x) => x.id));
         setItems(existingEntry?.items ? [...existingEntry.items] : []);
+        knownServerIdsRef.current = new Set((existingEntry?.items || []).map((i) => i.id));
         dismissedExtrasKeysRef.current = new Set();
         setSuggestedExtras(
           filterUnacceptedSuggestedExtras(
@@ -1665,14 +1698,16 @@ export function AddMealDrawer({
             });
           } else {
             // מיזוג אוטומטי כשמשימת AI ברקע מסתיימת בזמן שהחלונית נשארה פתוחה (ללא החזרת פריטים שנמחקו מקומית)
+            const known = knownServerIdsRef.current;
             setItems((prev) => {
               const existingIds = new Set(prev.map((p) => p.id));
               const incomingNew = existingEntry.items.filter(
-                (i) => !existingIds.has(i.id) && !deletedLocalIdsRef.current.has(i.id)
+                (i) => !existingIds.has(i.id) && !known.has(i.id) && !deletedLocalIdsRef.current.has(i.id)
               );
               return incomingNew.length > 0 ? [...prev, ...incomingNew] : prev;
             });
           }
+          knownServerIdsRef.current = new Set([...knownServerIdsRef.current, ...existingEntry.items.map((i) => i.id)]);
         }
         // A suggestion the server provided earlier and no longer provides (replaced / cleared by an AI run) leaves
         // the list; suggestions that only exist locally are never touched.
@@ -3946,15 +3981,160 @@ export function AddMealDrawer({
     });
   };
 
+  // ---- copy / cut / paste / duplicate (rules: lib/mealClipboard.ts) ----
+  const clip = useFoodClipboard();
+  const here = { traineeId: traineeId || '', date: selectedDate || '', mealSlotId: mealSlot?.id || '' };
+  const cutHere = clip?.mode === 'cut' && sameMeal(clip.source, here);
+  const cutIds = useMemo(
+    () => (cutHere ? new Set(clip!.entries.flatMap((e) => (e.ref ? [e.ref.id] : []))) : undefined),
+    [clip, cutHere]
+  );
+  /** Cuts from OTHER meals pasted into this draft: their source is emptied only after this meal is saved. */
+  const pendingCutsRef = useRef<Array<{ cut: MealClipboard; asCopy: MealClipboard; pastedIds: string[][]; items: LoggedFoodItem[] }>>([]);
+  /** The last clipboard change of this draft; its "בטל" is offered only while the draft is exactly as it left it. */
+  const draftUndoRef = useRef<{ toastId: string; after: LoggedFoodItem[] } | null>(null);
+
+  useEffect(() => {
+    const undo = draftUndoRef.current;
+    if (!undo || (opened && undo.after === items)) return;
+    draftUndoRef.current = null;
+    notifications.hide(undo.toastId);
+  }, [opened, items]);
+
+  // Leaving without saving drops the draft, so food that was cut elsewhere is still there: give the cut back.
+  useEffect(
+    () => () => {
+      const last = pendingCutsRef.current.at(-1);
+      pendingCutsRef.current = [];
+      if (last && getFoodClipboard() === last.asCopy) setFoodClipboard(last.cut);
+    },
+    [opened, mealSlot?.id, selectedDate, traineeId]
+  );
+
+  const applyDraftChange = (next: LoggedFoodItem[], toast: { title: string; message: string; undoLabel: string }, onUndo?: () => void) => {
+    const before = items;
+    const beforeDrafts = itemFieldDrafts;
+    const toastId = `meal-draft-${Date.now()}`;
+    if (draftUndoRef.current) notifications.hide(draftUndoRef.current.toastId);
+    draftUndoRef.current = { toastId, after: next };
+    setItems(next);
+    // typed values were already folded into `next`; a leftover draft would override the new totals of a dish
+    setItemFieldDrafts({});
+    itemScaleBaseRef.current = {};
+    showUndoToast({
+      id: toastId,
+      ...toast,
+      onUndo: () => {
+        draftUndoRef.current = null;
+        setItems(before);
+        setItemFieldDrafts(beforeDrafts);
+        onUndo?.();
+      },
+    });
+  };
+
+  const endSelection = () => {
+    setSelectionMode(false);
+    setSelectedIds(new Set());
+  };
+
+  const handleTakeToClipboard = (mode: 'copy' | 'cut', ids: Set<string>) => {
+    const entries = collectClipboardEntries(resolveItemsWithDrafts(), ids);
+    if (entries.length === 0) return;
+    const title = clipboardTitle(entries);
+    setFoodClipboard({ mode, traineeId: here.traineeId, title, entries, source: here });
+    writeSystemClipboard(clipboardText(entries.map((e) => e.item)));
+    haptic('success');
+    showClipboardToast(
+      mode === 'cut' ? 'נגזר' : 'הועתק',
+      mode === 'cut' ? `"${title}" ממתין להדבקה.` : `"${title}" מוכן להדבקה.`
+    );
+  };
+
+  const handleDuplicate = (ids: Set<string>) => {
+    const res = duplicateSelected(resolveItemsWithDrafts(), ids);
+    if (!res.ok) {
+      notifications.show({ title: 'לא שוכפל', message: PASTE_ERROR_HE[res.error], color: 'orange' });
+      return;
+    }
+    haptic('success');
+    const n = res.pastedIds.length;
+    applyDraftChange(res.items, {
+      title: 'שוכפל',
+      message: n === 1 ? 'העותק נוסף מתחת למקור.' : `${n} פריטים שוכפלו, כל אחד מתחת למקור שלו.`,
+      undoLabel: 'בטל את השכפול',
+    });
+  };
+
+  const finishPaste = (res: PasteResult, message: string): boolean => {
+    if (!clip) return false;
+    if (!res.ok) {
+      notifications.show({ title: 'לא הודבק', message: PASTE_ERROR_HE[res.error], color: 'orange' });
+      return false;
+    }
+    const moving = isMove(clip, here.traineeId);
+    const asCopy: MealClipboard = clip.mode === 'cut' ? { ...clip, mode: 'copy' } : clip;
+    const pending = moving && !cutHere && onCompleteMealMove ? { cut: clip, asCopy, pastedIds: res.pastedIds, items: res.items } : null;
+    if (pending) pendingCutsRef.current.push(pending);
+    if (asCopy !== clip) setFoodClipboard(asCopy); // a cut is pasted once; from here on it is a copy
+    haptic('success');
+    applyDraftChange(res.items, { title: moving ? 'הועבר' : 'הודבק', message, undoLabel: 'בטל את ההדבקה' }, () => {
+      if (pending) pendingCutsRef.current = pendingCutsRef.current.filter((p) => p !== pending);
+      if (asCopy !== clip && getFoodClipboard() === asCopy) setFoodClipboard(clip);
+    });
+    return true;
+  };
+
+  const goToMealPage = () => {
+    // coming from the meal page: go back to it instead of stacking the same two screens again and again
+    if (tabHistory[tabHistory.length - 2] === 'meal-items') handleDrawerBack();
+    else navigateTab('meal-items');
+  };
+
+  const handlePasteIntoMeal = () => {
+    if (!clip || readOnly) return;
+    if (needsPlateWeight(clip)) {
+      const pot = presetFromClipboard(clip, here.traineeId);
+      if (!pot.ok) return;
+      setTargetDishIdForAdd(null);
+      setPotPromptPreset({ ...pot.preset, id: '' } as SavedMealPreset);
+      return;
+    }
+    const res = pasteIntoMeal(resolveItemsWithDrafts(), clip, { traineeId: here.traineeId, moveWithin: cutHere });
+    if (finishPaste(res, `"${clip.title}" ${cutHere ? 'הועבר לסוף הארוחה' : `נוסף ל${mealSlot?.name || 'ארוחה'}`}.`) && activeTab === 'hub') {
+      goToMealPage();
+    }
+  };
+
+  const handlePasteIntoDishes = (dishIds: string[]) => {
+    if (!clip || readOnly) return;
+    const names = items.filter((it) => dishIds.includes(it.id)).map((it) => `"${it.name}"`);
+    const what =
+      clip.entries.length === 1 ? `"${clip.title}" הודבק כמרכיב אחד` : `${clip.entries.length} פריטים הודבקו כמרכיבים`;
+    const ok = finishPaste(
+      pasteIntoDishes(resolveItemsWithDrafts(), dishIds, clip, { traineeId: here.traineeId, moveWithin: cutHere }),
+      `${what} ${names.length === 1 ? `ב${names[0]}` : `ב-${names.length} מנות`}.`
+    );
+    if (ok) endSelection();
+  };
+
+  const handlePasteIntoSelection = () => {
+    const dishIds = selectedDishTargets(items, selectedIds);
+    if (dishIds) handlePasteIntoDishes(dishIds);
+    else notifications.show({ title: 'לא הודבק', message: 'אפשר להדביק רק בתוך מנות עם מרכיבים. הסר מהבחירה פריטים אחרים.', color: 'orange' });
+  };
+
   /** "הוצא מהמנה" (spec B2): one component becomes a separate item right after its dish. */
   const handleExtractComponent = (dishId: string, componentId: string) => {
-    const res = extractComponentFromDish(items, dishId, componentId);
-    if (!res.ok) return;
-    setItems(res.items);
-    notifications.show({
+    const res = extractComponentFromDish(resolveItemsWithDrafts(), dishId, componentId);
+    if (!res.ok) {
+      notifications.show({ title: 'לא הוצא', message: PASTE_ERROR_HE.POT_PLATE, color: 'orange' });
+      return;
+    }
+    applyDraftChange(res.items, {
       title: 'הוצא מהמנה',
       message: `"${res.extracted.name}" הוא עכשיו פריט נפרד בארוחה.`,
-      color: 'teal',
+      undoLabel: `החזר את ${res.extracted.name} למנה`,
     });
   };
 
@@ -4364,8 +4544,16 @@ export function AddMealDrawer({
       setPreCorrectionItems(null);
       setItemFieldDrafts({});
       itemScaleBaseRef.current = {};
+      const moves = pendingCutsRef.current.flatMap((p) => buildMealMove(p.cut, here, p.pastedIds, p.items) || []);
+      pendingCutsRef.current = [];
       haptic('success');
       onClose();
+      // the target is saved, so the sources may be emptied; the drawer does not wait for it
+      if (onCompleteMealMove) {
+        void (async () => {
+          for (const move of moves) await onCompleteMealMove(move);
+        })();
+      }
     } catch (err) {
       const msg =
         err instanceof Error && err.message
@@ -5575,6 +5763,30 @@ export function AddMealDrawer({
                 : 'הוסף תמונה'}
             </span>
           </button>
+          {clip && !readOnly && !selectionMode && (
+            <button
+              type="button"
+              className="glass"
+              title={`הדבק את "${clip.title}"`}
+              onClick={handlePasteIntoMeal}
+              style={{
+                padding: '7px 11px',
+                borderRadius: 999,
+                fontSize: 12.5,
+                fontWeight: 700,
+                fontFamily: 'inherit',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                whiteSpace: 'nowrap',
+                flexShrink: 0,
+                cursor: 'pointer',
+              }}
+            >
+              <ClipboardPaste size={14} />
+              <span>הדבק</span>
+            </button>
+          )}
           {items.length > 0 && (
             <button
               type="button"
@@ -5968,6 +6180,33 @@ export function AddMealDrawer({
                 }));
               })()}
             />
+          )}
+
+          {/* The full page of the meal, also while it is empty; opening it saves nothing */}
+          {activeTab === 'hub' && !trimmedQuery && (
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                className="glass"
+                onClick={goToMealPage}
+                style={{ flex: 1, minWidth: 0, height: 40, padding: '0 14px', borderRadius: 999, fontSize: 13.5, fontWeight: 700, fontFamily: 'inherit', color: 'var(--text)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, cursor: 'pointer' }}
+              >
+                <ListChecks size={15} style={{ flexShrink: 0 }} />
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>לדף {mealSlot.name}</span>
+              </button>
+              {clip && !readOnly && (
+                <button
+                  type="button"
+                  className="glass"
+                  title={`הדבק את "${clip.title}"`}
+                  onClick={handlePasteIntoMeal}
+                  style={{ height: 40, padding: '0 16px', borderRadius: 999, fontSize: 13.5, fontWeight: 700, fontFamily: 'inherit', color: 'var(--text)', display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0, cursor: 'pointer' }}
+                >
+                  <ClipboardPaste size={15} />
+                  <span>הדבק</span>
+                </button>
+              )}
+            </div>
           )}
 
           {/* סרגל חיפוש כולל + כפתור כוכבים (AI) ידני בלבד + מצלמה מהחיפוש */}
@@ -9692,10 +9931,38 @@ export function AddMealDrawer({
                       fontSize: 12,
                     }}
                   >
-                    טרם נוספו פריטים לארוחה זו.
+                    <div>טרם נוספו פריטים לארוחה זו.</div>
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        className="btn-volt"
+                        onClick={() => {
+                          setTargetDishIdForAdd(null);
+                          if (tabHistory[tabHistory.length - 2] === 'hub') handleDrawerBack();
+                          else navigateTab('hub');
+                        }}
+                        style={{ marginTop: 14, height: 46, padding: '0 22px', fontSize: 14.5, fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}
+                      >
+                        <Plus size={16} />
+                        <span>הוסף אוכל</span>
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 0, overflowX: 'clip' }}>
+                    {cutHere && (
+                      <div role="status" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', marginBottom: 8, borderRadius: 14, background: 'var(--bg-surface-2)', fontSize: 12.5, fontWeight: 600, color: 'var(--text-2)' }}>
+                        <Scissors size={14} style={{ flexShrink: 0 }} />
+                        <span style={{ flex: 1, minWidth: 0 }}>ממתין להדבקה: {clip!.title}</span>
+                        <button
+                          type="button"
+                          onClick={() => setFoodClipboard(null)}
+                          style={{ background: 'none', border: 0, padding: '4px 6px', font: 'inherit', fontWeight: 700, color: 'var(--text)', cursor: 'pointer', flexShrink: 0 }}
+                        >
+                          בטל גזירה
+                        </button>
+                      </div>
+                    )}
                     {items.map((item) => (
                       <CompositeDishRow
                         key={item.id}
@@ -9716,7 +9983,13 @@ export function AddMealDrawer({
                           navigateTab('catalog');
                         }}
                         onUngroupDish={handleUngroupDish}
-                        onExtractComponent={handleExtractComponent}
+                        onExtractComponent={readOnly ? undefined : handleExtractComponent}
+                        onClipboardAction={(action, id) =>
+                          action === 'duplicate' ? handleDuplicate(new Set([id])) : handleTakeToClipboard(action, new Set([id]))
+                        }
+                        onPasteIntoDish={(id) => handlePasteIntoDishes([id])}
+                        canPasteIntoDish={Boolean(clip && !readOnly && !dishPasteError(item, clip, cutHere))}
+                        cutIds={cutIds}
                         canSyncBackPreset={Boolean(
                           item.sourcePresetId &&
                             onSavedMealAction &&
@@ -10146,6 +10419,34 @@ export function AddMealDrawer({
           >
             {selectionMode ? (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, width: '100%', alignItems: 'center' }}>
+                <div role="group" aria-label="העתקה והדבקה של הנבחרים" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6, width: '100%' }}>
+                  {(
+                    [
+                      { id: 'copy', label: 'העתק', icon: <Copy size={15} />, run: () => handleTakeToClipboard('copy', selectedIds) },
+                      { id: 'cut', label: 'גזור', icon: <Scissors size={15} />, run: () => handleTakeToClipboard('cut', selectedIds) },
+                      { id: 'duplicate', label: 'שכפל', icon: <CopyPlus size={15} />, run: () => handleDuplicate(selectedIds) },
+                      { id: 'paste', label: 'הדבק', icon: <ClipboardPaste size={15} />, run: handlePasteIntoSelection },
+                    ] as const
+                  ).map((a) => {
+                    const off = selectedIds.size === 0 || (a.id === 'paste' && !clip);
+                    return (
+                      <button
+                        key={a.id}
+                        type="button"
+                        className="glass"
+                        disabled={off}
+                        onClick={() => {
+                          a.run();
+                          if (a.id !== 'paste') endSelection();
+                        }}
+                        style={{ height: 42, padding: '0 4px', borderRadius: 999, fontSize: 13, fontWeight: 700, fontFamily: 'inherit', color: off ? 'var(--text-3)' : 'var(--text)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5, cursor: off ? 'not-allowed' : 'pointer' }}
+                      >
+                        {a.icon}
+                        <span>{a.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
                 <button
                   type="button"
                   disabled={selectedIds.size === 0}
