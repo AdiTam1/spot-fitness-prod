@@ -513,6 +513,13 @@ export function CompositeDishRow({
     if (!contextTarget) return [];
     const { target, parent } = contextTarget;
     const out: WhatsAppContextMenuItem[] = [];
+    if (onClipboardAction) {
+      out.push(
+        { id: 'copy', label: 'העתק', icon: <Copy size={18} />, inRow: true, onSelect: () => onClipboardAction('copy', target.id) },
+        { id: 'cut', label: 'גזור', icon: <Scissors size={18} />, inRow: true, onSelect: () => onClipboardAction('cut', target.id) },
+        { id: 'duplicate', label: 'שכפל', icon: <CopyPlus size={18} />, inRow: true, onSelect: () => onClipboardAction('duplicate', target.id) }
+      );
+    }
     if (onQuoteToChat) {
       out.push({
         id: 'quote-chat',
@@ -536,13 +543,6 @@ export function CompositeDishRow({
         icon: <Bookmark size={16} />,
         onSelect: () => onSaveAsSavedMeal(target.id),
       });
-    }
-    if (onClipboardAction) {
-      out.push(
-        { id: 'copy', label: 'העתק', icon: <Copy size={18} />, inRow: true, onSelect: () => onClipboardAction('copy', target.id) },
-        { id: 'cut', label: 'גזור', icon: <Scissors size={18} />, inRow: true, onSelect: () => onClipboardAction('cut', target.id) },
-        { id: 'duplicate', label: 'שכפל', icon: <CopyPlus size={18} />, inRow: true, onSelect: () => onClipboardAction('duplicate', target.id) }
-      );
     }
     if (!parent && isComposite && onPasteIntoDish) {
       out.push({

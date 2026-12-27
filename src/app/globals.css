@@ -1441,16 +1441,18 @@ a.glass {
   border-top: 1px solid rgba(255, 255, 255, 0.1);
 }
 
-.spot-wa-menu-row:not(:first-child) {
-  border-top: 1px solid rgba(255, 255, 255, 0.1);
-}
-
 :root[data-mantine-color-scheme='light'] .spot-wa-menu-row {
   border-top-color: rgba(0, 0, 0, 0.08);
 }
 
 .spot-wa-menu-item:first-of-type {
   border-top: none;
+}
+
+/* after :first-of-type, which also matches the first plain item under an icon row */
+.spot-wa-menu-item + .spot-wa-menu-row,
+.spot-wa-menu-row + .spot-wa-menu-item {
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
 }
 
 .spot-wa-menu-item:active:not(:disabled) {
