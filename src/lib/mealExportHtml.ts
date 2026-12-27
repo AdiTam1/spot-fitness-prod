@@ -75,7 +75,8 @@ function mealHtml(meal: ExportMeal): string {
             `<tr class="sub"><td>↳ ${escapeHtml(c.name)}</td><td class="n">${nf(c.grams, 1)}</td>${macroCells(c)}</tr>`
         )
         .join('');
-      const unit = it.unit ? ` <span class="muted">(${nf(it.qty, 1)} ${escapeHtml(it.unit)})</span>` : '';
+      // The unit text is the whole amount ("2 × פרוסה (30 גרם)"); a bare gram unit only repeats the weight column.
+      const unit = it.unit && it.unit !== 'גרם' ? ` <span class="muted">(${escapeHtml(it.unit)})</span>` : '';
       return `<tr><td>${escapeHtml(it.name)}${unit}</td><td class="n">${nf(it.grams, 1)}</td>${macroCells(it)}</tr>${sub}`;
     })
     .join('');

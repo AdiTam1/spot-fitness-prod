@@ -48,6 +48,7 @@ import {
   TraineeCustomUnit,
   TraineeProfile,
 } from '@/types/nutrition';
+import { adjustMealFallback } from '@/lib/adjustMealFallback';
 import {
   buildSelectiveScopedPayload,
   clampGrams,
@@ -576,87 +577,6 @@ function mapRawGeminiItems(
   return rawItems.map((it, idx) =>
     mapSingleRawGeminiItem(it, sourceType, modelName, true, idx)
   );
-}
-
-function adjustMealFallback(
-  baseItems: LoggedFoodItem[],
-  adjustmentPrompt: string
-): LoggedFoodItem[] {
-  const cleanPrompt = adjustmentPrompt.trim();
-  const cleanLower = cleanPrompt.toLowerCase();
-  let next = [...baseItems];
-
-  // 1. הסרת פריטים לפי ניסוחים נפוצים: "בלי X", "ללא X", "הסר את X", "תוריד X", "לא אכלתי X", או "במקום X"
-  const removeMatches = Array.from(
-    cleanPrompt.matchAll(
-      /(?:בלי|ללא|הסר(?:\s+את)?|תוריד(?:\s+את)?|מחק(?:\s+את)?|לא\s+אכלתי(?:\s+את)?|במקום)\s+([^\s,.;]+)/gi
-    )
-  );
-  for (const m of removeMatches) {
-    const kw = (m[1] || '').toLowerCase();
-    if (kw.length >= 2) {
-      next = next.filter((it) => !it.name.toLowerCase().includes(kw));
-    }
-  }
-
-  // גם זיהוי "X הוא בעצם Y" / "לא X אלא Y": הסר X
-  const replaceFromMatches = Array.from(
-    cleanPrompt.matchAll(/(?:ה?([^\s,.;]{2,})\s+הוא\s+בעצם|לא\s+([^\s,.;]{2,})\s+אלא)/gi)
-  );
-  for (const m of replaceFromMatches) {
-    const kw = (m[1] || m[2] || '').toLowerCase().replace(/^ה/, '');
-    if (kw.length >= 2) {
-      next = next.filter((it) => !it.name.toLowerCase().includes(kw));
-    }
-  }
-
-  const gramsOverride = cleanPrompt.match(/(\d+)\s*(?:גרם|ג'|ג׳|gr|g)/i);
-  if (gramsOverride && next.length > 0 && removeMatches.length === 0 && replaceFromMatches.length === 0) {
-    const newGrams = sanitizeNumber(gramsOverride[1], 1, MAX_ITEM_GRAMS, next[0].grams);
-    let targetIdx = next.findIndex((it) =>
-      cleanLower.includes(it.name.toLowerCase().split(' ')[0])
-    );
-    if (targetIdx < 0) targetIdx = 0;
-    const target = next[targetIdx];
-    const ratio = target.grams > 0 ? newGrams / target.grams : 1;
-    next[targetIdx] = {
-      ...target,
-      grams: newGrams,
-      unitLabel: `${newGrams} גרם (הותאם)`,
-      macros: {
-        calories: Math.round(target.macros.calories * ratio),
-        protein: Math.round(target.macros.protein * ratio * 10) / 10,
-        carbs: Math.round(target.macros.carbs * ratio * 10) / 10,
-        fat: Math.round(target.macros.fat * ratio * 10) / 10,
-      },
-    };
-  } else if (cleanPrompt.includes('חצי') && next.length > 0) {
-    next = next.map((it) => ({
-      ...it,
-      grams: Math.max(1, Math.round(it.grams * 0.5)),
-      unitLabel: `חצי מנה (${Math.max(1, Math.round(it.grams * 0.5))} גרם)`,
-      macros: {
-        calories: Math.round(it.macros.calories * 0.5),
-        protein: Math.round(it.macros.protein * 0.5 * 10) / 10,
-        carbs: Math.round(it.macros.carbs * 0.5 * 10) / 10,
-        fat: Math.round(it.macros.fat * 0.5 * 10) / 10,
-      },
-    }));
-  } else if (cleanPrompt.includes('כפול') && next.length > 0) {
-    next = next.map((it) => ({
-      ...it,
-      grams: Math.round(it.grams * 2),
-      unitLabel: `מנה כפולה (${Math.round(it.grams * 2)} גרם)`,
-      macros: {
-        calories: Math.round(it.macros.calories * 2),
-        protein: Math.round(it.macros.protein * 2 * 10) / 10,
-        carbs: Math.round(it.macros.carbs * 2 * 10) / 10,
-        fat: Math.round(it.macros.fat * 2 * 10) / 10,
-      },
-    }));
-  }
-
-  return next;
 }
 
 /** A background job whose last heartbeat is younger than this is considered to be running in another request. */
@@ -2642,15 +2562,18 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
 
       const fallbackSource =
         isScoped && scopedPayload ? scopedPayload.targetItems : cleanBaseItems;
-      const fallbackAdjustedTargets = adjustMealFallback(fallbackSource, cleanAdjustment).map(
-        (it) => ({
-          ...it,
-          aiEngine: 'smart-hebrew-builtin',
-          isAiFallback: true,
-          fallbackReason,
-        })
+      // null: the text is unclear without the AI (or nothing would change), so the meal is left as it is and the
+      // answer is an error. New photos sent with the correction cannot be read here either.
+      const fallbackResult =
+        marksNewPhotos && newCorrectionPhotoCount > 0 ? null : adjustMealFallback(fallbackSource, cleanAdjustment);
+      const fallbackAdjustedTargets = (fallbackResult || []).map((it) =>
+        fallbackSource.includes(it)
+          ? it
+          : { ...it, aiEngine: 'smart-hebrew-builtin', isAiFallback: true, fallbackReason }
       );
-      const mergedAdjusted = isScoped
+      const mergedAdjusted = !fallbackResult
+        ? []
+        : isScoped
         ? mergeScopedAdjustmentResult({
             currentItems: cleanBaseItems,
             selectedTargetIds: cleanSelectedIds,
@@ -2707,7 +2630,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
         });
       }
 
-      const errMsg = `לא הצלחנו לעדכן את הארוחה (${fallbackReason}).`;
+      const errMsg = `ה-AI לא זמין כרגע, והארוחה לא שונתה (${fallbackReason}).`;
       pushTraceStep('adjust_failed', errMsg, 'error');
       const syncedJob = await syncAnalyzeResultToServer({
         items: [],
