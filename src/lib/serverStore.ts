@@ -3,6 +3,7 @@ import { windowRosterLogs } from '@/lib/traineeSanitize';
 import fs from 'fs';
 import path from 'path';
 import { rehydrateLiteHistories } from '@/lib/mealHistoryLite';
+import { sealMealHistories } from '@/lib/mealPhotoHistory';
 import {
   DEFAULT_TEMPLATES,
   stripLegacySeededRecommendedOptionsFromTemplate,
@@ -1195,7 +1196,10 @@ async function persistUpdatedStateDiff(
           return ct !== nt;
         })
         // same safety net as updateTraineeAtomic: a lite history never replaces the stored events
-        .map((nt) => rehydrateLiteHistories(current.trainees.find((x) => x.id === nt.id), nt));
+        .map((nt) => {
+          const ct = current.trainees.find((x) => x.id === nt.id);
+          return sealMealHistories(ct, rehydrateLiteHistories(ct, nt));
+        });
       if (changedTrainees.length > 0) {
         tasks.push(saveTraineesToSupabase(changedTrainees));
       }
@@ -1348,7 +1352,7 @@ export async function updateTraineeAtomic(
           return { prev: loaded.trainee, next: loaded.trainee };
         }
         // A client may send back the lite history the sync gave it: never store that over the full events.
-        const updated = withTargetHistory(loaded.trainee, rehydrateLiteHistories(loaded.trainee, raw), opts);
+        const updated = withTargetHistory(loaded.trainee, sealMealHistories(loaded.trainee, rehydrateLiteHistories(loaded.trainee, raw)), opts);
         const { conflicted, dbError } = await saveSingleTraineeCasToSupabase(
           updated,
           loaded.updatedAt
@@ -1376,7 +1380,7 @@ export async function updateTraineeAtomic(
         return { prev: existing, next: existing };
       }
       // A client may send back the lite history the sync gave it: never store that over the full events.
-      const updated = withTargetHistory(existing, rehydrateLiteHistories(existing, raw), opts);
+      const updated = withTargetHistory(existing, sealMealHistories(existing, rehydrateLiteHistories(existing, raw)), opts);
       const nextState: ServerDatabaseState = {
         ...current,
         trainees: current.trainees.map((t) => (t.id === traineeId ? updated : t)),

@@ -11,29 +11,11 @@ import {
   liteToFood,
 } from '@/lib/conflictDetail';
 import { displayAmountLabel } from '@/lib/compositeDishes';
+import { formatDayHe, formatTimeHe } from '@/lib/historyTime';
+
+export { formatDayHe, formatTimeHe };
 
 const OVERLAY_Z = 9990;
-const TZ = 'Asia/Jerusalem';
-
-/** "יום ד׳ 02/12/2026" for a YYYY-MM-DD date or an ISO timestamp (shown in Israel time). */
-export function formatDayHe(value?: string): string {
-  if (!value) return '';
-  const d = /^\d{4}-\d{2}-\d{2}$/.test(value) ? new Date(`${value}T12:00:00Z`) : new Date(value);
-  if (Number.isNaN(d.getTime())) return '';
-  const weekday = d.toLocaleDateString('he-IL', { weekday: 'short', timeZone: TZ });
-  // assembled from parts so every WebView prints the same DD.MM.YYYY
-  const parts = new Intl.DateTimeFormat('he-IL', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: TZ }).formatToParts(d);
-  const pick = (t: string) => parts.find((p) => p.type === t)?.value || '';
-  return `${weekday} ${pick('day')}.${pick('month')}.${pick('year')}`;
-}
-
-/** "10:42" in Israel time for an ISO timestamp. */
-export function formatTimeHe(iso?: string): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: TZ });
-}
 
 const KIND_SYMBOL: Record<ConflictChangeLite['kind'], { sym: string; color: string }> = {
   added: { sym: '+', color: 'var(--ok-text)' },

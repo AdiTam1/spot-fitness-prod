@@ -185,7 +185,8 @@ describe('/api/data trainee input limits', () => {
     assert.deepEqual(saved.photoDataUrls, ['https://fitness-media.spot-base.com/ok.png']);
     assert.notEqual(saved.photoDataUrl, 'https://tracker.example/pixel.png');
     assert.equal(saved.mealTime, undefined);
-    assert.deepEqual(Object.values(saved.photoStore || {}), []);
+    // only the allowed photo is registered (meal history versions point to it)
+    assert.deepEqual(Object.values(saved.photoStore || {}), ['https://fitness-media.spot-base.com/ok.png']);
   });
 
   it('an old stored item above today\'s limits is not rewritten when the trainee did not touch it', async () => {

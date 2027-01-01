@@ -5,6 +5,8 @@
  */
 import { sanitizeAiScanExplanation } from '@/lib/aiExplanation';
 import crypto from 'node:crypto';
+import { historyDateTime, historyTime } from '@/lib/historyTime';
+import { mealStateAt } from '@/lib/mealPhotoHistory';
 import type { AgentCallContext } from '@/lib/mcpGuard';
 import {
   agentWrite,
@@ -324,7 +326,7 @@ export async function getMealHistoryForAgent(
     events: (meal.history || []).slice(0, 30).map((h) => ({
       id: h.id,
       at: h.timestamp,
-      time_label: safeText(h.timeLabel, 20),
+      time_label: safeText(historyTime(h), 20),
       kind: h.kind,
       actor_role: h.actorRole,
       summary: safeText(h.summary, 200),
@@ -332,6 +334,7 @@ export async function getMealHistoryForAgent(
       total_calories_after: h.totalCaloriesAfter ?? null,
       restorable: Array.isArray(h.itemsSnapshot),
       items_in_snapshot: Array.isArray(h.itemsSnapshot) ? h.itemsSnapshot.length : null,
+      photos_in_snapshot: h.photosSnapshot ? h.photosSnapshot.length : null,
       ...(() => {
         const ex = sanitizeAiScanExplanation(h.aiDetail?.explanation);
         return ex ? { ai_explanation: { ...(ex.summary ? { summary: ex.summary } : {}), ...(ex.reasons ? { reasons: ex.reasons } : {}) } } : {};
@@ -361,10 +364,10 @@ export async function restoreMealHistoryForAgent(
       const meal = day?.meals?.[slotId];
       const ev = (meal?.history || []).find((h) => h.id === entryId);
       if (!day || !meal || !ev || !Array.isArray(ev.itemsSnapshot)) return fail('NOT_FOUND', 'That history entry was not found or cannot be restored');
-      const gate = coachEditGate({ traineeId, date, slotId, meal, token: input.coach_edit_decision_token, tool: 'restore_meal_history', requestSummary: `restore the whole meal to the version from ${safeText(ev.timeLabel, 20)}` });
+      const gate = coachEditGate({ traineeId, date, slotId, meal, token: input.coach_edit_decision_token, tool: 'restore_meal_history', requestSummary: `restore the whole meal to the version from ${historyDateTime(ev)}` });
       if ('block' in gate) return gate.block;
-      const restored = stripTransientCoachBadges(ev.itemsSnapshot);
-      const restoredTime = ev.mealTimeSnapshot !== undefined ? ev.mealTimeSnapshot : meal.mealTime;
+      const state = mealStateAt(meal, ev);
+      const restored = state.items || [];
       const { history } = appendMealHistoryEntry(meal, restored, {
         timestamp: now.toISOString(),
         kind: 'rollback_snapshot',
@@ -372,10 +375,10 @@ export async function restoreMealHistoryForAgent(
         actorName: t.name,
         actorRole: 'trainee', deviceId: AGENT_DEVICE_ID,
         prevMealTime: meal.mealTime,
-        nextMealTime: restoredTime,
-        summary: `הוחזר למצב מתוך ההיסטוריה (${safeText(ev.timeLabel, 20)}) דרך סוכן AI`,
+        nextMealTime: state.mealTime,
+        summary: `הוחזר למצב מ-${historyDateTime(ev)} דרך סוכן AI`,
       });
-      const restoredMeal: LoggedMealEntry = { ...meal, items: restored, mealTime: restoredTime || undefined, history, updatedAt: now.toISOString() };
+      const restoredMeal: LoggedMealEntry = { ...meal, ...state, history, updatedAt: now.toISOString() };
       const nextMeal = gate.cleared ? acknowledgeCoachEdits(restoredMeal, now.toISOString()) : restoredMeal;
       const nextDay: DailyLog = { ...day, meals: { ...day.meals, [slotId]: nextMeal } };
       const nextT: TraineeProfile = { ...t, logs: { ...(t.logs || {}), [date]: nextDay } };

@@ -6,8 +6,7 @@ import { ImageLightbox } from './ui/ImageLightbox';
 import {
   AlertTriangle,
   Check,
-  ChevronLeft,
-  ChevronRight,
+  ChevronDown,
   Clock,
   History,
   Image as ImageIcon,
@@ -21,11 +20,20 @@ import type {
   MealHistoryEntry,
   PhotoAngleKind,
 } from '@/types/nutrition';
-import { doesMealMatchHistorySnapshot, pickHistoryPhotoUrl } from '@/lib/mealHistory';
+import { doesMealMatchHistorySnapshot, pickHistoryPhotoUrl, resolveMealPhotos } from '@/lib/mealHistory';
+import { historyDayTitle, historyTime, israelDayKey } from '@/lib/historyTime';
+import { isMealStateSnapshot } from '@/lib/mealHistoryMerge';
 import { sanitizeAiScanExplanation } from '@/lib/aiExplanation';
 
 interface MealHistoryPanelProps {
   meal?: LoggedMealEntry;
+  /** YYYY-MM-DD of the diary day the meal belongs to */
+  mealDate?: string;
+  /** 'loading' / 'error': only the short (lite) list is here, without versions, texts and photos */
+  loadState?: 'ready' | 'loading' | 'error';
+  onRetryLoad?: () => void;
+  /** the open meal has edits that were not saved: going back to a version would drop them, so it asks first */
+  hasUnsavedChanges?: boolean;
   highlightedEventId?: string | null;
   onRetryFailed?: (draft?: AiFailedDraftSnapshot, event?: MealHistoryEntry) => void;
   onRestoreCoachDeletedItem?: (params: {
@@ -51,6 +59,8 @@ const KIND_LABELS: Record<MealHistoryEntry['kind'], string> = {
   rollback_snapshot: 'חזרה למצב קודם (Rollback)',
   conflict_override: 'התנגשות עריכות — נבחרה הגרסה החדשה',
   conflict_discard: 'התנגשות עריכות — גרסה שנדחתה (שמורה)',
+  details_edit: 'תמונות ותיאור',
+  baseline: 'מצב קודם',
 };
 
 const ANGLE_BADGE: Record<PhotoAngleKind, string> = {
@@ -68,8 +78,136 @@ function cleanDisplayText(raw: string): string {
     .replace(/&amp;/gi, '&');
 }
 
+interface VersionPhoto {
+  url: string;
+  removed: boolean;
+}
+
+/** Photos of a version; the ones the previous version had and this one does not are marked as removed. undefined = not recorded. */
+export function versionPhotos(
+  meal: LoggedMealEntry | undefined,
+  ev: MealHistoryEntry,
+  older: MealHistoryEntry | undefined,
+  isNewestVersion: boolean
+): VersionPhoto[] | undefined {
+  const store = meal?.photoStore || {};
+  // an event of this device that did not reach the server yet: the newest version is the meal itself
+  const keys = ev.photosSnapshot;
+  if (!keys) return isNewestVersion ? resolveMealPhotos(meal).map((url) => ({ url, removed: false })) : undefined;
+  const gone = (older?.photosSnapshot || []).filter((k) => !keys.includes(k));
+  return [...keys.map((k) => ({ k, removed: false })), ...gone.map((k) => ({ k, removed: true }))]
+    .map(({ k, removed }) => ({ url: store[k] || '', removed }))
+    .filter((x) => x.url);
+}
+
+/** "What the meal was": everything the version holds, read from the already loaded history. */
+function MealVersionDetails({
+  meal,
+  ev,
+  older,
+  isNewestVersion,
+  onOpenPhotos,
+}: {
+  meal?: LoggedMealEntry;
+  ev: MealHistoryEntry;
+  older?: MealHistoryEntry;
+  isNewestVersion: boolean;
+  onOpenPhotos: (images: { url: string; caption: string }[], index: number) => void;
+}) {
+  const items = ev.itemsSnapshot || [];
+  const photos = versionPhotos(meal, ev, older, isNewestVersion);
+  const note = ev.photoNoteSnapshot ?? (isNewestVersion ? meal?.photoNote : undefined);
+  const caption = (p: VersionPhoto) => (p.removed ? 'הוסרה בגרסה זו' : 'תמונה בגרסה זו');
+  return (
+    <div
+      data-testid="history-version-details"
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+        fontSize: 12.5,
+        lineHeight: 1.45,
+        padding: '10px 11px',
+        borderRadius: 14,
+        background: 'var(--fill-1)',
+        border: '1px solid var(--line)',
+      }}
+    >
+      {ev.mealTimeSnapshot ? (
+        <div style={{ color: 'var(--text-2)' }}>
+          <strong style={{ color: 'var(--text)' }}>שעת הארוחה:</strong> <bdi className="num-mono">{ev.mealTimeSnapshot}</bdi>
+        </div>
+      ) : null}
+      {items.length === 0 ? (
+        <div style={{ color: 'var(--text-2)' }}>לא היו פריטים בארוחה</div>
+      ) : (
+        <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 5 }}>
+          {items.map((it, i) => (
+            <li key={`${it.id}-${i}`}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                <span style={{ fontWeight: 700, color: 'var(--text)', minWidth: 0 }}>{cleanDisplayText(it.name)}</span>
+                <span className="num-mono" style={{ color: 'var(--text-2)', flexShrink: 0 }}>
+                  {Math.round(it.grams || 0)} גרם · {Math.round(it.macros?.calories || 0)} קק״ל
+                </span>
+              </div>
+              {(it.components || []).length > 0 && (
+                <div style={{ color: 'var(--text-3)' }}>
+                  {it.components!.map((c) => `${cleanDisplayText(c.name)} ${Math.round(c.grams || 0)} גרם`).join(', ')}
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {note ? (
+        <div style={{ color: 'var(--text-2)' }}>
+          <strong style={{ color: 'var(--text)' }}>תיאור:</strong> {cleanDisplayText(note)}
+        </div>
+      ) : null}
+      {photos === undefined ? (
+        <div style={{ color: 'var(--text-3)' }}>התמונות והתיאור לא תועדו בגרסה זו</div>
+      ) : (
+        photos.length > 0 && (
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {photos.map((p, i) => (
+              <button
+                key={`${p.url}-${i}`}
+                type="button"
+                aria-label={caption(p)}
+                onClick={() => onOpenPhotos(photos.map((x) => ({ url: x.url, caption: caption(x) })), i)}
+                style={{
+                  border: 'none',
+                  padding: 0,
+                  background: 'transparent',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  gap: 3,
+                  fontFamily: 'inherit',
+                }}
+              >
+                <ResilientImage
+                  src={p.url}
+                  alt={caption(p)}
+                  style={{ width: 64, height: 64, objectFit: 'cover', borderRadius: 10, opacity: p.removed ? 0.5 : 1 }}
+                />
+                {p.removed && <span style={{ fontSize: 10.5, fontWeight: 700, color: 'var(--danger-text)' }}>הוסרה</span>}
+              </button>
+            ))}
+          </div>
+        )
+      )}
+    </div>
+  );
+}
+
 export function MealHistoryPanel({
   meal,
+  mealDate,
+  loadState = 'ready',
+  onRetryLoad,
+  hasUnsavedChanges = false,
   highlightedEventId,
   onRetryFailed,
   onRestoreCoachDeletedItem,
@@ -80,6 +218,14 @@ export function MealHistoryPanel({
   // history is newest first
   const latestPhotoEventId = history.find((h) => (h.aiDetail?.photos?.length || 0) > 0)?.id;
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [openVersionId, setOpenVersionId] = useState<string | null>(null);
+  const [confirmRollbackId, setConfirmRollbackId] = useState<string | null>(null);
+  const versions = history.filter(isMealStateSnapshot);
+  const idsInMeal = new Set((meal?.items || []).flatMap((it) => [it.id, ...(it.components || []).map((c) => c.id)]));
+  const dayKeys = history.map((ev) => israelDayKey(ev.timestamp));
+  // one day that is the meal's own day needs no title
+  const showDays = new Set(dayKeys).size > 1 || (Boolean(mealDate) && dayKeys[0] !== mealDate);
+  const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
   const [lightboxState, setLightboxState] = useState<{
     images: { url: string; caption: string }[];
     index: number;
@@ -123,7 +269,49 @@ export function MealHistoryPanel({
           ציר זמן עריכות ושליחות ({history.length})
         </span>
       </div>
-      {history.map((ev) => {
+      {loadState !== 'ready' && (
+        <div
+          role="status"
+          data-testid="history-load-state"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            fontSize: 12.5,
+            fontWeight: 600,
+            color: 'var(--text-2)',
+            background: 'var(--fill-1)',
+            border: '1px solid var(--line)',
+            borderRadius: 14,
+            padding: '9px 12px',
+          }}
+        >
+          <span>
+            {loadState === 'loading'
+              ? 'טוען היסטוריה מלאה...'
+              : offline
+              ? 'אין חיבור. מוצגת היסטוריה חלקית.'
+              : 'לא הצלחנו לטעון את ההיסטוריה המלאה. חלק מהפרטים חסרים.'}
+          </span>
+          {loadState === 'error' && onRetryLoad && (
+            <button
+              type="button"
+              onClick={onRetryLoad}
+              className="btn-surface"
+              style={{ height: 32, padding: '0 12px', fontSize: 12, fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
+            >
+              נסה שוב
+            </button>
+          )}
+        </div>
+      )}
+      {history.map((ev, evIdx) => {
+        const versionIdx = versions.indexOf(ev);
+        const olderVersion = versionIdx >= 0 ? versions[versionIdx + 1] : undefined;
+        const hasVersion = Array.isArray(ev.itemsSnapshot);
+        const canRollback = hasVersion && ev.kind !== 'ai_failed' && Boolean(onRollbackToEntry) && !doesMealMatchHistorySnapshot(meal, ev);
+        const photosUnrecorded = hasVersion && !ev.photosSnapshot && versionIdx !== 0 && Object.keys(photoStore).length > 0;
         const isCoach =
           ev.kind === 'coach_edit' ||
           ev.kind === 'coach_ai' ||
@@ -151,9 +339,16 @@ export function MealHistoryPanel({
           })
           .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
+        const sentPhotos = ev.aiDetail?.photos?.length || 0;
+
         return (
+          <React.Fragment key={ev.id}>
+          {showDays && dayKeys[evIdx] !== '' && dayKeys[evIdx] !== dayKeys[evIdx - 1] && (
+            <div style={{ fontSize: 12.5, fontWeight: 800, color: 'var(--text-2)', paddingInline: 4, paddingTop: evIdx > 0 ? 6 : 0 }}>
+              {historyDayTitle(dayKeys[evIdx])}
+            </div>
+          )}
           <div
-            key={ev.id}
             className="pro-card"
             style={{
               borderRadius: 22,
@@ -218,7 +413,7 @@ export function MealHistoryPanel({
                   )}
                 </span>
                 <span style={{ fontSize: 14, fontWeight: 800, color: 'var(--text)' }}>
-                  {isCoach ? `המאמן ${ev.actorName}` : ev.actorName}
+                  {isCoach ? `המאמן ${ev.actorName}` : ev.actorName || 'לפני התיעוד'}
                 </span>
                 <span
                   style={{
@@ -277,7 +472,7 @@ export function MealHistoryPanel({
                 }}
               >
                 <Clock size={11} />
-                <span>{ev.timeLabel}</span>
+                <span>{historyTime(ev)}</span>
               </span>
             </div>
 
@@ -445,6 +640,12 @@ export function MealHistoryPanel({
               </div>
             )}
 
+            {sentPhotos > photos.length && loadState === 'ready' && !ev.lite && (
+              <div style={{ fontSize: 12, color: 'var(--text-3)' }}>
+                {photos.length === 0 && sentPhotos === 1 ? 'התמונה כבר לא שמורה' : 'חלק מהתמונות כבר לא שמורות'}
+              </div>
+            )}
+
             {/* פירוט שינויים + כפתור שחזור לפריטים שנמחקו ע"י מאמן */}
             {ev.itemChanges && ev.itemChanges.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -498,6 +699,7 @@ export function MealHistoryPanel({
 
                       {ch.changeKind === 'removed' &&
                         ch.removedItem &&
+                        !idsInMeal.has(ch.itemId) &&
                         onRestoreCoachDeletedItem && (
                           <button
                             type="button"
@@ -534,11 +736,27 @@ export function MealHistoryPanel({
             )}
 
             {/* פעולות תחתונות: שלח שוב בשגיאה / Rollback לנקודה בזמן */}
-            {((isFailed && onRetryFailed) || (Array.isArray(ev.itemsSnapshot) && !isFailed && onRollbackToEntry)) && (
+            {hasVersion && openVersionId === ev.id && (
+              <MealVersionDetails
+                meal={meal}
+                ev={ev}
+                older={olderVersion}
+                isNewestVersion={versionIdx === 0}
+                onOpenPhotos={(images, index) => setLightboxState({ images, index })}
+              />
+            )}
+            {confirmRollbackId === ev.id && canRollback && (
+              <div role="alert" style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--warn-text)' }}>
+                יש שינויים שלא נשמרו. להחזיר בכל זאת?
+              </div>
+            )}
+            {((isFailed && onRetryFailed) || hasVersion) && (
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', paddingTop: 2 }}>
                 {isFailed && onRetryFailed && (
                   <button
                     type="button"
+                    // the draft to send again comes with the full history
+                    disabled={Boolean(ev.lite) && loadState !== 'ready'}
                     onClick={() => onRetryFailed(ev.aiDetail?.retryDraftPayload, ev)}
                     className="btn-volt"
                     style={{
@@ -558,14 +776,40 @@ export function MealHistoryPanel({
                   </button>
                 )}
 
-                {Array.isArray(ev.itemsSnapshot) &&
-                  !isFailed &&
-                  onRollbackToEntry &&
-                  !doesMealMatchHistorySnapshot(meal, ev) && (
+                {hasVersion && (
+                  <button
+                    type="button"
+                    aria-expanded={openVersionId === ev.id}
+                    onClick={() => setOpenVersionId((prev) => (prev === ev.id ? null : ev.id))}
+                    className="btn-surface"
+                    style={{
+                      height: 34,
+                      padding: '0 13px',
+                      fontSize: 12,
+                      fontWeight: 700,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <ChevronDown
+                      size={13}
+                      style={{ transform: openVersionId === ev.id ? 'rotate(180deg)' : undefined, transition: 'transform .15s' }}
+                    />
+                    <span>מה היה בארוחה</span>
+                  </button>
+                )}
+                {canRollback && onRollbackToEntry && (
                   <button
                     type="button"
                     disabled={busyId === ev.id}
                     onClick={async () => {
+                      if (hasUnsavedChanges && confirmRollbackId !== ev.id) {
+                        setConfirmRollbackId(ev.id);
+                        return;
+                      }
+                      setConfirmRollbackId(null);
                       setBusyId(ev.id);
                       try {
                         await onRollbackToEntry(ev.id);
@@ -586,12 +830,28 @@ export function MealHistoryPanel({
                     }}
                   >
                     <RotateCcw size={12} />
-                    <span>{busyId === ev.id ? 'משחזר...' : 'החזר למצב זה'}</span>
+                    <span>
+                      {busyId === ev.id ? 'משחזר...' : confirmRollbackId === ev.id ? 'כן, להחזיר' : 'החזר למצב זה'}
+                    </span>
                   </button>
+                )}
+                {canRollback && confirmRollbackId === ev.id && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmRollbackId(null)}
+                    className="btn-surface"
+                    style={{ height: 34, padding: '0 13px', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
+                  >
+                    ביטול
+                  </button>
+                )}
+                {canRollback && photosUnrecorded && (
+                  <span style={{ alignSelf: 'center', fontSize: 11.5, color: 'var(--text-3)' }}>(תמונות לא תועדו בגרסה זו)</span>
                 )}
               </div>
             )}
           </div>
+          </React.Fragment>
         );
       })}
 

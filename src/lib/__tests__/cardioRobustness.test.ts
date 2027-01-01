@@ -160,9 +160,12 @@ after(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+/** Inside the 14-day sync window that `dayOf` reads through, whatever today is. */
+const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+
 describe('junk through the real /api/data route', () => {
   it('300 hostile cardioLog payloads: never a 5xx, stored value always valid', async () => {
-    const date = '2026-11-30';
+    const date = daysAgo(1);
     for (let i = 0; i < 300; i++) {
       const shape = R();
       const cardioLog: unknown =
@@ -183,7 +186,7 @@ describe('junk through the real /api/data route', () => {
 
 describe('concurrency: different fields of the same day written in parallel', () => {
   it('30 parallel patches (cardio / water / sleep / workout) lose nothing and do not corrupt the day', async () => {
-    const date = '2026-11-29';
+    const date = daysAgo(2);
     const sessions = [{ id: 'p1', intensity: 'fast-walk', durationMinutes: 30, distanceKm: 3 }, { id: 'p2', intensity: 'slow-run', durationMinutes: 20 }];
     const jobs: Promise<Response>[] = [];
     for (let i = 0; i < 30; i++) {
@@ -205,7 +208,7 @@ describe('concurrency: different fields of the same day written in parallel', ()
   });
 
   it('trainee and coach writing the SAME day in parallel: the result is exactly one of the two (never a mix), data stays valid', async () => {
-    const date = '2026-11-28';
+    const date = daysAgo(3);
     const mine = [{ id: 'm1', intensity: 'slow-walk', durationMinutes: 40 }];
     const coach = [{ id: 'c1', intensity: 'fast-run', durationMinutes: 15, distanceKm: 3 }];
     await Promise.all([
@@ -219,7 +222,7 @@ describe('concurrency: different fields of the same day written in parallel', ()
   });
 
   it('an idempotency-key replay of a session add is applied once', async () => {
-    const date = '2026-11-27';
+    const date = daysAgo(4);
     const key = 'idem-cardio-1';
     const send = (sessions: unknown[]) =>
       data.POST(

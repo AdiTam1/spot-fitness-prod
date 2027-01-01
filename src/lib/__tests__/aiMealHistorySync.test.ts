@@ -348,7 +348,8 @@ describe('resolveMealPhotos & doesMealMatchHistorySnapshot', () => {
       photoStore: { [hashC]: imgC },
       photoMetas: [{ hash: hashC, angle: 'top-down' }],
     });
-    assert.deepEqual(direct, [imgA, imgB, imgC]);
+    // an explicit list IS the meal's photos: the store also holds photos only the history uses
+    assert.deepEqual(direct, [imgA, imgB]);
 
     const fromStoreOnly = resolveMealPhotos({
       photoStore: { [hashC]: imgC, [hashB]: imgB },

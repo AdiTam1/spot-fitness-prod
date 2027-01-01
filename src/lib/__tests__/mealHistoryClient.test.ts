@@ -1,0 +1,97 @@
+import { beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import type { LoggedMealEntry, MealHistoryEntry } from '@/types/nutrition';
+import { clearMealHistoryCache, mealHistoryCacheKey, needsFullMealHistory, putFullMealHistory, withFullMealHistory } from '@/lib/mealHistoryCache';
+import { historyDayTitle, historyTime, israelDayKey } from '@/lib/historyTime';
+import { decideStaleMeal } from '@/lib/staleLogsGuard';
+import { liteMealHistory } from '@/lib/mealHistoryLite';
+import { doesMealMatchHistorySnapshot } from '@/lib/mealHistory';
+
+const ev = (id: string, minute: number, extra: Partial<MealHistoryEntry> = {}): MealHistoryEntry => ({
+  id,
+  timestamp: new Date(Date.UTC(2026, 11, 1, 10, minute)).toISOString(),
+  timeLabel: '',
+  kind: 'manual_edit',
+  actorId: 't',
+  actorName: 'T',
+  actorRole: 'trainee',
+  summary: '',
+  ...extra,
+});
+const lite = (e: MealHistoryEntry): MealHistoryEntry => ({ ...e, lite: true });
+const food = (id: string) => ({ id, name: id, grams: 100, quantity: 1, unitLabel: 'g', macros: { calories: 10, protein: 0, carbs: 0, fat: 0 } }) as never;
+
+describe('full history cache: a download only for what is missing', () => {
+  const key = mealHistoryCacheKey('t', '2026-12-01', 'm');
+  beforeEach(clearMealHistoryCache);
+
+  it('asks once for a lite history, and not again after a sync or for events made on this device', () => {
+    const a = ev('a', 1);
+    assert.equal(needsFullMealHistory(key, [a]), false, 'own events are full');
+    assert.equal(needsFullMealHistory(key, [lite(a)]), true);
+    putFullMealHistory(key, [a], [lite(a)]);
+    assert.equal(needsFullMealHistory(key, [lite(a)]), false);
+    assert.equal(needsFullMealHistory(key, [ev('own', 3), lite(a)]), false);
+    assert.equal(needsFullMealHistory(key, [lite(ev('new', 2)), lite(a)]), true, 'a new event from elsewhere');
+    assert.equal(withFullMealHistory(key, [lite(ev('new', 2)), lite(a)])!.map((e) => `${e.id}${e.lite ? '*' : ''}`).join(), 'new*,a');
+  });
+
+  it('an event the server no longer has is not asked for again and again', () => {
+    const seen = [lite(ev('b', 2)), lite(ev('gone', 1))];
+    putFullMealHistory(key, [ev('b', 2)], seen);
+    assert.equal(needsFullMealHistory(key, seen), false);
+    assert.equal(needsFullMealHistory(key, [lite(ev('c', 3)), ...seen]), true);
+  });
+
+  it('keeps 30 meals and is empty after logout', () => {
+    for (let i = 0; i < 31; i++) putFullMealHistory(`k${i}`, [ev('a', 1)]);
+    assert.equal(needsFullMealHistory('k0', [lite(ev('a', 1))]), true);
+    assert.equal(needsFullMealHistory('k30', [lite(ev('a', 1))]), false);
+    clearMealHistoryCache();
+    assert.equal(needsFullMealHistory('k30', [lite(ev('a', 1))]), true);
+  });
+});
+
+describe('history times and days (Israel)', () => {
+  it('reads the exact time, not the stored label (old events have a UTC label)', () => {
+    assert.equal(historyTime({ timestamp: '2026-12-31T22:30:00.000Z', timeLabel: '22:30' }), '00:30');
+    assert.equal(historyTime({ timestamp: '2026-07-01T09:00:00.000Z', timeLabel: '09:00' }), '12:00');
+    assert.equal(historyTime({ timestamp: 'broken', timeLabel: '08:15' }), '08:15');
+  });
+  it('names the days', () => {
+    const now = '2026-12-31T22:30:00.000Z'; // already 1.1 in Israel
+    assert.equal(israelDayKey(now), '2027-01-01');
+    assert.equal(historyDayTitle('2027-01-01', now), 'היום');
+    assert.equal(historyDayTitle('2026-12-31', now), 'אתמול');
+    assert.match(historyDayTitle('2026-12-30', now), /30\.12\.2026/);
+  });
+});
+
+describe('V6: the version set aside in a conflict is not "what the client last saw"', () => {
+  const mine = [food('mine')];
+  const coach = [food('coach')];
+  const known = [
+    ev('ov', 2, { kind: 'conflict_override', itemsSnapshot: [food('other')], mealTimeSnapshot: '' }),
+    ev('m', 1, { itemsSnapshot: mine, mealTimeSnapshot: '' }),
+  ];
+  const stored = { mealSlotId: 'm', updatedAt: '', items: coach, history: [ev('c', 9, { kind: 'coach_edit', actorRole: 'coach', itemsSnapshot: coach }), ...known] } as LoggedMealEntry;
+  for (const [name, history] of [['full', known], ['lite', liteMealHistory(known)!]] as const) {
+    it(`${name} history: an untouched meal keeps the newer coach edit, an edited one is accepted with a snapshot`, () => {
+      const client = { mealSlotId: 'm', updatedAt: '', items: mine, history } as LoggedMealEntry;
+      assert.equal(decideStaleMeal(stored, client), 'keep_stored');
+      assert.equal(decideStaleMeal(stored, { ...client, items: [food('edited')] }), 'accept_and_snapshot');
+    });
+  }
+});
+
+describe('"החזר למצב זה" is offered when only photos or the description differ', () => {
+  const items = [food('a')];
+  const meal = { mealSlotId: 'm', updatedAt: '', items, photoDataUrls: ['/p1'], photoStore: { k1: '/p1', k2: '/p2' }, photoNote: 'x' } as LoggedMealEntry;
+  const at = (extra: Partial<MealHistoryEntry>) => doesMealMatchHistorySnapshot(meal, ev('e', 1, { itemsSnapshot: items, mealTimeSnapshot: '', ...extra }));
+  it('compares what was recorded', () => {
+    assert.equal(at({ photosSnapshot: ['k1'], photoNoteSnapshot: 'x' }), true);
+    assert.equal(at({ photosSnapshot: ['k1', 'k2'], photoNoteSnapshot: 'x' }), false);
+    assert.equal(at({ photosSnapshot: ['k1'], photoNoteSnapshot: '' }), false);
+    assert.equal(at({}), true, 'an old event: unknown, so not a difference');
+  });
+});
