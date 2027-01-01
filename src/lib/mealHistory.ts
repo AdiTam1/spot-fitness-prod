@@ -142,6 +142,55 @@ export function mergeMealPhotoStore(
   return { photoStore: nextStore, metas };
 }
 
+/** What the user said about a photo (angle, nutrition label of which product). Keyed by the photo itself. */
+export interface PhotoLabel {
+  dataUrl: string;
+  angle: PhotoAngleKind;
+  labelProductName?: string;
+}
+
+/** The metas of the newest photos, plus those of older photos that they do not mention. */
+export function keepPhotoMetas(
+  older: SubmittedMealPhotoMeta[] | undefined,
+  newer: SubmittedMealPhotoMeta[] | undefined
+): SubmittedMealPhotoMeta[] | undefined {
+  if (!older?.length || !newer?.length) return newer?.length ? newer : older;
+  const known = new Set(newer.map((m) => m.hash));
+  return [...newer, ...older.filter((m) => !known.has(m.hash))].slice(0, MAX_MEAL_PHOTO_STORE_ENTRIES);
+}
+
+/** The labels of these photos, for the ones that have any. */
+export function photoLabelsOf(
+  meal: Pick<LoggedMealEntry, 'photoStore' | 'photoMetas' | 'history'> | undefined,
+  urls: string[]
+): PhotoLabel[] {
+  // the scan event remembers the label also when the meal's own list was replaced by a later scan
+  const metas = [...(meal?.photoMetas || []), ...(meal?.history || []).flatMap((ev) => ev?.aiDetail?.photos || [])];
+  const store = Object.entries(meal?.photoStore || {});
+  return urls.flatMap((dataUrl) => {
+    const hashes = store.filter(([, u]) => u === dataUrl).map(([h]) => h);
+    const meta = metas.find((m) => hashes.includes(m.hash) && (m.angle !== 'unset' || m.labelProductName));
+    return meta ? [{ dataUrl, angle: meta.angle, ...(meta.labelProductName ? { labelProductName: meta.labelProductName } : {}) }] : [];
+  });
+}
+
+/** The fields that make `labels` known on a meal the photos were moved or copied to. */
+export function photoLabelFields(
+  meal: Pick<LoggedMealEntry, 'photoStore' | 'photoMetas'> | undefined,
+  labels: PhotoLabel[]
+): Pick<LoggedMealEntry, 'photoStore' | 'photoMetas'> {
+  if (labels.length === 0) return {};
+  const { photoStore, metas } = mergeMealPhotoStore(meal?.photoStore, labels);
+  return { photoStore, photoMetas: keepPhotoMetas(meal?.photoMetas, metas) };
+}
+
+/** A coach's copy of the meal may lack the store: what the server has is kept (up to the store's cap). */
+function unionPhotoStore(prev: LoggedMealEntry['photoStore'], next: LoggedMealEntry['photoStore']): LoggedMealEntry['photoStore'] {
+  if (!prev || !next) return next || prev;
+  const all = { ...prev, ...next };
+  return Object.keys(all).length <= MAX_MEAL_PHOTO_STORE_ENTRIES ? all : next;
+}
+
 function sumMacros(items: LoggedFoodItem[]) {
   let calories = 0;
   let protein = 0;
@@ -496,8 +545,8 @@ export function applyCoachDiffToMeal(params: {
           : { photoDataUrl: undefined, photoDataUrls: [] }),
         // union with the stored history (server copy wins): a stale coach copy must not drop the trainee's newest events
         history: nextMeal.history?.length ? mergeHistoryLists(prevMeal?.history, nextMeal.history) : prevMeal?.history,
-        photoStore: nextMeal.photoStore || prevMeal?.photoStore,
-        photoMetas: nextMeal.photoMetas || prevMeal?.photoMetas,
+        photoStore: unionPhotoStore(prevMeal?.photoStore, nextMeal.photoStore),
+        photoMetas: nextMeal.photoMetas ? keepPhotoMetas(prevMeal?.photoMetas, nextMeal.photoMetas) : prevMeal?.photoMetas,
         coachEditState: nextMeal.coachEditState ?? prevMeal?.coachEditState,
         pendingCoachDeletedItems:
           nextMeal.pendingCoachDeletedItems ?? prevMeal?.pendingCoachDeletedItems,
@@ -607,8 +656,8 @@ export function applyCoachDiffToMeal(params: {
           }
         : { photoDataUrl: undefined, photoDataUrls: [] }),
       items: badgedItems,
-      photoStore: nextMeal.photoStore || prevMeal?.photoStore,
-      photoMetas: nextMeal.photoMetas || prevMeal?.photoMetas,
+      photoStore: unionPhotoStore(prevMeal?.photoStore, nextMeal.photoStore),
+      photoMetas: nextMeal.photoMetas ? keepPhotoMetas(prevMeal?.photoMetas, nextMeal.photoMetas) : prevMeal?.photoMetas,
       history: histRes.history,
       pendingCoachDeletedItems: [...newDeleted, ...existingDeleted].slice(0, 15),
       chat: prevMeal?.chat !== undefined ? prevMeal.chat : nextMeal.chat,

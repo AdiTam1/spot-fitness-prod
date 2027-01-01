@@ -10,15 +10,16 @@ import {
   type DiaryFail, type ProjectedDish,
 } from '@/lib/mcpDiary';
 import { israelDateKey } from '@/lib/mcpWater';
-import { AGENT_DEVICE_ID, appendMealHistoryEntry, dismissCoachMealAlerts, resolveMealPhotos } from '@/lib/mealHistory';
+import { AGENT_DEVICE_ID, appendMealHistoryEntry, dismissCoachMealAlerts, photoLabelFields, photoLabelsOf, resolveMealPhotos } from '@/lib/mealHistory';
 import { acknowledgeCoachEdits, coachEditGate, unseenCoachEdits } from '@/lib/mcpCoachEdits';
 import { clampLoggedItems } from '@/lib/loggedItemClamp';
 import { extractComponentFromDish, hasCompositeComponents } from '@/lib/compositeDishes';
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import {
-  clipboardTitle, collectClipboardEntries, duplicateSelected, pasteIntoDishes, pasteIntoMeal, pastePhotos, removeCutSources,
+  clipboardTitle, collectClipboardEntries, duplicateSelected, pasteIntoDishes, pasteIntoMeal, pasteNote, pastePhotos, removeCutSources,
   type ClipboardRef, type MealClipboard, type PasteResult,
 } from '@/lib/mealClipboard';
+import { goesAlong } from '@/lib/mealUploads';
 import type { DailyLog, LoggedFoodItem, LoggedMealEntry, MacroTargets, MealHistoryEventKind, TraineeProfile } from '@/types/nutrition';
 
 export interface CopyMoveInput {
@@ -37,9 +38,14 @@ type CopyMoveResult = {
   day_consumed: MacroTargets;
   /** a move between two meals: what is left where the food came from */
   source?: { date: string; meal_slot_id: string; slot_totals: MacroTargets };
-  /** a whole-meal move: photos that went along, and those that stayed because the target is full */
+  /** photos that went along with the food, and those that did not because the target is full */
+  images_copied?: number;
   images_moved?: number;
   images_left_in_source?: number;
+  /** the description of the source meal went along; left = no room for it in the target's description */
+  note_copied?: boolean;
+  note_moved?: boolean;
+  note_left_in_source?: boolean;
   replayed: boolean;
 };
 
@@ -169,30 +175,37 @@ async function copyOrMove(mode: 'copy' | 'move', traineeId: string, input: CopyM
       }
 
       let nextT: TraineeProfile = t;
-      const write = (d: string, slot: string, before: LoggedMealEntry | undefined, after: LoggedFoodItem[], k: MealHistoryEventKind, text: string, clear: boolean, photos?: string[]) => {
+      const write = (d: string, slot: string, before: LoggedMealEntry | undefined, after: LoggedFoodItem[], k: MealHistoryEventKind, text: string, clear: boolean, extra: Partial<LoggedMealEntry> = {}) => {
         const clamped = clampLoggedItems(after);
         const { history } = appendMealHistoryEntry(before, clamped, {
           kind: k, actorId: t.id, actorName: t.name, actorRole: 'trainee', deviceId: AGENT_DEVICE_ID, summary: `${text} (דרך סוכן AI)`,
         });
-        const changed: LoggedMealEntry = { ...(before ?? { mealSlotId: slot, items: [], updatedAt: '' }), mealSlotId: slot, items: clamped, history, updatedAt: now.toISOString(), ...(photos ? { photoDataUrl: photos[0], photoDataUrls: photos } : {}) };
+        const changed: LoggedMealEntry = { ...(before ?? { mealSlotId: slot, items: [], updatedAt: '' }), mealSlotId: slot, items: clamped, history, updatedAt: now.toISOString(), ...extra };
         const base: DailyLog = nextT.logs?.[d] ?? emptyDay(t, d);
         const nextDay: DailyLog = { ...base, meals: { ...(base.meals || {}), [slot]: clear ? acknowledgeCoachEdits(changed, now.toISOString()) : changed } };
         nextT = { ...nextT, logs: { ...(nextT.logs || {}), [d]: nextDay } };
         if (clear) nextT = dismissCoachMealAlerts(nextT, d, slot);
         return clamped;
       };
-      // Photos belong to the meal: they go along only when the whole meal moves, as in the app.
+      // Photos and the description go along by the app's rule (mealUploads.ts): with all the food of their upload.
+      const photoFields = (photos: string[]) => ({ photoDataUrl: photos[0], photoDataUrls: photos });
       const srcPhotos = resolveMealPhotos(srcMeal);
-      const pics =
-        mode === 'move' && !sameMeal && !ids && srcPhotos.length > 0
-          ? pastePhotos(resolveMealPhotos(meal), { mode: 'cut', traineeId, title, entries, photos: srcPhotos }, traineeId)
-          : null;
-      const photosLeft = pics ? srcPhotos.filter((u) => !pics.photos.includes(u)) : undefined;
-      const written = write(date, slotId, meal, nextItems, kind, summary, clearTarget, pics?.photos);
+      const along = sameMeal ? { photos: [] } : goesAlong(srcMeal, { items: srcItems, photos: srcPhotos, note: srcMeal.photoNote }, picked);
+      const extras: MealClipboard = { mode: 'copy', traineeId, title, entries, photos: along.photos, note: along.note };
+      const pics = along.photos.length > 0 ? pastePhotos(resolveMealPhotos(meal), extras, traineeId) : null;
+      const note = along.note ? pasteNote(meal?.photoNote, extras, traineeId) : null;
+      const arrived = along.photos.filter((u) => pics?.photos.includes(u));
+      const written = write(date, slotId, meal, nextItems, kind, summary, clearTarget, {
+        ...(pics ? { ...photoFields(pics.photos), ...photoLabelFields(meal, photoLabelsOf(srcMeal, arrived)) } : {}),
+        ...(note ? { photoNote: note.note } : {}),
+      });
       let source: CopyMoveResult['source'];
       if (mode === 'move' && !sameMeal) {
         const left = removeCutSources(srcItems, entries.flatMap((e): ClipboardRef[] => (e.ref ? [e.ref] : []))).items;
-        const kept = write(srcDate, srcSlot, srcMeal, left, 'manual_remove', `הועבר לארוחה אחרת: ${title}`, clearSource, photosLeft);
+        const kept = write(srcDate, srcSlot, srcMeal, left, 'manual_remove', `הועבר לארוחה אחרת: ${title}`, clearSource, {
+          ...(arrived.length > 0 ? photoFields(srcPhotos.filter((u) => !arrived.includes(u))) : {}),
+          ...(note && !note.left ? { photoNote: '' } : {}),
+        });
         source = { date: srcDate, meal_slot_id: srcSlot, slot_totals: totalsOf(kept) };
       }
       const shown = byId(written, new Set(shownIds));
@@ -206,7 +219,8 @@ async function copyOrMove(mode: 'copy' | 'move', traineeId: string, input: CopyM
           slot_totals: totalsOf(written),
           day_consumed: dayTotalsAll(nextT.logs?.[date]),
           ...(source ? { source } : {}),
-          ...(pics ? { images_moved: srcPhotos.length - photosLeft!.length, ...(pics.left > 0 ? { images_left_in_source: pics.left } : {}) } : {}),
+          ...(pics ? { [mode === 'move' ? 'images_moved' : 'images_copied']: arrived.length, ...(pics.left > 0 ? { images_left_in_source: pics.left } : {}) } : {}),
+          ...(note ? (note.left ? { note_left_in_source: true } : { [mode === 'move' ? 'note_moved' : 'note_copied']: true }) : {}),
           replayed: false,
         },
       };

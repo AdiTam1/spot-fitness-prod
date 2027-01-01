@@ -5,6 +5,7 @@ import { notifications } from '@mantine/notifications';
 import { ClipboardPaste, Copy, MoreVertical, Scissors } from 'lucide-react';
 import type { DailyLog, LoggedFoodItem, LoggedMealEntry, MealTemplateSlot, TraineeProfile } from '@/types/nutrition';
 import {
+  type MealClipboard,
   type MealMove,
   type MealMoveOutcome,
   type PasteResult,
@@ -14,8 +15,10 @@ import {
   clipboardText,
   clipboardTitle,
   collectClipboardEntries,
+  extrasText,
   isMove,
   pasteIntoMeal,
+  pasteNote,
   pastePhotos,
   photoOnlyPasteError,
   photosLeftText,
@@ -25,7 +28,7 @@ import {
   sameMeal,
 } from '@/lib/mealClipboard';
 import { setFoodClipboard, useFoodClipboard, writeSystemClipboard } from '@/lib/foodClipboard';
-import { resolveMealPhotos } from '@/lib/mealHistory';
+import { photoLabelsOf, resolveMealPhotos, type PhotoLabel } from '@/lib/mealHistory';
 import { haptic } from '@/lib/haptics';
 import {
   WhatsAppContextMenu,
@@ -45,12 +48,13 @@ export type SaveMealFn = (
   photoNote?: string,
   photoDataUrls?: string[],
   mealTime?: string,
-  aiSuggestedExtras?: LoggedFoodItem[]
+  aiSuggestedExtras?: LoggedFoodItem[],
+  photoLabels?: PhotoLabel[]
 ) => void | Promise<void>;
 
 export type CompleteMealMoveFn = (move: MealMove) => Promise<MealMoveOutcome>;
 
-type SourceBefore = { items: LoggedFoodItem[]; photos: string[] };
+type SourceBefore = { items: LoggedFoodItem[]; photos: string[]; note?: string };
 
 const LONG_PRESS_MS = 480;
 
@@ -87,7 +91,7 @@ export function useMealCardClipboard({
   const mealAt = (day: string, slotId: string): LoggedMealEntry | undefined =>
     (traineeRef.current?.logs?.[day] as DailyLog | undefined)?.meals?.[slotId];
 
-  const saveMeal = async (day: string, slotId: string, items: LoggedFoodItem[], photos: string[], timeHint?: string) => {
+  const saveMeal = async (day: string, slotId: string, items: LoggedFoodItem[], photos: string[], note: string | undefined, timeHint?: string, labels?: PhotoLabel[]) => {
     const m = mealAt(day, slotId);
     await onSaveMeal!(
       traineeRef.current!.id,
@@ -95,33 +99,39 @@ export function useMealCardClipboard({
       slotId,
       items,
       photos[0],
-      m?.photoNote,
+      note,
       photos,
       m?.mealTime || timeHint,
-      m?.aiSuggestedExtras
+      m?.aiSuggestedExtras,
+      labels
     );
   };
 
   const take = (slot: MealTemplateSlot, mode: 'copy' | 'cut') => {
     const t = traineeRef.current;
     const items = mealAt(date, slot.id)?.items || [];
-    // A move takes the whole meal. A copy is food only: the photo shows what was eaten then (pick it in the meal page).
-    const photos = mode === 'cut' ? resolveMealPhotos(mealAt(date, slot.id)) : [];
+    const meal = mealAt(date, slot.id);
+    const photos = resolveMealPhotos(meal); // the whole meal: every photo and the description
+    const note = meal?.photoNote?.trim();
     if (!t || (items.length === 0 && photos.length === 0)) return;
     const entries = collectClipboardEntries(items, new Set(items.map((i) => i.id)));
-    setFoodClipboard({
+    const taken: MealClipboard = {
       mode,
       traineeId: t.id,
       title: items.length > 1 ? slot.name : clipboardTitle(entries, photos.length),
       entries,
-      ...(photos.length > 0 ? { photos } : {}),
+      ...(photos.length > 0 ? { photos, photoLabels: photoLabelsOf(meal, photos) } : {}),
+      ...(note ? { note } : {}),
       source: { traineeId: t.id, date, mealSlotId: slot.id },
-    });
+    };
+    setFoodClipboard(taken);
     if (items.length > 0) writeSystemClipboard(clipboardText(items, `${slot.name} · ${date.split('-').reverse().join('.')}`));
     haptic('success');
     showClipboardToast(
       mode === 'cut' ? 'הארוחה נגזרה' : 'הארוחה הועתקה',
-      mode === 'cut' ? `"${slot.name}"${photos.length > 0 ? ' והתמונות שלה יוסרו' : ' תוסר'} מכאן אחרי ההדבקה בארוחה אחרת.` : `אפשר להדביק את "${slot.name}" בכל ארוחה.`
+      mode === 'cut'
+        ? `"${slot.name}"${extrasText(taken)} תוסר מכאן אחרי ההדבקה בארוחה אחרת.`
+        : `אפשר להדביק את "${slot.name}"${extrasText(taken)} בכל ארוחה.`
     );
   };
 
@@ -130,6 +140,8 @@ export function useMealCardClipboard({
     if (!t || !clip || !onSaveMeal || busyRef.current) return;
     const res: PasteResult = pasteIntoMeal(mealAt(date, slot.id)?.items || [], clip, { traineeId: t.id });
     const pics = pastePhotos(resolveMealPhotos(mealAt(date, slot.id)), clip, t.id);
+    const noteBefore = mealAt(date, slot.id)?.photoNote;
+    const note = pasteNote(noteBefore, sameMeal(clip.source, { traineeId: t.id, date, mealSlotId: slot.id }) ? { ...clip, note: undefined } : clip, t.id);
     const error = res.ok ? photoOnlyPasteError(clip, pics, isMove(clip, t.id)) : res.error;
     if (!res.ok || error) {
       notifications.show({ title: 'לא הודבק', message: PASTE_ERROR_HE[error!], color: 'orange' });
@@ -139,12 +151,20 @@ export function useMealCardClipboard({
     try {
       const target = { traineeId: t.id, date, mealSlotId: slot.id };
       const move = onCompleteMealMove ? buildMealMove(clip, target, res.pastedIds, res.items) : null;
-      await saveMeal(date, slot.id, res.items, pics.photos, slot.timeHint);
+      await saveMeal(
+        date,
+        slot.id,
+        res.items,
+        pics.photos,
+        note.note,
+        slot.timeHint,
+        clip.photoLabels?.filter((l) => pics.added.includes(l.dataUrl))
+      );
       let sourceBefore: SourceBefore = { items: [], photos: [] };
       let moved = false;
       if (move && onCompleteMealMove) {
         const src = mealAt(move.source.date, move.source.mealSlotId);
-        sourceBefore = { items: src?.items || [], photos: resolveMealPhotos(src) };
+        sourceBefore = { items: src?.items || [], photos: resolveMealPhotos(src), note: src?.photoNote };
         moved = (await onCompleteMealMove(move)) === 'moved';
       }
       if (clip.mode === 'cut') setFoodClipboard(clipAfterCut(clip)); // a cut is pasted once; from here on it is a copy
@@ -152,9 +172,9 @@ export function useMealCardClipboard({
       showUndoToast({
         id: `paste-${date}-${slot.id}`,
         title: moved ? 'הועבר' : 'הודבק',
-        message: `"${clip.title}" ${moved ? 'הועבר אל' : 'נוסף אל'} ${slot.name}.${photosLeftText(pics)}`,
+        message: `"${clip.title}" ${moved ? 'הועבר אל' : 'נוסף אל'} ${slot.name}.${photosLeftText(pics, note)}`,
         undoLabel: `בטל את ההדבקה אל ${slot.name}`,
-        onUndo: () => void undo(t.id, slot, res.pastedIds, pics.added, moved ? move : null, sourceBefore),
+        onUndo: () => void undo(t.id, slot, res.pastedIds, pics.added, { before: noteBefore, after: note.note }, moved ? move : null, sourceBefore),
       });
     } catch {
       /* the save path already told the user */
@@ -168,6 +188,7 @@ export function useMealCardClipboard({
     slot: MealTemplateSlot,
     pastedIds: string[][],
     addedPhotos: string[],
+    note: { before?: string; after: string },
     move: MealMove | null,
     sourceBefore: SourceBefore
   ) => {
@@ -183,7 +204,8 @@ export function useMealCardClipboard({
           move.source.date,
           move.source.mealSlotId,
           restoreCutSources(cur?.items || [], sourceBefore.items, move.refs),
-          restoreMovedPhotos(resolveMealPhotos(cur), sourceBefore.photos, move.photos)
+          restoreMovedPhotos(resolveMealPhotos(cur), sourceBefore.photos, move.photos),
+          cur?.photoNote || sourceBefore.note
         );
       }
       const target = mealAt(date, slot.id);
@@ -191,7 +213,8 @@ export function useMealCardClipboard({
         date,
         slot.id,
         removePasted(target?.items || [], pastedIds),
-        resolveMealPhotos(target).filter((u) => !addedPhotos.includes(u))
+        resolveMealPhotos(target).filter((u) => !addedPhotos.includes(u)),
+        (target?.photoNote || '') === note.after ? note.before || '' : target?.photoNote
       );
     } catch {
       /* the save path already told the user */
@@ -210,7 +233,7 @@ export function useMealCardClipboard({
         id: 'copy-meal',
         label: 'העתק ארוחה',
         icon: <Copy size={16} />,
-        disabled: !hasItems,
+        disabled: !hasItems && !hasPhotos,
         onSelect: () => take(slot, 'copy'),
       },
       {

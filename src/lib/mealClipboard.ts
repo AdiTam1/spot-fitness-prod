@@ -1,4 +1,5 @@
 import type { LoggedFoodItem, SavedMealPreset } from '@/types/nutrition';
+import type { PhotoLabel } from './mealHistory';
 import {
   asStandaloneItem,
   cloneFoodItemWithFreshIds,
@@ -19,12 +20,15 @@ import { buildItemsFromSavedMeal, isPotPreset } from './savedMealLog';
  * - The clipboard holds full items, so an in-app paste never depends on the text that goes to the OS clipboard.
  * - Three levels only (meal -> dish -> ingredient): a dish pasted INTO a dish becomes one ingredient with its totals.
  * - A cut never removes anything by itself: the source goes only after the target was saved (`removeCutSources`).
- * - Photos belong to the meal, not to an item. Cutting a whole meal takes its photos, and in selection mode the user
- *   picks them. Only the link moves (the file is not copied), so the same photo can never be on a meal twice.
+ * - Photos and the description belong to the meal, not to an item. What goes along with the picked food is decided in
+ *   mealUploads.ts (`goesAlong`); in selection mode the user can change the photos. Only the link is pasted (the file
+ *   is not copied), so the same photo can never be on a meal twice.
  */
 
 /** As many photos as the meal page shows. */
 export const MAX_PHOTOS_PER_MEAL = 8;
+/** As long as the description editor allows. */
+export const MAX_MEAL_NOTE_CHARS = 500;
 
 /** Where one clipboard entry came from. `grams` / `calories` detect that the source changed after the cut. */
 export interface ClipboardRef {
@@ -52,6 +56,10 @@ export interface MealClipboard {
   entries: ClipboardEntry[];
   /** Photos of the source meal that go along. May come without any entry. */
   photos?: string[];
+  /** "This is the nutrition label of X" and the like, for the photos that have it */
+  photoLabels?: PhotoLabel[];
+  /** Description of the source meal (`photoNote`) that goes along. */
+  note?: string;
   /** Diary meal of the entries (absent for a saved meal). */
   source?: MealLocation;
   /** Copied from the saved-meals library: kept whole, so it can be pasted into another library as it is. */
@@ -194,19 +202,47 @@ export function photoOnlyPasteError(clip: MealClipboard, res: PhotoPaste, moving
   return moving ? null : 'PHOTOS_EXIST'; // already there, but a move still has to take them out of the source
 }
 
+export interface NotePaste {
+  note: string;
+  /** there is no room for it; it stays in the source */
+  left: boolean;
+}
+
+/** Added after a description that is already there, never instead of it, and never twice. */
+export function pasteNote(existing: string | undefined, clip: MealClipboard, targetTraineeId: string): NotePaste {
+  const have = (existing || '').trim();
+  const add = clip.traineeId === targetTraineeId ? clip.note?.trim() || '' : '';
+  if (!add || have.includes(add)) return { note: existing || '', left: false };
+  const both = have ? `${have}\n${add}` : add;
+  return both.length <= MAX_MEAL_NOTE_CHARS ? { note: both, left: false } : { note: existing || '', left: true };
+}
+
+/** " עם 2 תמונות ותיאור": what was taken besides the food, for the toast. */
+export function extrasText(clip: Pick<MealClipboard, 'entries' | 'photos' | 'note'>): string {
+  const n = clip.entries.length > 0 ? clip.photos?.length || 0 : 0;
+  const pics = n === 0 ? '' : n === 1 ? 'תמונה' : `${n} תמונות`;
+  if (!pics) return clip.note ? ' עם התיאור' : '';
+  return ` עם ${pics}${clip.note ? ' ותיאור' : ''}`;
+}
+
 /** One sentence for the paste toast about photos that did not come along, or ''. */
-export function photosLeftText(res: PhotoPaste): string {
+export function photosLeftText(res: PhotoPaste, note?: NotePaste): string {
+  const noteText = note?.left ? ' התיאור לא הועבר: אין לו מקום בתיאור הקיים.' : '';
+  return photosText(res) + noteText;
+}
+
+function photosText(res: PhotoPaste): string {
   if (res.otherTrainee) return ' התמונות לא עוברות בין מתאמנים.';
   if (res.left > 0) return ` ${res.left === 1 ? 'תמונה אחת לא הועברה' : `${res.left} תמונות לא הועברו`}: אפשר עד ${MAX_PHOTOS_PER_MEAL} בארוחה.`;
   return '';
 }
 
 /**
- * A cut is pasted once; from then on its food is a copy. Its photos are not: pasting again must not put the same photo
- * on a second meal. Null when nothing is left to paste.
+ * A cut is pasted once; from then on its food is a copy. Its photos and description are not: pasting again must not put
+ * them on a second meal. Null when nothing is left to paste.
  */
 export function clipAfterCut(clip: MealClipboard): MealClipboard | null {
-  const { photos: _photos, ...rest } = clip;
+  const { photos: _photos, photoLabels: _labels, note: _note, ...rest } = clip;
   return rest.entries.length > 0 || rest.preset ? { ...rest, mode: 'copy' } : null;
 }
 
@@ -480,6 +516,8 @@ export interface MealMove {
   refs: Array<ClipboardRef & { pastedIds: string[] }>;
   /** the cut photos */
   photos: string[];
+  /** the cut description */
+  note?: string;
 }
 
 /**
@@ -499,7 +537,7 @@ export function buildMealMove(
   const withParts = (id: string) => [id, ...(items.find((it) => it.id === id)?.components || []).map((c) => c.id)];
   const refs = clip.entries.flatMap((e, i) => (e.ref ? [{ ...e.ref, pastedIds: (pastedIds[i] || []).flatMap(withParts) }] : []));
   const photos = clip.photos || [];
-  return refs.length > 0 || photos.length > 0 ? { source: clip.source!, target, refs, photos } : null;
+  return refs.length > 0 || photos.length > 0 ? { source: clip.source!, target, refs, photos, ...(clip.note ? { note: clip.note } : {}) } : null;
 }
 
 /** Only food that really is in the saved target may leave the source. */
@@ -511,4 +549,10 @@ export function refsPresentInTarget(move: MealMove, targetItems: LoggedFoodItem[
 /** What stays in the source: only a photo that really is on the saved target may leave. */
 export function removeMovedPhotos(move: MealMove, sourcePhotos: string[], targetPhotos: string[]): string[] {
   return sourcePhotos.filter((u) => !(move.photos.includes(u) && targetPhotos.includes(u)));
+}
+
+/** The source's description: it leaves only when it is on the saved target and was not edited since the cut. */
+export function noteAfterMove(move: MealMove, sourceNote: string | undefined, targetNote: string | undefined): string | undefined {
+  const moved = Boolean(move.note) && (sourceNote || '').trim() === move.note && (targetNote || '').includes(move.note!);
+  return moved ? '' : sourceNote;
 }

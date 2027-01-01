@@ -263,7 +263,7 @@ in `src/lib/mealClipboard.ts`). An agent has no clipboard: one call names `from_
 - A move writes the source day too, so that day's lock, old-date confirmation and coach-edit gate apply. When both
   dates are older than 14 days, one confirmation names both and its token covers exactly that pair.
 - Reading the source needs `diary:read` as well.
-- A move without `item_ids` (the whole meal) takes the meal's photos too (`images_moved`); picked items and copies do not.
+- Photos and the description go along by the app's rule (ARCHITECTURE §15): `images_copied` / `images_moved`, `images_left_in_source`, `note_copied` / `note_moved`, `note_left_in_source`.
 - No copying between trainees: a token belongs to one trainee and there is no coach connection.
 
 ### C5. Discoverability

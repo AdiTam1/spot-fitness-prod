@@ -2,7 +2,7 @@
 
 import { clearLoggedFoodsCache } from '@/lib/loggedFoodsClient';
 import { setFoodClipboard } from '@/lib/foodClipboard';
-import { refsPresentInTarget, removeCutSources, removeMovedPhotos, type MealMove, type MealMoveOutcome } from '@/lib/mealClipboard';
+import { noteAfterMove, refsPresentInTarget, removeCutSources, removeMovedPhotos, type MealMove, type MealMoveOutcome } from '@/lib/mealClipboard';
 import { notifyAiCompleteness } from '@/lib/aiCompleteness';
 import { clearStepsHistoryCache } from '@/lib/stepsHistoryClient';
 import { applyWeighIn } from '@/lib/weightHistory';
@@ -146,7 +146,9 @@ import { filterUnacceptedSuggestedExtras } from '@/lib/compositeDishes';
 import {
   appendMealHistoryEntry,
   computeMealItemChanges,
+  photoLabelFields,
   resolveMealPhotos,
+  type PhotoLabel,
 } from '@/lib/mealHistory';
 import { applyPromotedOptionToTraineeTemplates } from '@/lib/mealSlots';
 import { AndroidForceUpdateGate } from '@/components/AndroidForceUpdateGate';
@@ -5039,7 +5041,8 @@ export default function HomePage() {
     photoNote?: string,
     photoDataUrls?: string[],
     mealTime?: string,
-    aiSuggestedExtras?: LoggedFoodItem[]
+    aiSuggestedExtras?: LoggedFoodItem[],
+    photoLabels?: PhotoLabel[]
   ) => {
     if (currentUser?.role === 'trainee' && currentUser.id !== traineeId) {
       return;
@@ -5188,6 +5191,7 @@ export default function HomePage() {
                 mealTime: nextMealTime,
                 photoDataUrl: nextPhotos?.[0] ?? photoDataUrl,
                 photoDataUrls: nextPhotos ?? [],
+                ...photoLabelFields(existingMeal, photoLabels || []),
                 photoNote,
                 history: histRes.history,
                 coachFeedback: existingMeal?.coachFeedback,
@@ -5247,7 +5251,9 @@ export default function HomePage() {
     const res = removeCutSources(sourceMeal.items || [], refs);
     const sourcePhotos = resolveMealPhotos(sourceMeal);
     const photosLeft = removeMovedPhotos(move, sourcePhotos, resolveMealPhotos(targetMeal));
-    const anythingLeaves = res.removed > 0 || photosLeft.length < sourcePhotos.length;
+    const noteLeft = noteAfterMove(move, sourceMeal.photoNote, targetMeal?.photoNote);
+    const anythingLeaves =
+      res.removed > 0 || photosLeft.length < sourcePhotos.length || noteLeft !== sourceMeal.photoNote;
     let failed = false;
     if (anythingLeaves) {
       try {
@@ -5257,7 +5263,7 @@ export default function HomePage() {
           source.mealSlotId,
           res.items,
           photosLeft[0],
-          sourceMeal.photoNote,
+          noteLeft,
           photosLeft,
           sourceMeal.mealTime,
           sourceMeal.aiSuggestedExtras
