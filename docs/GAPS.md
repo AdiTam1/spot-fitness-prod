@@ -601,6 +601,8 @@ Gaps found by comparing five development sessions with this file; none of them w
 
 ## V. Meal history review (2027-01-01) — found, not fixed
 
+Implementation spec: [`docs/specs/MEAL_HISTORY_FIX_SPEC.md`](specs/MEAL_HISTORY_FIX_SPEC.md) (not implemented).
+
 Reproduced = run against the real route / helpers in-process (local-file store); the scripts were not kept. V1/V2 root cause was confirmed by a temporary patch (reverted).
 
 | # | Sev | Finding | Where | Suggested fix |
