@@ -22,6 +22,7 @@ import {
   UserRole,
 } from '@/types/nutrition';
 import { parseOptionalDecimal, sanitizeDecimalInput } from '@/lib/numericInput';
+import { withServingTool } from '@/lib/servingToolContext';
 
 interface AiQuickContextPanelProps {
   traineeId?: string;
@@ -304,19 +305,7 @@ export function AiQuickContextPanel({
       });
       return;
     }
-    onChangeContextParams({
-      ...contextParams,
-      servingToolId: tool.id,
-      servingToolLabel: tool.name,
-      servingToolDiameterCm: tool.diameterCm,
-      servingToolDepthCm: tool.depthCm,
-      servingToolVolumeMl: tool.volumeMl,
-      portionOrGrams:
-        !contextParams.portionOrGrams && tool.defaultFoodGrams
-          ? `כ-${tool.defaultFoodGrams} גרם (${tool.name})`
-          : contextParams.portionOrGrams,
-      customUnits: customFoodUnits,
-    });
+    onChangeContextParams(withServingTool(contextParams, tool, customFoodUnits));
   };
 
   const handleSaveNewChip = async () => {

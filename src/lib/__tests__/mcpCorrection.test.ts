@@ -967,3 +967,65 @@ describe('review hardening: cut answers without a finish reason', () => {
     assert.equal((j.items as Array<{ name: string }>)[0].name, 'לחם');
   });
 });
+
+describe('MCP: serving_tool_id reaches the AI like the serving-tool tag in the app', () => {
+  const trayLine = 'כלי הגשה בשימוש: מגשית פלסטיק מלבנית (קוטר 23.5 ס"מ, עומק 4.5 ס"מ, נפח 1150 מ"ל)';
+  const portionLine = 'כמויות/משקל שדווחו: כ-450 גרם (מגשית פלסטיק מלבנית)';
+  async function withTray() {
+    geminiItems = [{ name: 'פסטה ברוטב עגבניות', grams: 200, calories: 300 }];
+    const user = await makeUser();
+    const made = await call(user.token, 'upsert_serving_tool', {
+      name: 'מגשית פלסטיק מלבנית', kind: 'box', diameter_cm: 23.5, depth_cm: 4.5, volume_ml: 1150, default_food_grams: 450, idempotency_key: key(),
+    });
+    assert.equal(made.isError, false, made.raw);
+    await call(user.token, 'upsert_custom_unit', { unit_name: 'כף גדולה', grams: 45, idempotency_key: key() });
+    return { user, toolId: made.data!.tool.id as string };
+  }
+
+  it('the prompt is the same one the app gets for the same tool', async () => {
+    const { user, toolId } = await withTray();
+    const { withServingTool } = await import('../servingToolContext');
+    const t = (await store.getSingleTraineeFromServer(user.id))!;
+    const contextParams = withServingTool({}, t.customServingTools!.find((x) => x.id === toolId)!, t.customFoodUnits!);
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: 'פסטה במגשית', contextParams }));
+    assert.equal(res.status, 200);
+    const appPrompt = textOf(lastRequest());
+
+    const an = await call(user.token, 'analyze_meal', { text: 'פסטה במגשית', serving_tool_id: toolId });
+    assert.equal(an.isError, false, an.raw);
+    assert.equal(textOf(lastRequest()), appPrompt);
+    for (const line of [trayLine, portionLine, 'כף גדולה = 45g']) assert.ok(appPrompt.includes(line), line);
+    assert.deepEqual(an.data!.serving_tool, { id: toolId, name: 'מגשית פלסטיק מלבנית', default_food_grams_sent: 450 });
+  });
+
+  it('corrections take it too: a proposal with a new photo, and a logged meal', async () => {
+    const { user, toolId } = await withTray();
+    const an = await call(user.token, 'analyze_meal', { text: 'פסטה' });
+    assert.ok(!textOf(lastRequest()).includes('כלי הגשה בשימוש'), 'no tool given, none sent');
+    assert.equal(an.data!.serving_tool, undefined);
+    const img = await upload(user);
+    const cor = await call(user.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'זה היה במגשית', image_ids: [img], serving_tool_id: toolId });
+    assert.equal(cor.isError, false, cor.raw);
+    assert.ok(textOf(lastRequest()).includes(trayLine));
+    assert.match(imageLabels(lastRequest())[0], /תמונה חדשה לתיקון/, 'the new photo is still marked as new');
+    assert.equal(cor.data!.serving_tool.id, toolId);
+
+    await call(user.token, 'commit_ai_analysis', { analysis_id: cor.data!.analysis_id, meal_slot_id: slotId, idempotency_key: key() });
+    const logged = await call(user.token, 'correct_meal_analysis', { meal_slot_id: slotId, text: 'המגשית הייתה מלאה', serving_tool_id: toolId });
+    assert.equal(logged.isError, false, logged.raw);
+    assert.ok(textOf(lastRequest()).includes(trayLine));
+  });
+
+  it('an unknown id, another user\'s tool, or a tool alone is refused before any AI call', async () => {
+    const { toolId } = await withTray();
+    const other = await makeUser();
+    const an = await call(other.token, 'analyze_meal', { text: 'פסטה' });
+    const before = geminiRequests.length;
+    for (const id of ['nope', toolId]) {
+      assert.match((await call(other.token, 'analyze_meal', { text: 'פסטה', serving_tool_id: id })).text, /INVALID_INPUT: serving_tool_id does not exist/);
+      assert.match((await call(other.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'x', serving_tool_id: id })).text, /INVALID_INPUT: serving_tool_id does not exist/);
+    }
+    assert.match((await call(other.token, 'analyze_meal', { serving_tool_id: toolId })).text, /INVALID_INPUT: Give text/);
+    assert.equal(geminiRequests.length, before);
+  });
+});

@@ -10,7 +10,8 @@
  */
 import { plausibilityWarning } from '@/lib/nutritionPlausibility';
 import crypto from 'node:crypto';
-import type { LoggedFoodItem, MacroTargets, LoggedMealEntry, DailyLog, TraineeProfile } from '@/types/nutrition';
+import type { AiContextParams, LoggedFoodItem, MacroTargets, LoggedMealEntry, DailyLog, TraineeProfile } from '@/types/nutrition';
+import { withServingTool } from '@/lib/servingToolContext';
 import { MAX_SCOPED_BLOB_LENGTH, sanitizeNumber, signScopedBlob, verifyScopedBlob } from '@/lib/serverAuth';
 import { AI_CALL_TIMEOUT_MS, callAppRoute } from '@/lib/mcpInternalCall';
 import { israelDateKey } from '@/lib/mcpWater';
@@ -312,7 +313,22 @@ function quotaFail(json: Record<string, unknown>, otherwise: string) {
   return fail('UNAVAILABLE', `${safeText(json.error, 200) || 'AI quota reached for now.'} ${otherwise}`.trim(), details);
 }
 
-export interface AnalyzeInput { text?: string; image_ids?: string[]; date?: string; meal_slot_id?: string }
+export interface AnalyzeInput { text?: string; image_ids?: string[]; date?: string; meal_slot_id?: string; serving_tool_id?: string }
+
+/**
+ * The trainee's own serving tool as the app's chip sends it. An unknown id is refused before any AI call, so it costs
+ * no quota. `info` goes back to the agent: unlike the app's user it does not see the default portion that was sent.
+ */
+function servingToolFor(t: TraineeProfile, rawId: string | undefined) {
+  if (rawId === undefined) return { ok: true as const, context: undefined, info: undefined };
+  const tool = (t.customServingTools || []).find((x) => x.id === rawId);
+  if (!tool) return fail('INVALID_INPUT', 'serving_tool_id does not exist (see serving_tools in get_preferences)');
+  return {
+    ok: true as const,
+    context: withServingTool({}, tool, t.customFoodUnits || []) as AiContextParams | undefined,
+    info: { id: tool.id, name: safeText(tool.name, 60), default_food_grams_sent: tool.defaultFoodGrams ?? null },
+  };
+}
 
 export async function analyzeMealForAgent(
   traineeId: string,
@@ -342,9 +358,12 @@ export async function analyzeMealForAgent(
   if (input.meal_slot_id !== undefined && !slotId) return fail('INVALID_INPUT', 'meal_slot_id must be a slot_id from get_day');
   const mealDate = input.date ?? israelDateKey(now);
   if (slotId && !isValidDateKey(mealDate)) return fail('INVALID_INPUT', 'date must be YYYY-MM-DD');
+  const serving = servingToolFor(t, input.serving_tool_id);
+  if (!serving.ok) return serving;
 
   const res = await callAppRoute(t, '/api/ai/analyze-meal', () => import('@/app/api/ai/analyze-meal/route'), {
     mode: 'analyze', ...(text ? { textPrompt: text } : {}), ...(urls.length ? { imageDataUrls: urls } : {}),
+    ...(serving.context ? { contextParams: serving.context } : {}),
     clientBudgetMs: AI_CALL_TIMEOUT_MS - 2_000,
     ...(slotId ? { traineeId: t.id, date: mealDate, mealSlotId: slotId, proposeOnly: true } : {}),
   });
@@ -377,6 +396,7 @@ export async function analyzeMealForAgent(
     summary: safeText(json.summary, 400),
     items: items.map(view),
     totals: totalsOf(items.map((c) => ({ macros: c.m }) as LoggedFoodItem)),
+    ...(serving.info ? { serving_tool: serving.info } : {}),
     ...(analysisId ? { analysis_id: analysisId, ...proposalExpiry(now) } : {}),
     ...(questions.length ? { clarification_questions: questions } : {}),
     ...incompleteWarning(json),
@@ -399,6 +419,7 @@ export interface CorrectInput {
   image_ids?: string[];
   item_indexes?: number[];
   item_ids?: string[];
+  serving_tool_id?: string;
 }
 
 /**
@@ -460,6 +481,8 @@ export async function correctMealAnalysisForAgent(
     const denied = checkAgentCall(t, ctx, 'diary:read', now.getTime());
     if (denied) return guardFail(denied);
   }
+  const serving = servingToolFor(t, input.serving_tool_id);
+  if (!serving.ok) return serving;
 
   let baseItems: LoggedFoodItem[];
   let contextUrls: string[];
@@ -525,7 +548,9 @@ export async function correctMealAnalysisForAgent(
     ...(selectedIds ? { selectedTargetIds: selectedIds } : {}),
     ...(history.length ? { correctionHistory: history.map((h) => ({ beforeNames: h.b, prompt: h.p })) } : {}),
     ...(imageUrls.length ? { imageDataUrls: imageUrls } : {}),
-    ...(newUrls.length ? { contextParams: { correctionPhotoUrls: newUrls } } : {}),
+    ...(serving.context || newUrls.length
+      ? { contextParams: { ...serving.context, ...(newUrls.length ? { correctionPhotoUrls: newUrls } : {}) } }
+      : {}),
     // A logged meal: same meal context as the app's correction (its history timeline), but the route writes nothing.
     ...(replaceRef ? { traineeId: t.id, date: replaceRef.d, mealSlotId: replaceRef.s, proposeOnly: true } : {}),
   });
@@ -566,6 +591,7 @@ export async function correctMealAnalysisForAgent(
     summary: safeText(json.summary, 400),
     items: items.map(view),
     totals: totalsOf(items.map((c) => ({ macros: c.m }) as LoggedFoodItem)),
+    ...(serving.info ? { serving_tool: serving.info } : {}),
     analysis_id: analysisId,
     ...proposalExpiry(now),
     ...(replaces ? { replaces_meal: replaces } : {}),
