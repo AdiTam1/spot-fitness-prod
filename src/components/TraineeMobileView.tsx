@@ -82,7 +82,7 @@ import {
 import { traineePlanForDate } from '@/lib/targetHistory';
 import { displayAmountLabel, hasCompositeComponents } from '@/lib/compositeDishes';
 import { getMealChatSummary } from '@/lib/mealChat';
-import { resolveMealPhotos } from '@/lib/mealHistory';
+import { resolveMealPhotos, type PhotoLabel } from '@/lib/mealHistory';
 import {
   ALL_MEAL_SHORTCUT_OPTIONS,
   DEFAULT_MEAL_CARD_SHORTCUTS,
@@ -140,7 +140,8 @@ interface TraineeMobileViewProps {
     photoNote?: string,
     photoDataUrls?: string[],
     mealTime?: string,
-    aiSuggestedExtras?: LoggedFoodItem[]
+    aiSuggestedExtras?: LoggedFoodItem[],
+    photoLabels?: PhotoLabel[]
   ) => void | Promise<void>;
   /** second half of a cut between two meals (page.tsx): takes the food out of the source once the target is saved */
   onCompleteMealMove?: CompleteMealMoveFn;
@@ -4329,7 +4330,7 @@ export function TraineeMobileView({
         }
         favoriteIds={trainee.favoriteFoodIds}
         onToggleFavorite={(foodId) => onToggleFavorite(trainee.id, foodId)}
-        onSaveMeal={(slotId, items, photoDataUrl, photoNote, photoDataUrls, mealTime, aiSuggestedExtras) =>
+        onSaveMeal={(slotId, items, photoDataUrl, photoNote, photoDataUrls, mealTime, aiSuggestedExtras, photoLabels) =>
           onSaveMeal(
             trainee.id,
             selectedDate,
@@ -4339,7 +4340,8 @@ export function TraineeMobileView({
             photoNote,
             photoDataUrls,
             mealTime,
-            aiSuggestedExtras
+            aiSuggestedExtras,
+            photoLabels
           )
         }
         initialTab={drawerTab}

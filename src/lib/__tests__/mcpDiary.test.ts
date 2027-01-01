@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { NextRequest } from 'next/server';
+import { resolveMealPhotos } from '../mealHistory';
 
 const env = process.env as Record<string, string | undefined>;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'spot-diary-it-'));
@@ -1475,6 +1476,42 @@ describe('MCP / app parity round (docs/MCP_UI_PARITY_SPEC.md)', () => {
       assert.equal(kcal(src.items) + kcal(dst.items), 121 + 90);
       assert.equal(r.data!.source.slot_totals.calories, 33);
       assert.ok(src.history!.length > 0 && dst.history!.length > 0);
+    });
+
+    it('photos, their label mark and the description go along with the whole meal, or with all the food of their upload', async () => {
+      const u = (n: string) => `/api/media/view?path=trainees%2Fx%2F${n}.jpg`;
+      const from = { date: back(1), meal_slot_id: 'slot-b' };
+      const setup = async () => {
+        const D = await seed({ [back(1)]: { 'slot-b': [it0('i-egg', 'ביצה', 60, 90), it0('i-old', 'לחם', 50, 120)] }, [back(0)]: { 'slot-l': [] } });
+        await store.updateTraineeAtomic(traineeId, (t) => {
+          const day = t.logs[back(1)];
+          return { ...t, logs: { ...t.logs, [back(1)]: { ...day, meals: { 'slot-b': { ...day.meals['slot-b'], photoDataUrl: u('a'), photoDataUrls: [u('a'), u('b')], photoStore: { h: u('a') }, photoMetas: [{ hash: 'h', angle: 'label', labelProductName: 'לחם' }], photoNote: 'ביצה ולחם', history: [{ id: 'ai1', kind: 'ai_analyze', timestamp: '2026-01-01T08:00:00.000Z', timeLabel: '', actorId: 'x', actorName: 'x', actorRole: 'trainee', itemsSnapshot: [], summary: '', itemChanges: [{ itemId: 'i-old', name: 'לחם', changeKind: 'added' }], aiDetail: { mode: 'analyze', prompt: 'לחם', photos: [{ hash: 'h', angle: 'label' }] } }] } } } } } as never;
+        });
+        return D;
+      };
+      const photos = async () => [resolveMealPhotos((await meals(back(1)))['slot-b']), resolveMealPhotos((await meals(back(0)))['slot-l'])];
+      const D = await setup();
+      const target = async () => (await meals(back(0)))['slot-l'];
+      // not the food of any photo: nothing goes along
+      await call(D.token, 'copy_food_items', { from_meal: { ...from, item_ids: ['i-egg'] }, to_meal: { meal_slot_id: 'slot-l' }, idempotency_key: key() });
+      assert.deepEqual(await photos(), [[u('a'), u('b')], []]);
+      // all the food of photo a; the description is of the whole meal
+      await call(D.token, 'copy_food_items', { from_meal: { ...from, item_ids: ['i-old'] }, to_meal: { meal_slot_id: 'slot-l' }, idempotency_key: key() });
+      assert.deepEqual(await photos(), [[u('a'), u('b')], [u('a')]]);
+      assert.equal((await target()).photoNote || '', '');
+      assert.deepEqual((await target()).photoMetas!.map((m) => [m.angle, m.labelProductName]), [['label', 'לחם']]);
+      const c = await call(D.token, 'copy_food_items', { from_meal: from, to_meal: { meal_slot_id: 'slot-l' }, idempotency_key: key() });
+      assert.equal(c.data!.images_copied, 2, c.raw);
+      assert.equal(c.data!.note_copied, true);
+      assert.deepEqual(await photos(), [[u('a'), u('b')], [u('a'), u('b')]]);
+      assert.equal((await meals(back(1)))['slot-b'].photoNote, 'ביצה ולחם');
+      const args = { from_meal: from, to_meal: { meal_slot_id: 'slot-l' }, idempotency_key: key() };
+      const r = await call(D.token, 'move_food_items', args);
+      assert.equal(r.data!.images_moved, 2, r.raw);
+      assert.equal((await target()).photoNote, 'ביצה ולחם'); // once, not twice
+      assert.equal((await meals(back(1)))['slot-b'].photoNote || '', '');
+      assert.equal((await call(D.token, 'move_food_items', args)).data!.replayed, true);
+      assert.deepEqual(await photos(), [[], [u('a'), u('b')]]);
     });
 
     it('duplicates under the source and takes a part out of its dish', async () => {

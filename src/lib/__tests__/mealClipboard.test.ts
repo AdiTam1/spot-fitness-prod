@@ -4,18 +4,26 @@ import type { LoggedFoodItem, SavedMealPreset } from '@/types/nutrition';
 import { computeYieldPortionDish, extractComponentFromDish, recalculateParentDish } from '@/lib/compositeDishes';
 import {
   type MealClipboard,
+  buildMealMove,
+  clipAfterCut,
   clipboardFromPreset,
   clipboardText,
+  clipboardTitle,
   collectClipboardEntries,
   dishPasteError,
   duplicateSelected,
   isMove,
   pasteIntoDishes,
   pasteIntoMeal,
+  pastePhotos,
+  photoOnlyPasteError,
+  photosLeftText,
   presetFromClipboard,
   removeCutSources,
+  removeMovedPhotos,
   removePasted,
   restoreCutSources,
+  restoreMovedPhotos,
   selectedDishTargets,
 } from '@/lib/mealClipboard';
 
@@ -251,5 +259,62 @@ describe('text for other apps', () => {
     assert.match(text, /• tomato · 100 גרם · 18 קק״ל/);
     assert.match(text, /egg · 50 גרם · 1 יחידה/);
     assert.match(text, /סה״כ: 191 קק״ל/);
+  });
+});
+
+describe('meal clipboard: photos', () => {
+  const target = { traineeId: 't1', date: '2026-01-02', mealSlotId: 'm2' };
+  const cut = (photos: string[], ids = ['egg']): MealClipboard => ({ ...clipOf([food('egg', 50, 70)], ids, 'cut'), photos });
+
+  it('a cut meal brings its photos after the ones already there, each photo once', () => {
+    const res = pastePhotos(['x', 'a'], cut(['a', 'b', 'b']), 't1');
+    assert.deepEqual([res.photos, res.added, res.left], [['x', 'a', 'b'], ['b'], 0]);
+  });
+
+  it('only photos that are on the saved target leave the source', () => {
+    const clip = cut(['a', 'b']);
+    const pasted = must(pasteIntoMeal([], clip, T));
+    const move = buildMealMove(clip, target, pasted.pastedIds, pasted.items)!;
+    assert.deepEqual(removeMovedPhotos(move, ['a', 'b', 'new'], ['a']), ['b', 'new']);
+    assert.deepEqual(removeMovedPhotos(move, ['a', 'b'], []), ['a', 'b'], 'a target without them leaves the source alone');
+    assert.equal(buildMealMove(clip, source, [], []), null, 'inside one meal nothing moves');
+  });
+
+  it('pasting again after a cut adds the food only; cut photos alone leave nothing to paste', () => {
+    const again = clipAfterCut(cut(['a']))!;
+    assert.equal(again.mode, 'copy');
+    assert.deepEqual(pastePhotos([], again, 't1').added, []);
+    assert.equal(clipAfterCut(cut(['a'], [])), null);
+  });
+
+  it('a full meal takes what fits; the rest is reported and stays', () => {
+    const clip = cut(['a', 'b']);
+    const res = pastePhotos(['1', '2', '3', '4', '5', '6', '7'], clip, 't1');
+    assert.deepEqual([res.added, res.left], [['a'], 1]);
+    assert.match(photosLeftText(res), /תמונה אחת לא הועברה/);
+    const move = buildMealMove(clip, target, [], [])!;
+    assert.deepEqual(removeMovedPhotos(move, ['a', 'b'], res.photos), ['b']);
+  });
+
+  it('photos never reach another trainee', () => {
+    const res = pastePhotos([], cut(['a']), 't2');
+    assert.deepEqual([res.added, res.otherTrainee], [[], true]);
+    assert.equal(photoOnlyPasteError(cut(['a'], []), res, false), 'PHOTOS_OTHER_TRAINEE');
+  });
+
+  it('photos without food can be pasted, and say why when they cannot', () => {
+    const clip = cut(['a'], []);
+    const items = [food('bread', 50, 120)];
+    assert.equal(must(pasteIntoMeal(items, clip, T)).items, items);
+    assert.equal(clipboardTitle(clip.entries, 1), 'תמונה');
+    assert.equal(photoOnlyPasteError(clip, pastePhotos([], clip, 't1'), true), null);
+    assert.equal(photoOnlyPasteError(clip, pastePhotos(['a'], clip, 't1'), false), 'PHOTOS_EXIST');
+    assert.equal(photoOnlyPasteError(clip, pastePhotos(['a'], clip, 't1'), true), null, 'a move still empties the source');
+    assert.equal(photoOnlyPasteError(clip, pastePhotos([...'12345678'], clip, 't1'), true), 'PHOTOS_FULL');
+  });
+
+  it('undo puts a moved photo back in its place', () => {
+    assert.deepEqual(restoreMovedPhotos(['b', 'new'], ['a', 'b', 'c'], ['a', 'c']), ['a', 'b', 'c', 'new']);
+    assert.deepEqual(restoreMovedPhotos([], ['a', 'b'], ['a']), ['a'], 'one deleted meanwhile stays deleted');
   });
 });

@@ -666,7 +666,7 @@ function registerDiaryTools(
         description:
           'Copy food already in the diary, with its exact grams and values, into another meal or day, or into a dish: "same breakfast as yesterday", "add yesterday\'s salad to today\'s lunch". Better than logging it again item by item. It ADDS to what the target already has. ' +
           'Duplicate ("I had another one"): omit to_meal; every item_id gets a twin right under it (a part of a dish: inside that dish). ' +
-          'A dish keeps its parts; parts picked from a dish arrive as separate items. Photos, chat and times are not copied. It counts as eaten on the target date: confirm the items, meal and date with the user first. To keep food for later use upsert_saved_meal.',
+          'A dish keeps its parts; parts picked from a dish arrive as separate items. Photos and the meal\'s description go along with the whole meal, and with picked items when they are all the food of the AI scan the photo or text was sent in; otherwise they stay. Chat and times are not copied. It counts as eaten on the target date: confirm the items, meal and date with the user first. To keep food for later use upsert_saved_meal.',
         inputSchema: copyMoveInput,
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       },
@@ -678,7 +678,7 @@ function registerDiaryTools(
       {
         title: 'Move logged food, or take a part out of a dish',
         description:
-          'Move food that was logged in the wrong place to another meal or day, or into a dish (cut and paste). It leaves the source and is added to the target in one step, so never use copy + remove for this. ' +
+          'Move food that was logged in the wrong place to another meal or day, or into a dish (cut and paste). It leaves the source and is added to the target in one step, so never use copy + remove for this. Photos and the meal\'s description go along with the whole meal, and with picked items when they are all the food of the AI scan the photo or text was sent in; otherwise they stay. ' +
           'Take parts out of a dish: omit to_meal and give the parts\' ids; they become separate items of the same meal, right after the dish (the app\'s "הוצא מהמנה"). A part of a home-pot plate comes out with its RAW weight; the meal\'s calories do not change. ' +
           'Confirm the items, meal and date with the user first. Both meals keep the change in their history.',
         inputSchema: copyMoveInput,
