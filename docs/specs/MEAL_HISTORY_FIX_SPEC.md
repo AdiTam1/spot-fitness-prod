@@ -1,6 +1,6 @@
 # Meal history: fixes and missing records
 
-Status: **spec only, nothing implemented** (written 2027-01-01 against `2aff793`; line numbers are from that commit, re-check before editing).
+Status: **phase 1 implemented on branch 2027-01-01** (`src/lib/mealPhotoHistory.ts`, `mealHistoryCache.ts`, `historyTime.ts`; tests `mealVersionsRoute.test.ts`, `mealHistoryClient.test.ts`); phases 2 and 3 are not. (Written 2027-01-01 against `2aff793`; line numbers are from that commit, re-check before editing).
 Covers GAPS section V (V1-V11). Order of work: phase 1 (data loss, complete versions, wrong display), phase 2 (smaller missing records), phase 3 (optional).
 
 The server and helper parts marked **[proto]** were built in a throwaway worktree and run against the real route handlers

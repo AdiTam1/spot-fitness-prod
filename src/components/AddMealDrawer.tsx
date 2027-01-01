@@ -1490,7 +1490,9 @@ export function AddMealDrawer({
     if (!fresh) return;
     // The rollback answer is patched into the page state without any network wait afterwards, so this ref can still
     // be the pre-rollback meal here: then the sync effect (it sees the new rollback event) adopts it on the next render.
-    if (onlyIfRolledBack && fresh.history?.[0]?.kind !== 'rollback_snapshot') return;
+    // (Its newest event can be an EARLIER rollback that was adopted already.)
+    const newest = fresh.history?.[0];
+    if (onlyIfRolledBack && (newest?.kind !== 'rollback_snapshot' || newest.id === lastAdoptedRollbackIdRef.current)) return;
     const adopted = adoptServerMealState(fresh, mealSlot?.timeHint || '');
     rollbackFromHereRef.current = false;
     deletedLocalIdsRef.current.clear();
@@ -1536,6 +1538,7 @@ export function AddMealDrawer({
         const openHead = existingEntry?.history?.[0];
         lastAdoptedRollbackIdRef.current =
           openHead?.kind === 'rollback_snapshot' ? openHead.id : null;
+        rollbackFromHereRef.current = false;
         serverExtraIdsRef.current = new Set((existingEntry?.aiSuggestedExtras || []).map((x) => x.id));
         setItems(existingEntry?.items ? [...existingEntry.items] : []);
         knownServerIdsRef.current = new Set((existingEntry?.items || []).map((i) => i.id));

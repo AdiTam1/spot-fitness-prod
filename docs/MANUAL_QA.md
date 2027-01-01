@@ -87,3 +87,12 @@ What it **cannot** cover is below. Check each on the target devices; note the re
 - [ ] Without the migration the tab says the table is missing and the data lives only in server memory.
 - [ ] Compare one grounded call in the log (`webSearchQueries`, tokens) with the Google AI Studio / Cloud billing usage page to calibrate `src/lib/aiPricing.ts` (set `AI_PRICING_JSON` if the prices differ).
 - [ ] An AI product lookup also appears in "מרכז AI" (mode: זיהוי מוצר לפי ברקוד/טקסט) with all steps, the prompt, attempts, searches, sources, raw answer and a decision per candidate; it has no "Sandbox Replay" button.
+
+## Meal history versions
+- [ ] Scan a meal with a photo, correct it with a second photo, change grams, reopen: both events show their own photo.
+- [ ] Remove a photo, save, reload: it is not in the meal, and it is visible in the history version it belonged to.
+- [ ] Go back to that version: food, time, photo and description are exactly as they were. Go back again to the later one: the photo is gone again.
+- [ ] Roll back, then change only the description: all events are still there.
+- [ ] An AI event and a manual edit made in the same minute show the same hour.
+- [ ] Airplane mode → history tab: message and "נסה שוב"; back online it loads.
+- [ ] Open a manual-only meal with the network panel open: no `mealHistory=1` request until the history tab.
