@@ -8,7 +8,7 @@ The server and helper parts marked **[proto]** were built in a throwaway worktre
 
 ## Guiding rule (owner, 2027-01-01)
 
-**The history shows exactly what the meal was at each point, and it is always possible to go back to it.** A photo removed from a meal
+**The history shows exactly what the meal was at each point, and it is always possible to go back to it.** This covers the newest 45 events of a meal; beyond that the oldest version is dropped (V9c). A photo removed from a meal
 stays in the history. Photos are never copied: the history points to the one stored file.
 
 "What the meal was" = food, meal time, photos and the description. Coach feedback, chat and AI suggestions are not part of a version.
@@ -75,8 +75,8 @@ New `src/lib/mealPhotoHistory.ts` with `sealMealHistories(prev, next)`, called r
 3. Register the photos of the previous and of the new meal.
 4. Stamp the newest new version event (has `itemsSnapshot`, kind not `conflict_*`) with the photos and description of the meal as saved. **Always computed on the server**; values sent by a client on a new event are ignored.
 5. **State before (V9b):** when the meal had food but no version event, or had photos / a description and its newest version event does not record them, insert one `baseline` event, "המצב לפני השינוי", 1 ms before the new one, with the full previous version. This happens once per old meal, so the first edit after the release cannot lose what was there.
-6. Drop registry entries that neither the meal, its `photoMetas`, nor any remaining event (`photosSnapshot`, `aiDetail.photos`) uses. In practice only when an event leaves the 45 limit.
-7. Cap with `capMealHistory` (V9c).
+6. Drop registry entries that neither the meal, its `photoMetas`, nor any remaining event (`photosSnapshot`, `aiDetail.photos`) uses. In practice only when an event leaves the 45 limit: a removed photo that only that oldest version used leaves with it.
+7. Keep the newest 45 events (V9c).
 
 Unchanged meals are skipped by reference. Keep it pure except for ids and times, because the updater can run again after a conflict.
 
@@ -207,15 +207,14 @@ More important now, because a rollback also replaces photos and the description:
 
 V9a (photo and description changes) and V9b (state before the first event) moved into the V1 section: they are the same mechanism.
 
-## V9c. Always keep the first event [proto]
+## V9c. The 45 limit: no change (owner decision, 2027-01-01)
 
-`capMealHistory(list)` in `mealHistoryMerge.ts`: over 45 → the newest 44 **and** the oldest. Replaces all three `slice(0, 45)` (append, prepend, merge); also used at the write point. Also makes `firstEventAt` in the export reliable from now on (GAPS M2).
+The limit stays 45 events per meal, and the event that is dropped is always **the oldest one**. That is what the code does today, so nothing is built here.
+Withdrawn: pinning the first event, raising the limit to 100, and the change to the stale-check boundary that pinning needed.
 
-**Honest limit of the guiding rule:** in a meal with more than 45 events the middle versions are still dropped. Photo and description events now count too. The query in V10 shows whether any meal gets near 45; if so, raise the limit (100) rather than thin versions.
+The write point (V1 section, step 7) must follow the same rule after it adds a `baseline`: sort newest first, keep the first 45. Use the existing `MAX_MEAL_HISTORY_ENTRIES_MERGED`, no new number.
 
-**Must change together:** the stale checks treat an event older than everything in a full client list as "trimmed, not unseen". With the first event kept, the *second* oldest event is trimmed first and would become a **false conflict**. Use the second-smallest time as the boundary in `isStaleAgainstEvents` and `isStaleAgainstOwnOtherDevice`.
-
-**Tests.** 60 events → 45, first kept; coach event trimmed from a full client list → no conflict; a really unseen coach event → conflict; merge is stable when repeated.
+**Test.** 46 events → only the oldest is gone; the newest 45 versions can all be restored, photos included.
 
 ## V9d. What changed inside a dish [proto]
 
@@ -274,14 +273,14 @@ Expected net: lower or equal. It depends on real usage, which was not measured; 
 # Rollout
 
 1. V11, then V1-V8 in one release, including V9a and V9b (the registry must not ship without the new `resolveMealPhotos` rule).
-2. V9c and V9d in a later release. V9e optional.
+2. V9d in a later release. V9e optional.
 3. Transition: an old open tab still shows registry photos as live ones. A removed photo can reappear there, and a save from that tab puts it back in the meal, until the tab reloads. An old tab also does not know `details_edit`, so a note-only save can get one extra conflict question. Nothing is lost in either case.
 4. Reverting the code is safe: new kinds fall back to the raw kind name, extra fields are ignored. After a revert V1 is back: a trainee save erases the registry, and with it the photos of past versions. Prefer a forward fix.
 
 # Files
 
 `src/app/api/data/route.ts`, `src/app/page.tsx`, `src/types/nutrition.ts`; `src/lib/`: `mealHistory.ts`, `mealHistoryMerge.ts`, `mealHistoryLite.ts`, `staleLogsGuard.ts`, `conflictDetail.ts`, `aiExplanation.ts`, `mcpDiary2.ts`, `mcpPhotos.ts`, new `mealPhotoHistory.ts`, `mealHistoryCache.ts` and `historyTime.ts`; `serverStore.ts`; `src/components/`: `MealHistoryPanel.tsx`, `AddMealDrawer.tsx`, `TraineeMobileView.tsx`, `useMealCardClipboard.tsx`, `ui/ConflictDecisionDialog.tsx`.
-Extend the architecture guard at `scripts/architecture-guards.test.mjs:402`: `sealMealHistories(` in all three write points. Add a guard: no `slice(0, MAX_MEAL_HISTORY...)` outside `capMealHistory`. Update ARCHITECTURE (sync section) and GAPS V when done.
+Extend the architecture guard at `scripts/architecture-guards.test.mjs:402`: `sealMealHistories(` in all three write points. Update ARCHITECTURE (sync section) and GAPS V when done.
 
 # Manual QA (add to `docs/MANUAL_QA.md`)
 
@@ -297,7 +296,7 @@ Extend the architecture guard at `scripts/architecture-guards.test.mjs:402`: `se
 
 | Check | Result |
 |---|---|
-| Prototype 1 (V3, V4, V6, V9c, V9d, cap boundary) | all scenario tests pass |
+| Prototype 1 (V3, V4, V6, V9d) | all scenario tests pass |
 | Prototype 2 (registry, versions, write point): remove photos / change description / change food and go back to each version as trainee and coach, old meal, offload, stale resend, forged record, file sweep reference | all scenario tests pass |
 | Cost of the write point, one changed meal in a 365-day row | 1.3 ms |
 | Type check and architecture guards, prototype 2 | clean, 43/43 |
