@@ -11,6 +11,7 @@ import { NextRequest } from 'next/server';
 import { guardItemCoachMarks, guardMealTime, isAllowedTraineePhotoUrl, MAX_MEALS_PER_DAY, MAX_MEAL_PHOTOS } from '../traineeMealGuard';
 import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL, MAX_ITEM_MACRO_GRAMS, MAX_ITEM_QUANTITY } from '../itemLimits';
 import { revertDisallowedTraineeLogChanges } from '../traineeWritePolicy';
+import { resolveMealPhotos } from '../mealHistory';
 import { clampLoggedItems, MAX_ITEM_NAME_CHARS } from '../loggedItemClamp';
 
 const env = process.env as Record<string, string | undefined>;
@@ -186,6 +187,27 @@ describe('/api/data trainee input limits', () => {
     assert.notEqual(saved.photoDataUrl, 'https://tracker.example/pixel.png');
     assert.equal(saved.mealTime, undefined);
     assert.deepEqual(Object.values(saved.photoStore || {}), []);
+  });
+
+  it('photos move between meals: an emptied source stays empty, and an old photo host is accepted in the target', async () => {
+    const legacy = 'https://old-host.example/legacy.jpg';
+    const ours = '/api/media/view?path=trainees%2Fx%2Fa.jpg';
+    await upsert('mv-src', {});
+    await store.updateTraineeAtomic(id, (t) => ({ ...t, logs: { ...t.logs, [today]: { ...t.logs[today], meals: { ...t.logs[today].meals, 'mv-src': { ...t.logs[today].meals['mv-src'], photoDataUrl: ours, photoDataUrls: [ours, legacy], photoStore: { h1: ours, h2: legacy }, photoMetas: [{ hash: 'h1', angle: 'unset' }], chat: [] } } } } } as never));
+    const dst = await upsert('mv-dst', { photoDataUrl: ours, photoDataUrls: [ours, legacy] });
+    assert.deepEqual(dst.saved.photoDataUrls, [ours, legacy]);
+    // what the app sends: same items, no photos, the store left out because it did not change
+    const src = (await meals())['mv-src'];
+    const res = await post({ action: 'upsert-meal-slot', date: today, mealSlotId: 'mv-src', meal: { mealSlotId: 'mv-src', items: src.items, photoDataUrls: [], photoMetas: src.photoMetas } });
+    assert.equal(res.status, 200);
+    const after = (await meals())['mv-src'];
+    assert.deepEqual(resolveMealPhotos(after), []);
+    assert.deepEqual(after.photoStore, { h1: ours, h2: legacy }, 'history thumbnails keep their photos');
+    // emptied of food too, and then logged again
+    for (const items of [[], [item()]]) {
+      await post({ action: 'upsert-meal-slot', date: today, mealSlotId: 'mv-src', meal: { mealSlotId: 'mv-src', items, photoDataUrls: [] } });
+      assert.deepEqual(resolveMealPhotos((await meals())['mv-src']), []);
+    }
   });
 
   it('an old stored item above today\'s limits is not rewritten when the trainee did not touch it', async () => {

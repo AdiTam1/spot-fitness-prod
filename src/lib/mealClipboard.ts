@@ -19,7 +19,12 @@ import { buildItemsFromSavedMeal, isPotPreset } from './savedMealLog';
  * - The clipboard holds full items, so an in-app paste never depends on the text that goes to the OS clipboard.
  * - Three levels only (meal -> dish -> ingredient): a dish pasted INTO a dish becomes one ingredient with its totals.
  * - A cut never removes anything by itself: the source goes only after the target was saved (`removeCutSources`).
+ * - Photos belong to the meal, not to an item. Cutting a whole meal takes its photos, and in selection mode the user
+ *   picks them. Only the link moves (the file is not copied), so the same photo can never be on a meal twice.
  */
+
+/** As many photos as the meal page shows. */
+export const MAX_PHOTOS_PER_MEAL = 8;
 
 /** Where one clipboard entry came from. `grams` / `calories` detect that the source changed after the cut. */
 export interface ClipboardRef {
@@ -45,13 +50,24 @@ export interface MealClipboard {
   traineeId: string;
   title: string;
   entries: ClipboardEntry[];
+  /** Photos of the source meal that go along. May come without any entry. */
+  photos?: string[];
   /** Diary meal of the entries (absent for a saved meal). */
   source?: MealLocation;
   /** Copied from the saved-meals library: kept whole, so it can be pasted into another library as it is. */
   preset?: Pick<SavedMealPreset, 'title' | 'items' | 'presetKind' | 'recipeYieldGrams'>;
 }
 
-export type PasteError = 'EMPTY' | 'FULL' | 'NOT_A_DISH' | 'POT_PLATE' | 'SELF' | 'POT_NEEDS_GRAMS';
+export type PasteError =
+  | 'EMPTY'
+  | 'FULL'
+  | 'NOT_A_DISH'
+  | 'POT_PLATE'
+  | 'SELF'
+  | 'POT_NEEDS_GRAMS'
+  | 'PHOTOS_FULL'
+  | 'PHOTOS_EXIST'
+  | 'PHOTOS_OTHER_TRAINEE';
 
 export type PasteResult =
   /** `pastedIds[i]` = the new ids of clipboard entry i */
@@ -119,7 +135,8 @@ export function collectClipboardEntries(items: LoggedFoodItem[], selectedIds: Se
   return out;
 }
 
-export function clipboardTitle(entries: ClipboardEntry[]): string {
+export function clipboardTitle(entries: ClipboardEntry[], photoCount = 0): string {
+  if (entries.length === 0) return photoCount === 1 ? 'תמונה' : `${photoCount} תמונות`;
   const names = entries.map((e) => e.item.name);
   return names.length <= 2 ? names.join(' + ') : `${names[0]} ועוד ${names.length - 1}`;
 }
@@ -150,6 +167,55 @@ export const sameMeal = (a: MealLocation | undefined, b: MealLocation | undefine
 export const isMove = (clip: MealClipboard, targetTraineeId: string): boolean =>
   clip.mode === 'cut' && Boolean(clip.source) && clip.source!.traineeId === targetTraineeId;
 
+export interface PhotoPaste {
+  /** the photos of the target meal after the paste */
+  photos: string[];
+  /** the ones that were not there before */
+  added: string[];
+  /** did not fit (the meal is full); they stay in the source */
+  left: number;
+  /** a photo is private to its trainee and cannot be opened from another trainee's diary */
+  otherTrainee: boolean;
+}
+
+export function pastePhotos(existing: string[], clip: MealClipboard, targetTraineeId: string): PhotoPaste {
+  const wanted = clip.photos || [];
+  const otherTrainee = wanted.length > 0 && clip.traineeId !== targetTraineeId;
+  const fresh = otherTrainee ? [] : wanted.filter((u, i) => !existing.includes(u) && wanted.indexOf(u) === i);
+  const added = fresh.slice(0, Math.max(0, MAX_PHOTOS_PER_MEAL - existing.length));
+  return { photos: [...existing, ...added], added, left: fresh.length - added.length, otherTrainee };
+}
+
+/** Why a clipboard that holds ONLY photos does nothing here. `moving`: a cut from another meal of this trainee. */
+export function photoOnlyPasteError(clip: MealClipboard, res: PhotoPaste, moving: boolean): PasteError | null {
+  if (clip.entries.length > 0 || !clip.photos?.length || res.added.length > 0) return null;
+  if (res.otherTrainee) return 'PHOTOS_OTHER_TRAINEE';
+  if (res.left > 0) return 'PHOTOS_FULL';
+  return moving ? null : 'PHOTOS_EXIST'; // already there, but a move still has to take them out of the source
+}
+
+/** One sentence for the paste toast about photos that did not come along, or ''. */
+export function photosLeftText(res: PhotoPaste): string {
+  if (res.otherTrainee) return ' התמונות לא עוברות בין מתאמנים.';
+  if (res.left > 0) return ` ${res.left === 1 ? 'תמונה אחת לא הועברה' : `${res.left} תמונות לא הועברו`}: אפשר עד ${MAX_PHOTOS_PER_MEAL} בארוחה.`;
+  return '';
+}
+
+/**
+ * A cut is pasted once; from then on its food is a copy. Its photos are not: pasting again must not put the same photo
+ * on a second meal. Null when nothing is left to paste.
+ */
+export function clipAfterCut(clip: MealClipboard): MealClipboard | null {
+  const { photos: _photos, ...rest } = clip;
+  return rest.entries.length > 0 || rest.preset ? { ...rest, mode: 'copy' } : null;
+}
+
+/** Undo of a photo move: the photos return to their place among the ones that are there now. */
+export const restoreMovedPhotos = (current: string[], before: string[], moved: string[]): string[] => [
+  ...before.filter((u) => current.includes(u) || moved.includes(u)),
+  ...current.filter((u) => !before.includes(u)),
+];
+
 function findLive(items: LoggedFoodItem[], id: string): { item: LoggedFoodItem; parent?: LoggedFoodItem } | null {
   for (const it of items) {
     if (it.id === id) return { item: it };
@@ -172,7 +238,9 @@ interface PasteTarget {
 
 export function pasteIntoMeal(items: LoggedFoodItem[], clip: MealClipboard, target: PasteTarget): PasteResult {
   if (needsPlateWeight(clip)) return { ok: false, error: 'POT_NEEDS_GRAMS' };
-  if (clip.entries.length === 0) return { ok: false, error: 'EMPTY' };
+  if (clip.entries.length === 0) {
+    return clip.photos?.length ? { ok: true, items, pastedIds: [] } : { ok: false, error: 'EMPTY' };
+  }
   const movedIds = new Set<string>();
   const pasted = clip.entries.map(({ item, ref }) => {
     const live = target.moveWithin && ref ? findLive(items, ref.id) : null;
@@ -355,6 +423,9 @@ export const PASTE_ERROR_HE: Record<PasteError, string> = {
   NOT_A_DISH: 'אפשר להדביק רק בתוך מנה שיש בה מרכיבים',
   POT_PLATE: 'חסר למנה הזאת משקל הסיר, ולכן אי אפשר להוסיף לה מרכיבים',
   SELF: 'אי אפשר להדביק פריט גזור בתוך המנה שממנה נגזר',
+  PHOTOS_FULL: `אין מקום: אפשר עד ${MAX_PHOTOS_PER_MEAL} תמונות בארוחה`,
+  PHOTOS_EXIST: 'התמונות כבר נמצאות בארוחה הזאת',
+  PHOTOS_OTHER_TRAINEE: 'תמונות לא עוברות בין מתאמנים',
   POT_NEEDS_GRAMS: 'זה מתכון סיר ביתי. פתח את הארוחה והדבק שם כדי לבחור כמה גרם בצלחת',
 };
 
@@ -407,6 +478,8 @@ export interface MealMove {
   target: MealLocation;
   /** one per cut item, with the ids it got in the target meal */
   refs: Array<ClipboardRef & { pastedIds: string[] }>;
+  /** the cut photos */
+  photos: string[];
 }
 
 /**
@@ -425,11 +498,17 @@ export function buildMealMove(
   if (!isMove(clip, target.traineeId) || sameMeal(clip.source, target)) return null;
   const withParts = (id: string) => [id, ...(items.find((it) => it.id === id)?.components || []).map((c) => c.id)];
   const refs = clip.entries.flatMap((e, i) => (e.ref ? [{ ...e.ref, pastedIds: (pastedIds[i] || []).flatMap(withParts) }] : []));
-  return refs.length > 0 ? { source: clip.source!, target, refs } : null;
+  const photos = clip.photos || [];
+  return refs.length > 0 || photos.length > 0 ? { source: clip.source!, target, refs, photos } : null;
 }
 
 /** Only food that really is in the saved target may leave the source. */
 export function refsPresentInTarget(move: MealMove, targetItems: LoggedFoodItem[]): ClipboardRef[] {
   const ids = new Set(targetItems.flatMap((it) => [it.id, ...(it.components || []).map((c) => c.id)]));
   return move.refs.filter((r) => r.pastedIds.some((id) => ids.has(id)));
+}
+
+/** What stays in the source: only a photo that really is on the saved target may leave. */
+export function removeMovedPhotos(move: MealMove, sourcePhotos: string[], targetPhotos: string[]): string[] {
+  return sourcePhotos.filter((u) => !(move.photos.includes(u) && targetPhotos.includes(u)));
 }

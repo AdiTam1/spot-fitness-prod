@@ -137,6 +137,8 @@ Worker (Dockerfile.worker, Hetzner) ──► same DB + R2 (scrapers, catalog im
 - A dish pasted into a dish becomes ONE ingredient with its totals (the model stays meal -> dish -> ingredient).
 - A cut is two saves in a fixed order: the target first, then the source (`handleCompleteMealMove`). While the target waits in the offline outbox the source is left alone. Any failure leaves the food in both meals, never in none. Between trainees a cut is pasted as a copy.
 - MCP: `copy_food_items` / `move_food_items` (`src/lib/mcpClipboard.ts`) use the same rules without a clipboard; a move is one atomic write. See docs/specs/DISH_GROUPING_SPEC.md C6.
+- Photos belong to the meal (`photoDataUrls`), never to an item. Cutting a whole meal (journal card, MCP move without `item_ids`) takes its photos; in the meal page they are picked in selection mode, for copy or cut. A whole-meal copy is food only. Only the link moves: each photo leaves the source only once it is on the saved target, at most 8 per meal (the rest stay), never to another trainee, and a cut photo is pasted once.
+- `photoStore` is only the dictionary of the history thumbnails and keeps photos that left the meal. `resolveMealPhotos` reads it only when the entry has no `photoDataUrls` array, so `[]` means "no photos" and must be kept, not turned into `undefined`.
 - UI: `useMealCardClipboard.tsx` (journal cards of trainee and coach), `AddMealDrawer` (draft edits), `CoachSavedMealsPanel` (library of another trainee).
 
 ## 16. Updated agent instructions notice

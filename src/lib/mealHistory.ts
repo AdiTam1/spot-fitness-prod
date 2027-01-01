@@ -714,6 +714,11 @@ export function buildCompactMealTimelineForAi(
   return sections.join('\n\n');
 }
 
+/**
+ * The photos that are on the meal now. A `photoDataUrls` array (also an empty one) is the whole answer: `photoStore`
+ * also keeps photos that were removed or moved to another meal, for the history thumbnails. It is only a fallback for
+ * an entry without the array.
+ */
 export function resolveMealPhotos(
   meal?:
     | Pick<
@@ -737,7 +742,7 @@ export function resolveMealPhotos(
     for (const u of meal.photoDataUrls) pushValid(u);
   }
   pushValid(meal.photoDataUrl);
-  if (meal.photoStore) {
+  if (meal.photoStore && !Array.isArray(meal.photoDataUrls)) {
     if (Array.isArray(meal.photoMetas)) {
       for (const m of meal.photoMetas) {
         if (m?.hash) pushValid(meal.photoStore[m.hash]);

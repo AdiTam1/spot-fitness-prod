@@ -2,7 +2,7 @@
 
 import { clearLoggedFoodsCache } from '@/lib/loggedFoodsClient';
 import { setFoodClipboard } from '@/lib/foodClipboard';
-import { refsPresentInTarget, removeCutSources, type MealMove, type MealMoveOutcome } from '@/lib/mealClipboard';
+import { refsPresentInTarget, removeCutSources, removeMovedPhotos, type MealMove, type MealMoveOutcome } from '@/lib/mealClipboard';
 import { notifyAiCompleteness } from '@/lib/aiCompleteness';
 import { clearStepsHistoryCache } from '@/lib/stepsHistoryClient';
 import { applyWeighIn } from '@/lib/weightHistory';
@@ -146,6 +146,7 @@ import { filterUnacceptedSuggestedExtras } from '@/lib/compositeDishes';
 import {
   appendMealHistoryEntry,
   computeMealItemChanges,
+  resolveMealPhotos,
 } from '@/lib/mealHistory';
 import { applyPromotedOptionToTraineeTemplates } from '@/lib/mealSlots';
 import { AndroidForceUpdateGate } from '@/components/AndroidForceUpdateGate';
@@ -5070,12 +5071,7 @@ export default function HomePage() {
           : photoDataUrl
           ? [photoDataUrl]
           : [];
-      const prevPhotosArr =
-        prevMealBeforeSave.photoDataUrls && prevMealBeforeSave.photoDataUrls.length > 0
-          ? prevMealBeforeSave.photoDataUrls
-          : prevMealBeforeSave.photoDataUrl
-          ? [prevMealBeforeSave.photoDataUrl]
-          : [];
+      const prevPhotosArr = resolveMealPhotos(prevMealBeforeSave);
       const samePhotos =
         nextPhotosArr.length === prevPhotosArr.length &&
         nextPhotosArr.every((u, i) => u === prevPhotosArr[i]);
@@ -5144,13 +5140,7 @@ export default function HomePage() {
         currentUser?.role === 'coach' || currentUser?.role === 'admin';
       const nextMealTime = cleanMealTime ?? existingMeal?.mealTime;
 
-      const prevPhotosForCommit = existingMeal
-        ? existingMeal.photoDataUrls && existingMeal.photoDataUrls.length > 0
-          ? existingMeal.photoDataUrls
-          : existingMeal.photoDataUrl
-          ? [existingMeal.photoDataUrl]
-          : []
-        : [];
+      const prevPhotosForCommit = resolveMealPhotos(existingMeal);
       const nextPhotosForCommit = nextPhotos || [];
       const isExtrasOnlyUpdate =
         Boolean(existingMeal) &&
@@ -5250,21 +5240,25 @@ export default function HomePage() {
       return 'pending';
     }
     const logs = traineesRef.current.find((t) => t.id === target.traineeId)?.logs;
-    const refs = refsPresentInTarget(move, logs?.[target.date]?.meals?.[target.mealSlotId]?.items || []);
+    const targetMeal = logs?.[target.date]?.meals?.[target.mealSlotId];
+    const refs = refsPresentInTarget(move, targetMeal?.items || []);
     const sourceMeal = logs?.[source.date]?.meals?.[source.mealSlotId];
-    if (refs.length === 0 || !sourceMeal) return 'kept';
+    if (!sourceMeal) return 'kept';
     const res = removeCutSources(sourceMeal.items || [], refs);
+    const sourcePhotos = resolveMealPhotos(sourceMeal);
+    const photosLeft = removeMovedPhotos(move, sourcePhotos, resolveMealPhotos(targetMeal));
+    const anythingLeaves = res.removed > 0 || photosLeft.length < sourcePhotos.length;
     let failed = false;
-    if (res.removed > 0) {
+    if (anythingLeaves) {
       try {
         await handleSaveMeal(
           source.traineeId,
           source.date,
           source.mealSlotId,
           res.items,
-          sourceMeal.photoDataUrl,
+          photosLeft[0],
           sourceMeal.photoNote,
-          sourceMeal.photoDataUrls,
+          photosLeft,
           sourceMeal.mealTime,
           sourceMeal.aiSuggestedExtras
         );
@@ -5282,7 +5276,7 @@ export default function HomePage() {
         autoClose: 8000,
       });
     }
-    return !failed && res.removed > 0 ? 'moved' : 'kept';
+    return !failed && anythingLeaves ? 'moved' : 'kept';
   };
   completeMealMoveRef.current = handleCompleteMealMove;
 

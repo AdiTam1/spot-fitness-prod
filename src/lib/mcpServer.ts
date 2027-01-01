@@ -678,7 +678,7 @@ function registerDiaryTools(
       {
         title: 'Move logged food, or take a part out of a dish',
         description:
-          'Move food that was logged in the wrong place to another meal or day, or into a dish (cut and paste). It leaves the source and is added to the target in one step, so never use copy + remove for this. ' +
+          'Move food that was logged in the wrong place to another meal or day, or into a dish (cut and paste). It leaves the source and is added to the target in one step, so never use copy + remove for this. Moving a whole meal (no item_ids) takes its photos along; moving picked items does not. ' +
           'Take parts out of a dish: omit to_meal and give the parts\' ids; they become separate items of the same meal, right after the dish (the app\'s "הוצא מהמנה"). A part of a home-pot plate comes out with its RAW weight; the meal\'s calories do not change. ' +
           'Confirm the items, meal and date with the user first. Both meals keep the change in their history.',
         inputSchema: copyMoveInput,

@@ -1724,7 +1724,8 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
             return cleanedExtras.length > 0 ? cleanedExtras : undefined;
           })(),
           photoDataUrl: sanitizedPhotos[0] || existingMeal.photoDataUrl,
-          photoDataUrls: mergedPhotos.length > 0 ? mergedPhotos : undefined,
+          // an explicit empty list stays: without it the photos that left this meal come back from photoStore
+          photoDataUrls: mergedPhotos.length > 0 ? mergedPhotos : existingMeal.photoDataUrls,
           photoMetas:
             photoStoreRes.metas.length > 0
               ? photoStoreRes.metas
