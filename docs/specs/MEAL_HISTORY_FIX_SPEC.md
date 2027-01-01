@@ -1,15 +1,22 @@
 # Meal history: fixes and missing records
 
 Status: **spec only, nothing implemented** (written 2027-01-01 against `2aff793`; line numbers are from that commit, re-check before editing).
-Covers GAPS section V (V1-V11). Order of work: phase 1 (data loss + wrong display), phase 2 (missing records), phase 3 (optional).
+Covers GAPS section V (V1-V11). Order of work: phase 1 (data loss, complete versions, wrong display), phase 2 (smaller missing records), phase 3 (optional).
 
 The server and helper parts marked **[proto]** were built in a throwaway worktree and run against the real route handlers
 (local-file store); results are in "Verification". The client parts were **not** prototyped.
 
+## Guiding rule (owner, 2027-01-01)
+
+**The history shows exactly what the meal was at each point, and it is always possible to go back to it.** A photo removed from a meal
+stays in the history. Photos are never copied: the history points to the one stored file.
+
+"What the meal was" = food, meal time, photos and the description. Coach feedback, chat and AI suggestions are not part of a version.
+
 ## Ground rules
 
 1. **No new endpoint, no new polling, no migration, no new env var.** All data stays in the meal JSON inside `trainees.logs`.
-2. **FOT (10 GB/month):** nothing heavy goes into the windowed sync. New event fields are counts and short text; the lite copy drops the rest.
+2. **FOT (10 GB/month):** nothing heavy goes into the windowed sync. Photo keys and descriptions of old versions are dropped from the lite copy.
 3. Writes stay inside `updateTraineeAtomic`; `rehydrateLiteHistories` is not touched. No `getServerDbState` in any path here (iron rule 1).
 4. History events are immutable once stored. New data goes on new events, or on a new event *before* it is first stored.
 5. One helper per rule, in `src/lib/` (app, AI route and MCP share it). UI text Hebrew, code English.
@@ -35,47 +42,93 @@ What follows from it:
 
 # Phase 1
 
-## V1 + V2. A trainee save erases `photoStore`, or the whole history (HIGH) [proto]
+## V1 + V2 + V9a + V9b. Complete versions, photos by pointer (HIGH) [proto]
 
-**Cause.** `extractGranularTraineeMutation` (`src/lib/traineeSanitize.ts:711-716`) omits `photoStore` / `history` when unchanged, to save
-bytes. That is right and stays. `recordTraineeMealDiffsToHistory` (`src/app/api/data/route.ts:348`) reads the missing field as "none".
+**Cause of V1/V2.** `extractGranularTraineeMutation` (`src/lib/traineeSanitize.ts:711-716`) omits `photoStore` / `history` when unchanged, to
+save bytes. That is right and stays. `recordTraineeMealDiffsToHistory` (`src/app/api/data/route.ts:348`) reads the missing field as "none".
+**Cause of the gaps.** An event stores food and time only, so photos and the description cannot be shown or brought back.
 
-**Rule.** On a trainee save, a field that is **omitted keeps the stored value**.
+### Data model
 
-**Server change**, in `recordTraineeMealDiffsToHistory`, per slot:
+`meal.photoStore` already is the right structure, a map *key → storage URL*, and becomes the meal's **photo registry**: every photo the meal
+or any of its events uses, once. Two small fields on events that have `itemsSnapshot`:
 
-1. Before the cleaned meal is built, compute `finalPhotoStore` = stored store + the client's guarded store (if sent), minus removed photos (below); `undefined` when empty.
-2. Use it in both places that build a stored meal: `baseMeal.photoStore`, and the final `if (nextMeal && cleanNextMeal)` branch, which today has no `photoStore`.
-3. Add to that branch's condition: `history` omitted while the stored meal has one, or `photoStore` omitted while `finalPhotoStore` exists, or a removal signal is present. Without it the raw meal is stored (this is V2).
-4. **Do not copy the stored `photoStore` into `nextMeal` up front.** `resolveMealPhotos(nextMeal)` would then see the old photos as if the client had sent them.
+```ts
+photosSnapshot?: string[];    // registry keys, in display order; [] = no photos; undefined = not recorded (old event)
+photoNoteSnapshot?: string;   // '' = no description; undefined = not recorded
+```
 
-Coach saves: in both returns of `applyCoachDiffToMeal` (`src/lib/mealHistory.ts:499`, `:610`) replace `nextMeal.photoStore || prevMeal?.photoStore` with the same helper, so a coach client holding an older store cannot drop a newer scan.
+Why keys and not URLs in each event: a URL is about 120 characters and would repeat in up to 45 events, and `mediaOffload` replaces an inline image by its storage URL **inside `photoStore`** (`mediaOffload.ts:163`), so keys stay valid by themselves.
 
-Helper, in `src/lib/mealHistory.ts`:
-`mergeStoredPhotoStore(prev, incoming, removedUrls, liveUrls): Record<string, string> | undefined`, capped at the existing 20 entries. At the cap, drop the oldest keys that are not in `photoMetas`.
+**No duplicates:**
+- `registerPhotos(store, urls)`: a URL that is already in the registry keeps its key (look up by value first). `mergeMealPhotoStore` (`mealHistory.ts:97`) needs the same lookup: after an offload it would add a second key for the same photo.
+- A stale client that resends the inline bytes of an already offloaded photo gets the existing key, and the meal keeps the storage URL.
+- Out of scope: the user uploading the same picture again from the phone makes a new file (`sign-upload` uses random names). Detecting that needs hashing on the device, for little gain.
 
-### The trap: removed photos must not come back
+### One write point
 
-Today a photo the trainee removes disappears only *because* of V1. `resolveMealPhotos` (`mealHistory.ts:717`) also returns everything in
-`photoStore`, so fixing V1 alone would bring every removed photo back. Two changes, both required:
+New `src/lib/mealPhotoHistory.ts` with `sealMealHistories(prev, next)`, called right after `rehydrateLiteHistories` in its three places in
+`serverStore.ts` (`:1198`, `:1351`, `:1379`). So app, coach, AI, agent and rollback writes all get the same behaviour. For each **changed** meal:
 
-- **`resolveMealPhotos`:** when `photoDataUrls` is an array (also an empty one) it is the meal's photo list; `photoStore` is a fallback only for a meal without the array. This changes an existing assertion on purpose: `aiMealHistorySync.test.ts:338` ("resolves photos from ... and falls back"), first case, expects the union today.
-- **Explicit removal signal:** transient `LoggedMealEntry.removedPhotoUrls?: string[]` ("never stored", like `historyLite`), at most 16 strings. The server deletes those values from `photoStore`, ignores a URL that is still in the saved photos, and strips the field in **every** path that stores a client meal (trainee, both `applyCoachDiffToMeal` returns).
+1. `history` omitted → keep the stored one (V2).
+2. Registry = stored ∪ sent (V1). The stored value wins, except an inline image replaced by its storage URL.
+3. Register the photos of the previous and of the new meal.
+4. Stamp the newest new version event (has `itemsSnapshot`, kind not `conflict_*`) with the photos and description of the meal as saved. **Always computed on the server**; values sent by a client on a new event are ignored.
+5. **State before (V9b):** when the meal had food but no version event, or had photos / a description and its newest version event does not record them, insert one `baseline` event, "המצב לפני השינוי", 1 ms before the new one, with the full previous version. This happens once per old meal, so the first edit after the release cannot lose what was there.
+6. Drop registry entries that neither the meal, its `photoMetas`, nor any remaining event (`photosSnapshot`, `aiDetail.photos`) uses. In practice only when an event leaves the 45 limit.
+7. Cap with `capMealHistory` (V9c).
 
-Why a signal and not "stored minus sent": the drawer shows at most 8 photos (`allMealPhotos`, `AddMealDrawer.tsx:4311`) while a meal may hold
-16, and a stale client may not know a new scan's photo. Inferring would delete history photos nobody removed.
+Unchanged meals are skipped by reference. Keep it pure except for ids and times, because the updater can run again after a conflict.
 
-**Client.** `AddMealDrawer` already has `removedPhotoUrls`. Add one last optional parameter to `onSaveMeal` / `SaveMealFn` / `handleSaveMeal`:
-`opts?: { removedPhotoUrls?: string[] }` (also used by V9e). `handleSaveMeal` always sets the field from `opts`, so a value left in local state is not resent. It is part of the meal object, so the offline queue and the full-save path carry it unchanged.
-`TraineeMobileView.tsx:4332` forwards arguments by position: it must forward `opts` too.
+### Live photos vs registry (required in the same release)
 
-**Product rule (default, owner may change):** a photo the user removes also leaves the history. This matches the agent tool (`removeMealPhotoForAgent`) and what users effectively get today. The event still says a photo was there.
+`resolveMealPhotos` (`mealHistory.ts:717`) also returns everything in `photoStore`. With a complete registry, every removed photo would come
+back to the meal. New rule: when `photoDataUrls` is an array (also an empty one) it **is** the meal's photo list; the registry is a fallback only for old meals without the array. The client needs no removal signal: removing a photo is simply saving the list without it.
 
-**UI.** When an event has photo metas but no URL can be resolved, show one muted line "התמונה כבר לא שמורה" instead of nothing.
+`removeMealPhotoForAgent` (`mcpPhotos.ts:101`) today also deletes the photo from `photoStore`; it must stop doing that.
 
-**Not repairable:** photos already detached from old events. The files and the meal's photo list remain, but which scan each belonged to was stored only in the lost map. Guessing could show a wrong picture, so no backfill.
+### Photo / description change without food change (V9a)
 
-**Tests (route level).** For a lite and a full client meal: item edit, note-only, photo-only, extras-only each keep `photoStore` and all events with snapshots; removal (one, and all) leaves the store and does not return after a sync; a stale removal of a still-used URL is ignored; `removedPhotoUrls` / `historyLite` / `lite` are never stored; the coach path behaves the same; a replay from the offline queue is idempotent.
+Kind `details_edit`, written by the server only, a full version event like the others, with a summary such as "הוסרה תמונה · התיאור השתנה".
+`buildDetailsEditEvent(prev, next, actor)` counts by registry key, so an offloaded image does not look new. Called where the actor is known:
+- trainee save, in `recordTraineeMealDiffsToHistory`, when the save brings no event of its own;
+- coach save, in the "nothing changed" return of `applyCoachDiffToMeal`, keeping `changed: false` (no alert, no push);
+- agent: `addMealPhotoForAgent`, `removeMealPhotoForAgent`, `setMealPhotoNoteForAgent`, with `deviceId: AGENT_DEVICE_ID`.
+
+`buildCompactMealTimelineForAi` skips `details_edit` and `baseline`, so the 8-event prompt window does not lose real edits.
+
+### Going back
+
+`mealStateAt(meal, event)` returns food, time, photos and description of that version. Used by `rollback-meal-history` (`route.ts:2980`, trainee and coach) and `restoreMealHistoryForAgent` (`mcpDiary2.ts`). For an old event without `photosSnapshot` the current photos and description stay, and the button says so: "(תמונות לא תועדו בגרסה זו)". The version left behind is already the newest event, so going back can itself be undone.
+
+`doesMealMatchHistorySnapshot` must also compare photos and description when recorded; otherwise "החזר למצב זה" is hidden for versions that differ only in those.
+
+Conflict events: `buildConflictHistoryEvent` gets the photos and description of the version that was set aside (registered in the same store). `sealMealHistories` leaves those fields alone on `conflict_*`.
+
+### Seeing what was
+
+In `MealHistoryPanel`, each version event gets "מה היה בארוחה": the full food list with grams and calories, meal time, description and photos, from the already loaded full history (no extra request). Photos load only when this is opened. Compared with the previous version, a removed photo is marked "הוסרה".
+An event with photo metas whose URL cannot be resolved shows "התמונה כבר לא שמורה".
+
+### Files are safe
+
+Nothing deletes a meal photo's file when it is removed from a meal. The only scheduled deletion is of agent uploads (`planUploadSweep`, `mcpMedia.ts`): meal and chat uploads are kept while the path appears anywhere in `logs`, and the registry is in `logs`. Test this explicitly, since the history now depends on it.
+
+### Limits
+
+- Photos already detached from old events by V1 cannot be matched back. Guessing could show a wrong picture, so no backfill.
+- An offline queue that merges several edits into one save: only the newest event records photos; the others say "לא תועדו".
+- **A user cannot erase a photo completely:** after removal the trainee and their coaches still see it in the history. This follows from the guiding rule. If "delete forever" is wanted later: remove the key from the registry and delete the file, as a separate explicit action.
+
+### Tests (route level)
+
+Lite and full client meal: remove one photo, then all + change the description, then change food; then go back to each version, as trainee and as coach, and compare photos, description, time and food exactly; removed photos do not return to the meal after a sync; registry size stays at the number of distinct photos; inline → offloaded → stale resend keeps one key; forged `photosSnapshot` is ignored; old meal → one `baseline`, restorable; conflict version restores its own photos; `lite` / `historyLite` never stored; the agent sweep keeps the file of a removed photo.
+
+Existing tests that change on purpose:
+- `aiMealHistorySync.test.ts:338`, first case: expects the union of live photos and `photoStore`.
+- `traineeInputLimits.test.ts:176`: expects an empty `photoStore`; it now holds the one allowed photo. Keep asserting that the foreign URL is not there.
+- `mcpDiary.test.ts` "C3: only the cooking oil...": writes a meal without `history` to reset it; that now keeps the stored events. Use an unused slot.
+- If V9b adds a `baseline` in `mealHistoryFixes.test.ts` N2 / N10 (pure helpers), the implementation put it in the wrong place: it belongs to the write point only.
 
 ## V3. Event times in UTC (MEDIUM) [proto]
 
@@ -138,6 +191,8 @@ Day separators in `MealHistoryPanel` by **Israel** date of `timestamp`: "היו�
 
 ## V8. Rollback drops unsaved edits (LOW)
 
+More important now, because a rollback also replaces photos and the description: an unsaved photo or text counts as an unsaved change.
+
 - New prop `hasUnsavedChanges` (the drawer's `hasMealChanges`). With unsaved changes the first tap turns the button into "יש שינויים שלא נשמרו. להחזיר בכל זאת?" + "ביטול"; the second tap runs. Inline, **not** `window.confirm` (it freezes the storage timers, GAPS R). Without unsaved changes: one tap as today, because the previous version stays in the history.
 - A rollback that arrives from another device or an agent (drawer effect `:1651`) still replaces the draft, now with a toast "הארוחה הוחזרה לגרסה קודמת ממכשיר אחר" when there were unsaved changes.
 - `rollback-meal-history`: set `notFoundSnapshot = false` at the top of the updater (stale flag after a CAS retry).
@@ -150,29 +205,13 @@ Day separators in `MealHistoryPanel` by **Israel** date of `timestamp`: "היו�
 
 # Phase 2: missing records
 
-## V9a. Photo and description changes [proto]
-
-New kind `details_edit`, and a field on events: `details?: { photosAdded?: number; photosRemoved?: number; noteChanged?: boolean; prevNote?: string }` (`prevNote` ≤ 500 characters).
-
-- **Written by the server only** (a client event of this kind is already rejected by `TRAINEE_CLIENT_KINDS`).
-- Save with food changes too: put `details` on that save's new event, before it is stored. Otherwise: one `details_edit` event. No items snapshot, so no "החזר למצב זה" button.
-- `photosRemoved` = URLs in the removal signal that were in the meal. `photosAdded` = count difference after removals, never a URL comparison (an inline image is later replaced by its storage URL and would look new).
-- AI scans: unchanged, their photos are already in `aiDetail.photos`.
-- Coach: same in the "nothing changed" return of `applyCoachDiffToMeal`, keeping `changed: false` (no alert, no push).
-- MCP `addMealPhotoForAgent` / `removeMealPhotoForAgent` / `setMealPhotoNoteForAgent` (`mcpPhotos.ts`): same helper, `deviceId: AGENT_DEVICE_ID`.
-- `liteEvent`: drop `prevNote`, keep the counts.
-- `buildCompactMealTimelineForAi`: skip `details_edit` and `baseline`, so the 8-event prompt window does not lose real edits.
-- Panel: "נוספו 2 תמונות · הוסרה תמונה · התיאור השתנה (קודם: "...")". Restoring a note or a photo is out of scope.
-
-## V9b. State before the first recorded event [proto]
-
-Only for a meal that has food and no history (old data). `withBaseline(prevMeal, history)` adds one oldest event, kind `baseline`, "המצב לפני השינוי הראשון שתועד", 1 ms before the first event, with the items snapshot, so it can be restored. Called in `appendMealHistoryEntry`, and in `recordTraineeMealDiffsToHistory` after the merge (there the client's own event is used, and a client `baseline` is rejected). The panel shows no actor name for it. Not written for new meals.
-
-Three existing tests use meals with food and no history and count events; they must expect the extra event: `mealHistoryFixes.test.ts` N2 and N10, and the MCP parity test "C3: only the cooking oil comes out of a stuffed pepper".
+V9a (photo and description changes) and V9b (state before the first event) moved into the V1 section: they are the same mechanism.
 
 ## V9c. Always keep the first event [proto]
 
-`capMealHistory(list)` in `mealHistoryMerge.ts`: over 45 → the newest 44 **and** the oldest. Replaces all three `slice(0, 45)` (append, prepend, merge). Also makes `firstEventAt` in the export reliable from now on (GAPS M2).
+`capMealHistory(list)` in `mealHistoryMerge.ts`: over 45 → the newest 44 **and** the oldest. Replaces all three `slice(0, 45)` (append, prepend, merge); also used at the write point. Also makes `firstEventAt` in the export reliable from now on (GAPS M2).
+
+**Honest limit of the guiding rule:** in a meal with more than 45 events the middle versions are still dropped. Photo and description events now count too. The query in V10 shows whether any meal gets near 45; if so, raise the limit (100) rather than thin versions.
 
 **Must change together:** the stale checks treat an event older than everything in a full client list as "trimmed, not unseen". With the first event kept, the *second* oldest event is trimmed first and would become a **false conflict**. Use the second-smallest time as the boundary in `isStaleAgainstEvents` and `isStaleAgainstOwnOtherDevice`.
 
@@ -188,7 +227,7 @@ Three existing tests use meals with food and no history and count events; they m
 
 ## V9e. Moves between meals
 
-`opts` of V1 gets `move?: { direction: 'out' | 'in'; date: string; slotName: string }`. Source (`handleCompleteMealMove`, `page.tsx:5232`): summary "הועבר לצהריים (31.12)", and the removed change gets `movedToMeal: { date, mealSlotId, name }`, which hides "שחזר" (restoring would count the food twice). Target (drawer save, `useMealCardClipboard`): "הודבק מארוחת בוקר (31.12)", worded as pasted because the source removal can still be refused. Trainee only: on a coach save the server writes its own event.
+`onSaveMeal` / `SaveMealFn` / `handleSaveMeal` get one last optional parameter `opts?: { move?: { direction: 'out' | 'in'; date: string; slotName: string } }` (`TraineeMobileView.tsx:4332` forwards arguments by position and must pass it on). Source (`handleCompleteMealMove`, `page.tsx:5232`): summary "הועבר לצהריים (31.12)", and the removed change gets `movedToMeal: { date, mealSlotId, name }`, which hides "שחזר" (restoring would count the food twice). Target (drawer save, `useMealCardClipboard`): "הודבק מארוחת בוקר (31.12)", worded as pasted because the source removal can still be refused. Trainee only: on a coach save the server writes its own event.
 MCP already writes a similar text.
 
 ## V10. Stored size: measure first, no change now
@@ -209,7 +248,9 @@ select percentile_cont(array[0.5,0.95]) within group (order by pg_column_size(lo
   max(pg_column_size(logs)) as row_bytes_max from public.trainees;
 ```
 
-Starting thresholds (judgement, not measured): act when p95 of `row_bytes` is above 3 MB **and** history is more than half of `logs`. Then: for meals older than 60 days keep snapshots only on the newest 10 events, the AI events and the oldest. A separate table only if that is not enough.
+Starting threshold (judgement, not measured): act when p95 of `row_bytes` is above 3 MB **and** history is more than half of `logs`.
+
+**Never delete versions to save space; that breaks the guiding rule.** (An earlier draft of this spec proposed thinning old snapshots; withdrawn.) The lossless way: store each distinct food item once per meal and let snapshots point to it, the same idea as the photo registry. Most of a snapshot is items that did not change. Not now: it touches every reader of `itemsSnapshot`.
 
 Not planned: history of water, sleep and steps (volume without a clear use).
 
@@ -222,28 +263,31 @@ Not planned: history of water, sleep and steps (volume without a clear use).
 | No full-history request on opening a meal without AI scans | about −1 to −2 KB and one function call fewer |
 | Rollback / restore answer reused | −1 to −4 KB, one call fewer |
 | `mark-coach-meal-edits-read` lite | −0.1 to −1.4 KB |
-| `photoStore` kept in synced meals | about +30 bytes per meal with 2 photos, only when that section is sent |
-| `removedPhotoUrls` in a save | one URL per removed photo |
-| `details_edit`, `baseline`, component text in the sync | short text per event, no snapshots except when it is the newest state |
+| Registry in the sync: a photo still in the meal | about +15 bytes, only when that section is sent |
+| Registry in the sync: a photo removed from the meal | about +40 bytes each (46 for 1, 375 for 10) |
+| Photo keys + description per version | 0 in the sync (dropped from the lite copy); 36 bytes for 7 events in the full history |
+| The pictures themselves | not copied; loaded only when a version is opened. With the R2 redirect only the small redirect passes through Vercel |
+| `details_edit`, `baseline`, component text in the sync | short text per event, food snapshot only for the newest version |
 
 Expected net: lower or equal. It depends on real usage, which was not measured; compare `/api/data` calls with action `meal_history` in telemetry before and after.
 
 # Rollout
 
-1. V11, then V1-V6 in one release (V1 must not ship without the removal rule and signal), V7-V8 with it.
-2. Phase 2 in a later release, so open clients already know the new kinds (V6 "Also").
-3. Transition: an old open tab sends no removal signal and resolves photos the old way, so a photo removed there can reappear until it reloads. No data is lost.
-4. Reverting the code is safe: new kinds fall back to the raw kind name, extra fields are ignored. Photos that are overwritten after a revert are lost again (V1).
+1. V11, then V1-V8 in one release, including V9a and V9b (the registry must not ship without the new `resolveMealPhotos` rule).
+2. V9c and V9d in a later release. V9e optional.
+3. Transition: an old open tab still shows registry photos as live ones. A removed photo can reappear there, and a save from that tab puts it back in the meal, until the tab reloads. An old tab also does not know `details_edit`, so a note-only save can get one extra conflict question. Nothing is lost in either case.
+4. Reverting the code is safe: new kinds fall back to the raw kind name, extra fields are ignored. After a revert V1 is back: a trainee save erases the registry, and with it the photos of past versions. Prefer a forward fix.
 
 # Files
 
-`src/app/api/data/route.ts`, `src/app/page.tsx`, `src/types/nutrition.ts`; `src/lib/`: `mealHistory.ts`, `mealHistoryMerge.ts`, `mealHistoryLite.ts`, `staleLogsGuard.ts`, `conflictDetail.ts`, `aiExplanation.ts`, `mcpDiary2.ts`, `mcpPhotos.ts`, new `mealHistoryCache.ts` and `historyTime.ts`; `src/components/`: `MealHistoryPanel.tsx`, `AddMealDrawer.tsx`, `TraineeMobileView.tsx`, `useMealCardClipboard.tsx`, `ui/ConflictDecisionDialog.tsx`.
-Add an architecture guard: no `slice(0, MAX_MEAL_HISTORY...)` outside `capMealHistory`. Update ARCHITECTURE (sync section) and GAPS V when done.
+`src/app/api/data/route.ts`, `src/app/page.tsx`, `src/types/nutrition.ts`; `src/lib/`: `mealHistory.ts`, `mealHistoryMerge.ts`, `mealHistoryLite.ts`, `staleLogsGuard.ts`, `conflictDetail.ts`, `aiExplanation.ts`, `mcpDiary2.ts`, `mcpPhotos.ts`, new `mealPhotoHistory.ts`, `mealHistoryCache.ts` and `historyTime.ts`; `serverStore.ts`; `src/components/`: `MealHistoryPanel.tsx`, `AddMealDrawer.tsx`, `TraineeMobileView.tsx`, `useMealCardClipboard.tsx`, `ui/ConflictDecisionDialog.tsx`.
+Extend the architecture guard at `scripts/architecture-guards.test.mjs:402`: `sealMealHistories(` in all three write points. Add a guard: no `slice(0, MAX_MEAL_HISTORY...)` outside `capMealHistory`. Update ARCHITECTURE (sync section) and GAPS V when done.
 
 # Manual QA (add to `docs/MANUAL_QA.md`)
 
 - [ ] Scan a meal with a photo, correct it with a second photo, change grams, reopen: both events show their own photo.
-- [ ] Remove a photo, save, reload: it does not return to the meal or the history.
+- [ ] Remove a photo, save, reload: it is not in the meal, and it is visible in the history version it belonged to.
+- [ ] Go back to that version: food, time, photo and description are exactly as they were. Go back again to the later one: the photo is gone again.
 - [ ] Roll back, then change only the description: all events are still there.
 - [ ] An AI event and a manual edit made in the same minute show the same hour.
 - [ ] Airplane mode → history tab: message and "נסה שוב"; back online it loads.
@@ -253,8 +297,10 @@ Add an architecture guard: no `slice(0, MAX_MEAL_HISTORY...)` outside `capMealHi
 
 | Check | Result |
 |---|---|
-| Prototype: V1/V2 (lite + full client), removal, V3, V4, V6, V9a-V9d, cap boundary, coach save after a trainee note | all scenario tests pass |
-| Type check and architecture guards on the prototype | clean, 43/43 |
-| Full unit suite on the prototype | only the 4 tests named above (resolver rule, V9b x3) and the 3 already failing cardio subtests (V11) fail |
+| Prototype 1 (V3, V4, V6, V9c, V9d, cap boundary) | all scenario tests pass |
+| Prototype 2 (registry, versions, write point): remove photos / change description / change food and go back to each version as trainee and coach, old meal, offload, stale resend, forged record, file sweep reference | all scenario tests pass |
+| Cost of the write point, one changed meal in a 365-day row | 1.3 ms |
+| Type check and architecture guards, prototype 2 | clean, 43/43 |
+| Full unit suite, prototype 2 (1495 tests) | only the 3 tests named in the V1 section and the 3 already failing cardio subtests (V11) fail |
 | Measurement query | runs on Postgres 16, including null rows and days without meals |
-| Not verified | all client UI (V5, V7, V8, `opts` wiring, V9e); the coach-save `photoStore` merge; coach and MCP parts of V9a; the dated rollback text, the summary wording of V4 and the 503 of V5; real devices; production data and real transfer volume |
+| Not verified | both prototypes together; all client UI (V5, V7, V8, version view, V9e); `details_edit` on a coach save and on agent add / note; photos of conflict versions; the version comparison with photos; the third write point (`persistUpdatedStateDiff`); the dated rollback text, the summary wording of V4 and the 503 of V5; real devices; production data and real transfer volume |
