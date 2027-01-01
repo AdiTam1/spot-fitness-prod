@@ -22,7 +22,8 @@ import {
   UserRole,
 } from '@/types/nutrition';
 import { parseOptionalDecimal, sanitizeDecimalInput } from '@/lib/numericInput';
-import { withServingTool } from '@/lib/servingToolContext';
+import { withoutServingTool, withServingTool } from '@/lib/servingToolContext';
+import { WeightBasisQuestion } from './WeightBasisQuestion';
 
 interface AiQuickContextPanelProps {
   traineeId?: string;
@@ -295,14 +296,7 @@ export function AiQuickContextPanel({
   const selectServingTool = (tool: TraineeServingTool) => {
     const isSame = contextParams.servingToolId === tool.id;
     if (isSame) {
-      onChangeContextParams({
-        ...contextParams,
-        servingToolId: undefined,
-        servingToolLabel: undefined,
-        servingToolDiameterCm: undefined,
-        servingToolDepthCm: undefined,
-        servingToolVolumeMl: undefined,
-      });
+      onChangeContextParams(withoutServingTool(contextParams));
       return;
     }
     onChangeContextParams(withServingTool(contextParams, tool, customFoodUnits));
@@ -418,7 +412,7 @@ export function AiQuickContextPanel({
             className="glass"
             style={{ height: 40, padding: '0 12px', borderRadius: 999, display: 'inline-flex', alignItems: 'center', gap: 4, fontFamily: 'inherit', fontSize: 13.5, fontWeight: 600, cursor: 'pointer' }}
           >
-            <span>משקל נטו / הערה</span>
+            <span>משקל / הערה</span>
             {detailsOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
           </button>
         </div>
@@ -441,6 +435,14 @@ export function AiQuickContextPanel({
             })}
           </div>
         </div>
+      )}
+
+      {contextParams.servingToolId && (
+        <WeightBasisQuestion
+          value={contextParams.reportedWeightBasis}
+          onChange={(v) => onChangeContextParams({ ...contextParams, reportedWeightBasis: v })}
+          emptyWeightGrams={contextParams.servingToolEmptyWeightGrams}
+        />
       )}
 
       {/* רשימת תגים מאוחדת לפי סדר חשיבות */}
@@ -761,7 +763,7 @@ export function AiQuickContextPanel({
       <Collapse in={detailsOpen}>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 10, paddingTop: 2 }}>
           <TextInput
-            label="משקל נטו כולל של המנה / הוראת כמות"
+            label="משקל המנה / הוראת כמות"
             placeholder="למשל: 250 גרם סה״כ בצלחת (אופציונלי)"
             value={contextParams.portionOrGrams || ''}
             onChange={(e) =>

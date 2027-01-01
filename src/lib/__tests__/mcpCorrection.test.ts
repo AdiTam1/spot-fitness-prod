@@ -970,7 +970,6 @@ describe('review hardening: cut answers without a finish reason', () => {
 
 describe('MCP: serving_tool_id reaches the AI like the serving-tool tag in the app', () => {
   const trayLine = 'כלי הגשה בשימוש: מגשית פלסטיק מלבנית (קוטר 23.5 ס"מ, עומק 4.5 ס"מ, נפח 1150 מ"ל)';
-  const portionLine = 'כמויות/משקל שדווחו: כ-450 גרם (מגשית פלסטיק מלבנית)';
   async function withTray() {
     geminiItems = [{ name: 'פסטה ברוטב עגבניות', grams: 200, calories: 300 }];
     const user = await makeUser();
@@ -994,8 +993,9 @@ describe('MCP: serving_tool_id reaches the AI like the serving-tool tag in the a
     const an = await call(user.token, 'analyze_meal', { text: 'פסטה במגשית', serving_tool_id: toolId });
     assert.equal(an.isError, false, an.raw);
     assert.equal(textOf(lastRequest()), appPrompt);
-    for (const line of [trayLine, portionLine, 'כף גדולה = 45g']) assert.ok(appPrompt.includes(line), line);
-    assert.deepEqual(an.data!.serving_tool, { id: toolId, name: 'מגשית פלסטיק מלבנית', default_food_grams_sent: 450 });
+    for (const line of [trayLine, 'הנפח (1150 מ"ל) הוא כשהכלי מלא עד הסוף', '450 גרם אוכל הם מילוי רגיל', 'כף גדולה = 45g']) assert.ok(appPrompt.includes(line), line);
+    assert.ok(!appPrompt.includes('כמויות/משקל שדווחו'), 'the usual filling is never a reported amount');
+    assert.deepEqual(an.data!.serving_tool, { id: toolId, name: 'מגשית פלסטיק מלבנית', weight_basis: null });
   });
 
   it('corrections take it too: a proposal with a new photo, and a logged meal', async () => {
@@ -1014,6 +1014,61 @@ describe('MCP: serving_tool_id reaches the AI like the serving-tool tag in the a
     const logged = await call(user.token, 'correct_meal_analysis', { meal_slot_id: slotId, text: 'המגשית הייתה מלאה', serving_tool_id: toolId });
     assert.equal(logged.isError, false, logged.raw);
     assert.ok(textOf(lastRequest()).includes(trayLine));
+  });
+
+  it('a weight with a tool: the user must say whether it includes the tool, before any AI call', async () => {
+    const { user, toolId } = await withTray();
+    const before = geminiRequests.length;
+    const ask = await call(user.token, 'analyze_meal', { text: 'פסטה, שקלתי 350 גרם', serving_tool_id: toolId });
+    assert.match(ask.text, /INVALID_INPUT: weight_basis is missing/);
+    assert.match((await call(user.token, 'analyze_meal', { text: 'פסטה', weight_basis: 'with_tool' })).text, /INVALID_INPUT: weight_basis goes with/);
+    assert.equal(geminiRequests.length, before);
+
+    const unknown = await call(user.token, 'analyze_meal', { text: 'פסטה, שקלתי 350 גרם', serving_tool_id: toolId, weight_basis: 'with_tool' });
+    assert.match(textOf(lastRequest()), /את משקל הכלי הריק, שאינו ידוע/);
+    assert.match(unknown.data!.serving_tool.note, /empty weight of this tool is not saved/);
+
+    // The empty weight is saved, and an edit by an agent that does not know the field keeps it.
+    const edit = (extra: Record<string, unknown>) =>
+      call(user.token, 'upsert_serving_tool', { id: toolId, name: 'מגשית פלסטיק מלבנית', kind: 'box', volume_ml: 1150, default_food_grams: 450, idempotency_key: key(), ...extra });
+    await edit({ empty_weight_grams: 30 });
+    assert.equal((await edit({ notes: 'x' })).data!.tool.empty_weight_grams, 30);
+    const an = await call(user.token, 'analyze_meal', { text: 'פסטה, שקלתי 350 גרם', serving_tool_id: toolId, weight_basis: 'with_tool' });
+    assert.match(textOf(lastRequest()), /החסר 30 גרם \(משקל הכלי הריק\)/);
+    await call(user.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'הפסטה 200 גרם', serving_tool_id: toolId, weight_basis: 'food_only' });
+    assert.match(textOf(lastRequest()), /של האוכל בלבד, בלי הכלי/);
+    assert.match((await call(user.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'הפסטה 200 גרם', serving_tool_id: toolId })).text, /weight_basis is missing/);
+  });
+
+  it('without the AI, the empty tool is not logged as food', async () => {
+    const { user } = await withTray();
+    const ctx = { servingToolLabel: 'מגשית', servingToolEmptyWeightGrams: 30 };
+    geminiRawText = 'not json';
+    try {
+      const run = async (body: Record<string, unknown>) => {
+        const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, body));
+        return { status: res.status, j: await res.json() };
+      };
+      const gross = await run({ mode: 'analyze', textPrompt: 'אורז לבן מבושל 330 גרם', contextParams: { ...ctx, reportedWeightBasis: 'with-tool' } });
+      const net = await run({ mode: 'analyze', textPrompt: 'אורז לבן מבושל 300 גרם', contextParams: { ...ctx, reportedWeightBasis: 'food-only' } });
+      assert.equal(gross.j.isAiFallback, true);
+      assert.equal(gross.j.items[0].grams, 300);
+      assert.ok(Math.abs(gross.j.items[0].macros.calories - net.j.items[0].macros.calories) <= 1);
+      const fix = await run({ mode: 'adjust-meal', baseItems: net.j.items, adjustmentPrompt: 'היה 330 גרם', contextParams: { ...ctx, reportedWeightBasis: 'with-tool' } });
+      assert.equal(fix.status, 422);
+    } finally {
+      geminiRawText = null;
+    }
+  });
+
+  it('weights are told from volumes and counts; the old automatic portion text is dropped, the user\'s own is kept', async () => {
+    const { dropAutoPortion, needsWeightBasis } = await import('../servingToolContext');
+    const ctx = { servingToolLabel: 'מגשית' };
+    for (const s of ['350 גרם', '350גר׳', '350 ג', '350g', '0.5 ק"ג', '1 קילו']) assert.equal(needsWeightBasis(ctx, s), true, s);
+    for (const s of ['', 'מלא עד חצי', '200 מ"ל', '3 גרגרים', '5 גביעים', '3%']) assert.equal(needsWeightBasis(ctx, s), false, s);
+    assert.equal(needsWeightBasis({}, '350 גרם'), false);
+    assert.equal(dropAutoPortion({ ...ctx, portionOrGrams: 'כ-450 גרם (מגשית)' }).portionOrGrams, undefined);
+    assert.equal(dropAutoPortion({ ...ctx, portionOrGrams: 'כ-300 גרם' }).portionOrGrams, 'כ-300 גרם');
   });
 
   it('an unknown id, another user\'s tool, or a tool alone is refused before any AI call', async () => {

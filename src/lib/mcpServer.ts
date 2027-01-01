@@ -225,7 +225,9 @@ export function createMcpServer(traineeId: string, deps: McpServerDeps = {}): Mc
 const IDEM_DESC = 'Required unique id for this request (8-64 chars: A-Z a-z 0-9 _ -). Use a NEW one per action; reuse it only to retry that same call.';
 const DATE_DESC = 'YYYY-MM-DD (Israel time). Defaults to today. Reading works for any past date; writing has its own limit (see the tool).';
 const SERVING_TOOL_DESC =
-  'Id of the plate, bowl or box the food was served in (serving_tools in get_preferences). Works like the serving-tool tag in the app: its name, measurements and usual portion (default_food_grams) go to the AI. Comes next to text or image_ids, never alone. If the real weight is known, write it in the text.';
+  'Id of the plate, bowl or box the food was served in (serving_tools in get_preferences). Works like the serving-tool tag in the app: name and measurements go to the AI as the CAPACITY of the tool, not as the amount eaten. Comes next to text or image_ids, never alone. Say in the text how full it was, if the user knows.';
+const WEIGHT_BASIS_DESC =
+  'With serving_tool_id: is the weight the user gave or estimated the food only (food_only) or weighed together with the plate/box (with_tool; its empty weight is then subtracted)? Required when the text has a weight. Ask the user if they did not say; never guess.';
 const OLD_DATE_TOKEN = z
   .string()
   .max(600)
@@ -405,8 +407,9 @@ function registerDiaryTools(
           kind: z.enum(['plate', 'bowl', 'box', 'cup', 'spoon', 'custom']).optional(),
           diameter_cm: z.number().min(2).max(60).optional(),
           depth_cm: z.number().min(0.5).max(40).optional(),
-          volume_ml: z.number().min(5).max(5000).optional(),
-          default_food_grams: z.number().min(1).max(MAX_UNIT_GRAMS).optional(),
+          volume_ml: z.number().min(5).max(5000).optional().describe('Volume when completely full'),
+          default_food_grams: z.number().min(1).max(MAX_UNIT_GRAMS).optional().describe('Grams of FOOD the tool usually holds; not the weight of the tool'),
+          empty_weight_grams: z.number().min(1).max(MAX_UNIT_GRAMS).optional().describe('Weight of the tool itself, EMPTY, as the user weighed it (never estimate it). Kept when omitted in an edit'),
           notes: z.string().max(180).optional(),
           idempotency_key: IDEM2,
         },
@@ -929,6 +932,7 @@ function registerAiMediaTools(
           meal_slot_id: z.string().min(1).max(60).optional().describe('slot_id (from get_day) of the meal this goes to: context only, nothing is saved'),
           date: z.string().optional().describe(DATE_DESC),
           serving_tool_id: z.string().min(1).max(60).optional().describe(SERVING_TOOL_DESC),
+          weight_basis: z.enum(['food_only', 'with_tool']).optional().describe(WEIGHT_BASIS_DESC),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },
@@ -949,6 +953,7 @@ function registerAiMediaTools(
           item_indexes: z.array(z.number().int().min(0).max(40)).max(40).optional().describe('analysis_id only: indexes of the items to change'),
           item_ids: z.array(z.string().min(1).max(80)).max(40).optional().describe('Logged meal only: item ids (from get_day) to change'),
           serving_tool_id: z.string().min(1).max(60).optional().describe(SERVING_TOOL_DESC),
+          weight_basis: z.enum(['food_only', 'with_tool']).optional().describe(WEIGHT_BASIS_DESC),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },

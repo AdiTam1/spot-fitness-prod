@@ -238,6 +238,8 @@ import {
   trackClientEvent,
 } from '@/lib/telemetry/clientTracker';
 import { barcodesEqual, isGtinLength, normalizeBarcodeInput } from '@/lib/barcode';
+import { needsWeightBasis } from '@/lib/servingToolContext';
+import { WEIGHT_BASIS_MISSING_MSG, WeightBasisQuestion } from './WeightBasisQuestion';
 import { aiBadgeFor, aiOriginOf, sourceHost } from '@/lib/aiBadge';
 import { mergeEnrichedFood, shouldEnrichCatalogFood } from '@/lib/foodEnrichClient';
 
@@ -981,6 +983,12 @@ export function AddMealDrawer({
   const [savedMealsInitialFilter, setSavedMealsInitialFilter] = useState<'all' | 'history' | 'questions'>('all');
   const [correctionOpen, setCorrectionOpen] = useState(false);
   const [correctionText, setCorrectionText] = useState('');
+  const [correctionWeightBasis, setCorrectionWeightBasis] = useState<AiContextParams['reportedWeightBasis']>();
+  // Asked about the correction's own text, not about what was answered for the first analysis.
+  const correctionAsksWeightBasis = needsWeightBasis(
+    { servingToolLabel: contextParams.servingToolLabel },
+    correctionText
+  );
   const [correctionLoading, setCorrectionLoading] = useState(false);
   const [correctionError, setCorrectionError] = useState<string | null>(null);
   const [correctionVoiceState, setCorrectionVoiceState] = useState<VoiceCaptureState>('idle');
@@ -2809,7 +2817,8 @@ export function AddMealDrawer({
     for (const t of customServingTools) {
       const g = Number(t.defaultFoodGrams || t.volumeMl || 0);
       if (g > 0) {
-        pushUnit(`${t.name} (${Math.round(g)} גרם)`, Math.round(g), true);
+        // Say which amount it is: picking "my box" must not read as what is in it now.
+        pushUnit(`${t.name} (${t.defaultFoodGrams ? 'מילוי רגיל' : 'מלא'}, ${Math.round(g)} גרם)`, Math.round(g), true);
       }
     }
     if (!out.some((u) => u.grams === 100)) {
@@ -3446,6 +3455,12 @@ export function AddMealDrawer({
       return;
     }
     const promptToUse = rawPrompt;
+    // Only where the question is on screen. Coach menu options hold food weights (below); for text typed in the food
+    // search the AI is told that it is unknown.
+    if (customTextOverride === undefined && needsWeightBasis(contextParams, rawPrompt)) {
+      setAiSummary({ msg: WEIGHT_BASIS_MISSING_MSG, isError: true });
+      return;
+    }
 
     const selectedAngles = activeImages.map((im) => im.angle || 'unset');
     const labelProducts = activeImages.map((im) =>
@@ -3455,6 +3470,7 @@ export function AddMealDrawer({
     );
     const fullContextParams: AiContextParams = {
       ...contextParams,
+      ...(optionIndex !== undefined && contextParams.servingToolId ? { reportedWeightBasis: 'food-only' as const } : {}),
       imageAngles: selectedAngles.length > 0 ? selectedAngles.map((a) => (a === 'unset' ? 'other' : a)) : undefined,
       imageLabelProducts: labelProducts.some(Boolean) ? labelProducts : undefined,
       includePreviousMealPhotos: mode === 'photo' ? includePreviousMealPhotos : false,
@@ -3519,6 +3535,8 @@ export function AddMealDrawer({
       // The job now owns this input and its result is saved by the server. Clear it so that once the job finishes
       // and the button unlocks, a second click cannot submit the same text/photos again and append them twice.
       // A failed job restores the input from the saved failed draft when the drawer is reopened.
+      // The answer was about the weights in this text: the next one is asked again.
+      setContextParams((prev) => ({ ...prev, reportedWeightBasis: undefined }));
       if (mode === 'text') {
         setFreeTextPrompt('');
       } else {
@@ -4687,6 +4705,7 @@ export function AddMealDrawer({
   const buildCorrectionContextParams = (newPhotoUrls: string[]): AiContextParams => ({
     ...contextParams,
     customUnits: customFoodUnits,
+    reportedWeightBasis: correctionAsksWeightBasis ? correctionWeightBasis : undefined,
     ...buildCorrectionPhotoContext(newPhotoUrls),
   });
 
@@ -4707,8 +4726,13 @@ export function AddMealDrawer({
       return;
     }
     stopCorrectionVoice(false);
+    if (correctionAsksWeightBasis && !correctionWeightBasis) {
+      setCorrectionError(WEIGHT_BASIS_MISSING_MSG);
+      return;
+    }
     setCorrectionError(null);
     const correctionContextParams = buildCorrectionContextParams(newCorrectionPhotos);
+    setCorrectionWeightBasis(undefined);
     const historyPrompt =
       cleanPrompt ||
       `[צורפו ${newCorrectionPhotos.length} תמונות חדשות לתיקון]`;
@@ -11403,6 +11427,16 @@ export function AddMealDrawer({
             disabled={correctionLoading}
             aria-label="הוראת תיקון ל-AI"
           />
+          {correctionAsksWeightBasis && (
+            <WeightBasisQuestion
+              value={correctionWeightBasis}
+              onChange={(v) => {
+                setCorrectionWeightBasis(v);
+                setCorrectionError(null);
+              }}
+              emptyWeightGrams={contextParams.servingToolEmptyWeightGrams}
+            />
+          )}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
               <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-2)' }}>

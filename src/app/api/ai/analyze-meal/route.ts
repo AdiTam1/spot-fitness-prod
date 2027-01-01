@@ -49,12 +49,14 @@ import {
   TraineeProfile,
 } from '@/types/nutrition';
 import { adjustMealFallback } from '@/lib/adjustMealFallback';
+import { dropAutoPortion, servingToolPromptLines, toolWeightToSubtract } from '@/lib/servingToolContext';
 import {
   buildSelectiveScopedPayload,
   clampGrams,
   filterUnacceptedSuggestedExtras,
   mergeScopedAdjustmentResult,
   recalculateParentDish,
+  scaleLoggedItemToGrams,
   stripNestedComponents,
 } from '@/lib/compositeDishes';
 import {
@@ -343,16 +345,7 @@ async function callGeminiStructured(
 function formatContextParamsPrompt(ctx?: AiContextParams): string {
   if (!ctx) return '';
   const lines: string[] = [];
-  if (ctx.servingToolLabel) {
-    const dims = [
-      ctx.servingToolDiameterCm ? `קוטר ${ctx.servingToolDiameterCm} ס"מ` : '',
-      ctx.servingToolDepthCm ? `עומק ${ctx.servingToolDepthCm} ס"מ` : '',
-      ctx.servingToolVolumeMl ? `נפח ${ctx.servingToolVolumeMl} מ"ל` : '',
-    ]
-      .filter(Boolean)
-      .join(', ');
-    lines.push(`- כלי הגשה בשימוש: ${ctx.servingToolLabel}${dims ? ` (${dims})` : ''}`);
-  }
+  lines.push(...servingToolPromptLines(ctx));
   const activeChips = Array.isArray(ctx.activeChipLabels) ? ctx.activeChipLabels : [];
   const hasExplicitNoOilChip = activeChips.some((l) => /ללא שמן בכלל|רוטב מתבלינים בלבד/i.test(l));
   const hasExplicitOilOrFriedChip = activeChips.some((l) => /עם שמן|מטוגן|בטיגון/i.test(l));
@@ -644,7 +637,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       audioDataUrl,
       textPrompt,
       customApiKey,
-      contextParams,
+      contextParams: rawContextParams,
       referenceObject = 'credit-card',
       toolKind = 'plate',
       toolName,
@@ -703,6 +696,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
         summaryHint?: string;
       };
     };
+    const contextParams = rawContextParams ? dropAutoPortion(rawContextParams) : undefined;
     const ALLOWED_AI_MODES = new Set([
       'analyze',
       'adjust-meal',
@@ -2563,9 +2557,12 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
       const fallbackSource =
         isScoped && scopedPayload ? scopedPayload.targetItems : cleanBaseItems;
       // null: the text is unclear without the AI (or nothing would change), so the meal is left as it is and the
-      // answer is an error. New photos sent with the correction cannot be read here either.
+      // answer is an error. New photos sent with the correction cannot be read here either, and a weight that includes
+      // the serving tool must not be logged as food.
       const fallbackResult =
-        marksNewPhotos && newCorrectionPhotoCount > 0 ? null : adjustMealFallback(fallbackSource, cleanAdjustment);
+        (marksNewPhotos && newCorrectionPhotoCount > 0) || contextParams?.reportedWeightBasis === 'with-tool'
+          ? null
+          : adjustMealFallback(fallbackSource, cleanAdjustment);
       const fallbackAdjustedTargets = (fallbackResult || []).map((it) =>
         fallbackSource.includes(it)
           ? it
@@ -3143,7 +3140,7 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
       fallbackReason,
     }));
 
-    // אם המתאמן הזין משקל מנה נטו או בחר כלי מוגדר עם משקל ברירת מחדל ויש מרכיב מרכזי אחד ללא משקל מפורש — הצמד משקל
+    // אם המתאמן הזין משקל מנה (נטו, או בשדה הכמות) ויש מרכיב מרכזי אחד ללא משקל מפורש — הצמד משקל
     if (
       items.length === 1 &&
       !(textPrompt && /\d+\s*(?:גרם|ג'|g)/i.test(textPrompt)) &&
@@ -3171,6 +3168,19 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
           },
         ];
       }
+    }
+
+    // Weighed together with the serving tool: take the empty tool off the one weight there is.
+    const toolGramsToSubtract = toolWeightToSubtract(contextParams);
+    if (
+      toolGramsToSubtract &&
+      !(Number(contextParams?.netFoodWeightGrams) > 0) &&
+      items.length === 1 &&
+      items[0].grams > toolGramsToSubtract &&
+      new RegExp(`(?<!\\d)${items[0].grams}(?!\\d)`).test(`${textPrompt || ''} ${contextParams?.portionOrGrams || ''}`)
+    ) {
+      const net = items[0].grams - toolGramsToSubtract;
+      items = [{ ...scaleLoggedItemToGrams(items[0], net), quantity: 1, unitLabel: `${net} גרם (בלי הכלי)` }];
     }
 
     const fallbackSanityC = applyPostGroundingSanityChecks(items);

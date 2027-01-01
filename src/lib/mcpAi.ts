@@ -11,7 +11,7 @@
 import { plausibilityWarning } from '@/lib/nutritionPlausibility';
 import crypto from 'node:crypto';
 import type { AiContextParams, LoggedFoodItem, MacroTargets, LoggedMealEntry, DailyLog, TraineeProfile } from '@/types/nutrition';
-import { withServingTool } from '@/lib/servingToolContext';
+import { needsWeightBasis, withServingTool } from '@/lib/servingToolContext';
 import { MAX_SCOPED_BLOB_LENGTH, sanitizeNumber, signScopedBlob, verifyScopedBlob } from '@/lib/serverAuth';
 import { AI_CALL_TIMEOUT_MS, callAppRoute } from '@/lib/mcpInternalCall';
 import { israelDateKey } from '@/lib/mcpWater';
@@ -313,20 +313,42 @@ function quotaFail(json: Record<string, unknown>, otherwise: string) {
   return fail('UNAVAILABLE', `${safeText(json.error, 200) || 'AI quota reached for now.'} ${otherwise}`.trim(), details);
 }
 
-export interface AnalyzeInput { text?: string; image_ids?: string[]; date?: string; meal_slot_id?: string; serving_tool_id?: string }
+export interface AnalyzeInput { text?: string; image_ids?: string[]; date?: string; meal_slot_id?: string; serving_tool_id?: string; weight_basis?: WeightBasisInput }
+
+export type WeightBasisInput = 'food_only' | 'with_tool';
 
 /**
- * The trainee's own serving tool as the app's chip sends it. An unknown id is refused before any AI call, so it costs
- * no quota. `info` goes back to the agent: unlike the app's user it does not see the default portion that was sent.
+ * The trainee's own serving tool as the app's chip sends it. Refused before any AI call (no quota used): an unknown id,
+ * and a weight in the text without saying whether it includes the tool, which the app asks its user too.
  */
-function servingToolFor(t: TraineeProfile, rawId: string | undefined) {
-  if (rawId === undefined) return { ok: true as const, context: undefined, info: undefined };
+function servingToolFor(t: TraineeProfile, rawId: string | undefined, basis: WeightBasisInput | undefined, text: string) {
+  if (rawId === undefined) {
+    if (basis !== undefined) return fail('INVALID_INPUT', 'weight_basis goes with serving_tool_id. Without a saved tool, say in the text whether the weight includes the plate');
+    return { ok: true as const, context: undefined, info: undefined };
+  }
   const tool = (t.customServingTools || []).find((x) => x.id === rawId);
   if (!tool) return fail('INVALID_INPUT', 'serving_tool_id does not exist (see serving_tools in get_preferences)');
+  const context: AiContextParams = {
+    ...withServingTool({}, tool, t.customFoodUnits || []),
+    ...(basis ? { reportedWeightBasis: basis === 'with_tool' ? ('with-tool' as const) : ('food-only' as const) } : {}),
+  };
+  if (needsWeightBasis(context, text)) {
+    return fail(
+      'INVALID_INPUT',
+      'weight_basis is missing: the text has a weight and the food was in a serving tool. Unless the user already said it, ask them whether the weight they gave or estimated is the food only or includes the tool, then send again with weight_basis food_only or with_tool. Do not guess. No AI quota was used.'
+    );
+  }
   return {
     ok: true as const,
-    context: withServingTool({}, tool, t.customFoodUnits || []) as AiContextParams | undefined,
-    info: { id: tool.id, name: safeText(tool.name, 60), default_food_grams_sent: tool.defaultFoodGrams ?? null },
+    context,
+    info: {
+      id: tool.id,
+      name: safeText(tool.name, 60),
+      weight_basis: basis ?? null,
+      ...(basis === 'with_tool' && !tool.emptyWeightGrams
+        ? { note: 'The empty weight of this tool is not saved, so the AI estimated it. Tell the user; if they weigh it empty, save it with upsert_serving_tool (empty_weight_grams).' }
+        : {}),
+    },
   };
 }
 
@@ -358,7 +380,7 @@ export async function analyzeMealForAgent(
   if (input.meal_slot_id !== undefined && !slotId) return fail('INVALID_INPUT', 'meal_slot_id must be a slot_id from get_day');
   const mealDate = input.date ?? israelDateKey(now);
   if (slotId && !isValidDateKey(mealDate)) return fail('INVALID_INPUT', 'date must be YYYY-MM-DD');
-  const serving = servingToolFor(t, input.serving_tool_id);
+  const serving = servingToolFor(t, input.serving_tool_id, input.weight_basis, text);
   if (!serving.ok) return serving;
 
   const res = await callAppRoute(t, '/api/ai/analyze-meal', () => import('@/app/api/ai/analyze-meal/route'), {
@@ -420,6 +442,7 @@ export interface CorrectInput {
   item_indexes?: number[];
   item_ids?: string[];
   serving_tool_id?: string;
+  weight_basis?: WeightBasisInput;
 }
 
 /**
@@ -481,7 +504,7 @@ export async function correctMealAnalysisForAgent(
     const denied = checkAgentCall(t, ctx, 'diary:read', now.getTime());
     if (denied) return guardFail(denied);
   }
-  const serving = servingToolFor(t, input.serving_tool_id);
+  const serving = servingToolFor(t, input.serving_tool_id, input.weight_basis, text);
   if (!serving.ok) return serving;
 
   let baseItems: LoggedFoodItem[];

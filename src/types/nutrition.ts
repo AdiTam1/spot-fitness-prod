@@ -947,7 +947,10 @@ export interface TraineeServingTool {
   diameterCm?: number;
   depthCm?: number;
   volumeMl?: number;
+  /** Food the tool usually holds (not the tool's own weight, not what is in it now). */
   defaultFoodGrams?: number;
+  /** The tool itself, empty. */
+  emptyWeightGrams?: number;
   notes?: string;
   measuredByAi?: boolean;
   referenceObject?: ReferenceObjectKind;
@@ -976,6 +979,10 @@ export interface AiContextParams {
   servingToolDiameterCm?: number;
   servingToolDepthCm?: number;
   servingToolVolumeMl?: number;
+  servingToolTypicalFoodGrams?: number;
+  servingToolEmptyWeightGrams?: number;
+  /** Do the weights the user gave include the serving tool? Asked, never guessed (servingToolContext.ts). */
+  reportedWeightBasis?: 'food-only' | 'with-tool';
   saucesAndOils?: string;
   portionOrGrams?: string;
   netFoodWeightGrams?: number;

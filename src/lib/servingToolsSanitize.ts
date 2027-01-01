@@ -54,6 +54,10 @@ export function sanitizeServingTools(raw: unknown): TraineeServingTool[] {
           obj.defaultFoodGrams !== undefined
             ? sanitizeNumber(obj.defaultFoodGrams, 1, MAX_UNIT_GRAMS, 0) || undefined
             : undefined,
+        emptyWeightGrams:
+          obj.emptyWeightGrams !== undefined
+            ? sanitizeNumber(obj.emptyWeightGrams, 1, MAX_UNIT_GRAMS, 0) || undefined
+            : undefined,
         notes: obj.notes ? sanitizeText(obj.notes, 180) : undefined,
         measuredByAi: Boolean(obj.measuredByAi),
         referenceObject: refObj,

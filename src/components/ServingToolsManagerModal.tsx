@@ -8,6 +8,7 @@ import {
   Check,
   Image as ImageIcon,
   Loader2,
+  Pencil,
   Plus,
   Ruler,
   Sparkles,
@@ -84,7 +85,9 @@ export function ServingToolsManagerModal({
   const [depthCm, setDepthCm] = useState<number | string>(3);
   const [volumeMl, setVolumeMl] = useState<number | string>(750);
   const [defaultFoodGrams, setDefaultFoodGrams] = useState<number | string>(220);
+  const [emptyWeightGrams, setEmptyWeightGrams] = useState<number | string>('');
   const [toolNotes, setToolNotes] = useState('');
+  const [editingToolId, setEditingToolId] = useState<string | null>(null);
 
   // מצב מדידה עם AI
   const [refObject, setRefObject] = useState<ReferenceObjectKind>('credit-card');
@@ -194,6 +197,31 @@ export function ServingToolsManagerModal({
     }
   };
 
+  const startEditTool = (tool: TraineeServingTool) => {
+    setEditingToolId(tool.id);
+    setToolName(tool.name);
+    setToolKind(tool.kind);
+    setDiameterCm(tool.diameterCm ?? '');
+    setDepthCm(tool.depthCm ?? '');
+    setVolumeMl(tool.volumeMl ?? '');
+    setDefaultFoodGrams(tool.defaultFoodGrams ?? '');
+    setEmptyWeightGrams(tool.emptyWeightGrams ?? '');
+    setToolNotes(tool.notes ?? '');
+    setToolImages([]);
+    setMeasuredByAiFlag(false);
+    setAiResultNote(null);
+    setErrorBanner(null);
+  };
+  const clearToolForm = () => {
+    setEditingToolId(null);
+    setToolName('');
+    setEmptyWeightGrams('');
+    setToolNotes('');
+    setToolImages([]);
+    setMeasuredByAiFlag(false);
+    setAiResultNote(null);
+  };
+
   const handleAddTool = async () => {
     if (saving) return;
     const cleanName = toolName.trim();
@@ -204,31 +232,35 @@ export function ServingToolsManagerModal({
     setSaving(true);
     setErrorBanner(null);
     try {
+      const edited = tools.find((t) => t.id === editingToolId);
       const newTool: TraineeServingTool = {
-        id: `tool-${Date.now()}`,
+        ...edited,
+        id: edited?.id ?? `tool-${Date.now()}`,
         name: cleanName,
         kind: toolKind,
         diameterCm: Number(diameterCm) || undefined,
         depthCm: Number(depthCm) || undefined,
         volumeMl: Number(volumeMl) || undefined,
         defaultFoodGrams: Number(defaultFoodGrams) || undefined,
+        emptyWeightGrams: Number(emptyWeightGrams) || undefined,
         notes: toolNotes.trim() || undefined,
-        measuredByAi: measuredByAiFlag,
-        referenceObject: measuredByAiFlag ? refObject : undefined,
-        confidenceNote: aiResultNote && !aiResultNote.isError ? aiResultNote.msg : undefined,
+        // An edit without a new measurement keeps what is known about the old one.
+        ...(measuredByAiFlag || !edited
+          ? {
+              measuredByAi: measuredByAiFlag,
+              referenceObject: measuredByAiFlag ? refObject : undefined,
+              confidenceNote: aiResultNote && !aiResultNote.isError ? aiResultNote.msg : undefined,
+            }
+          : {}),
         updatedAt: new Date().toISOString(),
       };
-      const nextTools = [newTool, ...tools];
+      const nextTools = edited ? tools.map((t) => (t.id === edited.id ? newTool : t)) : [newTool, ...tools];
       const res = await onSave({ customServingTools: nextTools });
       if (res.error) {
         setErrorBanner(res.error);
         return;
       }
-      setToolName('');
-      setToolNotes('');
-      setToolImages([]);
-      setMeasuredByAiFlag(false);
-      setAiResultNote(null);
+      clearToolForm();
     } catch {
       setErrorBanner('שגיאת תקשורת בשמירת הכלי — נסה שוב.');
     } finally {
@@ -245,6 +277,7 @@ export function ServingToolsManagerModal({
         customServingTools: tools.filter((t) => t.id !== toolId),
       });
       if (res.error) setErrorBanner(res.error);
+      else if (toolId === editingToolId) clearToolForm();
     } catch {
       setErrorBanner('שגיאת תקשורת במחיקת הכלי — נסה שוב.');
     } finally {
@@ -673,7 +706,7 @@ export function ServingToolsManagerModal({
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(4, 1fr)',
+                gridTemplateColumns: 'repeat(3, 1fr)',
                 gap: 6,
               }}
             >
@@ -698,7 +731,7 @@ export function ServingToolsManagerModal({
               />
               <NumberInput
                 size="xs"
-                label='נפח (מ"ל)'
+                label='נפח מלא (מ"ל)'
                 value={volumeMl}
                 onChange={setVolumeMl}
                 min={10}
@@ -706,9 +739,21 @@ export function ServingToolsManagerModal({
                 step={25}
                 clampBehavior="none"
               />
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 6 }}>
               <NumberInput
                 size="xs"
-                label="גרם במנה"
+                label="משקל הכלי ריק (גרם)"
+                placeholder="בלי אוכל, לא חובה"
+                value={emptyWeightGrams}
+                onChange={setEmptyWeightGrams}
+                min={1}
+                max={MAX_UNIT_GRAMS}
+                clampBehavior="none"
+              />
+              <NumberInput
+                size="xs"
+                label="אוכל במילוי רגיל (גרם)"
                 value={defaultFoodGrams}
                 onChange={setDefaultFoodGrams}
                 min={10}
@@ -716,6 +761,10 @@ export function ServingToolsManagerModal({
                 step={10}
                 clampBehavior="none"
               />
+            </div>
+
+            <div style={{ fontSize: 12, lineHeight: 1.45, color: 'var(--text-secondary)' }}>
+              הנפח והמילוי הרגיל מתארים כמה נכנס בכלי, לא כמה אכלת. ה-AI לא יתייחס אליהם כמשקל הארוחה.
             </div>
 
             <Textarea
@@ -746,8 +795,19 @@ export function ServingToolsManagerModal({
               ) : (
                 <Check size={14} />
               )}
-              <span>שמור כלי לספרייה</span>
+              <span>{editingToolId ? 'שמור שינויים בכלי' : 'שמור כלי לספרייה'}</span>
             </button>
+            {editingToolId && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={clearToolForm}
+                className="btn-surface"
+                style={{ padding: '8px', fontSize: 12, cursor: 'pointer' }}
+              >
+                ביטול עריכה
+              </button>
+            )}
 
             {/* רשימת הכלים השמורים */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 200, overflowY: 'auto' }}>
@@ -787,12 +847,33 @@ export function ServingToolsManagerModal({
                         tool.diameterCm ? `קוטר ${tool.diameterCm} ס״מ` : '',
                         tool.depthCm ? `עומק ${tool.depthCm} ס״מ` : '',
                         tool.volumeMl ? `${tool.volumeMl} מ״ל` : '',
-                        tool.defaultFoodGrams ? `מנה ממוצעת ${tool.defaultFoodGrams}g` : '',
+                        tool.defaultFoodGrams ? `מילוי רגיל ${tool.defaultFoodGrams} ג׳ אוכל` : '',
+                        tool.emptyWeightGrams ? `כלי ריק ${tool.emptyWeightGrams} ג׳` : '',
                       ]
                         .filter(Boolean)
                         .join(' · ')}
                     </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => startEditTool(tool)}
+                    disabled={saving}
+                    className="btn-surface"
+                    aria-label={`ערוך את ${tool.name}`}
+                    style={{
+                      width: 28,
+                      height: 28,
+                      padding: 0,
+                      marginInlineStart: 'auto',
+                      flexShrink: 0,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Pencil size={12} />
+                  </button>
                   <button
                     type="button"
                     onClick={() => handleDeleteTool(tool.id)}
