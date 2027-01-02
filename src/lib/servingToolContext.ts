@@ -20,7 +20,10 @@ export function withServingTool(
     ...withoutServingTool(ctx),
     servingToolId: tool.id,
     servingToolLabel: tool.name,
+    servingToolKind: tool.kind,
+    servingToolShape: tool.shape,
     servingToolDiameterCm: tool.diameterCm,
+    servingToolWidthCm: tool.shape === 'rect' ? tool.widthCm : undefined,
     servingToolDepthCm: tool.depthCm,
     servingToolVolumeMl: tool.volumeMl,
     servingToolTypicalFoodGrams: tool.defaultFoodGrams,
@@ -34,7 +37,10 @@ export function withoutServingTool(ctx: AiContextParams): AiContextParams {
     ...dropAutoPortion(ctx),
     servingToolId: undefined,
     servingToolLabel: undefined,
+    servingToolKind: undefined,
+    servingToolShape: undefined,
     servingToolDiameterCm: undefined,
+    servingToolWidthCm: undefined,
     servingToolDepthCm: undefined,
     servingToolVolumeMl: undefined,
     servingToolTypicalFoodGrams: undefined,
@@ -71,15 +77,37 @@ export function toolWeightToSubtract(ctx: AiContextParams | undefined): number |
   return ctx?.servingToolLabel && ctx.reportedWeightBasis === 'with-tool' ? positive(ctx.servingToolEmptyWeightGrams) : undefined;
 }
 
+/**
+ * The size seen from above, in words. A rectangular tool is never given a "diameter": a 23.5 x 11 cm box read as a
+ * circle of 23.5 cm is 1.7 times too big. A box saved without a shape is said to be unknown.
+ */
+function sizeFromAbove(ctx: AiContextParams): string {
+  const main = positive(ctx.servingToolDiameterCm);
+  const width = positive(ctx.servingToolWidthCm);
+  if (ctx.servingToolShape === 'rect') {
+    if (main && width) return `מלבני, אורך ${main} ס"מ, רוחב ${width} ס"מ`;
+    const known = main ? `אורך ${main} ס"מ, הרוחב לא ידוע` : width ? `רוחב ${width} ס"מ, האורך לא ידוע` : '';
+    return known ? `מלבני, ${known}: הסק אותו מהתמונה או מהנפח ואל תניח עיגול או ריבוע` : 'מלבני';
+  }
+  if (!main) return '';
+  const unknownShape = !ctx.servingToolShape && (ctx.servingToolKind === 'box' || ctx.servingToolKind === 'custom');
+  return unknownShape ? `קוטר או אורך ${main} ס"מ, הצורה לא נשמרה: הסק אותה מהשם ומהתמונה` : `קוטר ${main} ס"מ`;
+}
+
+/** The same size for lists and chips in the app. */
+export function servingToolSizeLabel(tool: Pick<TraineeServingTool, 'shape' | 'diameterCm' | 'widthCm'>): string {
+  const sizes = tool.shape === 'rect' ? [tool.diameterCm, tool.widthCm].filter(Boolean) : tool.diameterCm ? [tool.diameterCm] : [];
+  return sizes.length ? `${sizes.join('×')} ס״מ` : '';
+}
+
 /** The prompt lines about the serving tool (Hebrew, like the rest of the meal prompts). */
 export function servingToolPromptLines(ctx: AiContextParams): string[] {
   if (!ctx.servingToolLabel) return [];
-  const diameter = positive(ctx.servingToolDiameterCm);
   const depth = positive(ctx.servingToolDepthCm);
   const volume = positive(ctx.servingToolVolumeMl);
   const typical = positive(ctx.servingToolTypicalFoodGrams);
   const empty = positive(ctx.servingToolEmptyWeightGrams);
-  const dims = [diameter ? `קוטר ${diameter} ס"מ` : '', depth ? `עומק ${depth} ס"מ` : '', volume ? `נפח ${volume} מ"ל` : '']
+  const dims = [sizeFromAbove(ctx), depth ? `עומק ${depth} ס"מ` : '', volume ? `נפח ${volume} מ"ל` : '']
     .filter(Boolean)
     .join(', ');
   const lines = [`- כלי הגשה בשימוש: ${ctx.servingToolLabel}${dims ? ` (${dims})` : ''}`];

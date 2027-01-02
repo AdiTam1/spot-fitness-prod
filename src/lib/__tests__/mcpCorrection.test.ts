@@ -969,12 +969,12 @@ describe('review hardening: cut answers without a finish reason', () => {
 });
 
 describe('MCP: serving_tool_id reaches the AI like the serving-tool tag in the app', () => {
-  const trayLine = 'כלי הגשה בשימוש: מגשית פלסטיק מלבנית (קוטר 23.5 ס"מ, עומק 4.5 ס"מ, נפח 1150 מ"ל)';
+  const trayLine = 'כלי הגשה בשימוש: מגשית פלסטיק מלבנית (מלבני, אורך 23.5 ס"מ, רוחב 11 ס"מ, עומק 4.5 ס"מ, נפח 1150 מ"ל)';
   async function withTray() {
     geminiItems = [{ name: 'פסטה ברוטב עגבניות', grams: 200, calories: 300 }];
     const user = await makeUser();
     const made = await call(user.token, 'upsert_serving_tool', {
-      name: 'מגשית פלסטיק מלבנית', kind: 'box', diameter_cm: 23.5, depth_cm: 4.5, volume_ml: 1150, default_food_grams: 450, idempotency_key: key(),
+      name: 'מגשית פלסטיק מלבנית', kind: 'box', shape: 'rectangular', length_cm: 23.5, width_cm: 11, depth_cm: 4.5, volume_ml: 1150, default_food_grams: 450, idempotency_key: key(),
     });
     assert.equal(made.isError, false, made.raw);
     await call(user.token, 'upsert_custom_unit', { unit_name: 'כף גדולה', grams: 45, idempotency_key: key() });
@@ -1038,6 +1038,25 @@ describe('MCP: serving_tool_id reaches the AI like the serving-tool tag in the a
     await call(user.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'הפסטה 200 גרם', serving_tool_id: toolId, weight_basis: 'food_only' });
     assert.match(textOf(lastRequest()), /של האוכל בלבד, בלי הכלי/);
     assert.match((await call(user.token, 'correct_meal_analysis', { analysis_id: an.data!.analysis_id, text: 'הפסטה 200 גרם', serving_tool_id: toolId })).text, /weight_basis is missing/);
+  });
+
+  it('shape: rectangular tools have no diameter, an older agent\'s edit keeps the sides, unknown shapes are said so', async () => {
+    const { user, toolId } = await withTray();
+    const edit = (extra: Record<string, unknown>) =>
+      call(user.token, 'upsert_serving_tool', { id: toolId, name: 'מגשית', kind: 'box', idempotency_key: key(), ...extra });
+    const kept = (await edit({ volume_ml: 1150 })).data!.tool;
+    assert.deepEqual([kept.shape, kept.length_cm, kept.width_cm, kept.diameter_cm], ['rectangular', 23.5, 11, undefined]);
+    assert.match((await edit({ shape: 'rectangular', diameter_cm: 20 })).text, /INVALID_INPUT: A rectangular tool has no diameter/);
+    assert.match((await edit({ diameter_cm: 20, width_cm: 11 })).text, /INVALID_INPUT: .*Do not mix/);
+    const round = (await edit({ shape: 'round', diameter_cm: 20 })).data!.tool;
+    assert.deepEqual([round.shape, round.diameter_cm, round.width_cm], ['round', 20, undefined]);
+
+    const { servingToolPromptLines, servingToolSizeLabel, withServingTool } = await import('../servingToolContext');
+    const line = (t: Record<string, unknown>) => servingToolPromptLines(withServingTool({}, { id: 'a', name: 'כלי', ...t } as never, []))[0];
+    assert.match(line({ kind: 'box', diameterCm: 23.5 }), /קוטר או אורך 23.5 ס"מ, הצורה לא נשמרה/);
+    assert.match(line({ kind: 'plate', diameterCm: 26 }), /\(קוטר 26 ס"מ\)/);
+    assert.match(line({ kind: 'box', shape: 'rect', diameterCm: 23.5 }), /אורך 23.5 ס"מ, הרוחב לא ידוע/);
+    assert.equal(servingToolSizeLabel({ shape: 'rect', diameterCm: 23.5, widthCm: 11 }), '23.5×11 ס״מ');
   });
 
   it('without the AI, the empty tool is not logged as food', async () => {

@@ -22,7 +22,7 @@ import {
   UserRole,
 } from '@/types/nutrition';
 import { parseOptionalDecimal, sanitizeDecimalInput } from '@/lib/numericInput';
-import { withoutServingTool, withServingTool } from '@/lib/servingToolContext';
+import { servingToolSizeLabel, withoutServingTool, withServingTool } from '@/lib/servingToolContext';
 import { WeightBasisQuestion } from './WeightBasisQuestion';
 
 interface AiQuickContextPanelProps {
@@ -429,7 +429,7 @@ export function AiQuickContextPanel({
                 <button key={tool.id} type="button" onClick={() => selectServingTool(tool)} aria-pressed={active} style={chipStyle(active)}>
                   {active && <Check size={14} strokeWidth={2.8} />}
                   {tool.name}
-                  {tool.diameterCm ? ` · ${tool.diameterCm} ס״מ` : ''}
+                  {servingToolSizeLabel(tool) ? ` · ${servingToolSizeLabel(tool)}` : ''}
                 </button>
               );
             })}

@@ -38,6 +38,11 @@ export function sanitizeServingTools(raw: unknown): TraineeServingTool[] {
         id: sanitizeText(obj.id, 60) || generateSecureId('tool'),
         name,
         kind,
+        shape: obj.shape === 'rect' || obj.shape === 'round' ? obj.shape : undefined,
+        widthCm:
+          obj.shape === 'rect' && obj.widthCm !== undefined
+            ? sanitizeNumber(obj.widthCm, 2, 60, 0) || undefined
+            : undefined,
         diameterCm:
           obj.diameterCm !== undefined
             ? sanitizeNumber(obj.diameterCm, 2, 60, 0) || undefined

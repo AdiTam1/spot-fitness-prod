@@ -944,7 +944,12 @@ export interface TraineeServingTool {
   id: string;
   name: string;
   kind: ServingToolKind;
+  /** Missing on tools saved before 2027-01: then the shape is unknown, not round. */
+  shape?: 'round' | 'rect';
+  /** Diameter of a round tool; the LENGTH of a rectangular one. */
   diameterCm?: number;
+  /** Rectangular tools only. */
+  widthCm?: number;
   depthCm?: number;
   volumeMl?: number;
   /** Food the tool usually holds (not the tool's own weight, not what is in it now). */
@@ -976,7 +981,10 @@ export interface AiChipQuantityEntry {
 export interface AiContextParams {
   servingToolId?: string;
   servingToolLabel?: string;
+  servingToolKind?: ServingToolKind;
+  servingToolShape?: 'round' | 'rect';
   servingToolDiameterCm?: number;
+  servingToolWidthCm?: number;
   servingToolDepthCm?: number;
   servingToolVolumeMl?: number;
   servingToolTypicalFoodGrams?: number;

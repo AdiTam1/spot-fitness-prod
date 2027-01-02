@@ -22,6 +22,8 @@ import {
   TraineeCustomUnit,
   TraineeServingTool,
 } from '@/types/nutrition';
+import { SegmentedPill } from './ui/SegmentedPill';
+import { servingToolSizeLabel } from '@/lib/servingToolContext';
 import { compressMealImage } from '@/utils/imageCompression';
 import { uploadCompressedDataUrlToStorage } from '@/lib/mediaUploadClient';
 import { parseOptionalDecimal } from '@/lib/numericInput';
@@ -81,6 +83,8 @@ export function ServingToolsManagerModal({
   // שדות הוספת / מדידת כלי
   const [toolName, setToolName] = useState('');
   const [toolKind, setToolKind] = useState<ServingToolKind>('plate');
+  const [toolShape, setToolShape] = useState<'round' | 'rect'>('round');
+  const [widthCm, setWidthCm] = useState<number | string>('');
   const [diameterCm, setDiameterCm] = useState<number | string>(26);
   const [depthCm, setDepthCm] = useState<number | string>(3);
   const [volumeMl, setVolumeMl] = useState<number | string>(750);
@@ -177,6 +181,10 @@ export function ServingToolsManagerModal({
       if (data.recommendedName && !toolName.trim()) {
         setToolName(String(data.recommendedName));
       }
+      if (data.shape === 'rect' || data.shape === 'round') {
+        setToolShape(data.shape);
+        setWidthCm(data.widthCm ? Number(data.widthCm) : '');
+      }
       if (data.diameterCm) setDiameterCm(Number(data.diameterCm));
       if (data.depthCm) setDepthCm(Number(data.depthCm));
       if (data.volumeMl) setVolumeMl(Number(data.volumeMl));
@@ -201,6 +209,9 @@ export function ServingToolsManagerModal({
     setEditingToolId(tool.id);
     setToolName(tool.name);
     setToolKind(tool.kind);
+    // A box saved before shapes existed is most likely rectangular; the user sees the choice and can change it.
+    setToolShape(tool.shape ?? (tool.kind === 'box' ? 'rect' : 'round'));
+    setWidthCm(tool.widthCm ?? '');
     setDiameterCm(tool.diameterCm ?? '');
     setDepthCm(tool.depthCm ?? '');
     setVolumeMl(tool.volumeMl ?? '');
@@ -215,6 +226,7 @@ export function ServingToolsManagerModal({
   const clearToolForm = () => {
     setEditingToolId(null);
     setToolName('');
+    setWidthCm('');
     setEmptyWeightGrams('');
     setToolNotes('');
     setToolImages([]);
@@ -238,7 +250,9 @@ export function ServingToolsManagerModal({
         id: edited?.id ?? `tool-${Date.now()}`,
         name: cleanName,
         kind: toolKind,
+        shape: toolShape,
         diameterCm: Number(diameterCm) || undefined,
+        widthCm: toolShape === 'rect' ? Number(widthCm) || undefined : undefined,
         depthCm: Number(depthCm) || undefined,
         volumeMl: Number(volumeMl) || undefined,
         defaultFoodGrams: Number(defaultFoodGrams) || undefined,
@@ -698,27 +712,51 @@ export function ServingToolsManagerModal({
                 size="xs"
                 label="סוג כלי"
                 value={toolKind}
-                onChange={(v) => setToolKind((v as ServingToolKind) || 'plate')}
+                onChange={(v) => {
+                  setToolKind((v as ServingToolKind) || 'plate');
+                  if (v === 'box') setToolShape('rect');
+                }}
                 data={TOOL_KIND_OPTIONS}
               />
             </div>
 
+            <SegmentedPill<'round' | 'rect'>
+              ariaLabel="צורת הכלי"
+              size="sm"
+              value={toolShape}
+              onChange={setToolShape}
+              options={[
+                { value: 'round', label: 'עגול' },
+                { value: 'rect', label: 'מלבני' },
+              ]}
+            />
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(3, 1fr)',
+                gridTemplateColumns: toolShape === 'rect' ? 'repeat(2, 1fr)' : 'repeat(3, 1fr)',
                 gap: 6,
               }}
             >
               <NumberInput
                 size="xs"
-                label='קוטר (ס"מ)'
+                label={toolShape === 'rect' ? 'אורך (ס"מ)' : 'קוטר (ס"מ)'}
                 value={diameterCm}
                 onChange={setDiameterCm}
                 min={2}
                 max={55}
                 clampBehavior="none"
               />
+              {toolShape === 'rect' && (
+                <NumberInput
+                  size="xs"
+                  label='רוחב (ס"מ)'
+                  value={widthCm}
+                  onChange={setWidthCm}
+                  min={2}
+                  max={60}
+                  clampBehavior="none"
+                />
+              )}
               <NumberInput
                 size="xs"
                 label='עומק (ס"מ)'
@@ -844,7 +882,7 @@ export function ServingToolsManagerModal({
                     </div>
                     <div className="num-mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                       {[
-                        tool.diameterCm ? `קוטר ${tool.diameterCm} ס״מ` : '',
+                        servingToolSizeLabel(tool),
                         tool.depthCm ? `עומק ${tool.depthCm} ס״מ` : '',
                         tool.volumeMl ? `${tool.volumeMl} מ״ל` : '',
                         tool.defaultFoodGrams ? `מילוי רגיל ${tool.defaultFoodGrams} ג׳ אוכל` : '',
