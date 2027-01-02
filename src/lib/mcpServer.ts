@@ -5,6 +5,7 @@
  */
 import { buildMcpServerInstructions } from '@/lib/agentPrompt';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { VERSION_KINDS } from '@/lib/itemVersions';
 import { z } from 'zod';
 import { MAX_ITEM_GRAMS, MAX_RECIPE_YIELD_GRAMS, MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import { MAX_SAVED_MEALS } from '@/lib/savedMealPreset';
@@ -28,6 +29,7 @@ import {
   logBodyForAgent,
   removeCardioSessionForAgent,
   restoreMealHistoryForAgent,
+  restoreRemovedItemForAgent,
   setMealTimeForAgent,
   updateFoodItemForAgent,
 } from '@/lib/mcpDiary2';
@@ -87,6 +89,7 @@ export type McpToolName =
   | 'update_food_item'
   | 'set_meal_time'
   | 'restore_meal_history'
+  | 'restore_removed_item'
   | 'add_cardio_session'
   | 'remove_cardio_session'
   | 'log_body'
@@ -228,6 +231,16 @@ const SERVING_TOOL_DESC =
   'Id of the plate, bowl or box the food was served in (serving_tools in get_preferences). Works like the serving-tool tag in the app: name and measurements go to the AI as the CAPACITY of the tool, not as the amount eaten. Comes next to text or image_ids, never alone. Say in the text how full it was, if the user knows.';
 const WEIGHT_BASIS_DESC =
   'With serving_tool_id: is the weight the user gave or estimated the food only (food_only) or weighed together with the plate/box (with_tool; its empty weight is then subtracted)? Required when the text has a weight. Ask the user if they did not say; never guess.';
+/** The app's form details that are not tags; same in analyze_meal and correct_meal_analysis. */
+const MEAL_DETAILS = {
+  listed_everything: z.boolean().optional().describe('true only when the user said the text lists everything they ate: the AI then adds no food and suggests nothing. Otherwise omit'),
+  net_food_weight_grams: z.number().min(1).max(20000).optional().describe('Total weight of all the food, without the plate, when the user weighed it'),
+  image_details: z
+    .array(z.object({ image_id: z.string().min(10).max(200), kind: z.enum(['top_down', 'side', 'label', 'other']), product_name: z.string().max(80).optional() }))
+    .max(4)
+    .optional()
+    .describe('What a photo in image_ids shows. label = a nutrition label, with the product it belongs to in product_name'),
+};
 const MEAL_TAGS = z
   .array(z.object({
     tag: z.string().min(1).max(60),
@@ -820,6 +833,7 @@ function registerDiaryTools(
           carbs: z.number().min(0).max(2000).optional(),
           fat: z.number().min(0).max(2000).optional(),
           item_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable().optional().describe('HH:MM, or null to clear'),
+          switch_version: z.enum(VERSION_KINDS).optional().describe('Switch to the other version in other_versions (get_day): raw/cooked, skin, bones, AI/catalog values. No AI quota. Raw/cooked also changes the grams (the same portion in its other state); if the weight the user gave was in that other state, pass it in grams too. No other fields with it'),
           coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error'),
         },
         annotations: wAnn,
@@ -845,6 +859,16 @@ function registerDiaryTools(
         annotations: { ...wAnn, destructiveHint: true },
       },
       async (a) => guarded('restore_meal_history', deps, async () => asToolResult('restore_meal_history', await restoreMealHistoryForAgent(traineeId, a, withOldDate(ctx, a)), deps, (r) => (r.replayed ? 'Already restored.' : 'Restored.')))
+    );
+    server.registerTool(
+      'restore_removed_item',
+      {
+        title: 'Bring back one removed item',
+        description: 'Puts ONE item that was taken out of a meal back into it, exactly as it was (by the coach or by the user); the rest of the meal stays. Give notice_id (removed_by_coach in get_coach_edits), or history_entry_id + item_id (removed_items in get_meal_history). Use it instead of restore_meal_history, which takes the WHOLE meal back. Only when the user asked; if the coach removed it, say so first.',
+        inputSchema: { meal_slot_id: z.string().min(1).max(60), notice_id: z.string().min(1).max(80).optional(), history_entry_id: z.string().min(1).max(80).optional(), item_id: z.string().min(1).max(80).optional(), idempotency_key: IDEM, old_date_confirm_token: OLD_DATE_TOKEN, date: z.string().optional().describe(DATE_DESC) },
+        annotations: wAnn,
+      },
+      async (a) => guarded('restore_removed_item', deps, async () => asToolResult('restore_removed_item', await restoreRemovedItemForAgent(traineeId, a, withOldDate(ctx, a)), deps, (r) => (r.replayed ? 'Already restored.' : `Restored. Meal total: ${(r.slot_totals as { calories: number }).calories} kcal.`)))
     );
     server.registerTool(
       'add_cardio_session',
@@ -938,7 +962,7 @@ function registerAiMediaTools(
       {
         title: 'Analyze a meal with the SPOT AI',
         description:
-          'Runs the app\'s own meal analysis (same AI, catalog grounding and daily quota as the user\'s phone) on a text description and/or up to 4 images (image_id from upload_image) and RETURNS a proposal; nothing is saved. Use it for a meal described in free text or shown in a photo, or a dish without known grams. Not for: a saved meal of the user (log_saved_meal), one known food with grams (search_food + add_food_item, no AI quota), fixing a result you already have (correct_meal_analysis). Send every food and component the user named with its exact amount; never pre-sum or merge them. ONE meal per call: for several meals (a whole day) call it once per meal with that meal_slot_id (at most 3 AI calls a minute). Show every item and component with its grams, then call commit_ai_analysis with the analysis_id (pass it back unchanged); it also attaches the analysed photos to the meal. If clarification_questions come back, ask the user and call this tool again with the answers added to the text. When you know the meal it goes to, pass meal_slot_id (+ date): the analysis then sees what is already logged there and does not propose it twice (nothing is saved). Served in one of the user\'s saved plates, bowls or boxes: pass serving_tool_id instead of writing its measurements in the text. Oil, sauce, preparation and source the user told you: meal_tags. AI results are estimates: say so. Text up to 600 chars.',
+          'Runs the app\'s own meal analysis (same AI, catalog grounding and daily quota as the user\'s phone) on a text description and/or up to 4 images (image_id from upload_image) and RETURNS a proposal; nothing is saved. Use it for a meal described in free text or shown in a photo, or a dish without known grams. Not for: a saved meal of the user (log_saved_meal), one known food with grams (search_food + add_food_item, no AI quota), fixing a result you already have (correct_meal_analysis). Send every food and component the user named with its exact amount; never pre-sum or merge them. ONE meal per call: for several meals (a whole day) call it once per meal with that meal_slot_id (at most 3 AI calls a minute). Show every item and component with its grams, ask about suggested_extras and unclear other_versions, then call commit_ai_analysis with the analysis_id (pass it back unchanged); it also attaches the analysed photos to the meal. If clarification_questions come back, ask the user and call this tool again with the answers added to the text. When you know the meal it goes to, pass meal_slot_id (+ date): the analysis then sees what is already logged there and does not propose it twice (nothing is saved). Served in one of the user\'s saved plates, bowls or boxes: pass serving_tool_id instead of writing its measurements in the text. Oil, sauce, preparation and source the user told you: meal_tags. AI results are estimates: say so. Text up to 600 chars.',
         inputSchema: {
           text: z.string().max(600).optional().describe('What the user ate, in the user\'s words (Hebrew is best)'),
           image_ids: z.array(z.string().min(10).max(200)).max(4).optional(),
@@ -947,6 +971,8 @@ function registerAiMediaTools(
           serving_tool_id: z.string().min(1).max(60).optional().describe(SERVING_TOOL_DESC),
           weight_basis: z.enum(['food_only', 'with_tool']).optional().describe(WEIGHT_BASIS_DESC),
           meal_tags: MEAL_TAGS,
+          ...MEAL_DETAILS,
+          include_meal_photos: z.boolean().optional().describe('With meal_slot_id: also compare with the photos already on that meal (e.g. what was left on the plate)'),
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },
@@ -969,6 +995,7 @@ function registerAiMediaTools(
           serving_tool_id: z.string().min(1).max(60).optional().describe(SERVING_TOOL_DESC),
           weight_basis: z.enum(['food_only', 'with_tool']).optional().describe(WEIGHT_BASIS_DESC),
           meal_tags: MEAL_TAGS,
+          ...MEAL_DETAILS,
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },
@@ -1019,13 +1046,19 @@ function registerAiMediaTools(
         {
           title: 'Save an analysed meal to the diary',
           description:
-            'Saves a proposal (analyze_meal, recommend_meal or correct_meal_analysis) to a meal slot (slot_id from get_day). Pass analysis_id unchanged; optionally item_indexes to save only some items. A correct_meal_analysis proposal of a logged meal REPLACES that meal\'s items instead (same meal_slot_id and date, no item_indexes; MEAL_CHANGED if the meal changed since: correct again). The photos the analysis was made from are attached to the meal like in the app (max 8 per meal; attach_photos=false to skip), so do not upload them again for add_meal_photo. Use a NEW unique idempotency_key per save. The change stays in the meal history, so the user can restore it in the app. Only after the user agreed.',
+            'Saves a proposal (analyze_meal, recommend_meal or correct_meal_analysis) to a meal slot (slot_id from get_day). Pass analysis_id unchanged; optionally item_indexes to save only some items, extra_indexes for confirmed suggested_extras, switch_versions for raw/cooked and similar. A correct_meal_analysis proposal of a logged meal REPLACES that meal\'s items instead (same meal_slot_id and date, no item_indexes; MEAL_CHANGED if the meal changed since: correct again). The photos the analysis was made from are attached to the meal like in the app (max 8 per meal; attach_photos=false to skip), so do not upload them again for add_meal_photo. Use a NEW unique idempotency_key per save. The change stays in the meal history, so the user can restore it in the app. Only after the user agreed.',
           inputSchema: {
             analysis_id: z.string().min(20).max(60000),
             meal_slot_id: z.string().min(1).max(60),
             idempotency_key: z.string().regex(MCP_IDEMPOTENCY_KEY_RE), old_date_confirm_token: OLD_DATE_TOKEN,
             date: z.string().optional().describe(DATE_DESC),
             item_indexes: z.array(z.number().int().min(0).max(40)).max(40).optional(),
+            extra_indexes: z.array(z.number().int().min(0).max(20)).max(20).optional().describe('suggested_extras the user confirmed: saved with the items'),
+            switch_versions: z
+              .array(z.object({ item_index: z.number().int().min(0).max(40), component_index: z.number().int().min(0).max(40).optional().describe('Position in components of that item'), switch: z.enum(VERSION_KINDS), grams: z.number().min(1).max(20000).optional() }))
+              .max(20)
+              .optional()
+              .describe('Save an item in its other version from other_versions (raw/cooked, skin, bones, AI/catalog values), after the user said which is right. No AI quota. Raw/cooked also changes the grams (the same portion in its other state, see other_versions.grams); if the weight the user gave was in that other state, pass it as grams'),
             meal_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
             attach_photos: z.boolean().optional().describe('Default true: attach the analysed photos to the meal'),
             coach_edit_decision_token: z.string().max(600).optional().describe('Only after the user decided on a COACH_EDIT_UNSEEN dilemma: the token from that error'),

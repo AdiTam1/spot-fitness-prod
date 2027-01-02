@@ -159,7 +159,7 @@ function scalePer100g(per: MacroTargets, factor: number): MacroTargets {
   };
 }
 
-function macrosFor(per: MacroTargets, grams: number): MacroTargets {
+export function macrosFor(per: MacroTargets, grams: number): MacroTargets {
   const f = grams / 100;
   return {
     calories: Math.round(per.calories * f),

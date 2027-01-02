@@ -5,6 +5,8 @@
  */
 import { sanitizeAiScanExplanation } from '@/lib/aiExplanation';
 import crypto from 'node:crypto';
+import { switchVersion, type VersionKind } from '@/lib/itemVersions';
+import { restoreRemovedItem } from '@/lib/restoreRemovedItem';
 import { historyDateTime, historyTime } from '@/lib/historyTime';
 import { mealStateAt } from '@/lib/mealPhotoHistory';
 import type { AgentCallContext } from '@/lib/mcpGuard';
@@ -35,7 +37,7 @@ import { acknowledgeCoachEdits, coachEditGate } from '@/lib/mcpCoachEdits';
 import { allowedWorkoutTypes, catalogFor } from '@/lib/workoutTypes';
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import { amountLabelForGrams, recalculateParentDish } from '@/lib/compositeDishes';
-import { clampLoggedItems } from '@/lib/loggedItemClamp';
+import { clampLoggedItems, MAX_ITEMS_PER_MEAL } from '@/lib/loggedItemClamp';
 import { buildCardioLog, getCardioSessions, isCardioIntensity, newCardioSessionId } from '@/lib/cardio';
 import { isMetricScheduledForDate } from '@/lib/dateUtils';
 import { MAX_ITEM_GRAMS, MAX_ITEM_KCAL } from '@/lib/itemLimits';
@@ -65,6 +67,8 @@ export interface ItemPatch {
   carbs?: number;
   fat?: number;
   item_time?: string | null;
+  /** To the other version of the item (other_versions), like the app's one-tap switch. Comes alone, or with the grams in that version. */
+  switch_version?: VersionKind;
 }
 
 const MACRO_KEYS = ['calories', 'protein', 'carbs', 'fat'] as const;
@@ -99,6 +103,7 @@ function scaleItem(it: LoggedFoodItem, f: number): LoggedFoodItem {
 
 /** Applies the patch to ONE item (leaf or group). Returns the new item or an error message. */
 function patchOneItem(it: LoggedFoodItem, p: ItemPatch): LoggedFoodItem | string {
+  if (p.switch_version) return switchVersion(it, p.switch_version, p.grams) ?? `this item has no other version of kind ${p.switch_version} (see other_versions in get_day)`;
   let next: LoggedFoodItem = { ...it };
   if (p.name !== undefined) {
     const n = safeText(p.name, 80);
@@ -195,11 +200,12 @@ export async function updateFoodItemForAgent(
   const itemId = safeText(input.item_id, 80);
   const path = (input.component_path || []).slice(0, 4).map((x) => safeText(x, 80));
   const patch: ItemPatch = {};
-  for (const k of ['name', 'grams', 'calories', 'protein', 'carbs', 'fat', 'item_time'] as const) {
+  for (const k of ['name', 'grams', 'calories', 'protein', 'carbs', 'fat', 'item_time', 'switch_version'] as const) {
     if (input[k] !== undefined) (patch as Record<string, unknown>)[k] = input[k];
   }
   if (!slotId || !itemId) return fail('INVALID_INPUT', 'meal_slot_id and item_id are required (see get_day)');
   if (Object.keys(patch).length === 0) return fail('INVALID_INPUT', 'Give at least one field to change');
+  if (patch.switch_version && Object.keys(patch).some((k) => k !== 'switch_version' && k !== 'grams')) return fail('INVALID_INPUT', 'switch_version comes alone or with grams; change other fields in another call');
   const action = `mcp.update_food_item:${fingerprint([date, slotId, itemId, path, patch])}`;
   return agentWrite<{ date: string; meal_slot_id: string; item: ReturnType<typeof projectItem>; slot_totals: MacroTargets; day_consumed: MacroTargets; replayed: boolean }>(
     traineeId,
@@ -333,6 +339,10 @@ export async function getMealHistoryForAgent(
       delta_calories: h.deltaCalories ?? null,
       total_calories_after: h.totalCaloriesAfter ?? null,
       restorable: Array.isArray(h.itemsSnapshot),
+      ...(() => {
+        const gone = (h.itemChanges || []).filter((c) => c.changeKind === 'removed' && c.removedItem);
+        return gone.length ? { removed_items: gone.slice(0, 20).map((c) => ({ item_id: c.itemId, name: safeText(c.name, 80), calories: c.removedItem!.macros?.calories })) } : {};
+      })(),
       items_in_snapshot: Array.isArray(h.itemsSnapshot) ? h.itemsSnapshot.length : null,
       photos_in_snapshot: h.photosSnapshot ? h.photosSnapshot.length : null,
       ...(() => {
@@ -391,6 +401,45 @@ export async function restoreMealHistoryForAgent(
 }
 
 // ───────────────────────── cardio ─────────────────────────
+
+/** One removed item back into its meal, like the app's restore card; the rest of the meal stays as it is. */
+export async function restoreRemovedItemForAgent(
+  traineeId: string,
+  input: { date?: string; meal_slot_id: string; notice_id?: string; history_entry_id?: string; item_id?: string; idempotency_key: string },
+  ctx: AgentCallContext,
+  now: Date = new Date()
+) {
+  const date = input.date ?? israelDateKey(now);
+  const slotId = safeText(input.meal_slot_id, 60);
+  const ref = { noticeId: safeText(input.notice_id, 80), historyEventId: safeText(input.history_entry_id, 80), itemId: safeText(input.item_id, 80) };
+  if (!slotId) return fail('INVALID_INPUT', 'meal_slot_id is required (see get_day)');
+  if (Boolean(ref.noticeId) === Boolean(ref.historyEventId && ref.itemId)) {
+    return fail('INVALID_INPUT', 'Give notice_id (removed_by_coach in get_coach_edits), or history_entry_id + item_id (removed_items in get_meal_history)');
+  }
+  const action = `mcp.restore_removed_item:${fingerprint([date, slotId, ref])}`;
+  return agentWrite<{ date: string; meal_slot_id: string; item?: ReturnType<typeof projectDish>; slot_totals: MacroTargets; day_consumed: MacroTargets; replayed: boolean }>(traineeId, ctx, now, {
+    key: input.idempotency_key,
+    action,
+    date,
+    replay: (t) => ({ ok: true, date, meal_slot_id: slotId, slot_totals: totalsOf(t.logs?.[date]?.meals?.[slotId]?.items || []), day_consumed: dayTotalsAll(t.logs?.[date]), replayed: true }),
+    apply: (t) => {
+      const day = t.logs?.[date];
+      const meal = day?.meals?.[slotId];
+      if (!day || !meal) return fail('NOT_FOUND', 'No such meal (see get_day)');
+      if ((meal.items || []).length >= MAX_ITEMS_PER_MEAL) return fail('MEAL_FULL', 'This meal has no room for another item');
+      const nowIso = now.toISOString();
+      const r = restoreRemovedItem(meal, ref, { actorId: t.id, actorName: t.name, deviceId: AGENT_DEVICE_ID, nowIso, updatedAt: nowIso, viaAgent: true });
+      if (r.kind === 'not_found') return fail('NOT_FOUND', 'That removed item was not found in this meal');
+      if (r.kind === 'already_in_meal') return fail('INVALID_INPUT', 'The item is already in the meal; nothing was added, so it is not counted twice');
+      if (r.kind === 'already_in_dish') return fail('INVALID_INPUT', `The food is still in the meal as part of "${safeText(r.dishName, 80)}"; nothing was added, so it is not counted twice`);
+      const nextDay: DailyLog = { ...day, meals: { ...day.meals, [slotId]: r.meal } };
+      return {
+        next: { ...t, logs: { ...(t.logs || {}), [date]: nextDay } },
+        result: { ok: true, date, meal_slot_id: slotId, item: projectDish(r.item), slot_totals: totalsOf(r.meal.items), day_consumed: dayTotalsAll(nextDay), replayed: false },
+      };
+    },
+  });
+}
 
 export async function addCardioSessionForAgent(
   traineeId: string,

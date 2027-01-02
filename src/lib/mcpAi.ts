@@ -12,6 +12,8 @@ import { plausibilityWarning } from '@/lib/nutritionPlausibility';
 import crypto from 'node:crypto';
 import type { AiChipQuantityEntry, AiContextParams, LoggedFoodItem, MacroTargets, LoggedMealEntry, DailyLog, TraineeProfile } from '@/types/nutrition';
 import { needsWeightBasis, withServingTool } from '@/lib/servingToolContext';
+import { otherVersions, switchVersion, type OtherVersion, type VersionKind } from '@/lib/itemVersions';
+import { recalculateParentDish } from '@/lib/compositeDishes';
 import { hasOilConflict, inferDropdownKind, mergeQuickChips, rebuildContextFields, type MergedQuickChip } from '@/lib/quickTags';
 import { getQuickChipsContextForTrainee } from '@/lib/serverStore';
 import { MAX_SCOPED_BLOB_LENGTH, sanitizeNumber, signScopedBlob, verifyScopedBlob } from '@/lib/serverAuth';
@@ -24,6 +26,7 @@ import { MAX_AI_COMPONENTS, MAX_ITEM_GRAMS, MAX_ITEM_QUANTITY } from '@/lib/item
 import { resolveTraineeMealSlotForEditing } from '@/lib/mealSlots';
 import {
   agentWrite, dayTotalsAll, dayWindow, emptyDay, fail, fingerprint, guardFail, isValidDateKey, loadForRead, NO_DAYS, projectItem, r1, safeText, totalsOf,
+  type DiaryFail,
   type DiaryResult,
 } from '@/lib/mcpDiary';
 import { imageViewUrl, loadStoredImage, ownImagePath } from '@/lib/mcpMedia';
@@ -121,6 +124,8 @@ interface Proposal {
   h?: { b: string[]; p: string }[];
   /** The proposal corrects a LOGGED meal: commit replaces that meal's items (d: date, s: slot, f: items fingerprint). */
   r?: { d: string; s: string; f: string };
+  /** Foods the AI suggested but did not count (the app's "suggested" cards): saved only when picked with extra_indexes. */
+  x?: CompactItem[];
   /** For the meal history entry, like the app records it: what the user asked (max 200 chars) and the AI engine. */
   pr?: string;
   e?: string;
@@ -232,6 +237,11 @@ function expand(c: CompactItem, photo: boolean, seed: string, depth = 0): Logged
   };
 }
 
+function versionsOf(c: CompactItem): { other_versions?: OtherVersion[] } {
+  const v = c.k?.length ? [] : otherVersions(expand(c, false, 'view'));
+  return v.length ? { other_versions: v } : {};
+}
+
 function view(c: CompactItem, i: number) {
   return {
     index: i,
@@ -242,6 +252,7 @@ function view(c: CompactItem, i: number) {
     carbs: c.m.carbs,
     fat: c.m.fat,
     ...(c.ps ? { prep_state: c.ps } : {}),
+    ...versionsOf(c),
     ...(c.ie ? { weighed: inedibleLabel({ part: c.ie.l, edibleFraction: c.ie.f, included: c.ie.i === 1 }) } : {}),
     ...(c.va ? { variant: c.va.c, variant_other: c.va.o } : {}),
     ...(c.cv ? { catalog_alternative: { name: c.cv.n, calories_per_100g: c.cv.x === 1 ? c.p?.calories : c.cv.p.calories } } : {}),
@@ -252,6 +263,7 @@ function view(c: CompactItem, i: number) {
           components: c.k.map((x) => ({
             name: x.n, grams: x.g, calories: x.m.calories,
             ...(x.ps ? { prep_state: x.ps } : {}),
+            ...versionsOf(x),
             ...(x.ie ? { weighed: inedibleLabel({ part: x.ie.l, edibleFraction: x.ie.f, included: x.ie.i === 1 }) } : {}),
             ...(x.va ? { variant: x.va.c } : {}),
             ...(x.sd?.length ? { includes: x.sd } : {}),
@@ -315,7 +327,17 @@ function quotaFail(json: Record<string, unknown>, otherwise: string) {
   return fail('UNAVAILABLE', `${safeText(json.error, 200) || 'AI quota reached for now.'} ${otherwise}`.trim(), details);
 }
 
-export interface AnalyzeInput { text?: string; image_ids?: string[]; date?: string; meal_slot_id?: string; serving_tool_id?: string; weight_basis?: WeightBasisInput; meal_tags?: MealTagInput[] }
+export interface AnalyzeInput extends DetailInput { text?: string; image_ids?: string[]; date?: string; meal_slot_id?: string; serving_tool_id?: string; weight_basis?: WeightBasisInput; meal_tags?: MealTagInput[];
+  include_meal_photos?: boolean;
+}
+export interface DetailInput {
+  /** The user said the text lists everything: the AI adds nothing (the app's checkbox). */
+  listed_everything?: boolean;
+  net_food_weight_grams?: number;
+  image_details?: ImageDetailInput[];
+}
+export interface ImageDetailInput { image_id: string; kind: 'top_down' | 'side' | 'label' | 'other'; product_name?: string }
+const IMAGE_ANGLE = { top_down: 'top-down', side: 'side-45', label: 'label', other: 'other' } as const;
 
 export type WeightBasisInput = 'food_only' | 'with_tool';
 
@@ -331,7 +353,9 @@ async function mealContextFor(
 ) {
   const tags = await mealTagsFor(t, input.meal_tags);
   if (!tags.ok) return tags;
-  const serving = servingToolFor(t, tags.context, input.serving_tool_id, input.weight_basis, text);
+  // Like the app, the user's own units go with every request.
+  const base = tags.context ?? (t.customFoodUnits?.length ? { customUnits: t.customFoodUnits } : undefined);
+  const serving = servingToolFor(t, base, input.serving_tool_id, input.weight_basis, text);
   if (!serving.ok) return serving;
   return {
     ok: true as const,
@@ -419,6 +443,46 @@ function servingToolFor(t: TraineeProfile, base: AiContextParams | undefined, ra
   };
 }
 
+/** The app's form details that are not tags: "listed everything", net food weight, what each photo shows. */
+function detailContextFor(traineeId: string, input: DetailInput, text: string, urls: string[]): { ok: true; context: AiContextParams } | DiaryFail {
+  if (input.listed_everything && !text) return fail('INVALID_INPUT', 'listed_everything needs text that lists everything the user ate');
+  const angles: NonNullable<AiContextParams['imageAngles']> = urls.map(() => 'other');
+  const products: (string | undefined)[] = urls.map(() => undefined);
+  for (const d of input.image_details || []) {
+    const path = ownImagePath(traineeId, d.image_id);
+    const k = path ? urls.indexOf(imageViewUrl(path)) : -1;
+    if (k < 0) return fail('INVALID_INPUT', 'image_details: every image_id must be one of the images of this call');
+    const product = safeText(d.product_name, 80);
+    if (product && d.kind !== 'label') return fail('INVALID_INPUT', 'image_details: product_name goes with kind label');
+    angles[k] = IMAGE_ANGLE[d.kind];
+    products[k] = product || undefined;
+  }
+  return {
+    ok: true,
+    context: {
+      ...(input.listed_everything ? { strictUserList: true } : {}),
+      ...(input.net_food_weight_grams ? { netFoodWeightGrams: Math.round(input.net_food_weight_grams) } : {}),
+      ...(input.image_details?.length ? { imageAngles: angles, ...(products.some(Boolean) ? { imageLabelProducts: products } : {}) } : {}),
+    },
+  };
+}
+
+const MAX_EXTRAS = 10;
+
+/** Too big with the suggestions = signed without them (their numbers are still shown); null = too big anyway. */
+function signWithExtras(extras: CompactItem[], p: Proposal): string | null {
+  return (extras.length ? signProposal({ ...p, x: extras }) : null) ?? signProposal(p);
+}
+
+function extrasView(extras: CompactItem[]) {
+  if (!extras.length) return {};
+  return {
+    suggested_extras: extras.map(view),
+    suggested_extras_note:
+      'The AI thinks these may also be in the meal. They are NOT in items or totals. Ask the user about each; save the ones they confirm with commit_ai_analysis extra_indexes (or add_food_item). Never add them without asking.',
+  };
+}
+
 export async function analyzeMealForAgent(
   traineeId: string,
   input: AnalyzeInput,
@@ -449,10 +513,18 @@ export async function analyzeMealForAgent(
   if (slotId && !isValidDateKey(mealDate)) return fail('INVALID_INPUT', 'date must be YYYY-MM-DD');
   const meal = await mealContextFor(t, input, text);
   if (!meal.ok) return meal;
+  if (input.include_meal_photos && !slotId) return fail('INVALID_INPUT', 'include_meal_photos needs meal_slot_id (the meal whose photos are added)');
+  const details = detailContextFor(traineeId, input, text, paths.map(imageViewUrl));
+  if (!details.ok) return details;
+  const contextParams: AiContextParams = {
+    ...meal.context,
+    ...details.context,
+    ...(input.include_meal_photos ? { includePreviousMealPhotos: true } : {}),
+  };
 
   const res = await callAppRoute(t, '/api/ai/analyze-meal', () => import('@/app/api/ai/analyze-meal/route'), {
     mode: 'analyze', ...(text ? { textPrompt: text } : {}), ...(urls.length ? { imageDataUrls: urls } : {}),
-    ...(meal.context ? { contextParams: meal.context } : {}),
+    ...(Object.keys(contextParams).length ? { contextParams } : {}),
     clientBudgetMs: AI_CALL_TIMEOUT_MS - 2_000,
     ...(slotId ? { traineeId: t.id, date: mealDate, mealSlotId: slotId, proposeOnly: true } : {}),
   });
@@ -470,8 +542,9 @@ export async function analyzeMealForAgent(
       }))
     : [];
   const photo = urls.length > 0;
-  const analysisId = items.length
-    ? signProposal({
+  const extras = (Array.isArray(json.suggestedExtras) ? (json.suggestedExtras as LoggedFoodItem[]) : []).slice(0, MAX_EXTRAS).map((x) => compact(x));
+  const analysisId = items.length || extras.length
+    ? signWithExtras(extras, {
         tid: t.id, photo, items, at: now.getTime(), ...(paths.length ? { im: paths } : {}),
         ...(text ? { pr: text.slice(0, 200) } : {}), ...(json.engine ? { e: safeText(json.engine, 40) } : {}),
         ...(json.summary ? { sm: safeText(json.summary, MAX_EXPLANATION_SUMMARY) } : {}),
@@ -485,6 +558,7 @@ export async function analyzeMealForAgent(
     summary: safeText(json.summary, 400),
     items: items.map(view),
     totals: totalsOf(items.map((c) => ({ macros: c.m }) as LoggedFoodItem)),
+    ...extrasView(extras),
     ...meal.info,
     ...(analysisId ? { analysis_id: analysisId, ...proposalExpiry(now) } : {}),
     ...(questions.length ? { clarification_questions: questions } : {}),
@@ -500,7 +574,7 @@ function mealItemsFingerprint(items: LoggedFoodItem[] | undefined): string {
   return fingerprint((items || []).map((it) => [it.id, Number(it.grams) || 0, Number(it.macros?.calories) || 0, it.name]));
 }
 
-export interface CorrectInput {
+export interface CorrectInput extends DetailInput {
   analysis_id?: string;
   meal_slot_id?: string;
   date?: string;
@@ -578,6 +652,7 @@ export async function correctMealAnalysisForAgent(
   let baseItems: LoggedFoodItem[];
   let contextUrls: string[];
   let priorPaths: string[] = [];
+  let priorExtras: CompactItem[] = [];
   let history: { b: string[]; p: string }[] = [];
   let replaceRef: Proposal['r'];
   let wasPhoto = false;
@@ -588,6 +663,7 @@ export async function correctMealAnalysisForAgent(
     if (!proposal || proposal.tid !== traineeId || !Array.isArray(proposal.items) || proposal.items.length === 0) {
       return fail('INVALID_INPUT', 'analysis_id is invalid or expired. Run analyze_meal again (a proposal can be saved for 6 hours).');
     }
+    priorExtras = proposal.x || [];
     const seed = `${proposal.at}|${traineeId}`;
     baseItems = proposal.items.map((c) => expand(c, proposal.photo, seed));
     priorPaths = (proposal.im || []).map((p) => ownImagePath(traineeId, p)).filter((p): p is string => Boolean(p));
@@ -631,6 +707,8 @@ export async function correctMealAnalysisForAgent(
   const newUrls = newPaths.map(imageViewUrl);
   // New images first, so they survive the route's 8-image cap; then the photos the meal / proposal was made from.
   const imageUrls = [...new Set([...newUrls, ...contextUrls])].slice(0, MAX_ROUTE_IMAGES);
+  const details = detailContextFor(traineeId, input, text, imageUrls);
+  if (!details.ok) return details;
   const res = await callAppRoute(t, '/api/ai/analyze-meal', () => import('@/app/api/ai/analyze-meal/route'), {
     mode: 'adjust-meal',
     clientBudgetMs: AI_CALL_TIMEOUT_MS - 2_000,
@@ -640,7 +718,7 @@ export async function correctMealAnalysisForAgent(
     ...(history.length ? { correctionHistory: history.map((h) => ({ beforeNames: h.b, prompt: h.p })) } : {}),
     ...(imageUrls.length ? { imageDataUrls: imageUrls } : {}),
     ...(meal.context || newUrls.length
-      ? { contextParams: { ...meal.context, ...(newUrls.length ? { correctionPhotoUrls: newUrls } : {}) } }
+      ? { contextParams: { ...meal.context, ...details.context, ...(newUrls.length ? { correctionPhotoUrls: newUrls } : {}) } }
       : {}),
     // A logged meal: same meal context as the app's correction (its history timeline), but the route writes nothing.
     ...(replaceRef ? { traineeId: t.id, date: replaceRef.d, mealSlotId: replaceRef.s, proposeOnly: true } : {}),
@@ -661,7 +739,10 @@ export async function correctMealAnalysisForAgent(
     ...history,
     { b: baseItems.slice(0, 15).map((it) => safeText(it.name, 60)), p: safeText(text || `[${newPaths.length} new photos]`, 240) },
   ].slice(-MAX_CORRECTION_HISTORY);
-  const analysisId = signProposal({
+  // Suggestions the user has not answered stay with the proposal, except those the correction already added.
+  const names = new Set(items.flatMap((c) => [c.n, ...(c.k || []).map((k) => k.n)]));
+  const extras = priorExtras.filter((c) => !names.has(c.n));
+  const analysisId = signWithExtras(extras, {
       tid: t.id,
       photo,
       items,
@@ -682,6 +763,7 @@ export async function correctMealAnalysisForAgent(
     summary: safeText(json.summary, 400),
     items: items.map(view),
     totals: totalsOf(items.map((c) => ({ macros: c.m }) as LoggedFoodItem)),
+    ...extrasView(extras),
     ...meal.info,
     analysis_id: analysisId,
     ...proposalExpiry(now),
@@ -700,6 +782,8 @@ export interface CommitInput {
   idempotency_key: string;
   date?: string;
   item_indexes?: number[];
+  extra_indexes?: number[];
+  switch_versions?: SwitchVersionInput[];
   meal_time?: string;
   /** Default true: attach the photos the analysis was made from to the meal, like the app does. */
   attach_photos?: boolean;
@@ -745,6 +829,28 @@ function sameItem(a: LoggedFoodItem, c: CompactItem): boolean {
   );
 }
 
+export interface SwitchVersionInput { item_index: number; component_index?: number; switch: VersionKind; grams?: number }
+
+/** The app's one-tap switches, on the proposal. Only changed items are new objects. Returns an error text when impossible. */
+function applySwitches(items: CompactItem[], switches: SwitchVersionInput[] | undefined): CompactItem[] | string {
+  const out = [...items];
+  for (const s of switches || []) {
+    const c = out[s.item_index];
+    const k = s.component_index;
+    const where = `item ${s.item_index}${k === undefined ? '' : `, component ${k}`}`;
+    if (!c || (k !== undefined && !c.k?.[k])) return `switch_versions: there is no ${where} in this analysis`;
+    const full = expand(c, false, 'switch');
+    const next = switchVersion(k === undefined ? full : full.components![k], s.switch, s.grams);
+    if (!next) return `switch_versions: ${where} has no other version of kind ${s.switch} (see other_versions)`;
+    if (k === undefined) out[s.item_index] = compact(next);
+    else {
+      const components = full.components!.map((x, i) => (i === k ? next : x));
+      out[s.item_index] = compact({ ...recalculateParentDish({ ...full, components }), components });
+    }
+  }
+  return out;
+}
+
 type CommitResult = {
   date: string;
   meal_slot_id: string;
@@ -776,8 +882,12 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
   const idx = !replace && Array.isArray(input.item_indexes) && input.item_indexes.length
     ? [...new Set(input.item_indexes)].filter((i) => Number.isInteger(i) && i >= 0 && i < proposal.items.length)
     : proposal.items.map((_, i) => i);
-  if (!idx.length) return fail('INVALID_INPUT', 'item_indexes match no item of this analysis');
-  const chosen = idx.map((i) => proposal.items[i]);
+  if (!idx.length && (input.item_indexes?.length || !input.extra_indexes?.length)) return fail('INVALID_INPUT', 'item_indexes match no item of this analysis');
+  const extraIdx = [...new Set(input.extra_indexes || [])];
+  if (extraIdx.some((i) => !proposal.x?.[i])) return fail('INVALID_INPUT', 'extra_indexes match no suggested_extras of this analysis. Add that food with add_food_item');
+  const switched = applySwitches(proposal.items, input.switch_versions);
+  if (typeof switched === 'string') return fail('INVALID_INPUT', switched);
+  const chosen = [...idx.map((i) => switched[i]), ...extraIdx.map((i) => proposal.x![i])];
   const attachPhotos = input.attach_photos !== false;
   const action = `mcp.commit_ai_analysis:${fingerprint([date, slotId, chosen, input.meal_time ?? '', replace ? replace.f : '', attachPhotos ? proposal.im ?? [] : []])}`;
 
@@ -814,7 +924,7 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
           const unused = [...prev];
           const prevTimeByName = new Map(prev.filter((p) => p.itemTime).map((p) => [safeText(p.name, 80), p.itemTime!]));
           const merged = chosen.map((c) => {
-            const k = unused.findIndex((p) => sameItem(p, c));
+            const k = proposal.items.includes(c) ? unused.findIndex((p) => sameItem(p, c)) : -1;
             if (k >= 0) return { kept: true, item: unused.splice(k, 1)[0] };
             const item = expand(c, proposal.photo, seed);
             const time = input.meal_time || prevTimeByName.get(c.n);

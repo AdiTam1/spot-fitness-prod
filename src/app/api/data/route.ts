@@ -88,6 +88,7 @@ import {
 } from '@/lib/coachAlertEngine';
 import { enqueueCoachAlerts } from '@/lib/coachAlertQueue';
 import { DEFAULT_WORKOUT_TYPES, catalogFor, dedupeWorkoutTypes, mergeWorkoutCatalog, stampRenamedWorkoutLogs, stampWorkoutLog } from '@/lib/workoutTypes';
+import { restoreRemovedItem } from '@/lib/restoreRemovedItem';
 import { applyStepsPatch, mergeDayStepsForFullSave, STEPS_FIELDS } from '@/lib/stepsOverride';
 import { guardMeasurementsHistory, guardWeeklyCheckIns, guardWeightHistory, revertDisallowedTraineeLogChanges, stampWorkoutTypeIds, traineeDateWriteError, traineeWeightWriteError, traineeWorkoutTypeError } from '@/lib/traineeWritePolicy';
 import { shouldNotifyTraineeCoachMealChange } from '@/lib/pushDispatcher';
@@ -2875,120 +2876,25 @@ async function handleDataPost(
           return t;
         }
 
-        let restoredItem: LoggedFoodItem | undefined;
-        let nextNotices = meal.pendingCoachDeletedItems || [];
-        let removedByCoach = false;
-
-        if (noticeId) {
-          const found = nextNotices.find((n) => n.id === noticeId);
-          if (found) {
-            restoredItem = found.item;
-            removedByCoach = true;
-            nextNotices = nextNotices.filter((n) => n.id !== noticeId);
-          }
-        }
-        if (!restoredItem && historyEventId) {
-          const hEv = (meal.history || []).find((h) => h.id === historyEventId);
-          const ch = hEv?.itemChanges?.find(
-            (c) =>
-              c.changeKind === 'removed' &&
-              c.removedItem &&
-              (!itemId || c.itemId === itemId)
-          );
-          if (ch?.removedItem) {
-            restoredItem = ch.removedItem;
-            removedByCoach = hEv?.actorRole !== 'trainee';
-            nextNotices = nextNotices.filter((n) => n.item.id !== ch.itemId);
-          }
-        }
-        if (!restoredItem && itemId) {
-          const found = nextNotices.find((n) => n.item.id === itemId);
-          if (found) {
-            restoredItem = found.item;
-            removedByCoach = true;
-            nextNotices = nextNotices.filter((n) => n.id !== found.id);
-          }
-        }
-        if (!restoredItem) {
+        const r = restoreRemovedItem(meal, { noticeId, historyEventId, itemId }, {
+          actorId: session.id,
+          actorName: t.name,
+          deviceId: sanitizeDeviceId((body as { deviceId?: unknown }).deviceId),
+          nowIso,
+          updatedAt: nowTime,
+        });
+        if (r.kind === 'not_found') {
           notFoundForRestore = true;
           return t;
         }
-        const restoredId = restoredItem.id;
-        if ((meal.items || []).some((x) => x.id === restoredId)) {
-          // Restored already (a second tap, another device): adding it again would count it twice.
-          alreadyInMeal = true;
-          const rest = nextNotices.filter((n) => n.item.id !== restoredId);
-          return {
-            ...t,
-            logs: {
-              ...t.logs,
-              [dateKey]: {
-                ...dayLog,
-                meals: { ...dayLog.meals, [mealSlotId]: { ...meal, pendingCoachDeletedItems: rest.length > 0 ? rest : undefined } },
-              },
-            },
-          };
+        alreadyInMeal = r.kind === 'already_in_meal';
+        if (r.kind === 'already_in_dish') {
+          alreadyInDish = r.dishName;
+          alreadyInDishSplit = r.split;
         }
-        const restoredCompIds = new Set((restoredItem.components || []).map((c) => c.id));
-        // still in the meal: the item inside a dish (grouped), or the parts of a split dish as top-level items
-        const ownerDish =
-          (meal.items || []).find((x) => (x.components || []).some((c) => c.id === restoredId)) ||
-          (meal.items || []).find((x) => restoredCompIds.has(x.id) || (x.components || []).some((c) => restoredCompIds.has(c.id)));
-        if (ownerDish) {
-          // Notices written before grouping was told apart from deleting can point at such an item: drop the stale
-          // notice, add nothing.
-          alreadyInDish = restoredCompIds.has(ownerDish.id) ? restoredItem.name || 'מנה' : ownerDish.name || 'מנה';
-          alreadyInDishSplit = restoredCompIds.size > 0;
-          return {
-            ...t,
-            logs: {
-              ...t.logs,
-              [dateKey]: {
-                ...dayLog,
-                meals: {
-                  ...dayLog.meals,
-                  [mealSlotId]: {
-                    ...meal,
-                    pendingCoachDeletedItems: nextNotices.length > 0 ? nextNotices : undefined,
-                    updatedAt: nowTime,
-                  },
-                },
-              },
-            },
-          };
-        }
-
-        const cleanRestored: LoggedFoodItem = stripTransientCoachBadges([restoredItem])[0];
-        const nextItems = [...(meal.items || []), cleanRestored];
-        const histRes = appendMealHistoryEntry(meal, nextItems, {
-          timestamp: nowIso,
-          kind: 'restore_deleted',
-          actorId: session.id,
-          actorName: t.name,
-          actorRole: 'trainee',
-          deviceId: sanitizeDeviceId((body as { deviceId?: unknown }).deviceId),
-          summary: `${removedByCoach ? 'שחזור פריט שנמחק ע"י מאמן' : 'שחזור פריט שהוסר'}: ${cleanRestored.name}`,
-        });
-
         return {
           ...t,
-          logs: {
-            ...t.logs,
-            [dateKey]: {
-              ...dayLog,
-              meals: {
-                ...dayLog.meals,
-                [mealSlotId]: {
-                  ...meal,
-                  items: nextItems,
-                  pendingCoachDeletedItems:
-                    nextNotices.length > 0 ? nextNotices : undefined,
-                  history: histRes.history,
-                  updatedAt: nowTime,
-                },
-              },
-            },
-          },
+          logs: { ...t.logs, [dateKey]: { ...dayLog, meals: { ...dayLog.meals, [mealSlotId]: r.meal } } },
         };
       });
 

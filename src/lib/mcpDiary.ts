@@ -10,6 +10,7 @@
  * - Macros of a food item are computed HERE from per-100g values (catalog value when a catalog id is given), not
  *   trusted from the agent.
  */
+import { otherVersions, type OtherVersion } from '@/lib/itemVersions';
 import { describeIssues, hasImpossibleValues, plausibilityWarning } from '@/lib/nutritionPlausibility';
 import crypto from 'node:crypto';
 import { consumeRoleRateLimit } from '@/lib/roleRateLimit';
@@ -161,12 +162,14 @@ export function projectItem(it: LoggedFoodItem) {
 
 /** An item with its parts and their ids, so the agent can edit or remove one part next (component_path). */
 export function projectDish(it: LoggedFoodItem): ProjectedDish {
+  const other = otherVersions(it);
   return {
     ...projectItem(it),
+    ...(other.length ? { other_versions: other } : {}),
     ...(it.components?.length ? { components: it.components.slice(0, MAX_ITEMS_PER_MEAL).map(projectDish) } : {}),
   };
 }
-export type ProjectedDish = ReturnType<typeof projectItem> & { components?: ProjectedDish[] };
+export type ProjectedDish = ReturnType<typeof projectItem> & { other_versions?: OtherVersion[]; components?: ProjectedDish[] };
 
 export function dayTotalsAll(day: DailyLog | undefined): MacroTargets {
   const items: LoggedFoodItem[] = [];

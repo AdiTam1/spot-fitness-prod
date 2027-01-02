@@ -107,7 +107,7 @@ describe('scope gating', () => {
     const [w, r, f] = [W, R, F];
     assert.deepEqual(await toolNames(w.token), ['log_water']);
     assert.deepEqual(await toolNames(r.token), ['export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'list_logged_foods', 'search_food']);
-    assert.deepEqual(await toolNames(f.token), ['add_cardio_session', 'add_food_item', 'copy_food_items', 'delete_saved_meal', 'export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'group_food_items', 'list_logged_foods', 'log_body', 'log_metrics', 'log_saved_meal', 'log_water', 'move_food_items', 'remove_cardio_session', 'remove_food_item', 'restore_meal_history', 'search_food', 'set_day_type', 'set_meal_time', 'ungroup_food_item', 'update_food_item', 'upsert_saved_meal']);
+    assert.deepEqual(await toolNames(f.token), ['add_cardio_session', 'add_food_item', 'copy_food_items', 'delete_saved_meal', 'export_meals', 'get_body_overview', 'get_day', 'get_meal_history', 'get_range_summary', 'get_steps', 'group_food_items', 'list_logged_foods', 'log_body', 'log_metrics', 'log_saved_meal', 'log_water', 'move_food_items', 'remove_cardio_session', 'remove_food_item', 'restore_meal_history', 'restore_removed_item', 'search_food', 'set_day_type', 'set_meal_time', 'ungroup_food_item', 'update_food_item', 'upsert_saved_meal']);
   });
 
   it('a read-only token cannot call a write tool even by name', async () => {

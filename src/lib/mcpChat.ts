@@ -192,7 +192,7 @@ export async function getCoachEditsForAgent(traineeId: string, input: { from?: s
         }
       };
       walk(meal.items);
-      const removed = (meal.pendingCoachDeletedItems || []).map((x) => ({ name: safeText(x.item?.name, 80), by: safeText(x.coachName, 40), at: x.deletedAt }));
+      const removed = (meal.pendingCoachDeletedItems || []).map((x) => ({ notice_id: x.id, name: safeText(x.item?.name, 80), by: safeText(x.coachName, 40), at: x.deletedAt }));
       const hasFeedback = Boolean(meal.coachFeedback);
       if (!flagged.length && !removed.length && !meal.coachEditState?.unreadBanner && !hasFeedback) continue;
       meals.push({
