@@ -75,6 +75,7 @@ export type PasteError =
   | 'POT_NEEDS_GRAMS'
   | 'PHOTOS_FULL'
   | 'PHOTOS_EXIST'
+  | 'PHOTOS_NOT_IN_DISH'
   | 'PHOTOS_OTHER_TRAINEE';
 
 export type PasteResult =
@@ -292,7 +293,7 @@ export function pasteIntoMeal(items: LoggedFoodItem[], clip: MealClipboard, targ
 /** Why this dish cannot take the clipboard, or null when it can. */
 export function dishPasteError(dish: LoggedFoodItem, clip: MealClipboard, moveWithin = false): PasteError | null {
   if (needsPlateWeight(clip)) return 'POT_NEEDS_GRAMS';
-  if (clip.entries.length === 0) return 'EMPTY';
+  if (clip.entries.length === 0) return clip.photos?.length ? 'PHOTOS_NOT_IN_DISH' : 'EMPTY';
   if (!hasCompositeComponents(dish)) return 'NOT_A_DISH';
   if (!withPotFactor(dish)) return 'POT_PLATE';
   if (moveWithin && clip.entries.some((e) => e.ref?.id === dish.id || e.ref?.parentId === dish.id)) return 'SELF';
@@ -460,7 +461,8 @@ export const PASTE_ERROR_HE: Record<PasteError, string> = {
   POT_PLATE: 'חסר למנה הזאת משקל הסיר, ולכן אי אפשר להוסיף לה מרכיבים',
   SELF: 'אי אפשר להדביק פריט גזור בתוך המנה שממנה נגזר',
   PHOTOS_FULL: `אין מקום: אפשר עד ${MAX_PHOTOS_PER_MEAL} תמונות בארוחה`,
-  PHOTOS_EXIST: 'התמונות כבר נמצאות בארוחה הזאת',
+  PHOTOS_EXIST: 'התמונות כבר נמצאות בארוחה הזאת. כדי להעתיק אותן, פתח ארוחה אחרת ולחץ שם "הדבק"',
+  PHOTOS_NOT_IN_DISH: 'תמונה שייכת לארוחה כולה ולא למנה. צא ממצב הבחירה ולחץ "הדבק" בארוחה',
   PHOTOS_OTHER_TRAINEE: 'תמונות לא עוברות בין מתאמנים',
   POT_NEEDS_GRAMS: 'זה מתכון סיר ביתי. פתח את הארוחה והדבק שם כדי לבחור כמה גרם בצלחת',
 };
