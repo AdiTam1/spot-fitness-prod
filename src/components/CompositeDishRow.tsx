@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react';
+import { holdScrollForTouch, touchScrollHoldRef } from '@/lib/longPressHold';
 import InlineGramsInput from './ui/InlineGramsInput';
 import StepButton from './ui/StepButton';
 import { Collapse, NumberInput, TextInput } from '@mantine/core';
@@ -414,6 +415,7 @@ export function CompositeDishRow({
     target: LoggedFoodItem,
     parent?: LoggedFoodItem
   ) => ({
+    ref: touchScrollHoldRef,
     onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => {
       if (parent) e.stopPropagation();
       if (e.button !== 0 && e.pointerType === 'mouse') return;
@@ -444,6 +446,7 @@ export function CompositeDishRow({
           if (gestureRef.current && gestureRef.current.rowKey === rowKey) {
             gestureRef.current.lockedAxis = 'y';
             suppressNextTapUntilRef.current = Date.now() + 450;
+            holdScrollForTouch();
             setContextTarget({ target, parent, anchor: { x: startX, y: startY } });
           }
         }, 480);
@@ -512,6 +515,7 @@ export function CompositeDishRow({
     onContextMenu: (e: React.MouseEvent<HTMLDivElement>) => {
       if (parent) e.stopPropagation();
       e.preventDefault();
+      holdScrollForTouch();
       setContextTarget({ target, parent, anchor: { x: e.clientX, y: e.clientY } });
     },
   });

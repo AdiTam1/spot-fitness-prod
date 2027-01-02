@@ -36,6 +36,7 @@ import {
   type WhatsAppContextMenuAnchor,
   type WhatsAppContextMenuItem,
 } from './chat/WhatsAppContextMenu';
+import { holdScrollForTouch, touchScrollHoldRef } from '@/lib/longPressHold';
 import { GlassButton } from './ui/GlassButton';
 import { showClipboardToast, showUndoToast } from './ui/undoToast';
 
@@ -259,8 +260,12 @@ export function useMealCardClipboard({
     isCutFrom,
     /** Long press / right click on the whole card. The click that ends a long press is swallowed. */
     cardProps: (slot: MealTemplateSlot) => ({
+      ref: touchScrollHoldRef,
+      // a long press on the thumbnail must open the menu, not start dragging the picture
+      onDragStart: (e: React.DragEvent<HTMLElement>) => e.preventDefault(),
       onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
         cancelPress();
+        suppressClickUntilRef.current = 0; // a long press often ends without a click: the next tap is a new one
         if (e.pointerType === 'mouse' || (e.target as HTMLElement).closest('input, textarea, select')) return;
         const { clientX: x, clientY: y } = e;
         pressRef.current = {
@@ -270,6 +275,7 @@ export function useMealCardClipboard({
             pressRef.current = null;
             suppressClickUntilRef.current = Date.now() + 700;
             haptic('light');
+            holdScrollForTouch();
             open(slot, { x, y });
           }, LONG_PRESS_MS),
         };
@@ -289,6 +295,7 @@ export function useMealCardClipboard({
         if ((e.target as HTMLElement).closest('input, textarea, select')) return;
         e.preventDefault();
         cancelPress();
+        holdScrollForTouch();
         open(slot, { x: e.clientX, y: e.clientY });
       },
       onClickCapture: (e: React.MouseEvent<HTMLElement>) => {

@@ -30,6 +30,7 @@ import {
   type WhatsAppContextMenuAnchor,
   type WhatsAppContextMenuItem,
 } from './WhatsAppContextMenu';
+import { holdScrollForTouch, touchScrollHoldRef } from '@/lib/longPressHold';
 import { useIsNativeOrHomeScreenApp } from '@/lib/appEnvironment';
 
 interface MealChatSectionProps {
@@ -179,6 +180,7 @@ export function MealChatSection({
       longPressTimerRef.current = setTimeout(() => {
         if (gestureRef.current && gestureRef.current.msg.id === msg.id) {
           gestureRef.current.lockedAxis = 'y';
+          holdScrollForTouch();
           setContextState({ msg, anchor: { x: startX, y: startY } });
         }
       }, 480);
@@ -508,6 +510,7 @@ export function MealChatSection({
                 )}
 
                 <div
+                  ref={touchScrollHoldRef}
                   onPointerDown={(e) => handlePointerDown(e, msg)}
                   onPointerMove={handlePointerMove}
                   onPointerUp={finishSwipe}
@@ -515,6 +518,7 @@ export function MealChatSection({
                   onContextMenu={(e) => {
                     if (msg.deleted) return;
                     e.preventDefault();
+                    holdScrollForTouch();
                     setContextState({ msg, anchor: { x: e.clientX, y: e.clientY } });
                   }}
                   className={`spot-chat-bubble ${
