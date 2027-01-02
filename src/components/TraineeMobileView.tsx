@@ -1,5 +1,6 @@
 'use client';
 
+import type { MealRollbackResult } from '@/lib/mealHistoryMerge';
 import { defaultActivityTargets } from '@/lib/activityDefaults';
 import { catalogFor, isWorkoutTypeSelected } from '@/lib/workoutTypes';
 import { ResilientImage } from './ui/ResilientImage';
@@ -272,7 +273,7 @@ interface TraineeMobileViewProps {
     date: string;
     mealSlotId: string;
     historyEntryId: string;
-  }) => Promise<{ error?: string } | void>;
+  }) => Promise<MealRollbackResult | void>;
   onRefreshDataFromServer?: () => void | Promise<void>;
   isRefreshingData?: boolean;
   externalOpenNotificationsNonce?: number;

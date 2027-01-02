@@ -400,6 +400,8 @@ describe('Architecture guards: one definition of the default workout types', () 
     const store = stripComments(readRepoFile('src/lib/serverStore.ts'));
     // Without this a client saving back what the sync gave it would replace snapshots / explanations with lite copies.
     assert.ok((store.match(/rehydrateLiteHistories\(/g) || []).length >= 3, 'updateTraineeAtomic (both stores) + persistUpdatedStateDiff rehydrate');
+    // a trainee save omits unchanged history / photoStore: only this step keeps them (and the photos of past versions)
+    assert.ok((store.match(/sealMealHistories\(/g) || []).length >= 3, 'the same three write points complete the meal versions');
   });
   it('keeps the default activity targets in src/lib/activityDefaults.ts only', () => {
     const offenders = walkTsFiles('src').filter((f) => f !== 'src/lib/activityDefaults.ts').filter((f) => /cardioTargetMinutes:\s*35/.test(stripComments(readRepoFile(f))));

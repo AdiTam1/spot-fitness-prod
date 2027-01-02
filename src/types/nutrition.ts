@@ -477,7 +477,11 @@ export type MealHistoryEventKind =
   | 'restore_deleted'
   | 'rollback_snapshot'
   | 'conflict_override'
-  | 'conflict_discard';
+  | 'conflict_discard'
+  /** photos / description changed without a food change (written by the server) */
+  | 'details_edit'
+  /** the version before the first recorded change of a meal that had none (written by the server) */
+  | 'baseline';
 
 export interface MealHistoryItemChange {
   itemId: string;
@@ -547,6 +551,10 @@ export interface MealHistoryEntry {
   /** A lite copy from the windowed sync: snapshot / details left out (see mealHistoryLite.ts). Never stored. */
   lite?: boolean;
   mealTimeSnapshot?: string;
+  /** Photos of this version: keys of the meal's `photoStore`, in order. [] = none; undefined = not recorded (old event). */
+  photosSnapshot?: string[];
+  /** Description of this version. '' = none; undefined = not recorded (old event). */
+  photoNoteSnapshot?: string;
   /**
    * Which install wrote the event (a random id kept in the browser's localStorage; 'agent' for MCP writes).
    * Lets a save from one device detect an edit made on the same user's OTHER device after it last synced.

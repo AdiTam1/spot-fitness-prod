@@ -71,7 +71,9 @@ import {
 import { rosterLogsFrom } from '@/lib/traineeSanitize';
 import { getServerWebBuildId } from '@/lib/appVersionServer';
 import { israelTodayKey, normalizeTargetEffectiveFrom, targetHistorySignature, targetVersionForDate, type TargetVersion } from '@/lib/targetHistory';
-import { liteLogs, liteTraineeHistories } from '@/lib/mealHistoryLite';
+import { liteLogs, liteMeal, liteTraineeHistories } from '@/lib/mealHistoryLite';
+import { mealStateAt, withConflictEvent } from '@/lib/mealPhotoHistory';
+import { historyDateTime } from '@/lib/historyTime';
 import {
   applyPromotedOptionToTraineeTemplates,
   computeNutritionTemplateConflictHash,
@@ -114,6 +116,7 @@ import {
   sanitizeDeviceId,
   buildConflictHistoryEvent,
   prependHistoryEvent,
+  buildDetailsEditEvent,
   applyCoachDiffToMeal,
   markCoachMealEditsSeen,
   resolveMealPhotos,
@@ -577,6 +580,22 @@ function recordTraineeMealDiffsToHistory(
       }
     }
 
+    // A save that changed only photos / description: its own version event (the food diff above writes none for it).
+    if (nextDay) {
+      for (const slotId of Object.keys(nextMeals)) {
+        const sent = nextDay.meals?.[slotId];
+        const was = prevMeals[slotId];
+        const cur = nextMeals[slotId];
+        if (!sent || sent === was) continue;
+        const hist = cur.history === undefined ? was?.history : cur.history;
+        if (hist?.some((h) => !was?.history?.some((p) => p.id === h.id))) continue;
+        const ev = buildDetailsEditEvent(was, cur, { id: actorId, name: actorName, role: 'trainee', deviceId });
+        if (!ev) continue;
+        nextMeals[slotId] = { ...cur, history: prependHistoryEvent(hist, ev) };
+        dayMutated = true;
+      }
+    }
+
     if (dayMutated && nextDay) {
       out[dateKey] = {
         ...nextDay,
@@ -938,7 +957,12 @@ export const GET = withTelemetryHandler('/api/data', async (request, ctx) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !slotId || !targetId) {
       return NextResponse.json({ error: 'בקשה לא תקינה' }, { status: 400 });
     }
-    const t = await getTraineeAiContextFromServer(targetId, date, date).catch(() => null);
+    let t: TraineeProfile | null;
+    try {
+      t = await getTraineeAiContextFromServer(targetId, date, date);
+    } catch {
+      return NextResponse.json({ error: 'מסד הנתונים אינו זמין כרגע', transient: true }, { status: 503 });
+    }
     if (!t) return NextResponse.json({ error: 'מתאמן לא נמצא' }, { status: 404 });
     if (session.role !== 'trainee' && !canCoachAccessTrainee(session, t)) {
       return NextResponse.json({ error: 'אין הרשאה לצפות במתאמן זה' }, { status: 403 });
@@ -2591,7 +2615,8 @@ async function handleDataPost(
         coachMealAlerts: updated?.coachMealAlerts,
         updatedMeal:
           updated && dateKey && mealSlotId
-            ? updated.logs?.[dateKey]?.meals?.[mealSlotId]
+            ? // no history tab is open here: the lite copy is what the next sync would send anyway
+              updated.logs?.[dateKey]?.meals?.[mealSlotId] && liteMeal(updated.logs[dateKey].meals[mealSlotId])
             : undefined,
       });
     }
@@ -2834,12 +2859,14 @@ async function handleDataPost(
       /** the item is already in the meal inside a dish (it was grouped, not deleted): restoring would count it twice */
       let alreadyInDish = '';
       let alreadyInDishSplit = false;
+      let alreadyInMeal = false;
       const { next: updated } = await updateTraineeAtomic(session.id, (t) => {
         // The updater re-runs after a CAS conflict: a flag left from an earlier attempt would answer for a state that
         // was not written (e.g. 409 "already in a dish" after the retry did restore the item).
         notFoundForRestore = false;
         alreadyInDish = '';
         alreadyInDishSplit = false;
+        alreadyInMeal = false;
         if (t.status !== 'active') return null;
         const dayLog = t.logs[dateKey];
         const meal = dayLog?.meals?.[mealSlotId];
@@ -2850,11 +2877,13 @@ async function handleDataPost(
 
         let restoredItem: LoggedFoodItem | undefined;
         let nextNotices = meal.pendingCoachDeletedItems || [];
+        let removedByCoach = false;
 
         if (noticeId) {
           const found = nextNotices.find((n) => n.id === noticeId);
           if (found) {
             restoredItem = found.item;
+            removedByCoach = true;
             nextNotices = nextNotices.filter((n) => n.id !== noticeId);
           }
         }
@@ -2868,6 +2897,7 @@ async function handleDataPost(
           );
           if (ch?.removedItem) {
             restoredItem = ch.removedItem;
+            removedByCoach = hEv?.actorRole !== 'trainee';
             nextNotices = nextNotices.filter((n) => n.item.id !== ch.itemId);
           }
         }
@@ -2875,6 +2905,7 @@ async function handleDataPost(
           const found = nextNotices.find((n) => n.item.id === itemId);
           if (found) {
             restoredItem = found.item;
+            removedByCoach = true;
             nextNotices = nextNotices.filter((n) => n.id !== found.id);
           }
         }
@@ -2883,6 +2914,21 @@ async function handleDataPost(
           return t;
         }
         const restoredId = restoredItem.id;
+        if ((meal.items || []).some((x) => x.id === restoredId)) {
+          // Restored already (a second tap, another device): adding it again would count it twice.
+          alreadyInMeal = true;
+          const rest = nextNotices.filter((n) => n.item.id !== restoredId);
+          return {
+            ...t,
+            logs: {
+              ...t.logs,
+              [dateKey]: {
+                ...dayLog,
+                meals: { ...dayLog.meals, [mealSlotId]: { ...meal, pendingCoachDeletedItems: rest.length > 0 ? rest : undefined } },
+              },
+            },
+          };
+        }
         const restoredCompIds = new Set((restoredItem.components || []).map((c) => c.id));
         // still in the meal: the item inside a dish (grouped), or the parts of a split dish as top-level items
         const ownerDish =
@@ -2912,12 +2958,7 @@ async function handleDataPost(
           };
         }
 
-        const cleanRestored: LoggedFoodItem = {
-          ...stripTransientCoachBadges([restoredItem])[0],
-          id: (meal.items || []).some((x) => x.id === restoredItem!.id)
-            ? `restored-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`
-            : restoredItem.id,
-        };
+        const cleanRestored: LoggedFoodItem = stripTransientCoachBadges([restoredItem])[0];
         const nextItems = [...(meal.items || []), cleanRestored];
         const histRes = appendMealHistoryEntry(meal, nextItems, {
           timestamp: nowIso,
@@ -2926,7 +2967,7 @@ async function handleDataPost(
           actorName: t.name,
           actorRole: 'trainee',
           deviceId: sanitizeDeviceId((body as { deviceId?: unknown }).deviceId),
-          summary: `שחזור פריט שנמחק ע"י מאמן: ${cleanRestored.name}`,
+          summary: `${removedByCoach ? 'שחזור פריט שנמחק ע"י מאמן' : 'שחזור פריט שהוסר'}: ${cleanRestored.name}`,
         });
 
         return {
@@ -2955,6 +2996,19 @@ async function handleDataPost(
         return NextResponse.json(
           { error: 'הפריט שנמחק לא נמצא בהיסטוריית הארוחה' },
           { status: 404 }
+        );
+      }
+      if (alreadyInMeal) {
+        return NextResponse.json(
+          {
+            error: 'הפריט כבר בארוחה',
+            code: 'ITEM_ALREADY_IN_MEAL',
+            traineeId: updated.id,
+            date: dateKey,
+            mealSlotId,
+            meal: updated.logs?.[dateKey]?.meals?.[mealSlotId] ?? null,
+          },
+          { status: 409 }
         );
       }
       if (alreadyInDish) {
@@ -3028,6 +3082,7 @@ async function handleDataPost(
 
       let notFoundSnapshot = false;
       const { next: updated } = await updateTraineeAtomic(targetId, (t) => {
+        notFoundSnapshot = false; // the updater re-runs after a CAS conflict
         const dayLog = t.logs[dateKey];
         const meal = dayLog?.meals?.[mealSlotId];
         if (!dayLog || !meal) {
@@ -3040,10 +3095,8 @@ async function handleDataPost(
           return t;
         }
 
-        const restoredItems = stripTransientCoachBadges(targetEv.itemsSnapshot);
-        // undefined = snapshot predates time tracking (keep the current time); '' = time was cleared
-        const restoredMealTime =
-          targetEv.mealTimeSnapshot !== undefined ? targetEv.mealTimeSnapshot : meal.mealTime;
+        const restoredState = mealStateAt(meal, targetEv);
+        const restoredItems = restoredState.items || [];
         const histRes = appendMealHistoryEntry(meal, restoredItems, {
           timestamp: nowIso,
           kind: 'rollback_snapshot',
@@ -3052,17 +3105,16 @@ async function handleDataPost(
           actorRole: session.role,
           deviceId: sanitizeDeviceId((body as { deviceId?: unknown }).deviceId),
           prevMealTime: meal.mealTime,
-          nextMealTime: restoredMealTime,
+          nextMealTime: restoredState.mealTime,
           summary:
             session.role === 'trainee'
-              ? `הוחזר למצב מתוך ההיסטוריה (${targetEv.timeLabel})`
-              : `המאמן ${session.name} החזיר את הארוחה למצב מההיסטוריה (${targetEv.timeLabel})`,
+              ? `הוחזר למצב מ-${historyDateTime(targetEv)}`
+              : `המאמן ${session.name} החזיר את הארוחה למצב מ-${historyDateTime(targetEv)}`,
         });
 
         let updatedMeal: LoggedMealEntry = {
           ...meal,
-          items: restoredItems,
-          mealTime: restoredMealTime || undefined,
+          ...restoredState,
           history: histRes.history,
           updatedAt: nowTime,
         };
@@ -3505,7 +3557,16 @@ async function handleDataPost(
                 ...t.logs,
                 [dateKey]: {
                   ...day,
-                  meals: { ...(day.meals || {}), [mealSlotId]: { ...meal, history: sameAsLast ? meal.history : prependHistoryEvent(meal.history, ev) } },
+                  meals: { ...(day.meals || {}), [mealSlotId]: sameAsLast
+                      ? meal
+                      : withConflictEvent(meal, ev, {
+                          photoUrls: filterTraineePhotoUrls(
+                            resolveMealPhotos(rawMeal),
+                            new Set([...resolveMealPhotos(meal), ...Object.values(meal.photoStore || {})])
+                          ),
+                          photoNote: rawMeal.photoNote,
+                        }),
+                  },
                 },
               },
               ...(idemScopeKey
@@ -3574,7 +3635,7 @@ async function handleDataPost(
             });
             return {
               ...u,
-              logs: { ...u.logs, [dateKey]: { ...day, meals: { ...day.meals, [mealSlotId]: { ...m, history: prependHistoryEvent(m.history, ev) } } } },
+              logs: { ...u.logs, [dateKey]: { ...day, meals: { ...day.meals, [mealSlotId]: withConflictEvent(m, ev, { photoUrls: resolveMealPhotos(overriddenMeal), photoNote: overriddenMeal.photoNote }) } } },
             };
           };
           const curDay: DailyLog = t.logs?.[dateKey] || {
