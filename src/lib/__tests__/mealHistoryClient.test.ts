@@ -6,7 +6,7 @@ import { historyDayTitle, historyTime, israelDayKey } from '@/lib/historyTime';
 import { decideStaleMeal } from '@/lib/staleLogsGuard';
 import { mealRollbackResult } from '@/lib/mealHistoryMerge';
 import { liteMealHistory } from '@/lib/mealHistoryLite';
-import { doesMealMatchHistorySnapshot } from '@/lib/mealHistory';
+import { appendMealHistoryEntry, doesMealMatchHistorySnapshot, historySummaryText, splitVersionItems } from '@/lib/mealHistory';
 
 const ev = (id: string, minute: number, extra: Partial<MealHistoryEntry> = {}): MealHistoryEntry => ({
   id,
@@ -104,5 +104,42 @@ describe('undo of a rollback', () => {
     assert.deepEqual(mealRollbackResult([head, ...older]), { rollback: { id: 'rb', undoEntryId: 'was' } });
     assert.deepEqual(mealRollbackResult([head]), {});
     assert.deepEqual(mealRollbackResult(older), {});
+  });
+});
+
+describe('meal time in the history line', () => {
+  const save = (prev: string | undefined, next: string | undefined, items = [food('a')]) =>
+    appendMealHistoryEntry({ mealSlotId: 'm', updatedAt: '', items: [food('a')], mealTime: prev } as LoggedMealEntry, items, {
+      kind: 'manual_edit', actorId: 't', actorName: 'T', actorRole: 'trainee', nextMealTime: next,
+    }).entry?.summary;
+  it('says only a real change, in words', () => {
+    assert.equal(save(undefined, '08:00', [food('a'), food('b')]), 'נוספו 1', 'the default time of the first save is no change');
+    assert.equal(save('08:00', '09:30', [food('a'), food('b')]), 'נוספו 1 · השעה שונתה מ-08:00 ל-09:30');
+    assert.equal(save('08:00', undefined), 'השעה חזרה לברירת המחדל');
+    assert.equal(save(undefined, '09:30'), 'נקבעה שעת הארוחה: 09:30');
+  });
+  it('old events lose the arrow when shown', () => {
+    assert.equal(historySummaryText({ summary: 'נוספו 2 · שעה ← 12:30' }), 'נוספו 2');
+    assert.equal(historySummaryText({ summary: 'שעה ← 12:30' }), 'נקבעה שעת הארוחה: 12:30');
+    assert.equal(historySummaryText({ summary: 'שעה ← ברירת מחדל' }), 'השעה חזרה לברירת המחדל');
+    assert.equal(historySummaryText({ summary: 'הוסרה תמונה · התיאור השתנה' }), 'הוסרה תמונה · התיאור השתנה');
+  });
+});
+
+describe('splitVersionItems: what the change lines do not show', () => {
+  const [a, b, c] = [food('a'), food('b'), food('c')];
+  const older = ev('o', 1, { itemsSnapshot: [a, b] });
+  const ids = (x: ReturnType<typeof splitVersionItems>) => [x.unchanged.map((i) => i.id).join(), x.other.map((i) => i.id).join()];
+  it('hides only items that are really the same', () => {
+    const added = { itemId: 'c', name: 'c', changeKind: 'added' as const, summary: '' };
+    assert.deepEqual(ids(splitVersionItems(ev('n', 2, { itemsSnapshot: [a, b, c], itemChanges: [added] }), older)), ['a,b', '']);
+    assert.deepEqual(ids(splitVersionItems(ev('n', 2, { itemsSnapshot: [a, b], kind: 'details_edit' }), older)), ['a,b', '']);
+    const other = { ...(b as object), grams: 300 } as never;
+    assert.deepEqual(ids(splitVersionItems(ev('n', 2, { itemsSnapshot: [a, other] }), older)), ['a', 'b'], 'differs but no line says so: stays visible');
+  });
+  it('nothing to compare with: everything is visible', () => {
+    assert.deepEqual(ids(splitVersionItems(ev('n', 2, { itemsSnapshot: [a, b], kind: 'baseline' }), older)), ['', 'a,b']);
+    assert.deepEqual(ids(splitVersionItems(ev('n', 2, { itemsSnapshot: [a, b], kind: 'conflict_discard' }), undefined)), ['', 'a,b']);
+    assert.deepEqual(ids(splitVersionItems(ev('n', 2, { itemsSnapshot: [a, b] }), undefined)), ['', 'a,b']);
   });
 });

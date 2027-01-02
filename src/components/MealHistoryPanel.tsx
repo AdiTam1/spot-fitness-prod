@@ -6,6 +6,7 @@ import { ImageLightbox } from './ui/ImageLightbox';
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
   Clock,
   History,
   Image as ImageIcon,
@@ -15,11 +16,12 @@ import {
 } from 'lucide-react';
 import type {
   AiFailedDraftSnapshot,
+  LoggedFoodItem,
   LoggedMealEntry,
   MealHistoryEntry,
   PhotoAngleKind,
 } from '@/types/nutrition';
-import { doesMealMatchHistorySnapshot, pickHistoryPhotoUrl, resolveMealPhotos } from '@/lib/mealHistory';
+import { doesMealMatchHistorySnapshot, historySummaryText, pickHistoryPhotoUrl, resolveMealPhotos, splitVersionItems } from '@/lib/mealHistory';
 import { historyDayTitle, historyTime, israelDayKey } from '@/lib/historyTime';
 import { isMealStateSnapshot } from '@/lib/mealHistoryMerge';
 import { sanitizeAiScanExplanation } from '@/lib/aiExplanation';
@@ -97,7 +99,28 @@ export function versionPhotos(
     .filter((x) => x.url);
 }
 
-/** "What the meal was": everything the version holds, read from the already loaded history. */
+const componentsText = (it: LoggedFoodItem | undefined): string =>
+  (it?.components || []).map((c) => `${cleanDisplayText(c.name)} ${Math.round(c.grams || 0)} גרם`).join(', ');
+
+function VersionItemList({ items }: { items: LoggedFoodItem[] }) {
+  return (
+    <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 5 }}>
+      {items.map((it, i) => (
+        <li key={`${it.id}-${i}`}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+            <span style={{ fontWeight: 700, color: 'var(--text)', minWidth: 0 }}>{cleanDisplayText(it.name)}</span>
+            <span className="num-mono" style={{ color: 'var(--text-2)', flexShrink: 0 }}>
+              {Math.round(it.grams || 0)} גרם · {Math.round(it.macros?.calories || 0)} קק״ל
+            </span>
+          </div>
+          {componentsText(it) && <div style={{ color: 'var(--text-3)' }}>{componentsText(it)}</div>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** The rest of the version, under its change lines. Everything the version holds, read from the already loaded history. */
 function MealVersionDetails({
   meal,
   ev,
@@ -111,9 +134,15 @@ function MealVersionDetails({
   isNewestVersion: boolean;
   onOpenPhotos: (images: { url: string; caption: string }[], index: number) => void;
 }) {
-  const items = ev.itemsSnapshot || [];
+  const [showUnchanged, setShowUnchanged] = useState(false);
+  const { unchanged, other } = splitVersionItems(ev, older);
+  const timeBefore = older?.mealTimeSnapshot;
+  const time = ev.mealTimeSnapshot;
   const photos = versionPhotos(meal, ev, older, isNewestVersion);
   const note = ev.photoNoteSnapshot ?? (isNewestVersion ? meal?.photoNote : undefined);
+  const showTime = Boolean(time || (time === '' && timeBefore));
+  const isEmpty = ev.itemsSnapshot?.length === 0;
+  if (!showTime && !isEmpty && !note && other.length + unchanged.length === 0 && photos?.length === 0) return null;
   const caption = (p: VersionPhoto) => (p.removed ? 'הוסרה בגרסה זו' : 'תמונה בגרסה זו');
   return (
     <div
@@ -130,31 +159,50 @@ function MealVersionDetails({
         border: '1px solid var(--line)',
       }}
     >
-      {ev.mealTimeSnapshot ? (
+      {showTime ? (
         <div style={{ color: 'var(--text-2)' }}>
-          <strong style={{ color: 'var(--text)' }}>שעת הארוחה:</strong> <bdi className="num-mono">{ev.mealTimeSnapshot}</bdi>
+          <strong style={{ color: 'var(--text)' }}>שעת הארוחה:</strong> <bdi className="num-mono">{time || 'ברירת מחדל'}</bdi>
+          {timeBefore && timeBefore !== time ? (
+            <span style={{ color: 'var(--text-3)' }}>
+              {' '}
+              (קודם: <bdi className="num-mono">{timeBefore}</bdi>)
+            </span>
+          ) : null}
         </div>
       ) : null}
-      {items.length === 0 ? (
-        <div style={{ color: 'var(--text-2)' }}>לא היו פריטים בארוחה</div>
-      ) : (
-        <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 5 }}>
-          {items.map((it, i) => (
-            <li key={`${it.id}-${i}`}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                <span style={{ fontWeight: 700, color: 'var(--text)', minWidth: 0 }}>{cleanDisplayText(it.name)}</span>
-                <span className="num-mono" style={{ color: 'var(--text-2)', flexShrink: 0 }}>
-                  {Math.round(it.grams || 0)} גרם · {Math.round(it.macros?.calories || 0)} קק״ל
-                </span>
-              </div>
-              {(it.components || []).length > 0 && (
-                <div style={{ color: 'var(--text-3)' }}>
-                  {it.components!.map((c) => `${cleanDisplayText(c.name)} ${Math.round(c.grams || 0)} גרם`).join(', ')}
-                </div>
-              )}
-            </li>
-          ))}
-        </ul>
+      {isEmpty && <div style={{ color: 'var(--text-2)' }}>אין פריטים בארוחה</div>}
+      {other.length > 0 && <VersionItemList items={other} />}
+      {unchanged.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+          <button
+            type="button"
+            aria-expanded={showUnchanged}
+            onClick={() => setShowUnchanged((v) => !v)}
+            style={{
+              width: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              minHeight: 34,
+              padding: '6px 10px',
+              borderRadius: 12,
+              background: 'var(--card)',
+              border: '1px solid var(--line)',
+              color: 'var(--text-2)',
+              fontSize: 12,
+              fontWeight: 600,
+              fontFamily: 'inherit',
+              cursor: 'pointer',
+            }}
+          >
+            <span>פריטים שלא השתנו ({unchanged.length})</span>
+            <ChevronDown
+              size={14}
+              style={{ transform: showUnchanged ? 'rotate(180deg)' : 'none', transition: 'transform 0.18s ease' }}
+            />
+          </button>
+          {showUnchanged && <VersionItemList items={unchanged} />}
+        </div>
       )}
       {note ? (
         <div style={{ color: 'var(--text-2)' }}>
@@ -332,6 +380,7 @@ export function MealHistoryPanel({
           })
           .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
+        const itemComponents = (id: string) => componentsText(ev.itemsSnapshot?.find((it) => it.id === id));
         const sentPhotos = ev.aiDetail?.photos?.length || 0;
 
         return (
@@ -470,7 +519,7 @@ export function MealHistoryPanel({
             </div>
 
             <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text)', lineHeight: 1.4 }}>
-              {cleanDisplayText(ev.summary)}
+              {cleanDisplayText(historySummaryText(ev))}
             </div>
 
             {/* פירוט מה שנשלח ל-AI */}
@@ -687,6 +736,9 @@ export function MealHistoryPanel({
                             {' '}
                             (קודם: {ch.prevSummary})
                           </span>
+                        )}
+                        {ch.changeKind !== 'removed' && itemComponents(ch.itemId) && (
+                          <span style={{ display: 'block', color: 'var(--text-3)' }}>{itemComponents(ch.itemId)}</span>
                         )}
                       </span>
 

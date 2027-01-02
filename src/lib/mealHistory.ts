@@ -232,6 +232,34 @@ function itemContentSignature(item: LoggedFoodItem): string {
   ].join('::');
 }
 
+const TIME_CLEARED_TEXT = 'השעה חזרה לברירת המחדל';
+
+/** The line of an event as shown. Events stored before 2027-01 say "שעה ← 12:30" also when nobody changed the time. */
+export function historySummaryText(ev: Pick<MealHistoryEntry, 'summary'>): string {
+  const parts = String(ev.summary || '').split(' · ');
+  const rest = parts.filter((p) => !p.startsWith('שעה ← '));
+  if (rest.length === parts.length || rest.length > 0) return rest.join(' · ');
+  const time = parts[0].slice('שעה ← '.length);
+  return time === 'ברירת מחדל' ? TIME_CLEARED_TEXT : `נקבעה שעת הארוחה: ${time}`;
+}
+
+/**
+ * The items of a version that its change lines do not already show. `unchanged` = the same as in the version before;
+ * `other` = there is nothing to compare with, or the item differs although no change line says so.
+ */
+export function splitVersionItems(
+  ev: MealHistoryEntry,
+  older: MealHistoryEntry | undefined
+): { unchanged: LoggedFoodItem[]; other: LoggedFoodItem[] } {
+  const listed = new Set((ev.itemChanges || []).filter((c) => c.changeKind !== 'removed').map((c) => c.itemId));
+  const rest = (ev.itemsSnapshot || []).filter((it) => !listed.has(it.id));
+  const comparable = ev.kind !== 'baseline' && ev.kind !== 'conflict_override' && ev.kind !== 'conflict_discard';
+  if (!comparable || (!older?.itemsSnapshot && !ev.itemChanges?.length)) return { unchanged: [], other: rest };
+  const before = older?.itemsSnapshot && new Map(older.itemsSnapshot.map((it) => [it.id, itemContentSignature(it)]));
+  const same = (it: LoggedFoodItem) => !before || before.get(it.id) === itemContentSignature(it);
+  return { unchanged: rest.filter(same), other: rest.filter((it) => !same(it)) };
+}
+
 export function computeMealItemChanges(
   prevItems: LoggedFoodItem[],
   nextItems: LoggedFoodItem[]
@@ -439,7 +467,14 @@ export function appendMealHistoryEntry(
     if (addedNotDish > 0) parts.push(`נוספו ${addedNotDish}`);
     if (updatedCount > 0) parts.push(`עודכנו ${updatedCount}`);
     if (removedCount > 0) parts.push(`הוסרו ${removedCount}`);
-    if (mealTimeChanged) parts.push(`שעה ← ${params.nextMealTime || 'ברירת מחדל'}`);
+    if (mealTimeChanged) {
+      const before = params.prevMealTime ?? prevMeal?.mealTime;
+      const after = params.nextMealTime;
+      if (before && after) parts.push(`השעה שונתה מ-${before} ל-${after}`);
+      else if (before) parts.push(TIME_CLEARED_TEXT);
+      // no time before: the app fills in the slot's default on the first save, which nobody "changed"
+      else if (parts.length === 0) parts.push(`נקבעה שעת הארוחה: ${after}`);
+    }
     autoSummary =
       parts.length > 0
         ? parts.join(' · ')

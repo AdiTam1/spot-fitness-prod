@@ -107,7 +107,7 @@ Conflict events: `buildConflictHistoryEvent` gets the photos and description of 
 
 ### Seeing what was
 
-**Changed by the owner (2027-01-02): always open, no "מה היה בארוחה" button.** Original text: In `MealHistoryPanel`, each version event gets "מה היה בארוחה": the full food list with grams and calories, meal time, description and photos, from the already loaded full history (no extra request). Photos load only when this is opened. Compared with the previous version, a removed photo is marked "הוסרה".
+**Changed by the owner (2027-01-02): always open, no "מה היה בארוחה" button.** Items equal to the version before are folded under "פריטים שלא השתנו (N)" (`splitVersionItems`); changed ones are only in the change lines. The meal time is plain text, with "(קודם: …)" only on a real change; the default time of a first save is not reported as a change, and the arrow of old events is removed when shown (`historySummaryText`). Original text: In `MealHistoryPanel`, each version event gets "מה היה בארוחה": the full food list with grams and calories, meal time, description and photos, from the already loaded full history (no extra request). Photos load only when this is opened. Compared with the previous version, a removed photo is marked "הוסרה".
 An event with photo metas whose URL cannot be resolved shows "התמונה כבר לא שמורה".
 
 ### Files are safe
