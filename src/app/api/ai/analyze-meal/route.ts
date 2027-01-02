@@ -93,6 +93,7 @@ import {
   applyCoachDiffToMeal,
   buildCompactMealTimelineForAi,
   computeShortPhotoHash,
+  keepPhotoMetas,
   mergeMealPhotoStore,
 } from '@/lib/mealHistory';
 import { recordAiConversationTrace } from '@/lib/aiTracing';
@@ -1718,11 +1719,10 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
             return cleanedExtras.length > 0 ? cleanedExtras : undefined;
           })(),
           photoDataUrl: sanitizedPhotos[0] || existingMeal.photoDataUrl,
-          photoDataUrls: mergedPhotos.length > 0 ? mergedPhotos : undefined,
-          photoMetas:
-            photoStoreRes.metas.length > 0
-              ? photoStoreRes.metas
-              : existingMeal.photoMetas,
+          // an explicit empty list stays: without it the photos that left this meal come back from photoStore
+          photoDataUrls: mergedPhotos.length > 0 ? mergedPhotos : existingMeal.photoDataUrls,
+          // earlier photos keep their "nutrition label" mark when this scan is about other photos
+          photoMetas: keepPhotoMetas(existingMeal.photoMetas, photoStoreRes.metas),
           photoStore:
             Object.keys(photoStoreRes.photoStore).length > 0
               ? photoStoreRes.photoStore

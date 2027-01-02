@@ -166,15 +166,21 @@ import { PotPortionModal } from './PotPortionModal';
 import {
   PASTE_ERROR_HE,
   buildMealMove,
+  clipAfterCut,
   clipboardText,
   clipboardTitle,
   collectClipboardEntries,
   dishPasteError,
   duplicateSelected,
+  extrasText,
   isMove,
   needsPlateWeight,
   pasteIntoDishes,
   pasteIntoMeal,
+  pasteNote,
+  pastePhotos,
+  photoOnlyPasteError,
+  photosLeftText,
   presetFromClipboard,
   sameMeal,
   selectedDishTargets,
@@ -232,7 +238,8 @@ import {
   handlePossibleAuthRejection,
   useSpotUnsavedEditing,
 } from '@/lib/webVersionGuard';
-import { adoptServerMealState, resolveMealPhotos } from '@/lib/mealHistory';
+import { adoptServerMealState, photoLabelsOf, resolveMealPhotos, type PhotoLabel } from '@/lib/mealHistory';
+import { goesAlong } from '@/lib/mealUploads';
 import {
   getClientRuntimeContext,
   trackClientEvent,
@@ -427,7 +434,8 @@ interface AddMealDrawerProps {
     photoNote?: string,
     photoDataUrls?: string[],
     mealTime?: string,
-    aiSuggestedExtras?: LoggedFoodItem[]
+    aiSuggestedExtras?: LoggedFoodItem[],
+    photoLabels?: PhotoLabel[]
   ) => void | Promise<void>;
   /** takes cut food out of its source meal, once this meal was saved */
   onCompleteMealMove?: CompleteMealMoveFn;
@@ -1282,6 +1290,14 @@ export function AddMealDrawer({
   // Editing of what is already saved on the meal: photos the user removed, and the free-text description.
   // `null` = description untouched (the saved/typed note is kept); a string (even '') = the user's explicit value.
   const [removedPhotoUrls, setRemovedPhotoUrls] = useState<string[]>([]);
+  /** Photos pasted from another meal into this draft. */
+  const [pastedPhotoUrls, setPastedPhotoUrls] = useState<string[]>([]);
+  const [pastedLabels, setPastedLabels] = useState<PhotoLabel[]>([]);
+  /** Photos the user picked in selection mode; `null` = they did not touch the photos, so the app picks (see below). */
+  const [photoPick, setPhotoPick] = useState<Set<string> | null>(null);
+  useEffect(() => {
+    if (!selectionMode) setPhotoPick(null);
+  }, [selectionMode]);
   const [mealDescription, setMealDescription] = useState<string | null>(null);
   const [descriptionEditorOpen, setDescriptionEditorOpen] = useState(false);
   const [heroLightboxOpen, setHeroLightboxOpen] = useState(false);
@@ -1556,6 +1572,8 @@ export function AddMealDrawer({
         setPhotoDataUrl(entryPhotos[0] || existingEntry?.photoDataUrl);
         setPhotoItems([]);
         setRemovedPhotoUrls([]);
+        setPastedPhotoUrls([]);
+        setPastedLabels([]);
         setMealDescription(null);
         setDescriptionEditorOpen(false);
         setPhotoSizeKB(null);
@@ -3287,7 +3305,8 @@ export function AddMealDrawer({
           ...photoItems.map((im) => im.dataUrl),
           ...(photoDataUrl && !photoDataUrl.endsWith(',DEMO') ? [photoDataUrl] : []),
           ...resolveMealPhotos(existingEntry),
-        ].filter(Boolean)
+          ...pastedPhotoUrls,
+        ].filter((u) => Boolean(u) && !removedPhotoUrls.includes(u))
       )
     );
     const remainingSlots = Math.max(0, 8 - existingPhotos.length);
@@ -3953,8 +3972,9 @@ export function AddMealDrawer({
   };
 
   const handleDeleteSelected = () => {
-    if (selectedIds.size === 0) return;
+    if (deleteCount === 0) return;
     setItems((prev) => removeSelectedFromItems(prev, selectedIds));
+    photoPick?.forEach(removeMealPhoto);
     setSelectedIds(new Set());
     setSelectionMode(false);
     notifications.show({
@@ -4008,7 +4028,7 @@ export function AddMealDrawer({
     [clip, cutHere]
   );
   /** Cuts from OTHER meals pasted into this draft: their source is emptied only after this meal is saved. */
-  const pendingCutsRef = useRef<Array<{ cut: MealClipboard; asCopy: MealClipboard; pastedIds: string[][]; items: LoggedFoodItem[] }>>([]);
+  const pendingCutsRef = useRef<Array<{ cut: MealClipboard; asCopy: MealClipboard | null; pastedIds: string[][]; items: LoggedFoodItem[] }>>([]);
   /** The last clipboard change of this draft; its "בטל" is offered only while the draft is exactly as it left it. */
   const draftUndoRef = useRef<{ toastId: string; after: LoggedFoodItem[] } | null>(null);
 
@@ -4024,7 +4044,8 @@ export function AddMealDrawer({
     () => () => {
       const last = pendingCutsRef.current.at(-1);
       pendingCutsRef.current = [];
-      if (last && getFoodClipboard() === last.asCopy) setFoodClipboard(last.cut);
+      // null (only photos were cut) also means "another user signed in", so nothing is given back then
+      if (last?.asCopy && getFoodClipboard() === last.asCopy) setFoodClipboard(last.cut);
     },
     [opened, mealSlot?.id, selectedDate, traineeId]
   );
@@ -4056,16 +4077,28 @@ export function AddMealDrawer({
     setSelectedIds(new Set());
   };
 
-  const handleTakeToClipboard = (mode: 'copy' | 'cut', ids: Set<string>) => {
+  const handleTakeToClipboard = (mode: 'copy' | 'cut', ids: Set<string>, photoUrls?: Set<string>) => {
     const entries = collectClipboardEntries(resolveItemsWithDrafts(), ids);
-    if (entries.length === 0) return;
-    const title = clipboardTitle(entries);
-    setFoodClipboard({ mode, traineeId: here.traineeId, title, entries, source: here });
-    writeSystemClipboard(clipboardText(entries.map((e) => e.item)));
+    const along = alongWith(ids);
+    const wanted = photoUrls ?? new Set(photosUntouched ? along.photos : []);
+    const photos = allMealPhotos.filter((u) => wanted.has(u));
+    if (entries.length === 0 && photos.length === 0) return;
+    const title = clipboardTitle(entries, photos.length);
+    const taken: MealClipboard = {
+      mode,
+      traineeId: here.traineeId,
+      title,
+      entries,
+      ...(photos.length > 0 ? { photos, photoLabels: labelsOfPhotos(photos) } : {}),
+      ...(along.note ? { note: along.note } : {}),
+      source: here,
+    };
+    setFoodClipboard(taken);
+    if (entries.length > 0) writeSystemClipboard(clipboardText(entries.map((e) => e.item)));
     haptic('success');
     showClipboardToast(
       mode === 'cut' ? 'נגזר' : 'הועתק',
-      mode === 'cut' ? `"${title}" ממתין להדבקה.` : `"${title}" מוכן להדבקה.`
+      mode === 'cut' ? `"${title}"${extrasText(taken)} ממתין להדבקה.` : `"${title}"${extrasText(taken)} מוכן להדבקה.`
     );
   };
 
@@ -4091,12 +4124,34 @@ export function AddMealDrawer({
       return false;
     }
     const moving = isMove(clip, here.traineeId);
-    const asCopy: MealClipboard = clip.mode === 'cut' ? { ...clip, mode: 'copy' } : clip;
+    const pics = pastePhotos(allMealPhotos, clip, here.traineeId);
+    // `false`: a photo that is already here changes nothing in the draft, so there would be nothing to save
+    const photoError = photoOnlyPasteError(clip, pics, false);
+    if (photoError) {
+      notifications.show({ title: 'לא הודבק', message: PASTE_ERROR_HE[photoError], color: 'orange' });
+      return false;
+    }
+    // back in the meal it came from, the description is already there (maybe edited since)
+    const note = pasteNote(currentDescription, sameMeal(clip.source, here) ? { ...clip, note: undefined } : clip, here.traineeId);
+    const descriptionBefore = mealDescription;
+    const asCopy = clip.mode === 'cut' ? clipAfterCut(clip) : clip;
     const pending = moving && !cutHere && onCompleteMealMove ? { cut: clip, asCopy, pastedIds: res.pastedIds, items: res.items } : null;
     if (pending) pendingCutsRef.current.push(pending);
     if (asCopy !== clip) setFoodClipboard(asCopy); // a cut is pasted once; from here on it is a copy
     haptic('success');
-    applyDraftChange(res.items, { title: moving ? 'הועבר' : 'הודבק', message, undoLabel: 'בטל את ההדבקה' }, () => {
+    // a photo that was removed from this draft and is pasted again is simply back
+    const wereRemoved = pics.added.filter((u) => removedPhotoUrls.includes(u));
+    if (pics.added.length > 0) {
+      setPastedPhotoUrls((prev) => [...prev, ...pics.added.filter((u) => !prev.includes(u))]);
+      setRemovedPhotoUrls((prev) => prev.filter((u) => !pics.added.includes(u)));
+      setPastedLabels((prev) => [...(clip.photoLabels || []), ...prev]);
+    }
+    const noteAdded = note.note !== currentDescription;
+    if (noteAdded) setMealDescription(note.note);
+    applyDraftChange(res.items, { title: moving ? 'הועבר' : 'הודבק', message: `${message}${photosLeftText(pics, note)}`, undoLabel: 'בטל את ההדבקה' }, () => {
+      setPastedPhotoUrls((prev) => prev.filter((u) => !pics.added.includes(u)));
+      setRemovedPhotoUrls((prev) => [...prev, ...wereRemoved.filter((u) => !prev.includes(u))]);
+      if (noteAdded) setMealDescription((prev) => (prev === note.note ? descriptionBefore : prev));
       if (pending) pendingCutsRef.current = pendingCutsRef.current.filter((p) => p !== pending);
       if (asCopy !== clip && getFoodClipboard() === asCopy) setFoodClipboard(clip);
     });
@@ -4331,11 +4386,12 @@ export function AddMealDrawer({
       ...photoItems.map((im) => im.dataUrl),
       ...(photoDataUrl && !photoDataUrl.endsWith(',DEMO') ? [photoDataUrl] : []),
       ...initialEntryPhotos,
+      ...pastedPhotoUrls,
     ];
     return merged
       .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx && !removedPhotoUrls.includes(u))
       .slice(0, 8);
-  }, [photoItems, photoDataUrl, initialEntryPhotos, removedPhotoUrls]);
+  }, [photoItems, photoDataUrl, initialEntryPhotos, pastedPhotoUrls, removedPhotoUrls]);
 
   const removeMealPhoto = (url: string) => {
     setPhotoItems((prev) => prev.filter((im) => im.dataUrl !== url));
@@ -4346,6 +4402,18 @@ export function AddMealDrawer({
   /** The description that will be saved: an explicit edit wins (including clearing it), otherwise the old rule. */
   const currentDescription =
     mealDescription !== null ? mealDescription : photoNote.trim() ? photoNote : existingEntry?.photoNote || '';
+
+  /** The photos and description that belong to this food (all the food of their upload is in it). */
+  const alongWith = (ids: ReadonlySet<string>) =>
+    goesAlong(historyEntry, { items, photos: allMealPhotos, note: currentDescription }, ids);
+  // Photos follow the picked food by themselves only while the user left the photos of this meal alone.
+  const photosUntouched =
+    allMealPhotos.length === initialEntryPhotos.length && allMealPhotos.every((u, i) => u === initialEntryPhotos[i]);
+  const selectedPhotoUrls: ReadonlySet<string> =
+    photoPick ?? new Set(selectionMode && photosUntouched ? alongWith(selectedIds).photos : []);
+  const selectedCount = selectedIds.size + selectedPhotoUrls.size;
+  /** Deleting food never deletes a photo that only the app picked: it may be needed to analyse the meal again. */
+  const deleteCount = selectedIds.size + (photoPick?.size || 0);
 
   const hasPendingItemFieldEdits = useMemo(
     () =>
@@ -4434,7 +4502,7 @@ export function AddMealDrawer({
 
   // Unsaved edits other than the photos/note an AI job takes over. Decides whether the drawer may close itself.
   const hasNonInputEdits = useMemo(() => {
-    if (hasPendingItemFieldEdits) return true;
+    if (hasPendingItemFieldEdits || pastedPhotoUrls.length > 0) return true;
     const initialItems = existingEntry?.items || [];
     if (items.length !== initialItems.length) return true;
     for (let idx = 0; idx < items.length; idx++) {
@@ -4446,7 +4514,7 @@ export function AddMealDrawer({
     const baselineTime = normalizeHhMmTime(existingEntry?.mealTime || mealSlot?.timeHint || '') || '';
     const currentTime = normalizeHhMmTime(mealTime || mealSlot?.timeHint || '') || '';
     return currentTime !== baselineTime;
-  }, [existingEntry, items, mealDescription, hasPendingItemFieldEdits, mealTime, mealSlot?.timeHint]);
+  }, [existingEntry, items, mealDescription, hasPendingItemFieldEdits, pastedPhotoUrls, mealTime, mealSlot?.timeHint]);
 
   if (!mealSlot) return null;
 
@@ -4552,7 +4620,8 @@ export function AddMealDrawer({
         effectivePhotoNote,
         allMealPhotos.length > 0 ? allMealPhotos : undefined,
         mealTime || undefined,
-        remainingSuggestedExtras
+        remainingSuggestedExtras,
+        pastedLabels.filter((l) => pastedPhotoUrls.includes(l.dataUrl) && allMealPhotos.includes(l.dataUrl))
       );
       if (currentUserId && traineeId && selectedDate) {
         const nextLogged = addLoggedItemsToCache(currentUserId, traineeId, selectedDate, finalItems);
@@ -4607,9 +4676,9 @@ export function AddMealDrawer({
         onSaveMeal(
           mealSlot.id,
           existingEntry.items || [],
-          existingEntry.photoDataUrl,
+          initialEntryPhotos[0],
           existingEntry.photoNote,
-          existingEntry.photoDataUrls,
+          initialEntryPhotos,
           existingEntry.mealTime,
           nextExtras
         )
@@ -4674,15 +4743,13 @@ export function AddMealDrawer({
           card.angle === 'label' && card.labelProductName?.trim() ? card.labelProductName.trim() : undefined,
       };
     }
-    const store = existingEntry?.photoStore;
-    const metas = existingEntry?.photoMetas;
-    if (store && Array.isArray(metas)) {
-      const hash = Object.keys(store).find((h) => store[h] === url);
-      const meta = hash ? metas.find((m) => m.hash === hash) : undefined;
-      if (meta) return { angle: meta.angle || 'unset', labelProductName: meta.labelProductName };
-    }
-    return { angle: 'unset' };
+    return pastedLabels.find((l) => l.dataUrl === url) || photoLabelsOf(historyEntry, [url])[0] || { angle: 'unset' };
   };
+  const labelsOfPhotos = (urls: string[]): PhotoLabel[] =>
+    urls.flatMap((dataUrl) => {
+      const { angle, labelProductName } = resolveMealPhotoMeta(dataUrl);
+      return angle === 'unset' && !labelProductName ? [] : [{ dataUrl, angle, ...(labelProductName ? { labelProductName } : {}) }];
+    });
 
   /**
    * Context for an AI correction: which of the photos are new (added with this correction) and the angle / label
@@ -5811,7 +5878,7 @@ export function AddMealDrawer({
               <span>הדבק</span>
             </button>
           )}
-          {items.length > 0 && (
+          {(items.length > 0 || allMealPhotos.length > 0) && (
             <button
               type="button"
               onClick={() => {
@@ -5842,12 +5909,13 @@ export function AddMealDrawer({
               <span>{selectionMode ? 'סיים בחירה' : 'בחר'}</span>
             </button>
           )}
-          {selectionMode && items.length > 0 && (
+          {selectionMode && (
             <button
               type="button"
               onClick={() => {
-                if (selectedIds.size > 0) {
+                if (selectedCount > 0) {
                   setSelectedIds(new Set());
+                  setPhotoPick(null);
                 } else {
                   const all = new Set<string>();
                   for (const it of items) {
@@ -5855,6 +5923,7 @@ export function AddMealDrawer({
                     for (const c of it.components || []) all.add(c.id);
                   }
                   setSelectedIds(all);
+                  setPhotoPick(new Set(allMealPhotos));
                 }
               }}
               className="glass"
@@ -5868,7 +5937,7 @@ export function AddMealDrawer({
                 cursor: 'pointer',
               }}
             >
-              {selectedIds.size > 0 ? 'נקה' : 'בחר הכל'}
+              {selectedCount > 0 ? 'נקה' : 'בחר הכל'}
             </button>
           )}
           <button
@@ -5929,7 +5998,40 @@ export function AddMealDrawer({
       </div>
       {mealItemsPhotoPickerOpen &&
         renderPhotoSourceOptions(true, () => setMealItemsPhotoPickerOpen(false))}
-      {mealItemsPhotoPickerOpen && allMealPhotos.length > 0 && (
+      {selectionMode && allMealPhotos.length > 0 && (
+        <div role="group" aria-label="בחירת תמונות" style={{ display: 'flex', gap: 8, overflowX: 'auto', padding: '2px 0' }}>
+          {allMealPhotos.map((url, idx) => {
+            const picked = selectedPhotoUrls.has(url);
+            return (
+              <button
+                key={`${url.slice(0, 24)}-${idx}`}
+                type="button"
+                aria-label={`תמונה ${idx + 1}`}
+                aria-pressed={picked}
+                onClick={() => {
+                  const next = new Set(selectedPhotoUrls);
+                  if (!next.delete(url)) next.add(url);
+                  setPhotoPick(next);
+                }}
+                style={{ position: 'relative', flex: '0 0 auto', padding: 2, borderRadius: 14, border: `2px solid ${picked ? 'var(--accent)' : 'transparent'}`, background: 'transparent', cursor: 'pointer' }}
+              >
+                <ResilientImage
+                  src={url}
+                  alt=""
+                  style={{ width: 64, height: 64, objectFit: 'cover', borderRadius: 10, display: 'block', opacity: cutHere && clip?.photos?.includes(url) ? 0.5 : 1 }}
+                />
+                <span
+                  aria-hidden
+                  style={{ position: 'absolute', insetBlockStart: 6, insetInlineStart: 6, width: 22, height: 22, borderRadius: 999, border: '2px solid #fff', background: picked ? 'var(--accent)' : 'rgba(15, 17, 22, 0.45)', color: 'var(--on-accent)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                >
+                  {picked && <Check size={13} strokeWidth={3} />}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {mealItemsPhotoPickerOpen && !selectionMode && allMealPhotos.length > 0 && (
         <div style={{ display: 'flex', gap: 8, overflowX: 'auto', padding: '2px 0' }}>
           {allMealPhotos.map((url, idx) => (
             <div key={`${url.slice(0, 24)}-${idx}`} style={{ position: 'relative', flex: '0 0 auto' }}>
@@ -9662,6 +9764,20 @@ export function AddMealDrawer({
                     : `מרכיבי הארוחה הנוכחית (${items.length})`
                 )}
 
+                {cutHere && (
+                  <div role="status" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', borderRadius: 14, background: 'var(--bg-surface-2)', fontSize: 12.5, fontWeight: 600, color: 'var(--text-2)' }}>
+                    <Scissors size={14} style={{ flexShrink: 0 }} />
+                    <span style={{ flex: 1, minWidth: 0 }}>ממתין להדבקה: {clip!.title}</span>
+                    <button
+                      type="button"
+                      onClick={() => setFoodClipboard(null)}
+                      style={{ background: 'none', border: 0, padding: '4px 6px', font: 'inherit', fontWeight: 700, color: 'var(--text)', cursor: 'pointer', flexShrink: 0 }}
+                    >
+                      בטל גזירה
+                    </button>
+                  </div>
+                )}
+
                 {learnedRuleHint && (
                   <div
                     style={{
@@ -9974,19 +10090,6 @@ export function AddMealDrawer({
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 0, overflowX: 'clip' }}>
-                    {cutHere && (
-                      <div role="status" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', marginBottom: 8, borderRadius: 14, background: 'var(--bg-surface-2)', fontSize: 12.5, fontWeight: 600, color: 'var(--text-2)' }}>
-                        <Scissors size={14} style={{ flexShrink: 0 }} />
-                        <span style={{ flex: 1, minWidth: 0 }}>ממתין להדבקה: {clip!.title}</span>
-                        <button
-                          type="button"
-                          onClick={() => setFoodClipboard(null)}
-                          style={{ background: 'none', border: 0, padding: '4px 6px', font: 'inherit', fontWeight: 700, color: 'var(--text)', cursor: 'pointer', flexShrink: 0 }}
-                        >
-                          בטל גזירה
-                        </button>
-                      </div>
-                    )}
                     {items.map((item) => (
                       <CompositeDishRow
                         key={item.id}
@@ -10446,13 +10549,14 @@ export function AddMealDrawer({
                 <div role="group" aria-label="העתקה והדבקה של הנבחרים" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6, width: '100%' }}>
                   {(
                     [
-                      { id: 'copy', label: 'העתק', icon: <Copy size={15} />, run: () => handleTakeToClipboard('copy', selectedIds) },
-                      { id: 'cut', label: 'גזור', icon: <Scissors size={15} />, run: () => handleTakeToClipboard('cut', selectedIds) },
+                      { id: 'copy', label: 'העתק', icon: <Copy size={15} />, run: () => handleTakeToClipboard('copy', selectedIds, new Set(selectedPhotoUrls)) },
+                      { id: 'cut', label: 'גזור', icon: <Scissors size={15} />, run: () => handleTakeToClipboard('cut', selectedIds, new Set(selectedPhotoUrls)) },
                       { id: 'duplicate', label: 'שכפל', icon: <CopyPlus size={15} />, run: () => handleDuplicate(selectedIds) },
                       { id: 'paste', label: 'הדבק', icon: <ClipboardPaste size={15} />, run: handlePasteIntoSelection },
                     ] as const
                   ).map((a) => {
-                    const off = selectedIds.size === 0 || (a.id === 'paste' && !clip);
+                    const count = a.id === 'copy' || a.id === 'cut' ? selectedCount : selectedIds.size;
+                    const off = count === 0 || (a.id === 'paste' && !clip);
                     return (
                       <button
                         key={a.id}
@@ -10473,7 +10577,7 @@ export function AddMealDrawer({
                 </div>
                 <button
                   type="button"
-                  disabled={selectedIds.size === 0}
+                  disabled={deleteCount === 0}
                   onClick={handleDeleteSelected}
                   className="glass"
                   style={{
@@ -10482,15 +10586,15 @@ export function AddMealDrawer({
                     borderRadius: 999,
                     fontSize: 13.5,
                     fontWeight: 700,
-                    color: selectedIds.size > 0 ? 'var(--danger-text)' : 'var(--text-3)',
+                    color: deleteCount > 0 ? 'var(--danger-text)' : 'var(--text-3)',
                     display: 'inline-flex',
                     alignItems: 'center',
                     gap: 5,
-                    cursor: selectedIds.size > 0 ? 'pointer' : 'not-allowed',
+                    cursor: deleteCount > 0 ? 'pointer' : 'not-allowed',
                   }}
                 >
                   <Trash2 size={15} />
-                  <span>מחק ({selectedIds.size})</span>
+                  <span>מחק ({deleteCount})</span>
                 </button>
                 {onSavedMealAction && (
                   <button

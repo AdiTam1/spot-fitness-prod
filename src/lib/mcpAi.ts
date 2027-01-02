@@ -27,7 +27,7 @@ import {
 import { imageViewUrl, loadStoredImage, ownImagePath } from '@/lib/mcpMedia';
 import { checkAgentCall } from '@/lib/mcpGuard';
 import { acknowledgeCoachEdits, coachEditGate } from '@/lib/mcpCoachEdits';
-import { mergeMealPhotoStore, resolveMealPhotos } from '@/lib/mealHistory';
+import { keepPhotoMetas, mergeMealPhotoStore, resolveMealPhotos } from '@/lib/mealHistory';
 import { searchFoodForAgent } from '@/lib/mcpDiary';
 import { consumeRoleRateLimit, refundRoleRateLimit } from '@/lib/roleRateLimit';
 import { cleanGeminiKey, callGeminiJson, GEMINI_VISION_MODELS } from '@/lib/geminiClient';
@@ -778,7 +778,7 @@ export async function commitAiAnalysisForAgent(traineeId: string, input: CommitI
               // The history entry itself only keeps the hashes (no image data, no URLs).
               const store = mergeMealPhotoStore(existing?.photoStore, plan.attachedPaths.map((p) => ({ dataUrl: imageViewUrl(p) })));
               photoMetasForHistory = store.metas;
-              photoFields = { photoDataUrls: plan.urls, photoDataUrl: plan.urls[0], photoStore: store.photoStore, photoMetas: store.metas };
+              photoFields = { photoDataUrls: plan.urls, photoDataUrl: plan.urls[0], photoStore: store.photoStore, photoMetas: keepPhotoMetas(existing?.photoMetas, store.metas) };
               const handed = new Set(plan.attachedPaths);
               agentUploads = (t.agentUploads || []).filter((e) => !handed.has(e.path));
             }
