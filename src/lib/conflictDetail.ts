@@ -1,5 +1,6 @@
 import type { LoggedFoodItem, LoggedMealEntry, MealHistoryEntry } from '@/types/nutrition';
 import { computeMealItemChanges } from './mealHistory';
+import { NON_CONTENT_KINDS } from './mealHistoryMerge';
 
 /**
  * Compact, display-only view of a meal for the conflict dialog. It travels in the 412 answer (only on a
@@ -72,7 +73,6 @@ export interface ConflictDialogDetail {
 const MAX_ITEMS = 60;
 const MAX_EVENTS = 8;
 const MAX_CHANGES = 14;
-const NON_CONTENT = new Set(['ai_failed', 'conflict_discard']);
 const n = (v: unknown): number => (Number.isFinite(Number(v)) ? Number(v) : 0);
 
 export function toLiteItems(items: LoggedFoodItem[] | undefined): ConflictItemLite[] {
@@ -132,7 +132,7 @@ export function buildServerConflictDetail(
 ): ConflictServerDetail {
   const seen = new Set((Array.isArray(clientHistory) ? clientHistory : []).map((e) => e?.id));
   const events = (stored?.history || [])
-    .filter((e) => e && !seen.has(e.id) && !NON_CONTENT.has(e.kind))
+    .filter((e) => e && !seen.has(e.id) && !NON_CONTENT_KINDS.has(e.kind))
     .filter((e) =>
       viewer === 'trainee'
         ? e.actorRole !== 'trainee'

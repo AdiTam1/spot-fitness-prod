@@ -5,9 +5,10 @@ import { setFoodClipboard } from '@/lib/foodClipboard';
 import { noteAfterMove, refsPresentInTarget, removeCutSources, removeMovedPhotos, type MealMove, type MealMoveOutcome } from '@/lib/mealClipboard';
 import { notifyAiCompleteness } from '@/lib/aiCompleteness';
 import { clearStepsHistoryCache } from '@/lib/stepsHistoryClient';
+import { clearMealHistoryCache, mealHistoryCacheKey, putFullMealHistory } from '@/lib/mealHistoryCache';
 import { applyWeighIn } from '@/lib/weightHistory';
 import { readDayStepsState, writeDayStepsState } from '@/lib/stepsOverride';
-import { conflictBasesForSave } from '@/lib/mealHistoryMerge';
+import { conflictBasesForSave, mealRollbackResult, type MealRollbackResult } from '@/lib/mealHistoryMerge';
 import { getClientDeviceId } from '@/lib/clientDeviceId';
 import { buildDayBase, buildFullSaveBases } from '@/lib/staleMerge';
 import { requestDecision } from '@/lib/decisionPrompt';
@@ -2870,6 +2871,7 @@ export default function HomePage() {
     setDeadLetterOutboxCount(0);
     void clearOfflineOutbox();
     clearStepsHistoryCache();
+    clearMealHistoryCache();
     clearLoggedFoodsCache();
     try {
       await Promise.all([
@@ -5365,6 +5367,8 @@ export default function HomePage() {
   } | null): boolean => {
     if (!json?.meal || !json.traineeId || !json.date || !json.mealSlotId) return false;
     const { traineeId, date, mealSlotId, meal } = json as Required<Pick<typeof json, 'traineeId' | 'date' | 'mealSlotId'>> & { meal: LoggedMealEntry };
+    // the answer carries the full history: the next sync brings a lite one and nothing has to be downloaded again
+    if (Array.isArray(meal.history)) putFullMealHistory(mealHistoryCacheKey(traineeId, date, mealSlotId), meal.history);
     const patch = (list: TraineeProfile[]): TraineeProfile[] =>
       list.map((t) => {
         if (t.id !== traineeId) return t;
@@ -5398,9 +5402,13 @@ export default function HomePage() {
       ...params,
     });
     if (res && res.status === 409) {
-      // ITEM_ALREADY_IN_MEAL: the item was grouped into a dish, not deleted; the server dropped the stale notice.
+      // ITEM_ALREADY_IN_MEAL: restored already, or grouped into a dish; the server dropped the stale notice.
       const json = await res.clone().json().catch(() => null);
       if (json?.meal) applyServerMeal(json);
+      if (json?.code === 'ITEM_ALREADY_IN_MEAL') {
+        notifications.show({ title: 'אין מה לשחזר', message: json.error || 'הפריט כבר בארוחה', color: 'blue', autoClose: 6000 });
+        return {};
+      }
     }
     if (!res || !res.ok) {
       const errMsg = await extractApiError(res, 'שגיאה בשחזור הפריט שנמחק');
@@ -5422,7 +5430,7 @@ export default function HomePage() {
     date: string;
     mealSlotId: string;
     historyEntryId: string;
-  }): Promise<{ error?: string }> => {
+  }): Promise<MealRollbackResult> => {
     const res = await postDataAction({
       action: 'rollback-meal-history',
       ...params,
@@ -5439,7 +5447,7 @@ export default function HomePage() {
     }
     const json = await res.json().catch(() => null);
     if (!applyServerMeal(json)) await forceRollbackRefresh();
-    return {};
+    return mealRollbackResult(json?.meal?.history);
   };
 
   const handleUpdateMealTime = async (

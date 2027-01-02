@@ -1,3 +1,4 @@
+import { historyTime } from '@/lib/historyTime';
 import type { AiScanExplanation, LoggedFoodItem, MealHistoryEntry } from '@/types/nutrition';
 
 /**
@@ -70,7 +71,7 @@ export function listMealAiExplanations(history: MealHistoryEntry[] | undefined):
       entryId: h.id,
       ...(h.aiDetail?.jobId ? { jobId: h.aiDetail.jobId } : {}),
       timestamp: h.timestamp,
-      timeLabel: h.timeLabel,
+      timeLabel: historyTime(h),
       mode: h.aiDetail!.mode,
       explanation,
     });

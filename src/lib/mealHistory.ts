@@ -1,4 +1,5 @@
-import { mergeHistoryLists } from '@/lib/mealHistoryMerge';
+import { MAX_MEAL_HISTORY_ENTRIES_MERGED, mergeHistoryLists } from '@/lib/mealHistoryMerge';
+import { historyTime } from '@/lib/historyTime';
 import {
   CoachDeletedItemNotice,
   LoggedFoodItem,
@@ -12,7 +13,6 @@ import {
   UserRole,
 } from '@/types/nutrition';
 
-const MAX_MEAL_HISTORY_ENTRIES = 45;
 const MAX_MEAL_PHOTO_STORE_ENTRIES = 20;
 
 export function computeShortPhotoHash(dataUrl: string): string {
@@ -29,6 +29,7 @@ export function computeShortPhotoHash(dataUrl: string): string {
 export function formatHebrewTimeLabel(iso = new Date().toISOString()): string {
   try {
     return new Date(iso).toLocaleTimeString('he-IL', {
+      timeZone: 'Asia/Jerusalem',
       hour: '2-digit',
       minute: '2-digit',
     });
@@ -110,7 +111,8 @@ export function mergeMealPhotoStore(
 
   for (const p of photos) {
     if (!p?.dataUrl) continue;
-    let hash = computeShortPhotoHash(p.dataUrl);
+    // a photo already in the registry keeps its key (after an offload its URL no longer hashes to it)
+    let hash = Object.keys(nextStore).find((k) => nextStore[k] === p.dataUrl) || computeShortPhotoHash(p.dataUrl);
     // The short hash samples the data URL: if a DIFFERENT image already owns it, store this one under a suffixed key
     // instead of silently keeping the old photo (existing keys stay valid, they are never recomputed).
     for (let n = 2; nextStore[hash] && nextStore[hash] !== p.dataUrl && n < 50; n++) {
@@ -184,13 +186,6 @@ export function photoLabelFields(
   return { photoStore, photoMetas: keepPhotoMetas(meal?.photoMetas, metas) };
 }
 
-/** A coach's copy of the meal may lack the store: what the server has is kept (up to the store's cap). */
-function unionPhotoStore(prev: LoggedMealEntry['photoStore'], next: LoggedMealEntry['photoStore']): LoggedMealEntry['photoStore'] {
-  if (!prev || !next) return next || prev;
-  const all = { ...prev, ...next };
-  return Object.keys(all).length <= MAX_MEAL_PHOTO_STORE_ENTRIES ? all : next;
-}
-
 function sumMacros(items: LoggedFoodItem[]) {
   let calories = 0;
   let protein = 0;
@@ -235,6 +230,34 @@ function itemContentSignature(item: LoggedFoodItem): string {
     item.itemTime || '',
     comps,
   ].join('::');
+}
+
+const TIME_CLEARED_TEXT = 'השעה חזרה לברירת המחדל';
+
+/** The line of an event as shown. Events stored before 2027-01 say "שעה ← 12:30" also when nobody changed the time. */
+export function historySummaryText(ev: Pick<MealHistoryEntry, 'summary'>): string {
+  const parts = String(ev.summary || '').split(' · ');
+  const rest = parts.filter((p) => !p.startsWith('שעה ← '));
+  if (rest.length === parts.length || rest.length > 0) return rest.join(' · ');
+  const time = parts[0].slice('שעה ← '.length);
+  return time === 'ברירת מחדל' ? TIME_CLEARED_TEXT : `נקבעה שעת הארוחה: ${time}`;
+}
+
+/**
+ * The items of a version that its change lines do not already show. `unchanged` = the same as in the version before;
+ * `other` = there is nothing to compare with, or the item differs although no change line says so.
+ */
+export function splitVersionItems(
+  ev: MealHistoryEntry,
+  older: MealHistoryEntry | undefined
+): { unchanged: LoggedFoodItem[]; other: LoggedFoodItem[] } {
+  const listed = new Set((ev.itemChanges || []).filter((c) => c.changeKind !== 'removed').map((c) => c.itemId));
+  const rest = (ev.itemsSnapshot || []).filter((it) => !listed.has(it.id));
+  const comparable = ev.kind !== 'baseline' && ev.kind !== 'conflict_override' && ev.kind !== 'conflict_discard';
+  if (!comparable || (!older?.itemsSnapshot && !ev.itemChanges?.length)) return { unchanged: [], other: rest };
+  const before = older?.itemsSnapshot && new Map(older.itemsSnapshot.map((it) => [it.id, itemContentSignature(it)]));
+  const same = (it: LoggedFoodItem) => !before || before.get(it.id) === itemContentSignature(it);
+  return { unchanged: rest.filter(same), other: rest.filter((it) => !same(it)) };
 }
 
 export function computeMealItemChanges(
@@ -444,7 +467,14 @@ export function appendMealHistoryEntry(
     if (addedNotDish > 0) parts.push(`נוספו ${addedNotDish}`);
     if (updatedCount > 0) parts.push(`עודכנו ${updatedCount}`);
     if (removedCount > 0) parts.push(`הוסרו ${removedCount}`);
-    if (mealTimeChanged) parts.push(`שעה ← ${params.nextMealTime || 'ברירת מחדל'}`);
+    if (mealTimeChanged) {
+      const before = params.prevMealTime ?? prevMeal?.mealTime;
+      const after = params.nextMealTime;
+      if (before && after) parts.push(`השעה שונתה מ-${before} ל-${after}`);
+      else if (before) parts.push(TIME_CLEARED_TEXT);
+      // no time before: the app fills in the slot's default on the first save, which nobody "changed"
+      else if (parts.length === 0) parts.push(`נקבעה שעת הארוחה: ${after}`);
+    }
     autoSummary =
       parts.length > 0
         ? parts.join(' · ')
@@ -480,11 +510,7 @@ export function appendMealHistoryEntry(
     mealTimeSnapshot: timeProvided ? params.nextMealTime ?? '' : prevMeal?.mealTime,
   };
 
-  const nextHistory = [entry, ...(prevMeal?.history || [])].slice(
-    0,
-    MAX_MEAL_HISTORY_ENTRIES
-  );
-  return { history: nextHistory, entry, itemChanges };
+  return { history: prependHistoryEvent(prevMeal?.history, entry), entry, itemChanges };
 }
 
 export function applyCoachDiffToMeal(params: {
@@ -531,6 +557,17 @@ export function applyCoachDiffToMeal(params: {
       ? preservedPhotos
       : resolveMealPhotos(prevMeal);
     const { chatSummary: _omitSummary, ...restNextMeal } = nextMeal;
+    // union with the stored history (server copy wins): a stale coach copy must not drop the trainee's newest events
+    const keptHistory = nextMeal.history?.length ? mergeHistoryLists(prevMeal?.history, nextMeal.history) : prevMeal?.history;
+    const hasOwnEvent = (keptHistory || []).some((e) => !prevMeal?.history?.some((p) => p.id === e.id));
+    const detailsEvent = hasOwnEvent
+      ? null
+      : buildDetailsEditEvent(
+          prevMeal,
+          { ...nextMeal, photoDataUrls: fallbackPhotos, photoDataUrl: fallbackPhotos[0] },
+          { id: coachId, name: coachName, role: 'coach', deviceId: params.deviceId },
+          nowIso
+        );
     return {
       meal: {
         ...restNextMeal,
@@ -543,9 +580,8 @@ export function applyCoachDiffToMeal(params: {
                   : fallbackPhotos,
             }
           : { photoDataUrl: undefined, photoDataUrls: [] }),
-        // union with the stored history (server copy wins): a stale coach copy must not drop the trainee's newest events
-        history: nextMeal.history?.length ? mergeHistoryLists(prevMeal?.history, nextMeal.history) : prevMeal?.history,
-        photoStore: unionPhotoStore(prevMeal?.photoStore, nextMeal.photoStore),
+        history: detailsEvent ? prependHistoryEvent(keptHistory, detailsEvent) : keptHistory,
+        photoStore: mergePhotoRegistries(prevMeal?.photoStore, nextMeal.photoStore),
         photoMetas: nextMeal.photoMetas ? keepPhotoMetas(prevMeal?.photoMetas, nextMeal.photoMetas) : prevMeal?.photoMetas,
         coachEditState: nextMeal.coachEditState ?? prevMeal?.coachEditState,
         pendingCoachDeletedItems:
@@ -656,7 +692,7 @@ export function applyCoachDiffToMeal(params: {
           }
         : { photoDataUrl: undefined, photoDataUrls: [] }),
       items: badgedItems,
-      photoStore: unionPhotoStore(prevMeal?.photoStore, nextMeal.photoStore),
+      photoStore: mergePhotoRegistries(prevMeal?.photoStore, nextMeal.photoStore),
       photoMetas: nextMeal.photoMetas ? keepPhotoMetas(prevMeal?.photoMetas, nextMeal.photoMetas) : prevMeal?.photoMetas,
       history: histRes.history,
       pendingCoachDeletedItems: [...newDeleted, ...existingDeleted].slice(0, 15),
@@ -713,7 +749,10 @@ export function buildCompactMealTimelineForAi(
     );
   }
 
-  const pastEvents = (meal.history || []).slice(0, 8).reverse();
+  const pastEvents = (meal.history || [])
+    .filter((ev) => ev.kind !== 'details_edit' && ev.kind !== 'baseline')
+    .slice(0, 8)
+    .reverse();
   if (pastEvents.length > 0) {
     const histLines = pastEvents.map((ev) => {
       const extras: string[] = [];
@@ -749,7 +788,7 @@ export function buildCompactMealTimelineForAi(
         typeof ev.deltaCalories === 'number' && ev.deltaCalories !== 0
           ? ` (${ev.deltaCalories > 0 ? '+' : ''}${ev.deltaCalories} קק"ל)`
           : '';
-      return `• [${ev.timeLabel}] ${ev.actorName} (${ev.kind}): ${ev.summary}${deltaStr}${
+      return `• [${historyTime(ev)}] ${ev.actorName} (${ev.kind}): ${ev.summary}${deltaStr}${
         extras.length > 0 ? ` | ${extras.join(' | ')}` : ''
       }`;
     });
@@ -761,6 +800,90 @@ export function buildCompactMealTimelineForAi(
   }
 
   return sections.join('\n\n');
+}
+
+export function isInlineImage(u: unknown): boolean {
+  return typeof u === 'string' && u.startsWith('data:');
+}
+
+/** Stored photo keys plus the sent ones. A stored value wins, except an inline image that was moved to storage. */
+export function mergePhotoRegistries(
+  stored: Record<string, string> | undefined,
+  sent: Record<string, string> | undefined
+): Record<string, string> {
+  const out: Record<string, string> = { ...(stored || {}) };
+  for (const [k, v] of Object.entries(sent || {})) {
+    if (typeof v !== 'string' || !v) continue;
+    if (!out[k] || (isInlineImage(out[k]) && !isInlineImage(v))) out[k] = v;
+  }
+  return out;
+}
+
+/**
+ * Registry keys of the given photos, adding the ones that are missing. The same photo always gets the key it already
+ * has, also when a client resends the inline bytes of a photo that was moved to storage meanwhile (`urls` then has
+ * the storage URL).
+ */
+export function registerMealPhotos(
+  registry: Record<string, string> | undefined,
+  photoUrls: string[]
+): { store: Record<string, string>; keys: string[]; urls: string[] } {
+  const store: Record<string, string> = { ...(registry || {}) };
+  const byUrl = new Map(Object.entries(store).map(([k, v]) => [v, k]));
+  const keys: string[] = [];
+  for (const url of photoUrls) {
+    let key = byUrl.get(url);
+    if (!key) {
+      const hash = computeShortPhotoHash(url);
+      key = hash;
+      const movedToStorage = isInlineImage(url) && store[hash] && !isInlineImage(store[hash]);
+      if (!movedToStorage) {
+        // the short hash samples the URL: a different photo may own it
+        for (let n = 2; store[key]; n++) key = `${hash}_${n}`;
+        store[key] = url;
+      }
+      byUrl.set(url, key);
+    }
+    if (!keys.includes(key)) keys.push(key);
+  }
+  return { store, keys, urls: keys.map((k) => store[k]) };
+}
+
+/** The event of a save that changed only the photos and / or the description. null = nothing of that changed. */
+export function buildDetailsEditEvent(
+  prev: LoggedMealEntry | undefined,
+  next: LoggedMealEntry,
+  actor: { id: string; name: string; role: UserRole; deviceId?: string },
+  nowIso = new Date().toISOString()
+): MealHistoryEntry | null {
+  const before = registerMealPhotos(mergePhotoRegistries(prev?.photoStore, next.photoStore), resolveMealPhotos(prev));
+  const after = registerMealPhotos(before.store, resolveMealPhotos(next));
+  const added = after.keys.filter((k) => !before.keys.includes(k)).length;
+  const removed = before.keys.filter((k) => !after.keys.includes(k)).length;
+  const noteChanged = (prev?.photoNote || '').trim() !== (next.photoNote || '').trim();
+  if (!added && !removed && !noteChanged) return null;
+  const summary = [
+    added ? (added === 1 ? 'נוספה תמונה' : `נוספו ${added} תמונות`) : '',
+    removed ? (removed === 1 ? 'הוסרה תמונה' : `הוסרו ${removed} תמונות`) : '',
+    noteChanged ? 'התיאור השתנה' : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  return {
+    id: `mh-d-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: nowIso,
+    timeLabel: formatHebrewTimeLabel(nowIso),
+    kind: 'details_edit',
+    actorId: actor.id,
+    actorName: actor.name,
+    actorRole: actor.role,
+    ...(actor.deviceId ? { deviceId: actor.deviceId } : {}),
+    summary,
+    deltaCalories: 0,
+    totalCaloriesAfter: sumMacros(next.items || []).calories,
+    itemsSnapshot: stripTransientCoachBadges(next.items || []),
+    mealTimeSnapshot: next.mealTime ?? '',
+  };
 }
 
 /**
@@ -833,6 +956,13 @@ export function doesMealMatchHistorySnapshot(
     const liveTime = (meal?.mealTime || '').trim();
     const snapTime = (entry.mealTimeSnapshot || '').trim();
     if (liveTime !== snapTime) return false;
+  }
+
+  if (entry.photoNoteSnapshot !== undefined && entry.photoNoteSnapshot !== (meal?.photoNote || '').trim()) return false;
+  if (entry.photosSnapshot) {
+    const then = entry.photosSnapshot.map((k) => meal?.photoStore?.[k]).filter(Boolean);
+    const now = resolveMealPhotos(meal);
+    if (then.length !== now.length || then.some((u, i) => u !== now[i])) return false;
   }
 
   const liveItems = meal?.items || [];
@@ -941,7 +1071,7 @@ export function prependHistoryEvent(
   history: MealHistoryEntry[] | undefined,
   event: MealHistoryEntry
 ): MealHistoryEntry[] {
-  return [event, ...(history || [])].slice(0, MAX_MEAL_HISTORY_ENTRIES);
+  return [event, ...(history || [])].slice(0, MAX_MEAL_HISTORY_ENTRIES_MERGED);
 }
 
 /**

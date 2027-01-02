@@ -128,6 +128,16 @@ describe('MCP meal chat, coach edits and meal photos', () => {
     const rm = await call(A.token, 'remove_meal_photo', { meal_slot_id: slotId, index: 0, idempotency_key: key() });
     assert.equal(rm.data!.photo_count, 0);
     assert.equal((await call(A.token, 'get_meal_photos', { meal_slot_id: slotId })).data!.count, 0);
+    const H = await newToken('full_access'); // its own request limit
+    // each change is its own version in the meal history; the removed photo comes back with its version
+    const events = (await call(H.token, 'get_meal_history', { meal_slot_id: slotId })).data!.events as any[];
+    assert.deepEqual(events.slice(0, 2).map((e) => e.kind), ['details_edit', 'details_edit']);
+    const back = await call(H.token, 'restore_meal_history', { meal_slot_id: slotId, history_entry_id: events[1].id, idempotency_key: key() });
+    assert.equal(back.isError, false, back.text);
+    const again = (await call(H.token, 'get_meal_photos', { meal_slot_id: slotId })).data!;
+    assert.deepEqual([again.count, again.photo_note], [1, 'my plate']);
+    await call(H.token, 'set_meal_photo_note', { meal_slot_id: slotId, photo_note: 'other', idempotency_key: key() });
+    await call(H.token, 'remove_meal_photo', { meal_slot_id: slotId, index: 0, idempotency_key: key() });
   });
 
   it('chat: read treats coach text as data; send/edit/delete/read-state work through the app handler', async () => {

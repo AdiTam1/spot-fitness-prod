@@ -1,5 +1,5 @@
 import type { DailyLog, LoggedMealEntry, MealHistoryEntry, TraineeProfile } from '@/types/nutrition';
-import { mergeHistoryLists } from '@/lib/mealHistoryMerge';
+import { isMealStateSnapshot, mergeHistoryLists } from '@/lib/mealHistoryMerge';
 
 /**
  * Meal history in the windowed `/api/data` payload, lite.
@@ -23,6 +23,8 @@ function liteEvent(ev: MealHistoryEntry, keepSnapshot: boolean): MealHistoryEntr
     itemsSnapshot,
     itemChanges,
     aiDetail,
+    photosSnapshot: _photos,
+    photoNoteSnapshot: _note,
     ...rest
   } = ev;
   const out: MealHistoryEntry = { ...rest, lite: true };
@@ -49,7 +51,7 @@ export function liteMealHistory(history: MealHistoryEntry[] | undefined): MealHi
   let newestSnapId = '';
   let newestTs = '';
   for (const ev of history) {
-    if (ev && Array.isArray(ev.itemsSnapshot) && String(ev.timestamp || '') >= newestTs) {
+    if (ev && isMealStateSnapshot(ev) && String(ev.timestamp || '') >= newestTs) {
       newestTs = String(ev.timestamp || '');
       newestSnapId = ev.id;
     }

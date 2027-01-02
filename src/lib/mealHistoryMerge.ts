@@ -11,7 +11,27 @@ const TRAINEE_CLIENT_KINDS = new Set<string>(['manual_add', 'manual_edit', 'manu
 const MAX_FUTURE_EVENT_MS = 10 * 60 * 1000;
 
 /** Events that record an attempt but change nothing in the meal must never raise a stale-save conflict. */
-const NON_CONTENT_KINDS = new Set<string>(['ai_failed', 'conflict_discard']);
+export const NON_CONTENT_KINDS: ReadonlySet<string> = new Set(['ai_failed', 'conflict_discard', 'details_edit', 'baseline']);
+
+/**
+ * The event holds a version the meal really had. Conflict events hold the version that was NOT kept, so they say
+ * nothing about what a client last saw.
+ */
+export function isMealStateSnapshot(ev: MealHistoryEntry | null | undefined): boolean {
+  return Boolean(ev && Array.isArray(ev.itemsSnapshot) && ev.kind !== 'conflict_override' && ev.kind !== 'conflict_discard');
+}
+
+export interface MealRollbackResult {
+  error?: string;
+  /** set when the rollback can be undone: its event, and the version the meal was at before it */
+  rollback?: { id: string; undoEntryId: string };
+}
+
+export function mealRollbackResult(historyAfter: MealHistoryEntry[] | undefined): MealRollbackResult {
+  const [head, ...older] = historyAfter || [];
+  const undoEntryId = older.find(isMealStateSnapshot)?.id;
+  return head?.kind === 'rollback_snapshot' && undoEntryId ? { rollback: { id: head.id, undoEntryId } } : {};
+}
 
 function isUsableEvent(ev: unknown): ev is MealHistoryEntry {
   const e = ev as Partial<MealHistoryEntry> | null | undefined;
