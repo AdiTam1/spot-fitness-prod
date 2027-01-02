@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react';
 import { holdScrollForTouch, touchScrollHoldRef } from '@/lib/longPressHold';
 import InlineGramsInput from './ui/InlineGramsInput';
 import StepButton from './ui/StepButton';
@@ -782,6 +782,14 @@ export function CompositeDishRow({
   const showMenuDots = !hideMenuDots && Boolean(onQuoteToChat || onRequestEditWithAi) && !selectionMode;
   const infoCol = selectionMode ? 2 : 1;
   const rowRef = useRef<HTMLDivElement | null>(null);
+  const mainRowRef = useCallback((el: HTMLDivElement | null) => {
+    rowRef.current = el;
+    const removeHold = touchScrollHoldRef(el);
+    return () => {
+      rowRef.current = null;
+      removeHold?.();
+    };
+  }, []);
   const titleRef = useRef<HTMLButtonElement | null>(null);
   const detailsRef = useRef<HTMLDivElement | null>(null);
   const stepperRef = useRef<HTMLSpanElement | null>(null);
@@ -857,8 +865,8 @@ export function CompositeDishRow({
       )}
       {/* שורה ראשית: כותרת מנה/פריט + סכום מאקרו + פס ג׳ */}
       <div
-        ref={rowRef}
         {...makeRowGestureProps(item.id, item)}
+        ref={mainRowRef}
         style={{
           // Grid, so the title can either sit next to the stepper (normal) or span the whole row above it
           // (stackedTitle: when the row would take 4+ lines, the stepper is centred on the two lines below).
