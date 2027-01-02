@@ -54,6 +54,7 @@ class MainActivity : BridgeActivity() {
         SpotPendingPushTarget.captureFromIntent(intent)
         // רישום הפלאגין לפני super.onCreate כדי שה-Launchers יירשמו לפני מצב STARTED
         registerPlugin(SpotHealthStepsPlugin::class.java)
+        registerPlugin(SpotClipboardPlugin::class.java)
         super.onCreate(savedInstanceState)
     }
 

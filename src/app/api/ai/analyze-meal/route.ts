@@ -2237,6 +2237,13 @@ ${nonSkippedPairs
           .slice(0, 8)
       );
       const marksNewPhotos = correctionPhotoSet.size > 0;
+      const focusPhotoSet = new Set(
+        (Array.isArray(contextParams?.focusPhotoUrls) ? contextParams!.focusPhotoUrls : [])
+          .filter((u): u is string => typeof u === 'string' && u.length > 0 && !correctionPhotoSet.has(u))
+          .slice(0, 8)
+      );
+      const isFocusPhoto = (img: ValidatedAiImage) => focusPhotoSet.has(img.rawDataUrl);
+      const focusPhotoCount = validatedImages.filter(isFocusPhoto).length;
       const isNewCorrectionPhoto = (img: ValidatedAiImage) =>
         !marksNewPhotos || correctionPhotoSet.has(img.rawDataUrl);
       const newCorrectionPhotoCount = validatedImages.filter(isNewCorrectionPhoto).length;
@@ -2247,7 +2254,7 @@ ${nonSkippedPairs
           newCorrectionPhotoCount > 0 ? 'ok' : 'warn'
         );
       }
-      if (!cleanAdjustment && newCorrectionPhotoCount === 0) {
+      if (!cleanAdjustment && focusPhotoCount === 0 && (newCorrectionPhotoCount === 0 || (focusPhotoSet.size > 0 && !marksNewPhotos))) {
         return NextResponse.json(
           { error: 'יש לכתוב מה לתקן בארוחה או לצרף תמונה מעודכנת' },
           { status: 400 }
@@ -2373,12 +2380,18 @@ ${historyBlock}`;
 - תווית ערכים תזונתיים קריאה בתמונה חדשה = ערכי per100g מחייבים לאותו מוצר.
 - פריטים שהתמונות החדשות וההוראה לא נוגעים בהם — השאר בדיוק כמו שהם.\n`
             : '';
+        const focusPhotosBlock =
+          focusPhotoCount > 0
+            ? `\nתמונות שסומנו: המתאמן סימן ${focusPhotoCount} מהתמונות שכבר בארוחה (מסומנות "תמונה שהמתאמן סימן"). בדוק אותן שוב בקפידה מול הרשימה, והתבסס עליהן קודם בתיקון. שאר התמונות הקיימות הן הקשר בלבד.
+- הרשימה כבר נותחה גם מהתמונות האלה: אל תוסיף שוב פריט שכבר מופיע בה. תקן רק זיהוי או כמות שהתמונה סותרת בבירור, או פריט שנראה בה וחסר ברשימה.
+- ערך שהמתאמן קבע בטקסט או ערך ידני גובר על הערכה מהתמונה.\n`
+            : '';
         const adjustInstruction = `אתה תזונאי קליני וספורט מומחה בישראל.
 המתאמן מבקש לתקן, להחליף, להסיר או לעדכן ארוחה שכבר פוענחה.
 ${scopedPromptBlock}
 ${mealTimelineForAdj ? `\nהיסטוריית השליחות והעריכות הכללית של הארוחה:\n${mealTimelineForAdj}\n` : ''}
-${cleanAdjustment ? `הוראת התיקון של המתאמן (עובדה מחייבת — עדיפות עליונה!): "${cleanAdjustment}"` : 'המתאמן לא כתב הוראת תיקון — התיקון הוא התמונות החדשות שצירף בלבד.'}
-${correctionPhotosBlock}
+${cleanAdjustment ? `הוראת התיקון של המתאמן (עובדה מחייבת — עדיפות עליונה!): "${cleanAdjustment}"` : `המתאמן לא כתב הוראת תיקון — ${focusPhotoCount > 0 ? 'בדוק מחדש לפי התמונות שסימן או צירף בלבד' : 'התיקון הוא התמונות החדשות שצירף בלבד'}.`}
+${correctionPhotosBlock}${focusPhotosBlock}
 ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : ''}${traineeProfileContext ? `\n\n${traineeProfileContext}` : ''}${customFoodsHint}
 
 כללי חובה להבנת כוונת התיקון (החלפה / הסרה / שימור / מנות מורכבות):
@@ -2417,9 +2430,11 @@ ${contextBlock ? `\nנתוני הקשר של הארוחה:\n${contextBlock}` : '
 }`;
         const parts: GeminiPart[] = [{ text: adjustInstruction }, { text: COMPACT_JSON_RULE }];
         validatedImages.forEach((img, idx) => {
-          const label = !marksNewPhotos
+          const label = isFocusPhoto(img)
+            ? 'תמונה שהמתאמן סימן'
+            : !marksNewPhotos && focusPhotoCount === 0
             ? 'תמונה מהארוחה'
-            : isNewCorrectionPhoto(img)
+            : marksNewPhotos && isNewCorrectionPhoto(img)
             ? 'תמונה חדשה לתיקון'
             : 'תמונה מקורית (הקשר בלבד)';
           parts.push({ text: `${label} ${idx + 1}: ${img.angleLabel}` });

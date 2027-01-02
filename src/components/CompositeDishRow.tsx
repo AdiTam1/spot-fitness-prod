@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react';
 import InlineGramsInput from './ui/InlineGramsInput';
 import StepButton from './ui/StepButton';
 import { Collapse, NumberInput, TextInput } from '@mantine/core';
@@ -96,6 +96,8 @@ interface CompositeDishRowProps {
   onRequestEditWithAi?: (targetId: string) => void;
   onSaveAsSavedMeal?: (targetId: string) => void;
   /** Copy / cut / duplicate exactly this item or ingredient, whatever else is selected. */
+  /** The item's menu was opened (the drawer then loads what a copy needs). */
+  onItemMenuOpen?: () => void;
   onClipboardAction?: (action: 'copy' | 'cut' | 'duplicate', targetId: string) => void;
   /** Paste the clipboard into this dish. */
   onPasteIntoDish?: (dishId: string) => void;
@@ -362,6 +364,7 @@ export function CompositeDishRow({
   onQuoteToChat,
   onRequestEditWithAi,
   onSaveAsSavedMeal,
+  onItemMenuOpen,
   onClipboardAction,
   onPasteIntoDish,
   canPasteIntoDish = false,
@@ -381,6 +384,10 @@ export function CompositeDishRow({
     parent?: LoggedFoodItem;
     anchor?: WhatsAppContextMenuAnchor;
   } | null>(null);
+  useEffect(() => {
+    if (contextTarget) onItemMenuOpen?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contextTarget]);
 
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressNextTapUntilRef = useRef<number>(0);

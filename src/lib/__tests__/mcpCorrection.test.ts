@@ -214,6 +214,24 @@ describe('app route: AI correction with optional new photos', () => {
     assert.equal(geminiRequests.length, before, 'no AI call, no quota used');
   });
 
+  it('a ticked photo is the focus, with or without text; the others stay context', async () => {
+    const user = await makeUser();
+    const sharp = (await import('sharp')).default;
+    const other = `data:image/png;base64,${(await sharp({ create: { width: 20, height: 20, channels: 3, background: '#a33' } }).png().toBuffer()).toString('base64')}`;
+    const ticked = `data:image/png;base64,${png}`;
+    for (const adjustmentPrompt of [undefined, 'הפסטה 150 גרם']) {
+      const res = await post(user, { mode: 'adjust-meal', baseItems: base, adjustmentPrompt, imageDataUrls: [other, ticked], contextParams: { focusPhotoUrls: [ticked] } });
+      assert.equal(res.status, 200, JSON.stringify(await res.json()).slice(0, 300));
+      const labels = imageLabels(lastRequest());
+      assert.match(labels[0], /^תמונה מקורית/);
+      assert.match(labels[1], /^תמונה שהמתאמן סימן 2/);
+      assert.match(textOf(lastRequest()), /סימן 1 מהתמונות/);
+      assert.doesNotMatch(textOf(lastRequest()), /תמונות חדשות לתיקון/);
+    }
+    const gone = await post(user, { mode: 'adjust-meal', baseItems: base, imageDataUrls: [other], contextParams: { focusPhotoUrls: [ticked] } });
+    assert.equal(gone.status, 400, 'a ticked photo that was not sent is not a correction');
+  });
+
   it('older clients (no correctionPhotoUrls) keep the old behaviour: same labels, no new-photo block', async () => {
     const user = await makeUser();
     const res = await post(user, { mode: 'adjust-meal', baseItems: base, imageDataUrls: [`data:image/png;base64,${png}`] });
