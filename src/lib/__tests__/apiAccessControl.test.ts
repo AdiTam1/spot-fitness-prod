@@ -163,6 +163,28 @@ describe('anonymous access', () => {
 });
 
 describe('trainee session on privileged routes', () => {
+  it('media/view?raw=1 returns the bytes from our origin instead of the R2 link, for the same people only', async () => {
+    const data = (await import('../../app/api/data/route')) as unknown as Record<string, Handler>;
+    const own = (await (await data.GET(mk('/api/data', 'GET', traineeCookie))).json()).trainees[0].id as string;
+    const media = await import('../mediaServer');
+    const view = (await import('../../app/api/media/view/route')) as unknown as Record<string, Handler>;
+    const r2Env = { CLOUDFLARE_ACCOUNT_ID: 'acc', R2_ACCESS_KEY_ID: 'k', R2_SECRET_ACCESS_KEY: 's', MEDIA_PRIVATE_DRIVER: 'r2' };
+    Object.assign(process.env, r2Env);
+    media.setMealMediaDownloadForTests(async () => ({ buffer: Buffer.from('img'), mime: 'image/webp' }));
+    try {
+      const url = (id: string) => `/api/media/view?path=${encodeURIComponent(`trainees/${id}/meal_chat/2026-12-05/photo-1.webp`)}`;
+      const plain = await view.GET(mk(url(own), 'GET', traineeCookie));
+      assert.equal(plain.status, 307);
+      const raw = await view.GET(mk(`${url(own)}&raw=1`, 'GET', traineeCookie));
+      assert.equal(raw.status, 200);
+      assert.equal(await raw.text(), 'img');
+      assert.equal((await view.GET(mk(`${url('someone-else')}&raw=1`, 'GET', traineeCookie))).status, 403);
+    } finally {
+      media.setMealMediaDownloadForTests(null);
+      for (const k of Object.keys(r2Env)) delete process.env[k];
+    }
+  });
+
   for (const [mod, method, url] of ADMIN_OR_COACH_ONLY) {
     it(`${method} ${url} is forbidden for a trainee`, async () => {
       assert.equal(await call(mod, method, url, traineeCookie), 403);

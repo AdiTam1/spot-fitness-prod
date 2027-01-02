@@ -239,6 +239,7 @@ import {
   useSpotUnsavedEditing,
 } from '@/lib/webVersionGuard';
 import { adoptServerMealState, photoLabelsOf, resolveMealPhotos, type PhotoLabel } from '@/lib/mealHistory';
+import { copyPhotoToDevice } from '@/lib/imageClipboard';
 import { goesAlong } from '@/lib/mealUploads';
 import {
   getClientRuntimeContext,
@@ -4080,6 +4081,16 @@ export function AddMealDrawer({
     };
     setFoodClipboard(taken);
     if (entries.length > 0) writeSystemClipboard(clipboardText(entries.map((e) => e.item)));
+    else if (photos.length === 1) {
+      // a single photo also goes to the device clipboard, so it can be pasted in any app
+      void copyPhotoToDevice(photos[0]).then((copied) => {
+        if (!copied || getFoodClipboard() !== taken) return;
+        showClipboardToast(
+          mode === 'cut' ? 'נגזר' : 'הועתק',
+          mode === 'cut' ? 'התמונה ממתינה להדבקה בארוחה אחרת. אפשר להדביק עותק שלה גם באפליקציות אחרות.' : 'אפשר להדביק את התמונה בארוחה אחרת או באפליקציה אחרת.'
+        );
+      });
+    }
     haptic('success');
     showClipboardToast(
       mode === 'cut' ? 'נגזר' : 'הועתק',
