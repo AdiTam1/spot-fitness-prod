@@ -12,7 +12,6 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import {
-  AiChipQuantityEntry,
   AiContextParams,
   QuickChipCategory,
   QuickChipDropdownKind,
@@ -23,6 +22,14 @@ import {
 } from '@/types/nutrition';
 import { parseOptionalDecimal, sanitizeDecimalInput } from '@/lib/numericInput';
 import { servingToolSizeLabel, withoutServingTool, withServingTool } from '@/lib/servingToolContext';
+import {
+  BUILTIN_PRIORITY_BY_LABEL,
+  formatQtyBadge,
+  hasOilConflict,
+  inferDropdownKind,
+  mergeQuickChips,
+  rebuildContextFields,
+} from '@/lib/quickTags';
 import { WeightBasisQuestion } from './WeightBasisQuestion';
 
 interface AiQuickContextPanelProps {
@@ -47,32 +54,6 @@ interface AiQuickContextPanelProps {
   }) => Promise<{ error?: string }>;
 }
 
-/**
- * תגיות ברירת מחדל מאוחדות ומסודרות לפי השפעה קלורית יורדת
- * (שמן/טיגון -> אפייה/גריל -> רטבים עשירים -> תיבול יבש -> מקור -> הכנה -> שתייה).
- */
-const BUILTIN_PRIORITY_CHIPS: Array<{
-  label: string;
-  category: QuickChipCategory;
-  priorityOrder: number;
-  dropdownKind?: QuickChipDropdownKind;
-}> = [
-  { label: 'ללא שמן בכלל', category: 'oil', priorityOrder: 10 },
-  { label: 'מטוגן', category: 'oil', priorityOrder: 20 },
-  { label: 'עם שמן', category: 'oil', priorityOrder: 30, dropdownKind: 'oil' },
-  { label: 'אפוי / גריל', category: 'prep', priorityOrder: 40 },
-  { label: 'עם רוטב', category: 'sauce', priorityOrder: 50, dropdownKind: 'sauce' },
-  { label: 'רוטב מתבלינים בלבד', category: 'sauce', priorityOrder: 60 },
-  { label: 'מסעדה', category: 'source', priorityOrder: 70 },
-  { label: 'הכנה ביתית', category: 'source', priorityOrder: 80 },
-  { label: 'מבושל', category: 'prep', priorityOrder: 90 },
-  { label: 'ללא שתייה', category: 'drink', priorityOrder: 100 },
-];
-
-const BUILTIN_PRIORITY_BY_LABEL = new Map(
-  BUILTIN_PRIORITY_CHIPS.map((b) => [b.label, b])
-);
-
 const QUICK_DROPDOWN_PRESETS: Array<{ amount: number; unit: 'tbsp' | 'g'; label: string }> = [
   { amount: 0.5, unit: 'tbsp', label: '0.5 כף' },
   { amount: 1, unit: 'tbsp', label: 'כף (1)' },
@@ -81,79 +62,6 @@ const QUICK_DROPDOWN_PRESETS: Array<{ amount: number; unit: 'tbsp' | 'g'; label:
   { amount: 5, unit: 'g', label: '5 ג׳' },
   { amount: 15, unit: 'g', label: '15 ג׳' },
 ];
-
-function inferDropdownKind(chip: QuickContextChip): QuickChipDropdownKind | undefined {
-  if (chip.dropdownKind) return chip.dropdownKind;
-  if (BUILTIN_PRIORITY_BY_LABEL.get(chip.label)?.dropdownKind) {
-    return BUILTIN_PRIORITY_BY_LABEL.get(chip.label)!.dropdownKind;
-  }
-  if (/עם שמן|תוספת שמן|רוטב/i.test(chip.label) && !/ללא|בלי|מתבלינים/.test(chip.label)) {
-    return chip.category === 'sauce' ? 'sauce' : 'oil';
-  }
-  return undefined;
-}
-
-function formatQtyBadge(qty?: AiChipQuantityEntry): string | null {
-  if (!qty || !Number.isFinite(qty.amount) || qty.amount <= 0) return null;
-  const unitLabel =
-    qty.unit === 'tbsp'
-      ? qty.amount === 1
-        ? 'כף'
-        : 'כפות'
-      : qty.unit === 'tsp'
-      ? qty.amount === 1
-        ? 'כפית'
-        : 'כפיות'
-      : qty.unit === 'ml'
-      ? 'מ״ל'
-      : 'ג׳';
-  return `${qty.amount} ${unitLabel}`;
-}
-
-function rebuildContextFields(
-  base: AiContextParams,
-  nextLabels: string[],
-  nextQuantities: Record<string, AiChipQuantityEntry>,
-  chipLookup: Map<string, QuickContextChip>
-): AiContextParams {
-  const prepParts: string[] = [];
-  const sauceParts: string[] = [];
-  const portionParts: string[] = [];
-  const drinkParts: string[] = [];
-  let mealSource: AiContextParams['mealSource'] = '';
-
-  for (const label of nextLabels) {
-    const chip = chipLookup.get(label);
-    const cat = chip?.category || BUILTIN_PRIORITY_BY_LABEL.get(label)?.category || 'prep';
-    const qtyText = formatQtyBadge(nextQuantities[label]);
-    const labelWithQty = qtyText ? `${label} (${qtyText})` : label;
-
-    if (cat === 'sauce') {
-      sauceParts.push(labelWithQty);
-    } else if (cat === 'prep' || cat === 'oil') {
-      prepParts.push(labelWithQty);
-    } else if (cat === 'portion') {
-      portionParts.push(labelWithQty);
-    } else if (cat === 'drink') {
-      drinkParts.push(labelWithQty);
-    } else if (cat === 'source') {
-      if (label.includes('מסעדה')) mealSource = 'restaurant';
-      else if (label.includes('בית')) mealSource = 'home';
-      else if (label.includes('ארוז')) mealSource = 'packaged';
-    }
-  }
-
-  return {
-    ...base,
-    activeChipLabels: nextLabels,
-    chipQuantities: nextQuantities,
-    saucesAndOils: sauceParts.length > 0 ? sauceParts.join(', ') : undefined,
-    prepState: prepParts.length > 0 ? prepParts.join(', ') : undefined,
-    drinksAndSides: drinkParts.length > 0 ? drinkParts.join(', ') : undefined,
-    ...(portionParts.length > 0 ? { portionOrGrams: portionParts.join(', ') } : {}),
-    mealSource,
-  };
-}
 
 export function AiQuickContextPanel({
   traineeId,
@@ -183,62 +91,7 @@ export function AiQuickContextPanel({
   const [savingChip, setSavingChip] = useState(false);
 
   const mergedChips = useMemo(() => {
-    const seenLabels = new Set<string>();
-    const combined: (QuickContextChip & { originBadge?: string; sortOrder: number })[] = [];
-
-    const pushIfNew = (
-      c: QuickContextChip,
-      originBadge: string | undefined,
-      fallbackOrder: number
-    ) => {
-      if (seenLabels.has(c.label)) return;
-      seenLabels.add(c.label);
-      const builtin = BUILTIN_PRIORITY_BY_LABEL.get(c.label);
-      const catWeight =
-        c.category === 'oil'
-          ? 25
-          : c.category === 'sauce'
-          ? 55
-          : c.category === 'prep'
-          ? 45
-          : c.category === 'source'
-          ? 75
-          : 95;
-      combined.push({
-        ...c,
-        originBadge,
-        dropdownKind: c.dropdownKind || builtin?.dropdownKind,
-        sortOrder: c.priorityOrder ?? builtin?.priorityOrder ?? catWeight + fallbackOrder * 0.01,
-      });
-    };
-
-    // עדיפות לתגים מובנים בסדר הקלורי, ותגים אישיים/קבוצה/מאמן מצטרפים מיד לפי קטגוריה
-    BUILTIN_PRIORITY_CHIPS.forEach((b, idx) => {
-      pushIfNew(
-        {
-          id: `builtin-${idx}`,
-          label: b.label,
-          category: b.category,
-          scope: 'global',
-          priorityOrder: b.priorityOrder,
-          dropdownKind: b.dropdownKind,
-        },
-        undefined,
-        b.priorityOrder
-      );
-    });
-
-    const sortedUser = [...recentContextChips].sort((a, b) =>
-      (b.lastUsedAt || '').localeCompare(a.lastUsedAt || '')
-    );
-    sortedUser.forEach((c, idx) => {
-      const badge = c.scope === 'coach' ? 'מאמן' : 'שלי';
-      pushIfNew(c, badge, idx + 1);
-    });
-    groupQuickChips.forEach((c, idx) => pushIfNew(c, 'קבוצה', idx + 10));
-    globalQuickChips.forEach((c, idx) => pushIfNew(c, 'מערכת', idx + 20));
-
-    return combined.sort((a, b) => a.sortOrder - b.sortOrder).slice(0, 24);
+    return mergeQuickChips(recentContextChips, groupQuickChips, globalQuickChips).slice(0, 24);
   }, [recentContextChips, groupQuickChips, globalQuickChips]);
 
   const chipLookup = useMemo(() => {
@@ -343,9 +196,7 @@ export function AiQuickContextPanel({
     }
   };
 
-  const hasConflictNotice =
-    activeChipLabels.some((l) => /ללא שמן בכלל|רוטב מתבלינים בלבד/i.test(l)) &&
-    activeChipLabels.some((l) => /עם שמן|מטוגן|בטיגון/i.test(l));
+  const hasConflictNotice = hasOilConflict(activeChipLabels);
 
   const chipStyle = (active: boolean): React.CSSProperties => ({
     minHeight: 36,

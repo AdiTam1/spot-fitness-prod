@@ -7,6 +7,8 @@ import { agentWrite, fail, loadForRead, NO_DAYS, resolveCatalog, safeText } from
 import { buildSanitizedCustomFood } from '@/lib/customFoodBuild';
 import { MAX_UNIT_GRAMS } from '@/lib/itemLimits';
 import { hasLengthAndWidth } from '@/lib/servingToolContext';
+import { inferDropdownKind, mergeQuickChips } from '@/lib/quickTags';
+import { getQuickChipsContextForTrainee } from '@/lib/serverStore';
 import { sanitizeCustomUnits, sanitizeServingTools } from '@/lib/servingToolsSanitize';
 import type { CustomFoodItem, TraineeCustomUnit, TraineePushPreferences, TraineeServingTool } from '@/types/nutrition';
 
@@ -52,11 +54,14 @@ export async function getPrefsForAgent(traineeId: string, ctx: AgentCallContext,
     })
   );
   const push = t.pushPreferences ?? { aiMealReady: true, coachMessages: true, coachMealChanges: true };
+  const shared = await getQuickChipsContextForTrainee(t.groupId).catch(() => null);
+  const tags = mergeQuickChips(t.recentContextChips || [], shared?.groupQuickChips || [], shared?.globalQuickChips || []).slice(0, 24);
   return {
     ok: true as const,
     favorites: favs,
     serving_tools: (t.customServingTools || []).map(projTool),
     custom_units: (t.customFoodUnits || []).map(projUnit),
+    meal_tags: tags.map((c) => ({ tag: safeText(c.label, 60), category: c.category, takes_amount: Boolean(inferDropdownKind(c)) })),
     custom_foods: (t.customFoods || []).map(projFood),
     push: {
       ai_meal_ready: Boolean(push.aiMealReady),

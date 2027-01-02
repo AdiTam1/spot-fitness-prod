@@ -1115,3 +1115,79 @@ describe('MCP: serving_tool_id reaches the AI like the serving-tool tag in the a
     assert.equal(geminiRequests.length, before);
   });
 });
+
+describe('MCP: meal_tags reach the AI like the tags in the app', () => {
+  const mine = { id: 'c1', label: 'חמאה', category: 'oil' as const, scope: 'user' as const, dropdownKind: 'oil' as const };
+  async function withTags() {
+    geminiItems = [{ name: 'פסטה ברוטב עגבניות', grams: 200, calories: 300 }];
+    const user = await makeUser();
+    await store.updateTraineeAtomic(user.id, (t) => ({ ...t, recentContextChips: [mine] }));
+    return user;
+  }
+
+  it('the prompt is the same one the app gets for the same tags and tool', async () => {
+    const user = await withTags();
+    const made = await call(user.token, 'upsert_serving_tool', { name: 'קערה', kind: 'bowl', shape: 'round', diameter_cm: 16, volume_ml: 600, idempotency_key: key() });
+    const { withServingTool } = await import('../servingToolContext');
+    const { mergeQuickChips, rebuildContextFields } = await import('../quickTags');
+    const t = (await store.getSingleTraineeFromServer(user.id))!;
+    // As the panel does it: the tool picked first, then the tags.
+    const contextParams = rebuildContextFields(
+      withServingTool({}, t.customServingTools![0], t.customFoodUnits || []),
+      ['עם שמן', 'עם רוטב', 'מסעדה', 'חמאה'],
+      { 'עם שמן': { amount: 1.5, unit: 'tbsp' }, 'חמאה': { amount: 10, unit: 'g' } },
+      new Map(mergeQuickChips([mine], [], []).map((c) => [c.label, c]))
+    );
+    const res = await analyze.POST(mk('/api/ai/analyze-meal', 'POST', { cookie: user.cookie }, { mode: 'analyze', textPrompt: 'פסטה', contextParams }));
+    assert.equal(res.status, 200);
+    const appPrompt = textOf(lastRequest());
+
+    const an = await call(user.token, 'analyze_meal', {
+      text: 'פסטה',
+      serving_tool_id: made.data!.tool.id,
+      meal_tags: [{ tag: 'עם שמן', amount: 1.5, unit: 'tbsp' }, { tag: 'עם רוטב' }, { tag: 'מסעדה' }, { tag: 'חמאה', amount: 10, unit: 'g' }],
+    });
+    assert.equal(an.isError, false, an.raw);
+    assert.equal(textOf(lastRequest()), appPrompt);
+    for (const line of ['עם שמן: 1.5 כפות | חמאה: 10 גרם', 'componentRole="cooking-oil"', 'אוכל ממסעדה / משלוח', 'קערה']) assert.ok(appPrompt.includes(line), line);
+    assert.deepEqual(an.data!.meal_tags[0], { tag: 'עם שמן', amount: 1.5, unit: 'tbsp' });
+    assert.equal(an.data!.serving_tool.name, 'קערה');
+  });
+
+  it('corrections take tags; contradicting oil tags are reported, spelling of spaces and quotes is forgiven', async () => {
+    const user = await withTags();
+    const an = await call(user.token, 'analyze_meal', { text: 'פסטה' });
+    assert.ok(!textOf(lastRequest()).includes('צ׳יפים/תגיות מהירות שנבחרו'), 'no tags given, none sent');
+    assert.equal(an.data!.meal_tags, undefined);
+    const cor = await call(user.token, 'correct_meal_analysis', {
+      analysis_id: an.data!.analysis_id, text: 'זה היה מטוגן', meal_tags: [{ tag: 'מטוגן' }, { tag: 'ללא שמן בכלל' }, { tag: 'אפוי/גריל' }],
+    });
+    assert.equal(cor.isError, false, cor.raw);
+    assert.ok(textOf(lastRequest()).includes('תגיות מהירות שנבחרו: מטוגן, ללא שמן בכלל, אפוי / גריל'));
+    assert.match(cor.data!.meal_tags_note, /contradict/);
+  });
+
+  it('bad tags are refused before any AI call, with the list of tags', async () => {
+    const user = await withTags();
+    const before = geminiRequests.length;
+    const bad = async (meal_tags: unknown[], extra: Record<string, unknown> = {}) => (await call(user.token, 'analyze_meal', { text: 'פסטה', meal_tags, ...extra })).text;
+    assert.match(await bad([{ tag: 'קטשופ' }]), /INVALID_INPUT: There is no meal tag "קטשופ".*חמאה.*עם שמן/);
+    assert.match(await bad([{ tag: 'מסעדה' }, { tag: 'הכנה ביתית' }]), /Only one source tag/);
+    assert.match(await bad([{ tag: 'מטוגן', amount: 1, unit: 'tbsp' }]), /takes no amount/);
+    assert.match(await bad([{ tag: 'עם שמן', amount: 1 }]), /both amount and unit/);
+    assert.match(await bad([{ tag: 'עם שמן' }, { tag: 'עם שמן' }]), /given twice/);
+    assert.match((await call(user.token, 'analyze_meal', { meal_tags: [{ tag: 'מטוגן' }] })).text, /Give text, image_ids/);
+    assert.equal(geminiRequests.length, before);
+  });
+
+  it('get_preferences lists them, system tags included, and a system tag can be used', async () => {
+    const user = await withTags();
+    await store.updateServerMetaState((s) => ({ ...s, globalQuickChips: [{ id: 'g1', label: 'טחינה בצד', category: 'sauce', scope: 'global', dropdownKind: 'sauce' }] }));
+    const tags = (await call(user.token, 'get_preferences', {})).data!.meal_tags as Array<{ tag: string; category: string; takes_amount: boolean }>;
+    const by = (n: string) => tags.find((x) => x.tag === n);
+    assert.deepEqual([by('עם שמן')!.takes_amount, by('מטוגן')!.takes_amount, by('חמאה')!.category, by('טחינה בצד')!.category], [true, false, 'oil', 'sauce']);
+    const an = await call(user.token, 'analyze_meal', { text: 'פסטה', meal_tags: [{ tag: 'טחינה בצד', amount: 2, unit: 'tbsp' }] });
+    assert.equal(an.isError, false, an.raw);
+    assert.ok(textOf(lastRequest()).includes('רטבים ותוספות נוזליות: טחינה בצד (2 כפות)'));
+  });
+});

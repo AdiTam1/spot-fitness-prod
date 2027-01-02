@@ -228,6 +228,17 @@ const SERVING_TOOL_DESC =
   'Id of the plate, bowl or box the food was served in (serving_tools in get_preferences). Works like the serving-tool tag in the app: name and measurements go to the AI as the CAPACITY of the tool, not as the amount eaten. Comes next to text or image_ids, never alone. Say in the text how full it was, if the user knows.';
 const WEIGHT_BASIS_DESC =
   'With serving_tool_id: is the weight the user gave or estimated the food only (food_only) or weighed together with the plate/box (with_tool; its empty weight is then subtracted)? Required when the text has a weight. Ask the user if they did not say; never guess.';
+const MEAL_TAGS = z
+  .array(z.object({
+    tag: z.string().min(1).max(60),
+    amount: z.number().positive().max(500).optional(),
+    unit: z.enum(['tbsp', 'tsp', 'g', 'ml']).optional(),
+  }))
+  .max(10)
+  .optional()
+  .describe(
+    'The app\'s meal tags, for the WHOLE meal: "ללא שמן בכלל" (no oil), "מטוגן" (fried), "עם שמן" (with oil), "אפוי / גריל" (baked or grilled), "עם רוטב" (with sauce), "רוטב מתבלינים בלבד" (spices only), "מסעדה" (restaurant), "הכנה ביתית" (home-made), "מבושל" (cooked), "ללא שתייה" (no drink), plus the user\'s own (meal_tags in get_preferences). Oil and sauce take amount + unit. Send only what the user said or confirmed; when oil or sauce is likely and they did not say, ask. True for one food only: write it in the text instead. Comes next to text or image_ids, never alone.'
+  );
 const OLD_DATE_TOKEN = z
   .string()
   .max(600)
@@ -927,7 +938,7 @@ function registerAiMediaTools(
       {
         title: 'Analyze a meal with the SPOT AI',
         description:
-          'Runs the app\'s own meal analysis (same AI, catalog grounding and daily quota as the user\'s phone) on a text description and/or up to 4 images (image_id from upload_image) and RETURNS a proposal; nothing is saved. Use it for a meal described in free text or shown in a photo, or a dish without known grams. Not for: a saved meal of the user (log_saved_meal), one known food with grams (search_food + add_food_item, no AI quota), fixing a result you already have (correct_meal_analysis). Send every food and component the user named with its exact amount; never pre-sum or merge them. ONE meal per call: for several meals (a whole day) call it once per meal with that meal_slot_id (at most 3 AI calls a minute). Show every item and component with its grams, then call commit_ai_analysis with the analysis_id (pass it back unchanged); it also attaches the analysed photos to the meal. If clarification_questions come back, ask the user and call this tool again with the answers added to the text. When you know the meal it goes to, pass meal_slot_id (+ date): the analysis then sees what is already logged there and does not propose it twice (nothing is saved). Served in one of the user\'s saved plates, bowls or boxes: pass serving_tool_id instead of writing its measurements in the text. AI results are estimates: say so. Text up to 600 chars.',
+          'Runs the app\'s own meal analysis (same AI, catalog grounding and daily quota as the user\'s phone) on a text description and/or up to 4 images (image_id from upload_image) and RETURNS a proposal; nothing is saved. Use it for a meal described in free text or shown in a photo, or a dish without known grams. Not for: a saved meal of the user (log_saved_meal), one known food with grams (search_food + add_food_item, no AI quota), fixing a result you already have (correct_meal_analysis). Send every food and component the user named with its exact amount; never pre-sum or merge them. ONE meal per call: for several meals (a whole day) call it once per meal with that meal_slot_id (at most 3 AI calls a minute). Show every item and component with its grams, then call commit_ai_analysis with the analysis_id (pass it back unchanged); it also attaches the analysed photos to the meal. If clarification_questions come back, ask the user and call this tool again with the answers added to the text. When you know the meal it goes to, pass meal_slot_id (+ date): the analysis then sees what is already logged there and does not propose it twice (nothing is saved). Served in one of the user\'s saved plates, bowls or boxes: pass serving_tool_id instead of writing its measurements in the text. Oil, sauce, preparation and source the user told you: meal_tags. AI results are estimates: say so. Text up to 600 chars.',
         inputSchema: {
           text: z.string().max(600).optional().describe('What the user ate, in the user\'s words (Hebrew is best)'),
           image_ids: z.array(z.string().min(10).max(200)).max(4).optional(),
@@ -935,6 +946,7 @@ function registerAiMediaTools(
           date: z.string().optional().describe(DATE_DESC),
           serving_tool_id: z.string().min(1).max(60).optional().describe(SERVING_TOOL_DESC),
           weight_basis: z.enum(['food_only', 'with_tool']).optional().describe(WEIGHT_BASIS_DESC),
+          meal_tags: MEAL_TAGS,
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },
@@ -945,7 +957,7 @@ function registerAiMediaTools(
       {
         title: 'Correct an AI meal analysis',
         description:
-          'The app\'s "correct with AI" (same AI, grounding and daily quota as the correction dialog in the app): the user says what is wrong with an AI result and SPOT re-analyses it. Source, exactly one: analysis_id of a proposal not saved yet (from analyze_meal, recommend_meal or an earlier correction), or meal_slot_id (+ date) of a meal already in the diary. Give text (what is wrong, in the user\'s words: "the rice is 120 g", "that is liver, not beets") and/or up to 4 NEW image_ids (upload_image), e.g. a missed item, another angle that shows the amount, a nutrition label. The original photos are sent along automatically. Optional: item_indexes (analysis_id) or item_ids (logged meal, from get_day) to change only those items; the rest stay locked. RETURNS a new proposal of the WHOLE meal; nothing is saved. Show it, and after the user agreed call commit_ai_analysis with the new analysis_id: for a proposal it adds the items as usual; for a logged meal it REPLACES that meal\'s items (same meal_slot_id and date; the old version stays in the meal history). Use it when the user disputes several items or the identification itself. Not for: one item with known new grams or values (update_food_item, no AI quota), taking an item or one part of a dish out of a meal already in the diary, e.g. "remove only the oil" (remove_food_item, with component_path for a part; no AI quota; on a proposal not saved yet correct it here), a new meal (analyze_meal). The food was in one of the user\'s saved plates, bowls or boxes: pass serving_tool_id next to the text or photo (it is not remembered from the earlier analysis). Text up to 500 chars. AI results are estimates: say so.',
+          'The app\'s "correct with AI" (same AI, grounding and daily quota as the correction dialog in the app): the user says what is wrong with an AI result and SPOT re-analyses it. Source, exactly one: analysis_id of a proposal not saved yet (from analyze_meal, recommend_meal or an earlier correction), or meal_slot_id (+ date) of a meal already in the diary. Give text (what is wrong, in the user\'s words: "the rice is 120 g", "that is liver, not beets") and/or up to 4 NEW image_ids (upload_image), e.g. a missed item, another angle that shows the amount, a nutrition label. The original photos are sent along automatically. Optional: item_indexes (analysis_id) or item_ids (logged meal, from get_day) to change only those items; the rest stay locked. RETURNS a new proposal of the WHOLE meal; nothing is saved. Show it, and after the user agreed call commit_ai_analysis with the new analysis_id: for a proposal it adds the items as usual; for a logged meal it REPLACES that meal\'s items (same meal_slot_id and date; the old version stays in the meal history). Use it when the user disputes several items or the identification itself. Not for: one item with known new grams or values (update_food_item, no AI quota), taking an item or one part of a dish out of a meal already in the diary, e.g. "remove only the oil" (remove_food_item, with component_path for a part; no AI quota; on a proposal not saved yet correct it here), a new meal (analyze_meal). The food was in one of the user\'s saved plates, bowls or boxes: pass serving_tool_id next to the text or photo ; oil, sauce, preparation or source: meal_tags (neither is remembered from the earlier analysis). Text up to 500 chars. AI results are estimates: say so.',
         inputSchema: {
           analysis_id: z.string().min(20).max(60000).optional().describe('A proposal to correct (not saved yet). Omit when correcting a logged meal.'),
           meal_slot_id: z.string().min(1).max(60).optional().describe('slot_id (from get_day) of a logged meal to correct. Omit when correcting an analysis_id.'),
@@ -956,6 +968,7 @@ function registerAiMediaTools(
           item_ids: z.array(z.string().min(1).max(80)).max(40).optional().describe('Logged meal only: item ids (from get_day) to change'),
           serving_tool_id: z.string().min(1).max(60).optional().describe(SERVING_TOOL_DESC),
           weight_basis: z.enum(['food_only', 'with_tool']).optional().describe(WEIGHT_BASIS_DESC),
+          meal_tags: MEAL_TAGS,
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },

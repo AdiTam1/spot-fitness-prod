@@ -10,8 +10,10 @@
  */
 import { plausibilityWarning } from '@/lib/nutritionPlausibility';
 import crypto from 'node:crypto';
-import type { AiContextParams, LoggedFoodItem, MacroTargets, LoggedMealEntry, DailyLog, TraineeProfile } from '@/types/nutrition';
+import type { AiChipQuantityEntry, AiContextParams, LoggedFoodItem, MacroTargets, LoggedMealEntry, DailyLog, TraineeProfile } from '@/types/nutrition';
 import { needsWeightBasis, withServingTool } from '@/lib/servingToolContext';
+import { hasOilConflict, inferDropdownKind, mergeQuickChips, rebuildContextFields, type MergedQuickChip } from '@/lib/quickTags';
+import { getQuickChipsContextForTrainee } from '@/lib/serverStore';
 import { MAX_SCOPED_BLOB_LENGTH, sanitizeNumber, signScopedBlob, verifyScopedBlob } from '@/lib/serverAuth';
 import { AI_CALL_TIMEOUT_MS, callAppRoute } from '@/lib/mcpInternalCall';
 import { israelDateKey } from '@/lib/mcpWater';
@@ -313,29 +315,94 @@ function quotaFail(json: Record<string, unknown>, otherwise: string) {
   return fail('UNAVAILABLE', `${safeText(json.error, 200) || 'AI quota reached for now.'} ${otherwise}`.trim(), details);
 }
 
-export interface AnalyzeInput { text?: string; image_ids?: string[]; date?: string; meal_slot_id?: string; serving_tool_id?: string; weight_basis?: WeightBasisInput }
+export interface AnalyzeInput { text?: string; image_ids?: string[]; date?: string; meal_slot_id?: string; serving_tool_id?: string; weight_basis?: WeightBasisInput; meal_tags?: MealTagInput[] }
 
 export type WeightBasisInput = 'food_only' | 'with_tool';
 
 /**
- * The trainee's own serving tool as the app's chip sends it. Refused before any AI call (no quota used): an unknown id,
- * and a weight in the text without saying whether it includes the tool, which the app asks its user too.
+ * What the app's drawer sends next to the text and photos: the quick tags and the serving tool. Refused before any AI
+ * call (no quota used): an unknown tag or tool, and a weight without saying whether it includes the tool, which the app
+ * asks its user too.
  */
-function servingToolFor(t: TraineeProfile, rawId: string | undefined, basis: WeightBasisInput | undefined, text: string) {
+async function mealContextFor(
+  t: TraineeProfile,
+  input: { meal_tags?: MealTagInput[]; serving_tool_id?: string; weight_basis?: WeightBasisInput },
+  text: string
+) {
+  const tags = await mealTagsFor(t, input.meal_tags);
+  if (!tags.ok) return tags;
+  const serving = servingToolFor(t, tags.context, input.serving_tool_id, input.weight_basis, text);
+  if (!serving.ok) return serving;
+  return {
+    ok: true as const,
+    context: serving.context,
+    info: { ...(tags.info ?? {}), ...(serving.info ? { serving_tool: serving.info } : {}) },
+  };
+}
+
+export interface MealTagInput { tag: string; amount?: number; unit?: AiChipQuantityEntry['unit'] }
+
+const tagKey = (v: unknown) => safeText(v, 60).replace(/["'״׳]/g, '').replace(/\s*\/\s*/g, '/').replace(/\s+/g, ' ').trim();
+
+async function mealTagsFor(t: TraineeProfile, input: MealTagInput[] | undefined) {
+  if (!input?.length) return { ok: true as const, context: undefined, info: undefined };
+  const own = t.recentContextChips || [];
+  let chips = mergeQuickChips(own, [], []);
+  const find = (tag: string) => chips.find((c) => tagKey(c.label) === tagKey(tag));
+  // Group and system tags cost a read, so only when a tag is not a built-in or own one.
+  if (input.some((x) => !find(x.tag))) {
+    const shared = await getQuickChipsContextForTrainee(t.groupId).catch(() => null);
+    if (shared) chips = mergeQuickChips(own, shared.groupQuickChips, shared.globalQuickChips);
+  }
+  const labels: string[] = [];
+  const quantities: Record<string, AiChipQuantityEntry> = {};
+  const picked: MergedQuickChip[] = [];
+  for (const x of input) {
+    const chip = find(x.tag);
+    if (!chip) {
+      return fail('INVALID_INPUT', `There is no meal tag "${safeText(x.tag, 60)}". Tags: ${chips.slice(0, 24).map((c) => safeText(c.label, 60)).join(' | ')}. Anything else goes in the text. No AI quota was used.`);
+    }
+    if (labels.includes(chip.label)) return fail('INVALID_INPUT', `The tag "${safeText(chip.label, 60)}" is given twice`);
+    if ((x.amount === undefined) !== (x.unit === undefined)) return fail('INVALID_INPUT', 'A tag amount needs both amount and unit');
+    if (x.amount !== undefined && x.unit) {
+      if (!inferDropdownKind(chip)) return fail('INVALID_INPUT', `The tag "${safeText(chip.label, 60)}" takes no amount; write it in the text`);
+      if (!(x.amount > 0)) return fail('INVALID_INPUT', 'A tag amount must be above 0');
+      quantities[chip.label] = { amount: x.amount, unit: x.unit };
+    }
+    labels.push(chip.label);
+    picked.push(chip);
+  }
+  // One meal has one source field: with two, the last would silently win.
+  if (picked.filter((c) => c.category === 'source').length > 1) {
+    return fail('INVALID_INPUT', 'Only one source tag per meal. If foods came from different places, say it per food in the text');
+  }
+  return {
+    ok: true as const,
+    context: rebuildContextFields({ customUnits: t.customFoodUnits || [] }, labels, quantities, new Map(chips.map((c) => [c.label, c]))),
+    info: {
+      meal_tags: labels.map((l) => ({ tag: safeText(l, 60), ...(quantities[l] ?? {}) })),
+      ...(hasOilConflict(labels)
+        ? { meal_tags_note: 'The tags contradict each other (no oil, and oil or frying): the AI counted oil. Ask the user which is right; if it differs per food, say it in the text instead.' }
+        : {}),
+    },
+  };
+}
+
+function servingToolFor(t: TraineeProfile, base: AiContextParams | undefined, rawId: string | undefined, basis: WeightBasisInput | undefined, text: string) {
   if (rawId === undefined) {
     if (basis !== undefined) return fail('INVALID_INPUT', 'weight_basis goes with serving_tool_id. Without a saved tool, say in the text whether the weight includes the plate');
-    return { ok: true as const, context: undefined, info: undefined };
+    return { ok: true as const, context: base, info: undefined };
   }
   const tool = (t.customServingTools || []).find((x) => x.id === rawId);
   if (!tool) return fail('INVALID_INPUT', 'serving_tool_id does not exist (see serving_tools in get_preferences)');
   const context: AiContextParams = {
-    ...withServingTool({}, tool, t.customFoodUnits || []),
+    ...withServingTool(base ?? {}, tool, t.customFoodUnits || []),
     ...(basis ? { reportedWeightBasis: basis === 'with_tool' ? ('with-tool' as const) : ('food-only' as const) } : {}),
   };
   if (needsWeightBasis(context, text)) {
     return fail(
       'INVALID_INPUT',
-      'weight_basis is missing: the text has a weight and the food was in a serving tool. Unless the user already said it, ask them whether the weight they gave or estimated is the food only or includes the tool, then send again with weight_basis food_only or with_tool. Do not guess. No AI quota was used.'
+      'weight_basis is missing: the text or a tag has a weight and the food was in a serving tool. Unless the user already said it, ask them whether the weight they gave or estimated is the food only or includes the tool, then send again with weight_basis food_only or with_tool. Do not guess. No AI quota was used.'
     );
   }
   return {
@@ -380,12 +447,12 @@ export async function analyzeMealForAgent(
   if (input.meal_slot_id !== undefined && !slotId) return fail('INVALID_INPUT', 'meal_slot_id must be a slot_id from get_day');
   const mealDate = input.date ?? israelDateKey(now);
   if (slotId && !isValidDateKey(mealDate)) return fail('INVALID_INPUT', 'date must be YYYY-MM-DD');
-  const serving = servingToolFor(t, input.serving_tool_id, input.weight_basis, text);
-  if (!serving.ok) return serving;
+  const meal = await mealContextFor(t, input, text);
+  if (!meal.ok) return meal;
 
   const res = await callAppRoute(t, '/api/ai/analyze-meal', () => import('@/app/api/ai/analyze-meal/route'), {
     mode: 'analyze', ...(text ? { textPrompt: text } : {}), ...(urls.length ? { imageDataUrls: urls } : {}),
-    ...(serving.context ? { contextParams: serving.context } : {}),
+    ...(meal.context ? { contextParams: meal.context } : {}),
     clientBudgetMs: AI_CALL_TIMEOUT_MS - 2_000,
     ...(slotId ? { traineeId: t.id, date: mealDate, mealSlotId: slotId, proposeOnly: true } : {}),
   });
@@ -418,7 +485,7 @@ export async function analyzeMealForAgent(
     summary: safeText(json.summary, 400),
     items: items.map(view),
     totals: totalsOf(items.map((c) => ({ macros: c.m }) as LoggedFoodItem)),
-    ...(serving.info ? { serving_tool: serving.info } : {}),
+    ...meal.info,
     ...(analysisId ? { analysis_id: analysisId, ...proposalExpiry(now) } : {}),
     ...(questions.length ? { clarification_questions: questions } : {}),
     ...incompleteWarning(json),
@@ -443,6 +510,7 @@ export interface CorrectInput {
   item_ids?: string[];
   serving_tool_id?: string;
   weight_basis?: WeightBasisInput;
+  meal_tags?: MealTagInput[];
 }
 
 /**
@@ -504,8 +572,8 @@ export async function correctMealAnalysisForAgent(
     const denied = checkAgentCall(t, ctx, 'diary:read', now.getTime());
     if (denied) return guardFail(denied);
   }
-  const serving = servingToolFor(t, input.serving_tool_id, input.weight_basis, text);
-  if (!serving.ok) return serving;
+  const meal = await mealContextFor(t, input, text);
+  if (!meal.ok) return meal;
 
   let baseItems: LoggedFoodItem[];
   let contextUrls: string[];
@@ -571,8 +639,8 @@ export async function correctMealAnalysisForAgent(
     ...(selectedIds ? { selectedTargetIds: selectedIds } : {}),
     ...(history.length ? { correctionHistory: history.map((h) => ({ beforeNames: h.b, prompt: h.p })) } : {}),
     ...(imageUrls.length ? { imageDataUrls: imageUrls } : {}),
-    ...(serving.context || newUrls.length
-      ? { contextParams: { ...serving.context, ...(newUrls.length ? { correctionPhotoUrls: newUrls } : {}) } }
+    ...(meal.context || newUrls.length
+      ? { contextParams: { ...meal.context, ...(newUrls.length ? { correctionPhotoUrls: newUrls } : {}) } }
       : {}),
     // A logged meal: same meal context as the app's correction (its history timeline), but the route writes nothing.
     ...(replaceRef ? { traineeId: t.id, date: replaceRef.d, mealSlotId: replaceRef.s, proposeOnly: true } : {}),
@@ -614,7 +682,7 @@ export async function correctMealAnalysisForAgent(
     summary: safeText(json.summary, 400),
     items: items.map(view),
     totals: totalsOf(items.map((c) => ({ macros: c.m }) as LoggedFoodItem)),
-    ...(serving.info ? { serving_tool: serving.info } : {}),
+    ...meal.info,
     analysis_id: analysisId,
     ...proposalExpiry(now),
     ...(replaces ? { replaces_meal: replaces } : {}),
