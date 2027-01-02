@@ -1,7 +1,9 @@
 'use client';
 
 import { catalogValueSets } from '@/lib/prepState';
-import { mergeHistoryLists } from '@/lib/mealHistoryMerge';
+import { historyDateTime } from '@/lib/historyTime';
+import { isMealStateSnapshot, type MealRollbackResult } from '@/lib/mealHistoryMerge';
+import { mealHistoryCacheKey, needsFullMealHistory, putFullMealHistory, withFullMealHistory } from '@/lib/mealHistoryCache';
 import { ResilientImage } from './ui/ResilientImage';
 import { notifyAiCompleteness, type AiCompletenessData } from '@/lib/aiCompleteness';
 import { buildAiScanExplanation, listMealAiExplanations, type MealAiExplanationEntry } from '@/lib/aiExplanation';
@@ -492,7 +494,7 @@ interface AddMealDrawerProps {
   onRollbackMealHistory?: (payload: {
     mealSlotId: string;
     historyEntryId: string;
-  }) => Promise<{ error?: string } | void>;
+  }) => Promise<MealRollbackResult | void>;
   onRefreshDataFromServer?: () => void;
   showScraperSources?: boolean;
   semanticSearchEnabled?: boolean;
@@ -600,12 +602,6 @@ const historyFetchedAt = new Map<string, number>();
 
 /** Saved-meal related matches per query + saved-meal list (this page session only). */
 const savedMealMatchCache = new Map<string, string[]>();
-
-/**
- * Full meal histories loaded this session, by the drawer's history key (trainee | date | slot | event ids | count):
- * a key changes whenever an event is added, so a cached copy is never stale.
- */
-const FULL_HISTORY_CACHE = new Map<string, MealHistoryEntry[]>();
 
 export function AddMealDrawer({
   opened,
@@ -1002,49 +998,58 @@ export function AddMealDrawer({
    * banner, or from "צפה וערוך" after an analysis here. Otherwise it opens from the (i) next to "הערכת AI".
    */
   /**
-   * The sync sends lite meal histories (no snapshots / explanations). While this meal is open its full history is
-   * loaded once (again when a new event arrives) and merged over the lite one: explanations, history tab, rollback
-   * and retry all read `historyEntry`.
+   * The sync sends lite meal histories (no snapshots / explanations). The full one is loaded only when something on
+   * screen needs it, and only when an event is not in the session cache (Vercel transfer): the history tab, an
+   * explanation (the (i) icons, an AI notification), or a failed scan (its draft is needed for "send again").
    */
-  const [fullHistory, setFullHistory] = useState<{ key: string; history: MealHistoryEntry[] } | null>(null);
-  const liteHistory = existingEntry?.historyLite ? existingEntry.history : undefined;
-  const historyPrefix = `${traineeId || ''}|${selectedDate || ''}|${mealSlot?.id || ''}|`;
+  /** A pending "show the explanation" request: a job's scan, the newest scan since a time, or just the newest. */
+  const [aiExplRequest, setAiExplRequest] = useState<{ jobId?: string; since?: string; nonce: number } | null>(null);
   const historyKey =
-    opened && liteHistory && liteHistory.length > 0 && selectedDate && mealSlot?.id
-      ? `${historyPrefix}${liteHistory.map((e) => e.id).sort().join(',').slice(-400)}|${liteHistory.length}`
-      : '';
+    opened && selectedDate && mealSlot?.id ? mealHistoryCacheKey(traineeId || '', selectedDate, mealSlot.id) : '';
+  const clientHistory = existingEntry?.history;
+  const [fullHistoryLoad, setFullHistoryLoad] = useState<{ key: string; status: 'loading' | 'error' | 'ready'; nonce: number }>({ key: '', status: 'ready', nonce: 0 });
+  const historyWanted =
+    activeTab === 'meal-history' ||
+    Boolean(aiExplRequest) ||
+    Boolean(clientHistory?.some((e) => e.lite && (e.aiDetail?.hasExplanation || e.kind === 'ai_failed')));
+  const historyMissing = Boolean(historyKey) && needsFullMealHistory(historyKey, clientHistory);
+  const historyLiteIds = (clientHistory || []).filter((e) => e.lite).map((e) => e.id).join(',');
+  const [historyRetryNonce, setHistoryRetryNonce] = useState(0);
   useEffect(() => {
-    if (!historyKey || fullHistory?.key === historyKey) return;
-    // Reopening a meal whose history did not change: no second download (Vercel transfer).
-    const cached = FULL_HISTORY_CACHE.get(historyKey);
-    if (cached) {
-      setFullHistory({ key: historyKey, history: cached });
-      return;
-    }
+    if (!historyWanted || !historyKey || !needsFullMealHistory(historyKey, clientHistory)) return;
     const ctrl = new AbortController();
+    const setStatus = (status: 'loading' | 'error' | 'ready') =>
+      setFullHistoryLoad((prev) => ({ key: historyKey, status, nonce: prev.nonce + 1 }));
+    setStatus('loading');
     const qs = new URLSearchParams({ mealHistory: '1', date: selectedDate!, slot: mealSlot!.id });
     if (traineeId) qs.set('traineeId', traineeId);
     fetch(`/api/data?${qs.toString()}`, { signal: ctrl.signal, cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((j: { history?: MealHistoryEntry[] } | null) => {
-        if (j && Array.isArray(j.history)) {
-          FULL_HISTORY_CACHE.set(historyKey, j.history);
-          // small and per session: the oldest entry goes first
-          if (FULL_HISTORY_CACHE.size > 30) FULL_HISTORY_CACHE.delete(FULL_HISTORY_CACHE.keys().next().value!);
-          setFullHistory({ key: historyKey, history: j.history });
-        }
+        if (ctrl.signal.aborted) return;
+        if (!j || !Array.isArray(j.history)) return setStatus('error');
+        putFullMealHistory(historyKey, j.history, clientHistory);
+        setStatus('ready');
       })
       .catch(() => {
-        /* offline / aborted: the lite history stays */
+        // shown in the history tab with "try again"; never retried by itself
+        if (!ctrl.signal.aborted) setStatus('error');
       });
     return () => ctrl.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [historyKey]);
+  }, [historyKey, historyLiteIds, historyWanted, historyRetryNonce]);
+  const historyLoadState: 'loading' | 'error' | 'ready' = !historyMissing
+    ? 'ready'
+    : fullHistoryLoad.key === historyKey && fullHistoryLoad.status === 'error'
+    ? 'error'
+    : 'loading';
   const historyEntry = useMemo(() => {
-    if (!existingEntry?.historyLite || !fullHistory || !fullHistory.key.startsWith(historyPrefix)) return existingEntry;
-    // full copies win; events newer than the loaded copy stay (lite) until the next load
-    return { ...existingEntry, history: mergeHistoryLists(fullHistory.history, existingEntry.history) };
-  }, [existingEntry, fullHistory, historyPrefix]);
+    if (!existingEntry?.history?.some((e) => e.lite) || !historyKey) return existingEntry;
+    // full copies win; events newer than the loaded copy stay lite until the next load
+    return { ...existingEntry, history: withFullMealHistory(historyKey, existingEntry.history) };
+    // `nonce` changes when a load ends: the cache itself is not state
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [existingEntry, historyKey, fullHistoryLoad.nonce]);
 
   const [localAiExplanation, setLocalAiExplanation] = useState<MealAiExplanationEntry | null>(null);
   const aiExplanations = useMemo(() => {
@@ -1055,8 +1060,6 @@ export function AddMealDrawer({
   }, [historyEntry?.history, localAiExplanation]);
   const [aiExplIdx, setAiExplIdx] = useState<number | null>(null);
   const lastAiScanStartedRef = useRef<string | null>(null);
-  /** A pending "show the explanation" request: a job's scan, the newest scan since a time, or just the newest. */
-  const [aiExplRequest, setAiExplRequest] = useState<{ jobId?: string; since?: string; nonce: number } | null>(null);
   const handledAiExplFocusRef = useRef<number | null>(null);
   useEffect(() => {
     if (focusAiExplanation && handledAiExplFocusRef.current !== focusAiExplanation.nonce) {
@@ -1490,6 +1493,30 @@ export function AddMealDrawer({
   existingEntryRef.current = existingEntry;
   // id of the newest rollback event the local draft has already adopted (idempotent, order-independent)
   const lastAdoptedRollbackIdRef = useRef<string | null>(null);
+  // a rollback started in this drawer has its own toast, with "בטל"
+  const rollbackFromHereRef = useRef(false);
+  /** Unsaved edits as of the last render where the server meal and the draft belonged together. */
+  const hasMealChangesRef = useRef(false);
+  /** The unsaved draft as it was before a rollback replaced it: "בטל" gives it back together with the server meal. */
+  const captureDraft = () => ({
+    items,
+    itemFieldDrafts,
+    mealTime,
+    photoDataUrl,
+    photoItems,
+    removedPhotoUrls,
+    pastedPhotoUrls,
+    mealDescription,
+    photoNote,
+    suggestedExtras,
+    preCorrectionItems,
+    deletedIds: [...deletedLocalIdsRef.current],
+  });
+  const openedRef = useRef(opened);
+  openedRef.current = opened;
+  const draftToRestoreRef = useRef<ReturnType<typeof captureDraft> | null>(null);
+  /** The "בטל" toast of a rollback done here. `settled` = the version is on screen, so a later difference is a new edit. */
+  const rollbackUndoRef = useRef<{ toastId: string; rollbackId: string; settled: boolean } | null>(null);
   // ids of the AI suggestions the SERVER last provided, so one the server later removes can leave the list too
   const serverExtraIdsRef = useRef<Set<string>>(new Set());
 
@@ -1501,8 +1528,11 @@ export function AddMealDrawer({
     if (!fresh) return;
     // The rollback answer is patched into the page state without any network wait afterwards, so this ref can still
     // be the pre-rollback meal here: then the sync effect (it sees the new rollback event) adopts it on the next render.
-    if (onlyIfRolledBack && fresh.history?.[0]?.kind !== 'rollback_snapshot') return;
+    // (Its newest event can be an EARLIER rollback that was adopted already.)
+    const newest = fresh.history?.[0];
+    if (onlyIfRolledBack && (newest?.kind !== 'rollback_snapshot' || newest.id === lastAdoptedRollbackIdRef.current)) return;
     const adopted = adoptServerMealState(fresh, mealSlot?.timeHint || '');
+    rollbackFromHereRef.current = false;
     deletedLocalIdsRef.current.clear();
     itemScaleBaseRef.current = {};
     setItems(adopted.items);
@@ -1512,6 +1542,15 @@ export function AddMealDrawer({
     setSelectedIds(new Set());
     setPreCorrectionItems(null);
     setMealTime(adopted.mealTime);
+    // the version also decides the photos and the description
+    setPhotoDataUrl(resolveMealPhotos(fresh)[0]);
+    setPhotoItems([]);
+    setRemovedPhotoUrls([]);
+    setPastedPhotoUrls([]);
+    setPhotoPick(null);
+    setMealDescription(null);
+    setPhotoNote('');
+    setActiveHeroPhotoIdx(0);
     setSuggestedExtras(
       filterUnacceptedSuggestedExtras(
         fresh.aiSuggestedExtras,
@@ -1519,8 +1558,69 @@ export function AddMealDrawer({
         dismissedExtrasKeysRef.current
       )
     );
+    const draft = draftToRestoreRef.current;
+    draftToRestoreRef.current = null;
+    if (draft) {
+      deletedLocalIdsRef.current = new Set(draft.deletedIds);
+      setItems(draft.items);
+      setItemFieldDrafts(draft.itemFieldDrafts);
+      setPreCorrectionItems(draft.preCorrectionItems);
+      setMealTime(draft.mealTime);
+      setPhotoDataUrl(draft.photoDataUrl);
+      setPhotoItems(draft.photoItems);
+      setRemovedPhotoUrls(draft.removedPhotoUrls);
+      setPastedPhotoUrls(draft.pastedPhotoUrls);
+      setMealDescription(draft.mealDescription);
+      setPhotoNote(draft.photoNote);
+      setSuggestedExtras(draft.suggestedExtras);
+    }
     const head = fresh.history?.[0];
     if (head?.kind === 'rollback_snapshot') lastAdoptedRollbackIdRef.current = head.id;
+  };
+  const rollBackHere = async (historyEntryId: string) => {
+    rollbackFromHereRef.current = true;
+    const res = await onRollbackMealHistory!({ mealSlotId: mealSlot!.id, historyEntryId });
+    if (res?.error) {
+      rollbackFromHereRef.current = false;
+      draftToRestoreRef.current = null;
+    } else {
+      adoptServerMealAfterRollback(true);
+    }
+    return res;
+  };
+
+  /** "החזר למצב זה": done at once, with "בטל" like every other replaced draft (showUndoToast), never a question first. */
+  const handleRollbackToVersion = async (historyEntryId: string) => {
+    const target = historyEntry?.history?.find((e) => e.id === historyEntryId);
+    const draft = hasMealChangesRef.current ? captureDraft() : null;
+    const res = await rollBackHere(historyEntryId);
+    const done = res?.rollback;
+    if (!done || !openedRef.current) return res;
+    const toastId = `meal-rollback-${done.id}`;
+    if (rollbackUndoRef.current) notifications.hide(rollbackUndoRef.current.toastId);
+    rollbackUndoRef.current = { toastId, rollbackId: done.id, settled: false };
+    showUndoToast({
+      id: toastId,
+      title: 'הארוחה הוחזרה',
+      message: `${target ? `למצב מ-${historyDateTime(target)}` : 'למצב קודם'}${draft ? '. השינויים שלא נשמרו הוחלפו' : ''}`,
+      undoLabel: 'בטל את ההחזרה',
+      onUndo: () => {
+        rollbackUndoRef.current = null;
+        // somebody else changed the meal meanwhile: going back would drop their change
+        if (existingEntryRef.current?.history?.find(isMealStateSnapshot)?.id !== done.id) {
+          notifications.show({
+            title: 'הארוחה השתנתה בינתיים',
+            message: 'אפשר לחזור לכל גרסה מההיסטוריה.',
+            color: 'blue',
+            autoClose: 6000,
+          });
+          return;
+        }
+        draftToRestoreRef.current = draft;
+        void rollBackHere(done.undoEntryId);
+      },
+    });
+    return res;
   };
   const isSlotBgProcessing = Boolean(slotBgProcessingJob);
   const progressTicker = useAiProgressMessage(
@@ -1539,6 +1639,7 @@ export function AddMealDrawer({
         const openHead = existingEntry?.history?.[0];
         lastAdoptedRollbackIdRef.current =
           openHead?.kind === 'rollback_snapshot' ? openHead.id : null;
+        rollbackFromHereRef.current = false;
         serverExtraIdsRef.current = new Set((existingEntry?.aiSuggestedExtras || []).map((x) => x.id));
         setItems(existingEntry?.items ? [...existingEntry.items] : []);
         knownServerIdsRef.current = new Set((existingEntry?.items || []).map((i) => i.id));
@@ -1671,6 +1772,14 @@ export function AddMealDrawer({
           rollbackHead?.kind === 'rollback_snapshot' &&
           rollbackHead.id !== lastAdoptedRollbackIdRef.current
         ) {
+          if (!rollbackFromHereRef.current && hasMealChangesRef.current) {
+            notifications.show({
+              title: 'הארוחה הוחזרה לגרסה קודמת',
+              message: 'השחזור נעשה ממקום אחר, ולכן השינויים שלא נשמרו כאן הוחלפו.',
+              color: 'orange',
+              autoClose: 7000,
+            });
+          }
           adoptServerMealAfterRollback();
         }
         const unackedCompletedAdjust = backgroundAiJobs.find(
@@ -4481,6 +4590,20 @@ export function AddMealDrawer({
     mealTime,
     mealSlot?.timeHint,
   ]);
+
+  useEffect(() => {
+    hasMealChangesRef.current = hasMealChanges;
+  }, [hasMealChanges]);
+
+  // "בטל" of a rollback is offered only while the meal is exactly as the rollback left it, and the page is open.
+  useEffect(() => {
+    const undo = rollbackUndoRef.current;
+    if (!undo) return;
+    if (!hasMealChanges && lastAdoptedRollbackIdRef.current === undo.rollbackId) undo.settled = true;
+    if (opened && !(undo.settled && hasMealChanges)) return;
+    rollbackUndoRef.current = null;
+    notifications.hide(undo.toastId);
+  });
 
   // Unsaved edits other than the photos/note an AI job takes over. Decides whether the drawer may close itself.
   const hasNonInputEdits = useMemo(() => {
@@ -10415,6 +10538,9 @@ export function AddMealDrawer({
             {activeTab === 'meal-history' && (
               <MealHistoryPanel
                 meal={historyEntry}
+                mealDate={selectedDate}
+                loadState={historyLoadState}
+                onRetryLoad={() => setHistoryRetryNonce((v) => v + 1)}
                 highlightedEventId={highlightedHistoryEventId}
                 onRetryFailed={(draft, histEvent) => {
                   void handleDirectRetryFailedJob(undefined, draft, histEvent);
@@ -10428,18 +10554,7 @@ export function AddMealDrawer({
                         })
                     : undefined
                 }
-                onRollbackToEntry={
-                  onRollbackMealHistory
-                    ? async (historyEntryId) => {
-                        const res = await onRollbackMealHistory({
-                          mealSlotId: mealSlot.id,
-                          historyEntryId,
-                        });
-                        if (!res || !res.error) adoptServerMealAfterRollback(true);
-                        return res;
-                      }
-                    : undefined
-                }
+                onRollbackToEntry={onRollbackMealHistory ? handleRollbackToVersion : undefined}
               />
             )}
           </div>

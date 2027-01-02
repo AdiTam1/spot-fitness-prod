@@ -2,13 +2,13 @@
  * Meal photos for agents (MCP): list, view, add and remove the photos of one logged meal, and edit the photo note.
  * Photos are the trainee's own private images (image_id from upload_image); nothing is ever returned as a URL.
  */
-import type { LoggedMealEntry } from '@/types/nutrition';
+import type { LoggedMealEntry, TraineeProfile } from '@/types/nutrition';
 import { israelDateKey } from '@/lib/mcpWater';
 import type { AgentCallContext } from '@/lib/mcpGuard';
 import { agentWrite, dayWindow, fail, fingerprint, isValidDateKey, loadForRead, safeText, type DiaryResult } from '@/lib/mcpDiary';
 import { decodeBase64Image, downscaleForAgent, imageBudgetOk, imageViewUrl, loadStoredImage, ownImagePath } from '@/lib/mcpMedia';
 import { extractMediaPathFromUrl } from '@/lib/mediaServer';
-import { resolveMealPhotos } from '@/lib/mealHistory';
+import { AGENT_DEVICE_ID, buildDetailsEditEvent, prependHistoryEvent, resolveMealPhotos } from '@/lib/mealHistory';
 
 export const MAX_MEAL_PHOTOS = 8;
 
@@ -65,6 +65,12 @@ function withPhotos(meal: LoggedMealEntry, urls: string[], extra: Partial<Logged
   return { ...meal, photoDataUrls: urls, photoDataUrl: urls[0], ...extra };
 }
 
+/** Records a photo / description change as its own version in the meal history, like the app does. */
+function withDetailsEvent(t: TraineeProfile, prev: LoggedMealEntry, next: LoggedMealEntry, now: Date): LoggedMealEntry {
+  const ev = buildDetailsEditEvent(prev, next, { id: t.id, name: t.name, role: 'trainee', deviceId: AGENT_DEVICE_ID }, now.toISOString());
+  return ev ? { ...next, history: prependHistoryEvent(prev.history, ev) } : next;
+}
+
 export async function addMealPhotoForAgent(
   traineeId: string,
   input: { date?: string; meal_slot_id: string; image_id: string; photo_note?: string; idempotency_key: string },
@@ -92,7 +98,7 @@ export async function addMealPhotoForAgent(
       const urls = resolveMealPhotos(meal);
       if (urls.includes(url)) return fail('INVALID_INPUT', 'This image is already attached to the meal');
       if (urls.length >= MAX_MEAL_PHOTOS) return fail('MEAL_FULL', `A meal can hold at most ${MAX_MEAL_PHOTOS} photos`);
-      const nextMeal = withPhotos(meal, [...urls, url], { ...(note !== undefined ? { photoNote: note } : {}), updatedAt: now.toISOString() });
+      const nextMeal = withDetailsEvent(t, meal, withPhotos(meal, [...urls, url], { ...(note !== undefined ? { photoNote: note } : {}), updatedAt: now.toISOString() }), now);
       return { next: { ...t, logs: { ...t.logs, [date]: { ...day, meals: { ...day.meals, [slotId]: nextMeal } } } }, result: { ok: true, date, meal_slot_id: slotId, photo_count: urls.length + 1, replayed: false } };
     },
   });
@@ -122,15 +128,10 @@ export async function removeMealPhotoForAgent(
       const urls = resolveMealPhotos(meal);
       if (!day || !meal || index >= urls.length) return fail('NOT_FOUND', 'No photo with this index (see get_meal_photos)');
       const gone = urls[index];
-      const rest = urls.filter((_, i) => i !== index);
-      const store = Object.fromEntries(Object.entries(meal.photoStore || {}).filter(([, v]) => v !== gone));
+      // Only the live list changes: the registry (photoStore) keeps the photo for the history versions that show it.
       const goneHashes = new Set(Object.entries(meal.photoStore || {}).filter(([, v]) => v === gone).map(([h]) => h));
-      const metas = (meal.photoMetas || []).filter((m) => !goneHashes.has(m.hash));
-      const nextMeal: LoggedMealEntry = {
-        ...withPhotos(meal, rest, { updatedAt: now.toISOString() }),
-        photoStore: Object.keys(store).length ? store : undefined,
-        photoMetas: metas,
-      };
+      const rest = urls.filter((_, i) => i !== index);
+      const nextMeal = withDetailsEvent(t, meal, withPhotos(meal, rest, { photoMetas: (meal.photoMetas || []).filter((m) => !goneHashes.has(m.hash)), updatedAt: now.toISOString() }), now);
       return { next: { ...t, logs: { ...t.logs, [date]: { ...day, meals: { ...day.meals, [slotId]: nextMeal } } } }, result: { ok: true, date, meal_slot_id: slotId, photo_count: rest.length, replayed: false } };
     },
   });
@@ -157,7 +158,7 @@ export async function setMealPhotoNoteForAgent(
       const day = t.logs?.[date];
       const meal = day?.meals?.[slotId];
       if (!day || !meal) return fail('NOT_FOUND', 'No such meal on that date');
-      const nextMeal: LoggedMealEntry = { ...meal, photoNote: note || undefined, updatedAt: now.toISOString() };
+      const nextMeal = withDetailsEvent(t, meal, { ...meal, photoNote: note || undefined, updatedAt: now.toISOString() }, now);
       return { next: { ...t, logs: { ...t.logs, [date]: { ...day, meals: { ...day.meals, [slotId]: nextMeal } } } }, result: { ok: true, date, meal_slot_id: slotId, replayed: false } };
     },
   });

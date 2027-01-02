@@ -1245,6 +1245,8 @@ describe('MCP / app parity round (docs/MCP_UI_PARITY_SPEC.md)', () => {
       logs: { ...t.logs, [date]: { ...t.logs[date], meals: { 'slot-l': { mealSlotId: 'slot-l', updatedAt: '', items: [{ ...mk('d-pep', 'פלפל ממולא', 300, 386, 19.1, 26, 23), components: parts }, mk('i-salad', 'סלט', 100, 20, 1, 4, 0)] } } } },
     }) as typeof t);
     const stored = async () => (await store.getSingleTraineeFromServer(traineeId))!.logs[date].meals['slot-l'];
+    // a meal written without `history` keeps the stored events of this slot (omitted = unchanged)
+    const earlier = (await stored()).history?.length || 0;
     // any earlier recorded change gives the meal a snapshot that still has the oil
     assert.equal((await call(D.token, 'update_food_item', { date, meal_slot_id: 'slot-l', item_id: 'i-salad', name: 'סלט ירקות', idempotency_key: key() })).isError, false);
     const before = await stored();
@@ -1280,7 +1282,7 @@ describe('MCP / app parity round (docs/MCP_UI_PARITY_SPEC.md)', () => {
 
     const hist = await call(D.token, 'get_meal_history', { date, meal_slot_id: 'slot-l' });
     const events = hist.data!.events as any[];
-    assert.equal(events.length, 2, hist.raw);
+    assert.equal(events.length, earlier + 2, hist.raw);
     const back1 = await call(D.token, 'restore_meal_history', { date, meal_slot_id: 'slot-l', history_entry_id: events[1].id, idempotency_key: key() });
     assert.equal(back1.isError, false, back1.raw);
     const restored = await stored();

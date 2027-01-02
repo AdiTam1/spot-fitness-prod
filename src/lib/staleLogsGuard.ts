@@ -1,6 +1,8 @@
 import type { DailyLog, LoggedMealEntry, UserRole } from '@/types/nutrition';
 import { toLiteItems } from './conflictDetail';
-import { buildConflictHistoryEvent, prependHistoryEvent } from './mealHistory';
+import { buildConflictHistoryEvent, resolveMealPhotos } from './mealHistory';
+import { NON_CONTENT_KINDS, isMealStateSnapshot } from './mealHistoryMerge';
+import { withConflictEvent } from './mealPhotoHistory';
 
 /**
  * Profile-level saves (`trainee-self-update`, `coach-update-trainee-log`) send every meal of the days they touch
@@ -14,8 +16,6 @@ import { buildConflictHistoryEvent, prependHistoryEvent } from './mealHistory';
  *    sent) but the replaced stored version is kept in the history as a restorable snapshot;
  *  - everything else is accepted unchanged.
  */
-
-const NON_CONTENT = new Set(['ai_failed', 'conflict_discard']);
 
 const sig = (items: LoggedMealEntry['items'] | undefined, mealTime?: string): string =>
   JSON.stringify([
@@ -31,13 +31,13 @@ export function decideStaleMeal(stored: LoggedMealEntry | undefined, incoming: L
   if (sig(stored.items, stored.mealTime) === sig(incoming.items, incoming.mealTime)) return 'accept';
 
   const clientIds = new Set((Array.isArray(incoming.history) ? incoming.history : []).map((e) => e?.id));
-  const unseen = (stored.history || []).filter((e) => e && !clientIds.has(e.id) && !NON_CONTENT.has(e.kind));
+  const unseen = (stored.history || []).filter((e) => e && !clientIds.has(e.id) && !NON_CONTENT_KINDS.has(e.kind));
   if (unseen.length === 0) return 'accept'; // the client has seen everything the server has
 
   // the client's own newest known version of the meal
   const known = Array.isArray(incoming.history)
     ? [...incoming.history]
-        .filter((e) => e && Array.isArray(e.itemsSnapshot))
+        .filter(isMealStateSnapshot)
         .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')))[0]
     : undefined;
   if (known && sig(known.itemsSnapshot, known.mealTimeSnapshot) === sig(incoming.items, incoming.mealTime)) {
@@ -100,7 +100,7 @@ export function appendOverrideEvents(
       discardedItems: o.stored.items || [],
       discardedMealTime: o.stored.mealTime,
     });
-    out[o.date] = { ...day, meals: { ...day.meals, [o.slotId]: { ...meal, history: prependHistoryEvent(meal.history, ev) } } };
+    out[o.date] = { ...day, meals: { ...day.meals, [o.slotId]: withConflictEvent(meal, ev, { photoUrls: resolveMealPhotos(o.stored), photoNote: o.stored.photoNote }) } };
   }
   return out;
 }
