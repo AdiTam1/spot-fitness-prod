@@ -137,6 +137,27 @@ describe('every version is complete and can be restored', () => {
     });
   }
 
+  it('the undo of a rollback gives back exactly the meal before it, also when that state had no version yet', async () => {
+    const { mealRollbackResult } = await import('../mealHistoryMerge');
+    for (const legacy of [false, true]) {
+      const slot = `undo-${legacy}`;
+      await seed(slot);
+      await save(slot, (m) => ({ ...withPhotos(withFood(m, [m.items[0]]), [photo('2')]), photoNote: 'later' }));
+      if (legacy) {
+        const m = await stored(slot);
+        await put(slot, { ...m, history: undefined });
+        const bare = await stored(slot);
+        await put(slot, { ...bare, history: m.history!.map(({ photosSnapshot: _p, photoNoteSnapshot: _n, ...e }) => e as MealHistoryEntry) });
+      }
+      const was = versionOf(await stored(slot));
+      const first = (await stored(slot)).history!.at(-1)!;
+      const res = await rollback(slot, first.id);
+      const undo = mealRollbackResult(res.body.meal.history).rollback!;
+      assert.equal((await rollback(slot, undo.undoEntryId)).status, 200);
+      assert.deepEqual(versionOf(await stored(slot)), was, `legacy ${legacy}`);
+    }
+  });
+
   it('the file of a removed photo stays referenced by the diary, so the agent upload sweep keeps it', async () => {
     await seed('sweep');
     await save('sweep', (m) => withPhotos(m, []));

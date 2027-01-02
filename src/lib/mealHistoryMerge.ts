@@ -21,6 +21,18 @@ export function isMealStateSnapshot(ev: MealHistoryEntry | null | undefined): bo
   return Boolean(ev && Array.isArray(ev.itemsSnapshot) && ev.kind !== 'conflict_override' && ev.kind !== 'conflict_discard');
 }
 
+export interface MealRollbackResult {
+  error?: string;
+  /** set when the rollback can be undone: its event, and the version the meal was at before it */
+  rollback?: { id: string; undoEntryId: string };
+}
+
+export function mealRollbackResult(historyAfter: MealHistoryEntry[] | undefined): MealRollbackResult {
+  const [head, ...older] = historyAfter || [];
+  const undoEntryId = older.find(isMealStateSnapshot)?.id;
+  return head?.kind === 'rollback_snapshot' && undoEntryId ? { rollback: { id: head.id, undoEntryId } } : {};
+}
+
 function isUsableEvent(ev: unknown): ev is MealHistoryEntry {
   const e = ev as Partial<MealHistoryEntry> | null | undefined;
   return Boolean(

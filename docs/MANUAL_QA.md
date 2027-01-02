@@ -96,3 +96,4 @@ What it **cannot** cover is below. Check each on the target devices; note the re
 - [ ] An AI event and a manual edit made in the same minute show the same hour.
 - [ ] Airplane mode → history tab: message and "נסה שוב"; back online it loads.
 - [ ] Open a manual-only meal with the network panel open: no `mealHistory=1` request until the history tab.
+- [ ] Change grams without saving, go back to a version, tap "בטל": the saved meal and the unsaved grams are both back.

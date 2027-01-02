@@ -107,7 +107,7 @@ Conflict events: `buildConflictHistoryEvent` gets the photos and description of 
 
 ### Seeing what was
 
-In `MealHistoryPanel`, each version event gets "מה היה בארוחה": the full food list with grams and calories, meal time, description and photos, from the already loaded full history (no extra request). Photos load only when this is opened. Compared with the previous version, a removed photo is marked "הוסרה".
+**Changed by the owner (2027-01-02): always open, no "מה היה בארוחה" button.** Original text: In `MealHistoryPanel`, each version event gets "מה היה בארוחה": the full food list with grams and calories, meal time, description and photos, from the already loaded full history (no extra request). Photos load only when this is opened. Compared with the previous version, a removed photo is marked "הוסרה".
 An event with photo metas whose URL cannot be resolved shows "התמונה כבר לא שמורה".
 
 ### Files are safe
@@ -193,7 +193,7 @@ Day separators in `MealHistoryPanel` by **Israel** date of `timestamp`: "היו�
 
 More important now, because a rollback also replaces photos and the description: an unsaved photo or text counts as an unsaved change.
 
-- New prop `hasUnsavedChanges` (the drawer's `hasMealChanges`). With unsaved changes the first tap turns the button into "יש שינויים שלא נשמרו. להחזיר בכל זאת?" + "ביטול"; the second tap runs. Inline, **not** `window.confirm` (it freezes the storage timers, GAPS R). Without unsaved changes: one tap as today, because the previous version stays in the history.
+- **Changed by the owner (2027-01-02):** no question. The rollback runs at once and shows the app's undo toast (`showUndoToast`). "בטל" rolls back to the version right under the rollback event (`mealRollbackResult`) and restores the unsaved draft. The toast leaves on a new edit, on closing, or when the meal changes elsewhere.
 - A rollback that arrives from another device or an agent (drawer effect `:1651`) still replaces the draft, now with a toast "הארוחה הוחזרה לגרסה קודמת ממכשיר אחר" when there were unsaved changes.
 - `rollback-meal-history`: set `notFoundSnapshot = false` at the top of the updater (stale flag after a CAS retry).
 

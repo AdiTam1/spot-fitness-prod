@@ -4,6 +4,7 @@ import type { LoggedMealEntry, MealHistoryEntry } from '@/types/nutrition';
 import { clearMealHistoryCache, mealHistoryCacheKey, needsFullMealHistory, putFullMealHistory, withFullMealHistory } from '@/lib/mealHistoryCache';
 import { historyDayTitle, historyTime, israelDayKey } from '@/lib/historyTime';
 import { decideStaleMeal } from '@/lib/staleLogsGuard';
+import { mealRollbackResult } from '@/lib/mealHistoryMerge';
 import { liteMealHistory } from '@/lib/mealHistoryLite';
 import { doesMealMatchHistorySnapshot } from '@/lib/mealHistory';
 
@@ -93,5 +94,15 @@ describe('"החזר למצב זה" is offered when only photos or the descriptio
     assert.equal(at({ photosSnapshot: ['k1', 'k2'], photoNoteSnapshot: 'x' }), false);
     assert.equal(at({ photosSnapshot: ['k1'], photoNoteSnapshot: '' }), false);
     assert.equal(at({}), true, 'an old event: unknown, so not a difference');
+  });
+});
+
+describe('undo of a rollback', () => {
+  const head = ev('rb', 9, { kind: 'rollback_snapshot', itemsSnapshot: [] });
+  it('points at the version right under the rollback, not at an event that holds another version', () => {
+    const older = [ev('fail', 8, { kind: 'ai_failed' }), ev('cd', 7, { kind: 'conflict_discard', itemsSnapshot: [] }), ev('was', 6, { itemsSnapshot: [] }), ev('x', 1, { itemsSnapshot: [] })];
+    assert.deepEqual(mealRollbackResult([head, ...older]), { rollback: { id: 'rb', undoEntryId: 'was' } });
+    assert.deepEqual(mealRollbackResult([head]), {});
+    assert.deepEqual(mealRollbackResult(older), {});
   });
 });

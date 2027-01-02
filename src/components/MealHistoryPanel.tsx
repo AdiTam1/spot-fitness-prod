@@ -6,7 +6,6 @@ import { ImageLightbox } from './ui/ImageLightbox';
 import {
   AlertTriangle,
   Check,
-  ChevronDown,
   Clock,
   History,
   Image as ImageIcon,
@@ -32,8 +31,6 @@ interface MealHistoryPanelProps {
   /** 'loading' / 'error': only the short (lite) list is here, without versions, texts and photos */
   loadState?: 'ready' | 'loading' | 'error';
   onRetryLoad?: () => void;
-  /** the open meal has edits that were not saved: going back to a version would drop them, so it asks first */
-  hasUnsavedChanges?: boolean;
   highlightedEventId?: string | null;
   onRetryFailed?: (draft?: AiFailedDraftSnapshot, event?: MealHistoryEntry) => void;
   onRestoreCoachDeletedItem?: (params: {
@@ -207,7 +204,6 @@ export function MealHistoryPanel({
   mealDate,
   loadState = 'ready',
   onRetryLoad,
-  hasUnsavedChanges = false,
   highlightedEventId,
   onRetryFailed,
   onRestoreCoachDeletedItem,
@@ -218,8 +214,6 @@ export function MealHistoryPanel({
   // history is newest first
   const latestPhotoEventId = history.find((h) => (h.aiDetail?.photos?.length || 0) > 0)?.id;
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [openVersionId, setOpenVersionId] = useState<string | null>(null);
-  const [confirmRollbackId, setConfirmRollbackId] = useState<string | null>(null);
   const versions = history.filter(isMealStateSnapshot);
   const idsInMeal = new Set((meal?.items || []).flatMap((it) => [it.id, ...(it.components || []).map((c) => c.id)]));
   const dayKeys = history.map((ev) => israelDayKey(ev.timestamp));
@@ -311,7 +305,6 @@ export function MealHistoryPanel({
         const olderVersion = versionIdx >= 0 ? versions[versionIdx + 1] : undefined;
         const hasVersion = Array.isArray(ev.itemsSnapshot);
         const canRollback = hasVersion && ev.kind !== 'ai_failed' && Boolean(onRollbackToEntry) && !doesMealMatchHistorySnapshot(meal, ev);
-        const photosUnrecorded = hasVersion && !ev.photosSnapshot && versionIdx !== 0 && Object.keys(photoStore).length > 0;
         const isCoach =
           ev.kind === 'coach_edit' ||
           ev.kind === 'coach_ai' ||
@@ -736,7 +729,7 @@ export function MealHistoryPanel({
             )}
 
             {/* פעולות תחתונות: שלח שוב בשגיאה / Rollback לנקודה בזמן */}
-            {hasVersion && openVersionId === ev.id && (
+            {hasVersion && (
               <MealVersionDetails
                 meal={meal}
                 ev={ev}
@@ -745,12 +738,7 @@ export function MealHistoryPanel({
                 onOpenPhotos={(images, index) => setLightboxState({ images, index })}
               />
             )}
-            {confirmRollbackId === ev.id && canRollback && (
-              <div role="alert" style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--warn-text)' }}>
-                יש שינויים שלא נשמרו. להחזיר בכל זאת?
-              </div>
-            )}
-            {((isFailed && onRetryFailed) || hasVersion) && (
+            {((isFailed && onRetryFailed) || canRollback) && (
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', paddingTop: 2 }}>
                 {isFailed && onRetryFailed && (
                   <button
@@ -776,40 +764,11 @@ export function MealHistoryPanel({
                   </button>
                 )}
 
-                {hasVersion && (
-                  <button
-                    type="button"
-                    aria-expanded={openVersionId === ev.id}
-                    onClick={() => setOpenVersionId((prev) => (prev === ev.id ? null : ev.id))}
-                    className="btn-surface"
-                    style={{
-                      height: 34,
-                      padding: '0 13px',
-                      fontSize: 12,
-                      fontWeight: 700,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <ChevronDown
-                      size={13}
-                      style={{ transform: openVersionId === ev.id ? 'rotate(180deg)' : undefined, transition: 'transform .15s' }}
-                    />
-                    <span>מה היה בארוחה</span>
-                  </button>
-                )}
                 {canRollback && onRollbackToEntry && (
                   <button
                     type="button"
-                    disabled={busyId === ev.id}
+                    disabled={busyId !== null}
                     onClick={async () => {
-                      if (hasUnsavedChanges && confirmRollbackId !== ev.id) {
-                        setConfirmRollbackId(ev.id);
-                        return;
-                      }
-                      setConfirmRollbackId(null);
                       setBusyId(ev.id);
                       try {
                         await onRollbackToEntry(ev.id);
@@ -831,22 +790,9 @@ export function MealHistoryPanel({
                   >
                     <RotateCcw size={12} />
                     <span>
-                      {busyId === ev.id ? 'משחזר...' : confirmRollbackId === ev.id ? 'כן, להחזיר' : 'החזר למצב זה'}
+                      {busyId === ev.id ? 'משחזר...' : 'החזר למצב זה'}
                     </span>
                   </button>
-                )}
-                {canRollback && confirmRollbackId === ev.id && (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmRollbackId(null)}
-                    className="btn-surface"
-                    style={{ height: 34, padding: '0 13px', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
-                  >
-                    ביטול
-                  </button>
-                )}
-                {canRollback && photosUnrecorded && (
-                  <span style={{ alignSelf: 'center', fontSize: 11.5, color: 'var(--text-3)' }}>(תמונות לא תועדו בגרסה זו)</span>
                 )}
               </div>
             )}

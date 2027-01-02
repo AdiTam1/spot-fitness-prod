@@ -144,6 +144,48 @@ export function mergeMealPhotoStore(
   return { photoStore: nextStore, metas };
 }
 
+/** What the user said about a photo (angle, nutrition label of which product). Keyed by the photo itself. */
+export interface PhotoLabel {
+  dataUrl: string;
+  angle: PhotoAngleKind;
+  labelProductName?: string;
+}
+
+/** The metas of the newest photos, plus those of older photos that they do not mention. */
+export function keepPhotoMetas(
+  older: SubmittedMealPhotoMeta[] | undefined,
+  newer: SubmittedMealPhotoMeta[] | undefined
+): SubmittedMealPhotoMeta[] | undefined {
+  if (!older?.length || !newer?.length) return newer?.length ? newer : older;
+  const known = new Set(newer.map((m) => m.hash));
+  return [...newer, ...older.filter((m) => !known.has(m.hash))].slice(0, MAX_MEAL_PHOTO_STORE_ENTRIES);
+}
+
+/** The labels of these photos, for the ones that have any. */
+export function photoLabelsOf(
+  meal: Pick<LoggedMealEntry, 'photoStore' | 'photoMetas' | 'history'> | undefined,
+  urls: string[]
+): PhotoLabel[] {
+  // the scan event remembers the label also when the meal's own list was replaced by a later scan
+  const metas = [...(meal?.photoMetas || []), ...(meal?.history || []).flatMap((ev) => ev?.aiDetail?.photos || [])];
+  const store = Object.entries(meal?.photoStore || {});
+  return urls.flatMap((dataUrl) => {
+    const hashes = store.filter(([, u]) => u === dataUrl).map(([h]) => h);
+    const meta = metas.find((m) => hashes.includes(m.hash) && (m.angle !== 'unset' || m.labelProductName));
+    return meta ? [{ dataUrl, angle: meta.angle, ...(meta.labelProductName ? { labelProductName: meta.labelProductName } : {}) }] : [];
+  });
+}
+
+/** The fields that make `labels` known on a meal the photos were moved or copied to. */
+export function photoLabelFields(
+  meal: Pick<LoggedMealEntry, 'photoStore' | 'photoMetas'> | undefined,
+  labels: PhotoLabel[]
+): Pick<LoggedMealEntry, 'photoStore' | 'photoMetas'> {
+  if (labels.length === 0) return {};
+  const { photoStore, metas } = mergeMealPhotoStore(meal?.photoStore, labels);
+  return { photoStore, photoMetas: keepPhotoMetas(meal?.photoMetas, metas) };
+}
+
 function sumMacros(items: LoggedFoodItem[]) {
   let calories = 0;
   let protein = 0;
@@ -505,7 +547,7 @@ export function applyCoachDiffToMeal(params: {
           : { photoDataUrl: undefined, photoDataUrls: [] }),
         history: detailsEvent ? prependHistoryEvent(keptHistory, detailsEvent) : keptHistory,
         photoStore: mergePhotoRegistries(prevMeal?.photoStore, nextMeal.photoStore),
-        photoMetas: nextMeal.photoMetas || prevMeal?.photoMetas,
+        photoMetas: nextMeal.photoMetas ? keepPhotoMetas(prevMeal?.photoMetas, nextMeal.photoMetas) : prevMeal?.photoMetas,
         coachEditState: nextMeal.coachEditState ?? prevMeal?.coachEditState,
         pendingCoachDeletedItems:
           nextMeal.pendingCoachDeletedItems ?? prevMeal?.pendingCoachDeletedItems,
@@ -616,7 +658,7 @@ export function applyCoachDiffToMeal(params: {
         : { photoDataUrl: undefined, photoDataUrls: [] }),
       items: badgedItems,
       photoStore: mergePhotoRegistries(prevMeal?.photoStore, nextMeal.photoStore),
-      photoMetas: nextMeal.photoMetas || prevMeal?.photoMetas,
+      photoMetas: nextMeal.photoMetas ? keepPhotoMetas(prevMeal?.photoMetas, nextMeal.photoMetas) : prevMeal?.photoMetas,
       history: histRes.history,
       pendingCoachDeletedItems: [...newDeleted, ...existingDeleted].slice(0, 15),
       chat: prevMeal?.chat !== undefined ? prevMeal.chat : nextMeal.chat,
@@ -809,6 +851,11 @@ export function buildDetailsEditEvent(
   };
 }
 
+/**
+ * The photos that are on the meal now. A `photoDataUrls` array (also an empty one) is the whole answer: `photoStore`
+ * also keeps photos that were removed or moved to another meal, for the history thumbnails. It is only a fallback for
+ * an entry without the array.
+ */
 export function resolveMealPhotos(
   meal?:
     | Pick<
@@ -832,7 +879,6 @@ export function resolveMealPhotos(
     for (const u of meal.photoDataUrls) pushValid(u);
   }
   pushValid(meal.photoDataUrl);
-  // photoStore also holds photos only the history uses: a fallback for old meals without a list
   if (meal.photoStore && !Array.isArray(meal.photoDataUrls)) {
     if (Array.isArray(meal.photoMetas)) {
       for (const m of meal.photoMetas) {

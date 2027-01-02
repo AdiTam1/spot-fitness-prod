@@ -400,6 +400,12 @@ function recordTraineeMealDiffsToHistory(
         Array.isArray(nextMeal?.items) && Array.isArray(prevMeal?.items) && (nextMeal!.items === prevMeal!.items || stableJson(nextMeal!.items) === stableJson(prevMeal!.items));
       const finalNextItems = itemsUnchanged ? nextMeal!.items : guardItemCoachMarks(clampLoggedItems(nextMeal?.items), prevMeal?.items);
       const storedPhotoUrls = new Set<string>([...resolveMealPhotos(prevMeal), ...Object.values(prevMeal?.photoStore || {})]);
+      // a photo moved from another meal of this trainee was accepted once: the guard must not drop it on the way
+      if (resolveMealPhotos(nextMeal).some((u) => !isAllowedTraineePhotoUrl(u, storedPhotoUrls))) {
+        for (const day of Object.values(existingLogs || {})) {
+          for (const m of Object.values(day?.meals || {})) resolveMealPhotos(m).forEach((u) => storedPhotoUrls.add(u));
+        }
+      }
       const nextMealPhotos = filterTraineePhotoUrls(resolveMealPhotos(nextMeal), storedPhotoUrls);
       const prevMealPhotos = resolveMealPhotos(prevMeal);
       const explicitPhotoArrayProvided = Array.isArray(nextMeal?.photoDataUrls);
@@ -460,7 +466,7 @@ function recordTraineeMealDiffsToHistory(
               ? mergedMealPhotos
               : mergedMealPhotos.length > 0
               ? mergedMealPhotos
-              : undefined,
+              : prevMeal?.photoDataUrls, // a stored [] stays [] (see resolveMealPhotos)
             photoStore: {
               ...(prevMeal?.photoStore || {}),
               ...(cleanNextMeal.photoStore || {}),
@@ -490,7 +496,7 @@ function recordTraineeMealDiffsToHistory(
               ? mergedMealPhotos
               : mergedMealPhotos.length > 0
               ? mergedMealPhotos
-              : undefined,
+              : prevMeal?.photoDataUrls, // a stored [] stays [] (see resolveMealPhotos)
             photoStore: prevMeal?.photoStore,
             photoMetas: prevMeal?.photoMetas,
             coachEditState: prevMeal?.coachEditState,
@@ -563,6 +569,8 @@ function recordTraineeMealDiffsToHistory(
             ...keepStoredCoachFeedback(prevMeal),
             ...keepStoredMealChat(prevMeal),
             ...(photosGuarded ? { photoDataUrl: baseMeal.photoDataUrl, photoDataUrls: baseMeal.photoDataUrls } : {}),
+            // the client leaves an unchanged store out; the history thumbnails still need it
+            ...(baseMeal.photoStore ? { photoStore: baseMeal.photoStore } : {}),
             history: mergedHist,
           };
           dayMutated = true;
@@ -693,7 +701,7 @@ function mergeLogsPreservingPendingAi(
             items: mergedItems,
             aiSuggestedExtras: mergedExtras.length > 0 ? mergedExtras : undefined,
             photoDataUrl: clientMeal?.photoDataUrl || serverMeal.photoDataUrl,
-            photoDataUrls: mergedPhotoUrls.length > 0 ? mergedPhotoUrls : undefined,
+            photoDataUrls: mergedPhotoUrls.length > 0 ? mergedPhotoUrls : clientMeal?.photoDataUrls ?? serverMeal.photoDataUrls,
             photoStore: {
               ...(serverMeal.photoStore || {}),
               ...(clientMeal?.photoStore || {}),

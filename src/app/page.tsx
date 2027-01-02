@@ -2,13 +2,13 @@
 
 import { clearLoggedFoodsCache } from '@/lib/loggedFoodsClient';
 import { setFoodClipboard } from '@/lib/foodClipboard';
-import { refsPresentInTarget, removeCutSources, type MealMove, type MealMoveOutcome } from '@/lib/mealClipboard';
+import { noteAfterMove, refsPresentInTarget, removeCutSources, removeMovedPhotos, type MealMove, type MealMoveOutcome } from '@/lib/mealClipboard';
 import { notifyAiCompleteness } from '@/lib/aiCompleteness';
 import { clearStepsHistoryCache } from '@/lib/stepsHistoryClient';
 import { clearMealHistoryCache, mealHistoryCacheKey, putFullMealHistory } from '@/lib/mealHistoryCache';
 import { applyWeighIn } from '@/lib/weightHistory';
 import { readDayStepsState, writeDayStepsState } from '@/lib/stepsOverride';
-import { conflictBasesForSave } from '@/lib/mealHistoryMerge';
+import { conflictBasesForSave, mealRollbackResult, type MealRollbackResult } from '@/lib/mealHistoryMerge';
 import { getClientDeviceId } from '@/lib/clientDeviceId';
 import { buildDayBase, buildFullSaveBases } from '@/lib/staleMerge';
 import { requestDecision } from '@/lib/decisionPrompt';
@@ -147,6 +147,9 @@ import { filterUnacceptedSuggestedExtras } from '@/lib/compositeDishes';
 import {
   appendMealHistoryEntry,
   computeMealItemChanges,
+  photoLabelFields,
+  resolveMealPhotos,
+  type PhotoLabel,
 } from '@/lib/mealHistory';
 import { applyPromotedOptionToTraineeTemplates } from '@/lib/mealSlots';
 import { AndroidForceUpdateGate } from '@/components/AndroidForceUpdateGate';
@@ -5040,7 +5043,8 @@ export default function HomePage() {
     photoNote?: string,
     photoDataUrls?: string[],
     mealTime?: string,
-    aiSuggestedExtras?: LoggedFoodItem[]
+    aiSuggestedExtras?: LoggedFoodItem[],
+    photoLabels?: PhotoLabel[]
   ) => {
     if (currentUser?.role === 'trainee' && currentUser.id !== traineeId) {
       return;
@@ -5072,12 +5076,7 @@ export default function HomePage() {
           : photoDataUrl
           ? [photoDataUrl]
           : [];
-      const prevPhotosArr =
-        prevMealBeforeSave.photoDataUrls && prevMealBeforeSave.photoDataUrls.length > 0
-          ? prevMealBeforeSave.photoDataUrls
-          : prevMealBeforeSave.photoDataUrl
-          ? [prevMealBeforeSave.photoDataUrl]
-          : [];
+      const prevPhotosArr = resolveMealPhotos(prevMealBeforeSave);
       const samePhotos =
         nextPhotosArr.length === prevPhotosArr.length &&
         nextPhotosArr.every((u, i) => u === prevPhotosArr[i]);
@@ -5146,13 +5145,7 @@ export default function HomePage() {
         currentUser?.role === 'coach' || currentUser?.role === 'admin';
       const nextMealTime = cleanMealTime ?? existingMeal?.mealTime;
 
-      const prevPhotosForCommit = existingMeal
-        ? existingMeal.photoDataUrls && existingMeal.photoDataUrls.length > 0
-          ? existingMeal.photoDataUrls
-          : existingMeal.photoDataUrl
-          ? [existingMeal.photoDataUrl]
-          : []
-        : [];
+      const prevPhotosForCommit = resolveMealPhotos(existingMeal);
       const nextPhotosForCommit = nextPhotos || [];
       const isExtrasOnlyUpdate =
         Boolean(existingMeal) &&
@@ -5200,6 +5193,7 @@ export default function HomePage() {
                 mealTime: nextMealTime,
                 photoDataUrl: nextPhotos?.[0] ?? photoDataUrl,
                 photoDataUrls: nextPhotos ?? [],
+                ...photoLabelFields(existingMeal, photoLabels || []),
                 photoNote,
                 history: histRes.history,
                 coachFeedback: existingMeal?.coachFeedback,
@@ -5252,21 +5246,27 @@ export default function HomePage() {
       return 'pending';
     }
     const logs = traineesRef.current.find((t) => t.id === target.traineeId)?.logs;
-    const refs = refsPresentInTarget(move, logs?.[target.date]?.meals?.[target.mealSlotId]?.items || []);
+    const targetMeal = logs?.[target.date]?.meals?.[target.mealSlotId];
+    const refs = refsPresentInTarget(move, targetMeal?.items || []);
     const sourceMeal = logs?.[source.date]?.meals?.[source.mealSlotId];
-    if (refs.length === 0 || !sourceMeal) return 'kept';
+    if (!sourceMeal) return 'kept';
     const res = removeCutSources(sourceMeal.items || [], refs);
+    const sourcePhotos = resolveMealPhotos(sourceMeal);
+    const photosLeft = removeMovedPhotos(move, sourcePhotos, resolveMealPhotos(targetMeal));
+    const noteLeft = noteAfterMove(move, sourceMeal.photoNote, targetMeal?.photoNote);
+    const anythingLeaves =
+      res.removed > 0 || photosLeft.length < sourcePhotos.length || noteLeft !== sourceMeal.photoNote;
     let failed = false;
-    if (res.removed > 0) {
+    if (anythingLeaves) {
       try {
         await handleSaveMeal(
           source.traineeId,
           source.date,
           source.mealSlotId,
           res.items,
-          sourceMeal.photoDataUrl,
-          sourceMeal.photoNote,
-          sourceMeal.photoDataUrls,
+          photosLeft[0],
+          noteLeft,
+          photosLeft,
           sourceMeal.mealTime,
           sourceMeal.aiSuggestedExtras
         );
@@ -5284,7 +5284,7 @@ export default function HomePage() {
         autoClose: 8000,
       });
     }
-    return !failed && res.removed > 0 ? 'moved' : 'kept';
+    return !failed && anythingLeaves ? 'moved' : 'kept';
   };
   completeMealMoveRef.current = handleCompleteMealMove;
 
@@ -5430,7 +5430,7 @@ export default function HomePage() {
     date: string;
     mealSlotId: string;
     historyEntryId: string;
-  }): Promise<{ error?: string }> => {
+  }): Promise<MealRollbackResult> => {
     const res = await postDataAction({
       action: 'rollback-meal-history',
       ...params,
@@ -5447,7 +5447,7 @@ export default function HomePage() {
     }
     const json = await res.json().catch(() => null);
     if (!applyServerMeal(json)) await forceRollbackRefresh();
-    return {};
+    return mealRollbackResult(json?.meal?.history);
   };
 
   const handleUpdateMealTime = async (

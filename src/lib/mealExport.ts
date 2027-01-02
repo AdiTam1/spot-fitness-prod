@@ -24,6 +24,7 @@ import type {
 import { displayAmountLabel } from '@/lib/compositeDishes';
 import { cardioTotalsForLogs, formatCardioSummary, getWeeklyCardioMinutesTarget } from '@/lib/cardio';
 import { getEffectiveMealChat } from '@/lib/mealChat';
+import { resolveMealPhotos } from '@/lib/mealHistory';
 import { displayWorkoutLabel } from '@/lib/workoutTypes';
 import { traineePlanForDate } from '@/lib/targetHistory';
 
@@ -470,10 +471,9 @@ export function buildMealExportChunk(
       const first = firstHistoryTimestamp(meal.history);
       if (first) em.firstEventAt = first;
       if (meal.updatedAt) em.lastUpdatedAt = meal.updatedAt;
-      const photos =
-        (meal.photoMetas?.length ?? 0) ||
-        (meal.photoDataUrls?.length ?? 0) ||
-        (meal.photoDataUrl ? 1 : 0);
+      const photos = Array.isArray(meal.photoDataUrls)
+        ? resolveMealPhotos(meal).length
+        : (meal.photoMetas?.length ?? 0) || (meal.photoDataUrl ? 1 : 0);
       if (photos > 0) em.photoCount = photos; // count only: never the image itself
       if (meal.coachFeedback && !opts.anonymize) em.coachFeedback = String(meal.coachFeedback).slice(0, 600);
       if (!opts.anonymize) {

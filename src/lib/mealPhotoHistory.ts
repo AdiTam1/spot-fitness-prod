@@ -78,7 +78,10 @@ function sealMeal(prev: LoggedMealEntry | undefined, next: LoggedMealEntry): Log
       return rest;
     });
     const lastVersion = (prev?.history || []).find(isMealStateSnapshot);
-    const unrecorded = (before.keys.length > 0 || noteOf(prev) !== '') && lastVersion?.photosSnapshot === undefined;
+    // what the meal had just before this save, when no version says so (older events, or a write without an event)
+    const unrecorded =
+      (before.keys.length > 0 || noteOf(prev) !== '') &&
+      (before.keys.join() !== lastVersion?.photosSnapshot?.join() || noteOf(prev) !== (lastVersion?.photoNoteSnapshot ?? ''));
     if (prev && ((!lastVersion && (prev.items || []).length > 0) || unrecorded)) {
       const oldestNew = fresh[fresh.length - 1];
       const timestamp = new Date((Date.parse(oldestNew.timestamp) || Date.now()) - 1).toISOString();
