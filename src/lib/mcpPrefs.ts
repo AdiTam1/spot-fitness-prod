@@ -6,6 +6,7 @@ import type { AgentCallContext } from '@/lib/mcpGuard';
 import { agentWrite, fail, loadForRead, NO_DAYS, resolveCatalog, safeText } from '@/lib/mcpDiary';
 import { buildSanitizedCustomFood } from '@/lib/customFoodBuild';
 import { MAX_UNIT_GRAMS } from '@/lib/itemLimits';
+import { hasLengthAndWidth } from '@/lib/servingToolContext';
 import { sanitizeCustomUnits, sanitizeServingTools } from '@/lib/servingToolsSanitize';
 import type { CustomFoodItem, TraineeCustomUnit, TraineePushPreferences, TraineeServingTool } from '@/types/nutrition';
 
@@ -28,7 +29,7 @@ const projFood = (c: CustomFoodItem) => ({
 const projTool = (x: TraineeServingTool) => ({
   id: x.id, name: safeText(x.name, 60), kind: x.kind,
   shape: x.shape === 'rect' ? 'rectangular' : x.shape ?? null,
-  ...(x.shape === 'rect' ? { length_cm: x.diameterCm ?? null, width_cm: x.widthCm ?? null } : { diameter_cm: x.diameterCm ?? null }),
+  ...(hasLengthAndWidth(x.shape) ? { length_cm: x.diameterCm ?? null, width_cm: x.widthCm ?? null } : { diameter_cm: x.diameterCm ?? null }),
   depth_cm: x.depthCm ?? null, volume_ml: x.volumeMl ?? null,
   default_food_grams: x.defaultFoodGrams ?? null, empty_weight_grams: x.emptyWeightGrams ?? null, notes: safeText(x.notes, 180) || null,
 });
@@ -98,18 +99,18 @@ export async function setFavoriteForAgent(
 
 export async function upsertServingToolForAgent(
   traineeId: string,
-  input: { id?: string; name: string; kind?: string; shape?: 'round' | 'rectangular'; diameter_cm?: number; length_cm?: number; width_cm?: number; depth_cm?: number; volume_ml?: number; default_food_grams?: number; empty_weight_grams?: number; notes?: string; idempotency_key: string },
+  input: { id?: string; name: string; kind?: string; shape?: 'round' | 'oval' | 'rectangular'; diameter_cm?: number; length_cm?: number; width_cm?: number; depth_cm?: number; volume_ml?: number; default_food_grams?: number; empty_weight_grams?: number; notes?: string; idempotency_key: string },
   ctx: AgentCallContext,
   now: Date = new Date()
 ) {
   const sides = input.length_cm !== undefined || input.width_cm !== undefined;
   if (sides && (input.shape === 'round' || input.diameter_cm !== undefined)) {
-    return fail('INVALID_INPUT', 'A round tool has diameter_cm; a rectangular one has length_cm and width_cm. Do not mix them');
+    return fail('INVALID_INPUT', 'A round tool has diameter_cm; a rectangular or oval one has length_cm and width_cm. Do not mix them');
   }
-  if (input.shape === 'rectangular' && input.diameter_cm !== undefined) {
-    return fail('INVALID_INPUT', 'A rectangular tool has no diameter: send length_cm and width_cm');
+  if ((input.shape === 'rectangular' || input.shape === 'oval') && input.diameter_cm !== undefined) {
+    return fail('INVALID_INPUT', 'A rectangular or oval tool has no diameter: send length_cm and width_cm');
   }
-  const shape = input.shape === 'rectangular' || sides ? 'rect' : input.shape;
+  const shape = input.shape === 'rectangular' || (sides && !input.shape) ? 'rect' : input.shape;
   const cleaned = sanitizeServingTools([{ id: input.id, name: input.name, kind: input.kind, shape, widthCm: input.width_cm, diameterCm: input.length_cm ?? input.diameter_cm, depthCm: input.depth_cm, volumeMl: input.volume_ml, defaultFoodGrams: input.default_food_grams, emptyWeightGrams: input.empty_weight_grams, notes: input.notes }]);
   if (!cleaned.length) return fail('INVALID_INPUT', 'name is required');
   const tool = cleaned[0];
@@ -124,17 +125,18 @@ export async function upsertServingToolForAgent(
       if (input.id && !exists) return fail('NOT_FOUND', 'No such serving tool (see get_preferences)');
       if (!exists && cur.length >= MAX_TOOLS) return fail('INVALID_INPUT', `At most ${MAX_TOOLS} serving tools`);
       // An agent with an older tool description does not know the empty weight or the shape: an edit without them must
-      // not erase them. Going from rectangular to round drops the width.
+      // not erase them. Going to round drops the width.
       const old = cur.find((x) => x.id === input.id);
-      const keptShape = tool.shape ?? old?.shape;
+      // New sides without a shape: an oval tool stays oval.
+      const keptShape = input.shape || old?.shape !== 'oval' || !sides ? tool.shape ?? old?.shape : 'oval';
       const saved = exists
         ? {
             ...tool,
             id: input.id!,
             emptyWeightGrams: tool.emptyWeightGrams ?? old?.emptyWeightGrams,
             shape: keptShape,
-            widthCm: keptShape === 'rect' ? tool.widthCm ?? old?.widthCm : undefined,
-            diameterCm: tool.diameterCm ?? (keptShape === 'rect' && old?.shape === 'rect' ? old.diameterCm : undefined),
+            widthCm: hasLengthAndWidth(keptShape) ? tool.widthCm ?? old?.widthCm : undefined,
+            diameterCm: tool.diameterCm ?? (hasLengthAndWidth(keptShape) && hasLengthAndWidth(old?.shape) ? old?.diameterCm : undefined),
           }
         : tool;
       const next = exists ? cur.map((x) => (x.id === input.id ? saved : x)) : [...cur, tool];

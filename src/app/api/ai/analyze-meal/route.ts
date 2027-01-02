@@ -49,7 +49,7 @@ import {
   TraineeProfile,
 } from '@/types/nutrition';
 import { adjustMealFallback } from '@/lib/adjustMealFallback';
-import { dropAutoPortion, servingToolPromptLines, toolWeightToSubtract } from '@/lib/servingToolContext';
+import { dropAutoPortion, hasLengthAndWidth, SERVING_TOOL_SHAPES, servingToolPromptLines, toolWeightToSubtract } from '@/lib/servingToolContext';
 import {
   buildSelectiveScopedPayload,
   clampGrams,
@@ -1951,7 +1951,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
 בצע שלב-אחר-שלב (חובה להישען על קואורדינטות לפני חישוב):
 1. זהה את אובייקט הייחוס (4 פינות אם כרטיס, או קוטר מעגל אם מטבע) בתיבת [ymin, xmin, ymax, xmax] מנורמלת 0-1000.
 2. חשב יחס ס"מ-ליחידה מנורמלת במישור השולחן. אם אובייקט הייחוס על השולחן והכלי גבוה (מעל 4 ס"מ), קזז את התרחבות הפרלקסה של שפת הכלי העליונה כלפי מטה ב-8%-15%.
-3. קבע את צורת הכלי במבט מלמעלה (shape): "round" לעגול, "rect" למלבני או ריבועי. בעגול מדוד קוטר (diameterCm) והחזר widthCm=null. במלבני diameterCm הוא האורך (הצלע הארוכה) ו-widthCm הוא הרוחב (הצלע הקצרה). מדוד גם עומק/גובה פנימי משוער (depthCm), ונפח שימושי במ"ל (volumeMl).
+3. קבע את צורת הכלי במבט מלמעלה (shape): "round" לעגול, "oval" לאליפסה, "rect" למלבני או ריבועי. בעגול מדוד קוטר (diameterCm) והחזר widthCm=null. במלבני ובאליפסה diameterCm הוא האורך (הצלע או הציר הארוך) ו-widthCm הוא הרוחב (הצלע או הציר הקצר). צלחת עגולה שצולמה בזווית נראית כאליפסה: קבע "oval" רק אם היא כזו גם במבט ישר מלמעלה. מדוד גם עומק/גובה פנימי משוער (depthCm), ונפח שימושי במ"ל (volumeMl).
 4. הערך משקל ממוצע בגרם למילוי אופייני סביר של הכלי (defaultFoodGrams, למשל פסטה/אורז/סלט/מרק בכמות יומיומית סבירה בכלי זה).
 5. תן המלצת כיול/התראת צילום קצרה בעברית (confidenceNote).
 
@@ -1982,14 +1982,15 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
       });
       recordGeminiCallOutcome(res);
       if (res.parsed) {
+        const shape = SERVING_TOOL_SHAPES.find((x) => x === res.parsed!.shape);
         const measureResp = {
           mode: 'measure-tool',
           recommendedName: sanitizeText(res.parsed.recommendedName, 60) || toolName || 'כלי מדוד',
           // An answer without a clear shape leaves the user's own choice in the form.
-          shape: res.parsed.shape === 'rect' || res.parsed.shape === 'round' ? res.parsed.shape : undefined,
+          shape,
           diameterCm: sanitizeNumber(res.parsed.diameterCm, 2, 55, 24),
           widthCm:
-            res.parsed.shape === 'rect' && Number(res.parsed.widthCm) > 0
+            hasLengthAndWidth(shape) && Number(res.parsed.widthCm) > 0
               ? sanitizeNumber(res.parsed.widthCm, 2, 55, 0) || undefined
               : undefined,
           depthCm: sanitizeNumber(res.parsed.depthCm, 0.5, 35, 3),

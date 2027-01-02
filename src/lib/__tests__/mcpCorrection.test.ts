@@ -1046,16 +1046,24 @@ describe('MCP: serving_tool_id reaches the AI like the serving-tool tag in the a
       call(user.token, 'upsert_serving_tool', { id: toolId, name: 'מגשית', kind: 'box', idempotency_key: key(), ...extra });
     const kept = (await edit({ volume_ml: 1150 })).data!.tool;
     assert.deepEqual([kept.shape, kept.length_cm, kept.width_cm, kept.diameter_cm], ['rectangular', 23.5, 11, undefined]);
-    assert.match((await edit({ shape: 'rectangular', diameter_cm: 20 })).text, /INVALID_INPUT: A rectangular tool has no diameter/);
+    assert.match((await edit({ shape: 'rectangular', diameter_cm: 20 })).text, /INVALID_INPUT: A rectangular or oval tool has no diameter/);
     assert.match((await edit({ diameter_cm: 20, width_cm: 11 })).text, /INVALID_INPUT: .*Do not mix/);
     const round = (await edit({ shape: 'round', diameter_cm: 20 })).data!.tool;
     assert.deepEqual([round.shape, round.diameter_cm, round.width_cm], ['round', 20, undefined]);
+
+    const oval = (await edit({ shape: 'oval', length_cm: 30, width_cm: 20 })).data!.tool;
+    assert.deepEqual([oval.shape, oval.length_cm, oval.width_cm, oval.diameter_cm], ['oval', 30, 20, undefined]);
+    const resized = (await edit({ width_cm: 18 })).data!.tool;
+    assert.deepEqual([resized.shape, resized.length_cm, resized.width_cm], ['oval', 30, 18]);
+    assert.match((await edit({ shape: 'oval', diameter_cm: 20 })).text, /INVALID_INPUT: .*oval tool has no diameter/);
 
     const { servingToolPromptLines, servingToolSizeLabel, withServingTool } = await import('../servingToolContext');
     const line = (t: Record<string, unknown>) => servingToolPromptLines(withServingTool({}, { id: 'a', name: 'כלי', ...t } as never, []))[0];
     assert.match(line({ kind: 'box', diameterCm: 23.5 }), /קוטר או אורך 23.5 ס"מ, הצורה לא נשמרה/);
     assert.match(line({ kind: 'plate', diameterCm: 26 }), /\(קוטר 26 ס"מ\)/);
     assert.match(line({ kind: 'box', shape: 'rect', diameterCm: 23.5 }), /אורך 23.5 ס"מ, הרוחב לא ידוע/);
+    assert.match(line({ kind: 'plate', shape: 'oval', diameterCm: 30, widthCm: 20 }), /אליפסה, אורך 30 ס"מ, רוחב 20 ס"מ/);
+    assert.match(line({ kind: 'plate', shape: 'oval', diameterCm: 30 }), /אליפסה, אורך 30 ס"מ, הרוחב לא ידוע/);
     assert.equal(servingToolSizeLabel({ shape: 'rect', diameterCm: 23.5, widthCm: 11 }), '23.5×11 ס״מ');
   });
 

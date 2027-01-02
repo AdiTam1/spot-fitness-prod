@@ -940,15 +940,18 @@ export type ReferenceObjectKind =
 
 export type ServingToolKind = 'plate' | 'bowl' | 'box' | 'cup' | 'spoon' | 'custom';
 
+/** Seen from above. Square = rect. */
+export type ServingToolShape = 'round' | 'oval' | 'rect';
+
 export interface TraineeServingTool {
   id: string;
   name: string;
   kind: ServingToolKind;
   /** Missing on tools saved before 2027-01: then the shape is unknown, not round. */
-  shape?: 'round' | 'rect';
-  /** Diameter of a round tool; the LENGTH of a rectangular one. */
+  shape?: ServingToolShape;
+  /** Diameter of a round tool; the LENGTH (long side / long axis) of a rectangular or oval one. */
   diameterCm?: number;
-  /** Rectangular tools only. */
+  /** Rectangular and oval tools only: the short side / short axis. */
   widthCm?: number;
   depthCm?: number;
   volumeMl?: number;
@@ -982,7 +985,7 @@ export interface AiContextParams {
   servingToolId?: string;
   servingToolLabel?: string;
   servingToolKind?: ServingToolKind;
-  servingToolShape?: 'round' | 'rect';
+  servingToolShape?: ServingToolShape;
   servingToolDiameterCm?: number;
   servingToolWidthCm?: number;
   servingToolDepthCm?: number;

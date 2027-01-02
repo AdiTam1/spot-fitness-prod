@@ -1,6 +1,7 @@
 /** Validation of a trainee's serving tools (plates, bowls...) and custom units. Shared by /api/data and the MCP tools. */
 import { generateSecureId, sanitizeNumber, sanitizeText } from '@/lib/serverAuth';
 import { MAX_UNIT_GRAMS } from '@/lib/itemLimits';
+import { hasLengthAndWidth, SERVING_TOOL_SHAPES } from '@/lib/servingToolContext';
 import type { ReferenceObjectKind, ServingToolKind, TraineeCustomUnit, TraineeServingTool } from '@/types/nutrition';
 
 const ALLOWED_TOOL_KINDS = new Set<ServingToolKind>([
@@ -38,9 +39,9 @@ export function sanitizeServingTools(raw: unknown): TraineeServingTool[] {
         id: sanitizeText(obj.id, 60) || generateSecureId('tool'),
         name,
         kind,
-        shape: obj.shape === 'rect' || obj.shape === 'round' ? obj.shape : undefined,
+        shape: obj.shape && SERVING_TOOL_SHAPES.includes(obj.shape) ? obj.shape : undefined,
         widthCm:
-          obj.shape === 'rect' && obj.widthCm !== undefined
+          hasLengthAndWidth(obj.shape) && obj.widthCm !== undefined
             ? sanitizeNumber(obj.widthCm, 2, 60, 0) || undefined
             : undefined,
         diameterCm:

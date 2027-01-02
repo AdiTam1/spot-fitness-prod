@@ -9,7 +9,12 @@
  *
  * Whether a weight the user gave includes the tool is asked (needsWeightBasis), never guessed. Pure: client and server.
  */
-import type { AiContextParams, TraineeCustomUnit, TraineeServingTool } from '@/types/nutrition';
+import type { AiContextParams, ServingToolShape, TraineeCustomUnit, TraineeServingTool } from '@/types/nutrition';
+
+export const SERVING_TOOL_SHAPES: readonly ServingToolShape[] = ['round', 'oval', 'rect'];
+
+/** Measured by length and width, not by a diameter. */
+export const hasLengthAndWidth = (shape: ServingToolShape | undefined): boolean => shape === 'rect' || shape === 'oval';
 
 export function withServingTool(
   ctx: AiContextParams,
@@ -23,7 +28,7 @@ export function withServingTool(
     servingToolKind: tool.kind,
     servingToolShape: tool.shape,
     servingToolDiameterCm: tool.diameterCm,
-    servingToolWidthCm: tool.shape === 'rect' ? tool.widthCm : undefined,
+    servingToolWidthCm: hasLengthAndWidth(tool.shape) ? tool.widthCm : undefined,
     servingToolDepthCm: tool.depthCm,
     servingToolVolumeMl: tool.volumeMl,
     servingToolTypicalFoodGrams: tool.defaultFoodGrams,
@@ -84,10 +89,12 @@ export function toolWeightToSubtract(ctx: AiContextParams | undefined): number |
 function sizeFromAbove(ctx: AiContextParams): string {
   const main = positive(ctx.servingToolDiameterCm);
   const width = positive(ctx.servingToolWidthCm);
-  if (ctx.servingToolShape === 'rect') {
-    if (main && width) return `מלבני, אורך ${main} ס"מ, רוחב ${width} ס"מ`;
+  if (hasLengthAndWidth(ctx.servingToolShape)) {
+    const oval = ctx.servingToolShape === 'oval';
+    const name = oval ? 'אליפסה' : 'מלבני';
+    if (main && width) return `${name}, אורך ${main} ס"מ, רוחב ${width} ס"מ`;
     const known = main ? `אורך ${main} ס"מ, הרוחב לא ידוע` : width ? `רוחב ${width} ס"מ, האורך לא ידוע` : '';
-    return known ? `מלבני, ${known}: הסק אותו מהתמונה או מהנפח ואל תניח עיגול או ריבוע` : 'מלבני';
+    return known ? `${name}, ${known}: הסק אותו מהתמונה או מהנפח ואל תניח ש${oval ? 'הכלי עגול' : 'הכלי עגול או ריבועי'}` : name;
   }
   if (!main) return '';
   const unknownShape = !ctx.servingToolShape && (ctx.servingToolKind === 'box' || ctx.servingToolKind === 'custom');
@@ -96,7 +103,7 @@ function sizeFromAbove(ctx: AiContextParams): string {
 
 /** The same size for lists and chips in the app. */
 export function servingToolSizeLabel(tool: Pick<TraineeServingTool, 'shape' | 'diameterCm' | 'widthCm'>): string {
-  const sizes = tool.shape === 'rect' ? [tool.diameterCm, tool.widthCm].filter(Boolean) : tool.diameterCm ? [tool.diameterCm] : [];
+  const sizes = hasLengthAndWidth(tool.shape) ? [tool.diameterCm, tool.widthCm].filter(Boolean) : tool.diameterCm ? [tool.diameterCm] : [];
   return sizes.length ? `${sizes.join('×')} ס״מ` : '';
 }
 
