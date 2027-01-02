@@ -89,7 +89,6 @@ export function ServingToolsManagerModal({
   const [diameterCm, setDiameterCm] = useState<number | string>(26);
   const [depthCm, setDepthCm] = useState<number | string>(3);
   const [volumeMl, setVolumeMl] = useState<number | string>(750);
-  const [defaultFoodGrams, setDefaultFoodGrams] = useState<number | string>(220);
   const [emptyWeightGrams, setEmptyWeightGrams] = useState<number | string>('');
   const [toolNotes, setToolNotes] = useState('');
   const [editingToolId, setEditingToolId] = useState<string | null>(null);
@@ -189,7 +188,6 @@ export function ServingToolsManagerModal({
       if (data.diameterCm) setDiameterCm(Number(data.diameterCm));
       if (data.depthCm) setDepthCm(Number(data.depthCm));
       if (data.volumeMl) setVolumeMl(Number(data.volumeMl));
-      if (data.defaultFoodGrams) setDefaultFoodGrams(Number(data.defaultFoodGrams));
       setMeasuredByAiFlag(true);
       setAiResultNote({
         msg: data.confidenceNote || 'המידות חושבו בהצלחה — אפשר לדייק ידנית ולשמור.',
@@ -216,7 +214,6 @@ export function ServingToolsManagerModal({
     setDiameterCm(tool.diameterCm ?? '');
     setDepthCm(tool.depthCm ?? '');
     setVolumeMl(tool.volumeMl ?? '');
-    setDefaultFoodGrams(tool.defaultFoodGrams ?? '');
     setEmptyWeightGrams(tool.emptyWeightGrams ?? '');
     setToolNotes(tool.notes ?? '');
     setToolImages([]);
@@ -256,7 +253,6 @@ export function ServingToolsManagerModal({
         widthCm: hasLengthAndWidth(toolShape) ? Number(widthCm) || undefined : undefined,
         depthCm: Number(depthCm) || undefined,
         volumeMl: Number(volumeMl) || undefined,
-        defaultFoodGrams: Number(defaultFoodGrams) || undefined,
         emptyWeightGrams: Number(emptyWeightGrams) || undefined,
         notes: toolNotes.trim() || undefined,
         // An edit without a new measurement keeps what is known about the old one.
@@ -780,7 +776,7 @@ export function ServingToolsManagerModal({
                 clampBehavior="none"
               />
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 6 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 6 }}>
               <NumberInput
                 size="xs"
                 label="משקל הכלי ריק (גרם)"
@@ -791,20 +787,10 @@ export function ServingToolsManagerModal({
                 max={MAX_UNIT_GRAMS}
                 clampBehavior="none"
               />
-              <NumberInput
-                size="xs"
-                label="אוכל במילוי רגיל (גרם)"
-                value={defaultFoodGrams}
-                onChange={setDefaultFoodGrams}
-                min={10}
-                max={2000}
-                step={10}
-                clampBehavior="none"
-              />
             </div>
 
             <div style={{ fontSize: 12, lineHeight: 1.45, color: 'var(--text-secondary)' }}>
-              הנפח והמילוי הרגיל מתארים כמה נכנס בכלי, לא כמה אכלת. ה-AI לא יתייחס אליהם כמשקל הארוחה.
+              הנפח הוא כמה נכנס בכלי כשהוא מלא עד הסוף, לא כמה אכלת. המשקל מוערך לפי סוג המאכל וכמה הכלי מלא.
             </div>
 
             <Textarea
@@ -887,7 +873,6 @@ export function ServingToolsManagerModal({
                         servingToolSizeLabel(tool),
                         tool.depthCm ? `עומק ${tool.depthCm} ס״מ` : '',
                         tool.volumeMl ? `${tool.volumeMl} מ״ל` : '',
-                        tool.defaultFoodGrams ? `מילוי רגיל ${tool.defaultFoodGrams} ג׳ אוכל` : '',
                         tool.emptyWeightGrams ? `כלי ריק ${tool.emptyWeightGrams} ג׳` : '',
                       ]
                         .filter(Boolean)

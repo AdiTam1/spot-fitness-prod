@@ -246,6 +246,8 @@ import {
 } from '@/lib/telemetry/clientTracker';
 import { barcodesEqual, isGtinLength, normalizeBarcodeInput } from '@/lib/barcode';
 import { needsWeightBasis } from '@/lib/servingToolContext';
+import { toolsWithVolume } from '@/lib/servingToolPortion';
+import { ServingToolPortion } from './ServingToolPortion';
 import { WEIGHT_BASIS_MISSING_MSG, WeightBasisQuestion } from './WeightBasisQuestion';
 import { aiBadgeFor, aiOriginOf, sourceHost } from '@/lib/aiBadge';
 import { mergeEnrichedFood, shouldEnrichCatalogFood } from '@/lib/foodEnrichClient';
@@ -1282,6 +1284,11 @@ export function AddMealDrawer({
 
   const [selectedFood, setSelectedFood] = useState<FoodCatalogItem | null>(null);
   const [selectedUnitLabel, setSelectedUnitLabel] = useState<string>('custom-grams');
+  // A serving tool in the portion sheet: picked as unit `tool:<id>`, its text for the diary comes with the estimate.
+  const [toolUnitText, setToolUnitText] = useState('');
+  const portionTool = selectedUnitLabel.startsWith('tool:')
+    ? customServingTools.find((t) => `tool:${t.id}` === selectedUnitLabel)
+    : undefined;
   const [quantity, setQuantity] = useState<number | string>(1);
   const [customGrams, setCustomGrams] = useState<number | string>(100);
   const [customItemTime, setCustomItemTime] = useState<string>('');
@@ -2832,13 +2839,6 @@ export function AddMealDrawer({
     for (const u of sortedCustomUnits) {
       pushUnit(`★ ${u.unitName} (${u.grams} גרם)`, u.grams, true);
     }
-    for (const t of customServingTools) {
-      const g = Number(t.defaultFoodGrams || t.volumeMl || 0);
-      if (g > 0) {
-        // Say which amount it is: picking "my box" must not read as what is in it now.
-        pushUnit(`${t.name} (${t.defaultFoodGrams ? 'מילוי רגיל' : 'מלא'}, ${Math.round(g)} גרם)`, Math.round(g), true);
-      }
-    }
     if (!out.some((u) => u.grams === 100)) {
       pushUnit('100 גרם', 100, false);
     }
@@ -2989,6 +2989,13 @@ export function AddMealDrawer({
     if (!selectedFood || !unitLabel) return;
     setSelectedUnitLabel(unitLabel);
     if (unitLabel === 'custom-grams') return;
+    if (unitLabel.startsWith('tool:')) {
+      // No weight until the user says how full it is: the previous unit's grams must not stay behind.
+      setQuantity(1);
+      setCustomGrams('');
+      setToolUnitText('');
+      return;
+    }
     const found = getCombinedUnitsForFood(selectedFood).find(
       (u) => u.label === unitLabel
     );
@@ -3038,7 +3045,7 @@ export function AddMealDrawer({
       return limitError(`מספר המנות המקסימלי לפריט אחד הוא ${MAX_ITEM_QUANTITY}`);
     }
     const safeQuantity =
-      selectedUnitLabel === 'custom-grams'
+      selectedUnitLabel === 'custom-grams' || portionTool
         ? 1
         : parsedQuantity !== undefined && parsedQuantity > 0
         ? parsedQuantity
@@ -3062,6 +3069,8 @@ export function AddMealDrawer({
       unitLabel:
         selectedUnitLabel === 'custom-grams'
           ? `${totalGrams} גרם`
+          : portionTool
+          ? toolUnitText
           : safeQuantity === 1
           ? selectedUnitLabel
           : `${safeQuantity} × ${selectedUnitLabel}`,
@@ -3071,7 +3080,7 @@ export function AddMealDrawer({
       ...(normalizedItemTime ? { itemTime: normalizedItemTime } : {}),
       macros: calculatedMacros,
       source: sourceOverride,
-      inputConfidence: 'catalog',
+      inputConfidence: portionTool ? 'visual-estimate' : 'catalog',
     };
 
     // An AI product that a user actually adds counts as a confirmation (coach/admin: trusted at once;
@@ -3094,7 +3103,7 @@ export function AddMealDrawer({
     if (!isLoggedOnlyFood(selectedFood)) trackFoodInteraction(
       selectedFood,
       addedViaBarcode ? 'barcode' : 'logged',
-      selectedUnitLabel === 'custom-grams' ? `${totalGrams} גרם` : selectedUnitLabel,
+      selectedUnitLabel === 'custom-grams' || portionTool ? `${totalGrams} גרם` : selectedUnitLabel,
       totalGrams
     );
     appendItemsSmart([newItem]);
@@ -11191,6 +11200,7 @@ export function AddMealDrawer({
                     label: u.label,
                     isUser: Boolean(u.isUserUnit),
                   })),
+                  ...toolsWithVolume(customServingTools).map((t) => ({ value: `tool:${t.id}`, label: t.name, isUser: true })),
                   { value: 'custom-grams', label: 'משקל חופשי (גרם)', isUser: false },
                 ].map((uOpt) => {
                   const active = selectedUnitLabel === uOpt.value;
@@ -11244,6 +11254,18 @@ export function AddMealDrawer({
                   </button>
                 )}
               </div>
+
+              {portionTool && (
+                <ServingToolPortion
+                  key={`${selectedFood.id}|${portionTool.id}`}
+                  tool={portionTool}
+                  foodName={selectedFood.name}
+                  onEstimate={(grams, text) => {
+                    setCustomGrams(grams);
+                    setToolUnitText(text);
+                  }}
+                />
+              )}
 
               {inlineUnitOpen && onManageToolsAndUnits && (
                 <div
@@ -11328,14 +11350,18 @@ export function AddMealDrawer({
                 max={20}
                 step={0.5}
                 clampBehavior="none"
-                disabled={selectedUnitLabel === 'custom-grams'}
+                disabled={selectedUnitLabel === 'custom-grams' || Boolean(portionTool)}
               />
               <NumberInput
                 size="sm"
                 label="סה״כ גרמים"
                 placeholder="100"
                 value={customGrams}
-                onChange={setCustomGrams}
+                onChange={(v) => {
+                  setCustomGrams(v);
+                  // Typed over the estimate: now it is the user's own weight, not "half a box".
+                  if (portionTool && typeof v !== 'undefined' && String(v) !== String(customGrams)) setSelectedUnitLabel('custom-grams');
+                }}
                 min={1}
                 max={2000}
                 step={5}

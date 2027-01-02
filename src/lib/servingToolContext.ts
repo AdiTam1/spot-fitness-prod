@@ -2,11 +2,11 @@
  * What picking a saved serving tool (plate, bowl, box) adds to an AI meal analysis, and how the AI is told to read it.
  * One builder for the app's serving-tool chip and the MCP `serving_tool_id`, so both reach the AI the same way.
  *
- * Three numbers that must never be confused:
+ * Two numbers that must never be confused:
  * - volumeMl: what the tool holds when FULL. Says nothing about how full it is now.
- * - defaultFoodGrams: food it usually holds (a habit, set by the user or estimated). Never a report about this meal.
  * - emptyWeightGrams: the tool itself, without food. Subtracted from a weight that was taken together with the tool.
  *
+ * There is no "usual food weight" of a tool: it depends on the food, so it is estimated from volume, fullness and food.
  * Whether a weight the user gave includes the tool is asked (needsWeightBasis), never guessed. Pure: client and server.
  */
 import type { AiContextParams, ServingToolShape, TraineeCustomUnit, TraineeServingTool } from '@/types/nutrition';
@@ -31,7 +31,6 @@ export function withServingTool(
     servingToolWidthCm: hasLengthAndWidth(tool.shape) ? tool.widthCm : undefined,
     servingToolDepthCm: tool.depthCm,
     servingToolVolumeMl: tool.volumeMl,
-    servingToolTypicalFoodGrams: tool.defaultFoodGrams,
     servingToolEmptyWeightGrams: tool.emptyWeightGrams,
     customUnits,
   };
@@ -48,7 +47,6 @@ export function withoutServingTool(ctx: AiContextParams): AiContextParams {
     servingToolWidthCm: undefined,
     servingToolDepthCm: undefined,
     servingToolVolumeMl: undefined,
-    servingToolTypicalFoodGrams: undefined,
     servingToolEmptyWeightGrams: undefined,
     reportedWeightBasis: undefined,
   };
@@ -112,20 +110,14 @@ export function servingToolPromptLines(ctx: AiContextParams): string[] {
   if (!ctx.servingToolLabel) return [];
   const depth = positive(ctx.servingToolDepthCm);
   const volume = positive(ctx.servingToolVolumeMl);
-  const typical = positive(ctx.servingToolTypicalFoodGrams);
   const empty = positive(ctx.servingToolEmptyWeightGrams);
   const dims = [sizeFromAbove(ctx), depth ? `עומק ${depth} ס"מ` : '', volume ? `נפח ${volume} מ"ל` : '']
     .filter(Boolean)
     .join(', ');
   const lines = [`- כלי הגשה בשימוש: ${ctx.servingToolLabel}${dims ? ` (${dims})` : ''}`];
-  if (volume || typical) {
+  if (volume) {
     lines.push(
-      `- קיבולת הכלי, לא הכמות שנאכלה: ${[
-        volume ? `הנפח (${volume} מ"ל) הוא כשהכלי מלא עד הסוף` : '',
-        typical ? `${typical} גרם אוכל הם מילוי רגיל של הכלי (אוכל בלבד, לא משקל הכלי)` : '',
-      ]
-        .filter(Boolean)
-        .join(', ')}. אלה נתונים כלליים על הכלי ולא דיווח על הארוחה הזו: הכלי יכול להיות מלא חלקית. הערך כמה הוא מלא בפועל לפי התמונה והטקסט, ואל תסמן כמות שנגזרה מהקיבולת כ-"reported".`
+      `- קיבולת הכלי, לא הכמות שנאכלה: הנפח (${volume} מ"ל) הוא כשהכלי מלא עד הסוף, והכלי יכול להיות מלא חלקית. כשלא נמסר משקל, הערך לפי התמונה והטקסט כמה הכלי מלא וכמה שוקל מ"ל של המאכל הזה (עלים קלים בהרבה מאורז, אורז קל ממרק), וחשב: נפח × חלק מלא × משקל למ"ל. כמות שנגזרה כך אינה "reported".`
     );
   }
   if (empty) lines.push(`- משקל הכלי עצמו כשהוא ריק, בלי אוכל: ${empty} גרם. זה לא אוכל ואסור לספור אותו כמזון.`);

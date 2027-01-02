@@ -1952,8 +1952,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
 1. זהה את אובייקט הייחוס (4 פינות אם כרטיס, או קוטר מעגל אם מטבע) בתיבת [ymin, xmin, ymax, xmax] מנורמלת 0-1000.
 2. חשב יחס ס"מ-ליחידה מנורמלת במישור השולחן. אם אובייקט הייחוס על השולחן והכלי גבוה (מעל 4 ס"מ), קזז את התרחבות הפרלקסה של שפת הכלי העליונה כלפי מטה ב-8%-15%.
 3. קבע את צורת הכלי במבט מלמעלה (shape): "round" לעגול, "oval" לאליפסה, "rect" למלבני או ריבועי. בעגול מדוד קוטר (diameterCm) והחזר widthCm=null. במלבני ובאליפסה diameterCm הוא האורך (הצלע או הציר הארוך) ו-widthCm הוא הרוחב (הצלע או הציר הקצר). צלחת עגולה שצולמה בזווית נראית כאליפסה: קבע "oval" רק אם היא כזו גם במבט ישר מלמעלה. מדוד גם עומק/גובה פנימי משוער (depthCm), ונפח שימושי במ"ל (volumeMl).
-4. הערך משקל ממוצע בגרם למילוי אופייני סביר של הכלי (defaultFoodGrams, למשל פסטה/אורז/סלט/מרק בכמות יומיומית סבירה בכלי זה).
-5. תן המלצת כיול/התראת צילום קצרה בעברית (confidenceNote).
+4. תן המלצת כיול/התראת צילום קצרה בעברית (confidenceNote).
 
 החזר JSON בלבד במבנה הבא:
 {
@@ -1963,7 +1962,6 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
   "widthCm": null,
   "depthCm": 3.5,
   "volumeMl": 850,
-  "defaultFoodGrams": 220,
   "referenceDetected": true,
   "confidence": "high",
   "confidenceNote": "הסבר קצר על הזווית, אובייקט הייחוס ורמת הדיוק"
@@ -1995,9 +1993,6 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
               : undefined,
           depthCm: sanitizeNumber(res.parsed.depthCm, 0.5, 35, 3),
           volumeMl: Math.round(sanitizeNumber(res.parsed.volumeMl, 10, 5000, 600)),
-          defaultFoodGrams: Math.round(
-            sanitizeNumber(res.parsed.defaultFoodGrams, 10, MAX_UNIT_GRAMS, 200)
-          ),
           referenceDetected: Boolean(res.parsed.referenceDetected ?? true),
           confidence: String(res.parsed.confidence || 'medium'),
           confidenceNote:
@@ -2014,7 +2009,7 @@ export const POST = withTelemetryHandler('/api/ai/analyze-meal', async (request,
         persistAiTrace({
           queueType: 'history',
           model: res.modelName,
-          rawResponseSummary: `${measureResp.recommendedName}: ${measureResp.volumeMl}ml · ~${measureResp.defaultFoodGrams}g`,
+          rawResponseSummary: `${measureResp.recommendedName}: ${measureResp.volumeMl}ml`,
           finalResponseSnapshot: measureResp,
         });
         return NextResponse.json(measureResp);

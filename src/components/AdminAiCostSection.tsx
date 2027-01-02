@@ -15,6 +15,7 @@ const MODULE_LABELS: Record<string, string> = {
   analyze_meal: 'פענוח ארוחה (טקסט/תמונה/קול)',
   recommend_meal: 'המלצת ארוחה',
   recommend_learn_rule: 'לימוד העדפות מתאמן',
+  food_density: 'משקל למ"ל של מאכל (כלי הגשה)',
   semantic_rewrite: 'שכתוב חיפוש סמנטי',
   embed_query: 'Embedding לשאילתת חיפוש',
   embed_catalog: 'Embedding לקטלוג (אינדוקס)',

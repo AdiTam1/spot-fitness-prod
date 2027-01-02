@@ -955,7 +955,7 @@ export interface TraineeServingTool {
   widthCm?: number;
   depthCm?: number;
   volumeMl?: number;
-  /** Food the tool usually holds (not the tool's own weight, not what is in it now). */
+  /** @deprecated No longer asked, shown or used (2027-01): it depends on the food. Stored values are kept. */
   defaultFoodGrams?: number;
   /** The tool itself, empty. */
   emptyWeightGrams?: number;
@@ -990,7 +990,6 @@ export interface AiContextParams {
   servingToolWidthCm?: number;
   servingToolDepthCm?: number;
   servingToolVolumeMl?: number;
-  servingToolTypicalFoodGrams?: number;
   servingToolEmptyWeightGrams?: number;
   /** Do the weights the user gave include the serving tool? Asked, never guessed (servingToolContext.ts). */
   reportedWeightBasis?: 'food-only' | 'with-tool';

@@ -31,7 +31,7 @@ const projTool = (x: TraineeServingTool) => ({
   shape: x.shape === 'rect' ? 'rectangular' : x.shape ?? null,
   ...(hasLengthAndWidth(x.shape) ? { length_cm: x.diameterCm ?? null, width_cm: x.widthCm ?? null } : { diameter_cm: x.diameterCm ?? null }),
   depth_cm: x.depthCm ?? null, volume_ml: x.volumeMl ?? null,
-  default_food_grams: x.defaultFoodGrams ?? null, empty_weight_grams: x.emptyWeightGrams ?? null, notes: safeText(x.notes, 180) || null,
+  empty_weight_grams: x.emptyWeightGrams ?? null, notes: safeText(x.notes, 180) || null,
 });
 const projUnit = (x: TraineeCustomUnit) => ({
   id: x.id, unit_name: safeText(x.unitName, 60), grams: x.grams,
@@ -99,7 +99,7 @@ export async function setFavoriteForAgent(
 
 export async function upsertServingToolForAgent(
   traineeId: string,
-  input: { id?: string; name: string; kind?: string; shape?: 'round' | 'oval' | 'rectangular'; diameter_cm?: number; length_cm?: number; width_cm?: number; depth_cm?: number; volume_ml?: number; default_food_grams?: number; empty_weight_grams?: number; notes?: string; idempotency_key: string },
+  input: { id?: string; name: string; kind?: string; shape?: 'round' | 'oval' | 'rectangular'; diameter_cm?: number; length_cm?: number; width_cm?: number; depth_cm?: number; volume_ml?: number; empty_weight_grams?: number; notes?: string; idempotency_key: string },
   ctx: AgentCallContext,
   now: Date = new Date()
 ) {
@@ -111,12 +111,12 @@ export async function upsertServingToolForAgent(
     return fail('INVALID_INPUT', 'A rectangular or oval tool has no diameter: send length_cm and width_cm');
   }
   const shape = input.shape === 'rectangular' || (sides && !input.shape) ? 'rect' : input.shape;
-  const cleaned = sanitizeServingTools([{ id: input.id, name: input.name, kind: input.kind, shape, widthCm: input.width_cm, diameterCm: input.length_cm ?? input.diameter_cm, depthCm: input.depth_cm, volumeMl: input.volume_ml, defaultFoodGrams: input.default_food_grams, emptyWeightGrams: input.empty_weight_grams, notes: input.notes }]);
+  const cleaned = sanitizeServingTools([{ id: input.id, name: input.name, kind: input.kind, shape, widthCm: input.width_cm, diameterCm: input.length_cm ?? input.diameter_cm, depthCm: input.depth_cm, volumeMl: input.volume_ml, emptyWeightGrams: input.empty_weight_grams, notes: input.notes }]);
   if (!cleaned.length) return fail('INVALID_INPUT', 'name is required');
   const tool = cleaned[0];
   return agentWrite<{ tool: ReturnType<typeof projTool>; replayed: boolean }>(traineeId, ctx, now, {
     key: input.idempotency_key,
-    action: `mcp.upsert_tool:${tool.name}:${tool.kind}:${tool.diameterCm ?? ''}:${tool.depthCm ?? ''}:${tool.volumeMl ?? ''}:${tool.defaultFoodGrams ?? ''}:${input.id ?? ''}${tool.emptyWeightGrams ? `:e${tool.emptyWeightGrams}` : ''}${tool.shape ? `:${tool.shape}${tool.widthCm ?? ''}` : ''}`,
+    action: `mcp.upsert_tool:${tool.name}:${tool.kind}:${tool.diameterCm ?? ''}:${tool.depthCm ?? ''}:${tool.volumeMl ?? ''}::${input.id ?? ''}${tool.emptyWeightGrams ? `:e${tool.emptyWeightGrams}` : ''}${tool.shape ? `:${tool.shape}${tool.widthCm ?? ''}` : ''}`,
     scope: 'prefs:write',
     replay: (t) => ({ ok: true, tool: projTool((t.customServingTools || []).find((x) => x.name === tool.name) ?? tool), replayed: true }),
     apply: (t) => {
@@ -133,6 +133,7 @@ export async function upsertServingToolForAgent(
         ? {
             ...tool,
             id: input.id!,
+            defaultFoodGrams: old?.defaultFoodGrams,
             emptyWeightGrams: tool.emptyWeightGrams ?? old?.emptyWeightGrams,
             shape: keptShape,
             widthCm: hasLengthAndWidth(keptShape) ? tool.widthCm ?? old?.widthCm : undefined,

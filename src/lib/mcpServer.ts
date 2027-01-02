@@ -411,7 +411,6 @@ function registerDiaryTools(
           width_cm: z.number().min(2).max(60).optional().describe('Rectangular and oval tools: the short side / short axis'),
           depth_cm: z.number().min(0.5).max(40).optional(),
           volume_ml: z.number().min(5).max(5000).optional().describe('Volume when completely full'),
-          default_food_grams: z.number().min(1).max(MAX_UNIT_GRAMS).optional().describe('Grams of FOOD the tool usually holds; not the weight of the tool'),
           empty_weight_grams: z.number().min(1).max(MAX_UNIT_GRAMS).optional().describe('Weight of the tool itself, EMPTY, as the user weighed it (never estimate it). Kept when omitted in an edit'),
           notes: z.string().max(180).optional(),
           idempotency_key: IDEM2,

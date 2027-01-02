@@ -137,6 +137,7 @@ const ROUTE_MODULES: Record<string, string> = {
   '/api/ai/recommend-meal': 'recommend_meal',
   '/api/food/search': 'food_search',
   '/api/food/ai-lookup': 'ai_lookup',
+  '/api/food/density': 'food_density',
   '/api/food/enrich': 'food_enrich',
   '/api/admin/scrapers': 'admin_scrapers',
   '/api/cron/scrapers': 'cron_scrapers',

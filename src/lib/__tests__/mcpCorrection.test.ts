@@ -974,7 +974,7 @@ describe('MCP: serving_tool_id reaches the AI like the serving-tool tag in the a
     geminiItems = [{ name: 'פסטה ברוטב עגבניות', grams: 200, calories: 300 }];
     const user = await makeUser();
     const made = await call(user.token, 'upsert_serving_tool', {
-      name: 'מגשית פלסטיק מלבנית', kind: 'box', shape: 'rectangular', length_cm: 23.5, width_cm: 11, depth_cm: 4.5, volume_ml: 1150, default_food_grams: 450, idempotency_key: key(),
+      name: 'מגשית פלסטיק מלבנית', kind: 'box', shape: 'rectangular', length_cm: 23.5, width_cm: 11, depth_cm: 4.5, volume_ml: 1150, idempotency_key: key(),
     });
     assert.equal(made.isError, false, made.raw);
     await call(user.token, 'upsert_custom_unit', { unit_name: 'כף גדולה', grams: 45, idempotency_key: key() });
@@ -993,8 +993,8 @@ describe('MCP: serving_tool_id reaches the AI like the serving-tool tag in the a
     const an = await call(user.token, 'analyze_meal', { text: 'פסטה במגשית', serving_tool_id: toolId });
     assert.equal(an.isError, false, an.raw);
     assert.equal(textOf(lastRequest()), appPrompt);
-    for (const line of [trayLine, 'הנפח (1150 מ"ל) הוא כשהכלי מלא עד הסוף', '450 גרם אוכל הם מילוי רגיל', 'כף גדולה = 45g']) assert.ok(appPrompt.includes(line), line);
-    assert.ok(!appPrompt.includes('כמויות/משקל שדווחו'), 'the usual filling is never a reported amount');
+    for (const line of [trayLine, 'הנפח (1150 מ"ל) הוא כשהכלי מלא עד הסוף', 'נפח × חלק מלא × משקל למ"ל', 'כף גדולה = 45g']) assert.ok(appPrompt.includes(line), line);
+    assert.ok(!appPrompt.includes('כמויות/משקל שדווחו'), 'nothing about the tool is a reported amount');
     assert.deepEqual(an.data!.serving_tool, { id: toolId, name: 'מגשית פלסטיק מלבנית', weight_basis: null });
   });
 
@@ -1030,7 +1030,7 @@ describe('MCP: serving_tool_id reaches the AI like the serving-tool tag in the a
 
     // The empty weight is saved, and an edit by an agent that does not know the field keeps it.
     const edit = (extra: Record<string, unknown>) =>
-      call(user.token, 'upsert_serving_tool', { id: toolId, name: 'מגשית פלסטיק מלבנית', kind: 'box', volume_ml: 1150, default_food_grams: 450, idempotency_key: key(), ...extra });
+      call(user.token, 'upsert_serving_tool', { id: toolId, name: 'מגשית פלסטיק מלבנית', kind: 'box', volume_ml: 1150, idempotency_key: key(), ...extra });
     await edit({ empty_weight_grams: 30 });
     assert.equal((await edit({ notes: 'x' })).data!.tool.empty_weight_grams, 30);
     const an = await call(user.token, 'analyze_meal', { text: 'פסטה, שקלתי 350 גרם', serving_tool_id: toolId, weight_basis: 'with_tool' });
@@ -1042,10 +1042,14 @@ describe('MCP: serving_tool_id reaches the AI like the serving-tool tag in the a
 
   it('shape: rectangular tools have no diameter, an older agent\'s edit keeps the sides, unknown shapes are said so', async () => {
     const { user, toolId } = await withTray();
+    // An agent with an old tool description may still send the removed field; it is ignored, a stored value is kept.
+    await store.updateTraineeAtomic(user.id, (t) => ({ ...t, customServingTools: t.customServingTools!.map((x) => ({ ...x, defaultFoodGrams: 450 })) }));
     const edit = (extra: Record<string, unknown>) =>
-      call(user.token, 'upsert_serving_tool', { id: toolId, name: 'מגשית', kind: 'box', idempotency_key: key(), ...extra });
+      call(user.token, 'upsert_serving_tool', { id: toolId, name: 'מגשית', default_food_grams: 99, kind: 'box', idempotency_key: key(), ...extra });
     const kept = (await edit({ volume_ml: 1150 })).data!.tool;
     assert.deepEqual([kept.shape, kept.length_cm, kept.width_cm, kept.diameter_cm], ['rectangular', 23.5, 11, undefined]);
+    assert.equal(kept.default_food_grams, undefined);
+    assert.equal((await store.getSingleTraineeFromServer(user.id))!.customServingTools![0].defaultFoodGrams, 450);
     assert.match((await edit({ shape: 'rectangular', diameter_cm: 20 })).text, /INVALID_INPUT: A rectangular or oval tool has no diameter/);
     assert.match((await edit({ diameter_cm: 20, width_cm: 11 })).text, /INVALID_INPUT: .*Do not mix/);
     const round = (await edit({ shape: 'round', diameter_cm: 20 })).data!.tool;

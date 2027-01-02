@@ -101,6 +101,7 @@ const PROTECTED: Array<[string, string, string]> = [
   ['food/barcode', 'GET', '/api/food/barcode?code=7290000000001'],
   ['food/ai-lookup', 'GET', '/api/food/ai-lookup?code=7290000000001'],
   ['food/ai-lookup', 'POST', '/api/food/ai-lookup'],
+  ['food/density', 'POST', '/api/food/density'],
   ['food/custom', 'GET', '/api/food/custom'],
   ['food/custom', 'POST', '/api/food/custom'],
   ['food/enrich', 'POST', '/api/food/enrich'],
