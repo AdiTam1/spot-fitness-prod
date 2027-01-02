@@ -241,6 +241,7 @@ import {
   useSpotUnsavedEditing,
 } from '@/lib/webVersionGuard';
 import { adoptServerMealState, photoLabelsOf, resolveMealPhotos, type PhotoLabel } from '@/lib/mealHistory';
+import { copyPhotoToDevice } from '@/lib/imageClipboard';
 import { goesAlong } from '@/lib/mealUploads';
 import {
   getClientRuntimeContext,
@@ -1000,7 +1001,8 @@ export function AddMealDrawer({
   /**
    * The sync sends lite meal histories (no snapshots / explanations). The full one is loaded only when something on
    * screen needs it, and only when an event is not in the session cache (Vercel transfer): the history tab, an
-   * explanation (the (i) icons, an AI notification), or a failed scan (its draft is needed for "send again").
+   * explanation (the (i) icons, an AI notification), a failed scan (its draft is needed for "send again"), or picking
+   * food to copy: which photos and description belong to it is known only from the full scan events (mealUploads.ts).
    */
   /** A pending "show the explanation" request: a job's scan, the newest scan since a time, or just the newest. */
   const [aiExplRequest, setAiExplRequest] = useState<{ jobId?: string; since?: string; nonce: number } | null>(null);
@@ -1008,8 +1010,15 @@ export function AddMealDrawer({
     opened && selectedDate && mealSlot?.id ? mealHistoryCacheKey(traineeId || '', selectedDate, mealSlot.id) : '';
   const clientHistory = existingEntry?.history;
   const [fullHistoryLoad, setFullHistoryLoad] = useState<{ key: string; status: 'loading' | 'error' | 'ready'; nonce: number }>({ key: '', status: 'ready', nonce: 0 });
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [itemMenuOpened, setItemMenuOpened] = useState(false);
+  const pickNeedsHistory =
+    (selectionMode || itemMenuOpened) &&
+    Boolean(existingEntry?.photoNote?.trim() || resolveMealPhotos(existingEntry).length > 0) &&
+    Boolean(clientHistory?.some((e) => e.lite && e.aiDetail));
   const historyWanted =
     activeTab === 'meal-history' ||
+    pickNeedsHistory ||
     Boolean(aiExplRequest) ||
     Boolean(clientHistory?.some((e) => e.lite && (e.aiDetail?.hasExplanation || e.kind === 'ai_failed')));
   const historyMissing = Boolean(historyKey) && needsFullMealHistory(historyKey, clientHistory);
@@ -1146,7 +1155,6 @@ export function AddMealDrawer({
   };
   const [suggestedExtras, setSuggestedExtras] = useState<LoggedFoodItem[]>([]);
   const [preCorrectionItems, setPreCorrectionItems] = useState<LoggedFoodItem[] | null>(null);
-  const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   /** home pot waiting for its plate weight (PotPortionModal) */
@@ -1667,6 +1675,7 @@ export function AddMealDrawer({
         setRemovedPhotoUrls([]);
         setPastedPhotoUrls([]);
         setPastedLabels([]);
+        setItemMenuOpened(false);
         setMealDescription(null);
         setDescriptionEditorOpen(false);
         setPhotoSizeKB(null);
@@ -3374,7 +3383,10 @@ export function AddMealDrawer({
           retryMode === 'adjust'
             ? {
                 ...resolvedDraft?.contextParams,
-                ...buildCorrectionPhotoContext(resolvedDraft?.contextParams?.correctionPhotoUrls || []),
+                ...buildCorrectionPhotoContext(
+                  resolvedDraft?.contextParams?.correctionPhotoUrls || [],
+                  resolvedDraft?.contextParams?.focusPhotoUrls
+                ),
               }
             : resolvedDraft?.contextParams,
       });
@@ -4186,10 +4198,20 @@ export function AddMealDrawer({
     };
     setFoodClipboard(taken);
     if (entries.length > 0) writeSystemClipboard(clipboardText(entries.map((e) => e.item)));
+    else if (photos.length === 1) {
+      // a single photo also goes to the device clipboard, so it can be pasted in any app
+      void copyPhotoToDevice(photos[0]).then((copied) => {
+        if (!copied || getFoodClipboard() !== taken) return;
+        showClipboardToast(
+          mode === 'cut' ? 'נגזר' : 'הועתק',
+          mode === 'cut' ? 'התמונה ממתינה להדבקה בארוחה אחרת. אפשר להדביק עותק שלה גם באפליקציות אחרות.' : 'אפשר להדביק את התמונה בארוחה אחרת או באפליקציה אחרת.'
+        );
+      });
+    }
     haptic('success');
     showClipboardToast(
       mode === 'cut' ? 'נגזר' : 'הועתק',
-      mode === 'cut' ? `"${title}"${extrasText(taken)} ממתין להדבקה.` : `"${title}"${extrasText(taken)} מוכן להדבקה.`
+      mode === 'cut' ? `"${title}"${extrasText(taken)} ממתין להדבקה${entries.length === 0 ? ' בארוחה אחרת' : ''}.` : `"${title}"${extrasText(taken)} מוכן להדבקה${entries.length === 0 ? ' בארוחה אחרת' : ''}.`
     );
   };
 
@@ -4832,8 +4854,10 @@ export function AddMealDrawer({
 
   /** Correction photos that are still part of the meal (the user may have removed one meanwhile). */
   const activeCorrectionPhotoUrls = correctionPhotoUrls.filter((u) => allMealPhotos.includes(u));
+  /** Photos of the meal ticked in selection mode: the AI checks the meal against them. */
+  const focusPhotos = selectionMode ? allMealPhotos.filter((u) => selectedPhotoUrls.has(u) && !activeCorrectionPhotoUrls.includes(u)) : [];
   const canSendCorrection =
-    (Boolean(correctionText.trim()) || activeCorrectionPhotoUrls.length > 0) &&
+    (Boolean(correctionText.trim()) || activeCorrectionPhotoUrls.length > 0 || focusPhotos.length > 0) &&
     !correctionLoading &&
     !photoUploading &&
     items.length > 0;
@@ -4862,22 +4886,25 @@ export function AddMealDrawer({
    * photo keeps its meaning in a correction exactly as in the first analysis.
    */
   const buildCorrectionPhotoContext = (
-    newPhotoUrls: string[]
-  ): Pick<AiContextParams, 'imageAngles' | 'imageLabelProducts' | 'correctionPhotoUrls'> => {
+    newPhotoUrls: string[],
+    focusUrls: string[] = []
+  ): Pick<AiContextParams, 'imageAngles' | 'imageLabelProducts' | 'correctionPhotoUrls' | 'focusPhotoUrls'> => {
     const metas = allMealPhotos.map(resolveMealPhotoMeta);
     const hasKnownAngle = metas.some((m) => m.angle !== 'unset');
     const labelProducts = metas.map((m) => (m.angle === 'label' ? m.labelProductName : undefined));
     const activeNew = newPhotoUrls.filter((u) => allMealPhotos.includes(u));
+    const activeFocus = focusUrls.filter((u) => allMealPhotos.includes(u) && !activeNew.includes(u));
     return {
       imageAngles: hasKnownAngle ? metas.map((m) => (m.angle === 'unset' ? 'other' : m.angle)) : undefined,
       imageLabelProducts: labelProducts.some(Boolean) ? labelProducts : undefined,
       correctionPhotoUrls: activeNew.length > 0 ? activeNew : undefined,
+      focusPhotoUrls: activeFocus.length > 0 ? activeFocus : undefined,
     };
   };
   const buildCorrectionContextParams = (newPhotoUrls: string[]): AiContextParams => ({
     ...contextParams,
     customUnits: customFoodUnits,
-    ...buildCorrectionPhotoContext(newPhotoUrls),
+    ...buildCorrectionPhotoContext(newPhotoUrls, focusPhotos),
   });
 
   /** The AI answer was cut, or gave no grams for some items (set to 100 g): say so instead of saving silently. */
@@ -4888,7 +4915,7 @@ export function AddMealDrawer({
     const cleanPrompt = correctionText.trim();
     const newCorrectionPhotos = activeCorrectionPhotoUrls;
     if (
-      (!cleanPrompt && newCorrectionPhotos.length === 0) ||
+      (!cleanPrompt && newCorrectionPhotos.length === 0 && focusPhotos.length === 0) ||
       correctionLoading ||
       photoUploading ||
       isSlotBgProcessing ||
@@ -4901,7 +4928,9 @@ export function AddMealDrawer({
     const correctionContextParams = buildCorrectionContextParams(newCorrectionPhotos);
     const historyPrompt =
       cleanPrompt ||
-      `[צורפו ${newCorrectionPhotos.length} תמונות חדשות לתיקון]`;
+      (newCorrectionPhotos.length > 0
+        ? `[צורפו ${newCorrectionPhotos.length} תמונות חדשות לתיקון]`
+        : `[בדיקה מחדש לפי ${focusPhotos.length} תמונות שסומנו]`);
 
     const scopedIds =
       selectionMode && selectedIds.size > 0 ? Array.from(selectedIds) : undefined;
@@ -10210,6 +10239,7 @@ export function AddMealDrawer({
                         }}
                         onUngroupDish={handleUngroupDish}
                         onExtractComponent={readOnly ? undefined : handleExtractComponent}
+                        onItemMenuOpen={() => setItemMenuOpened(true)}
                         onClipboardAction={(action, id) =>
                           action === 'duplicate' ? handleDuplicate(new Set([id])) : handleTakeToClipboard(action, new Set([id]))
                         }
@@ -10823,7 +10853,7 @@ export function AddMealDrawer({
                 )}
                 <button
                   type="button"
-                  disabled={selectedIds.size === 0 || isSlotBgProcessing || correctionLoading}
+                  disabled={selectedCount === 0 || items.length === 0 || isSlotBgProcessing || correctionLoading}
                   onClick={() => setCorrectionOpen(true)}
                   className="btn-volt"
                   style={{
@@ -10835,11 +10865,11 @@ export function AddMealDrawer({
                     alignItems: 'center',
                     justifyContent: 'center',
                     gap: 6,
-                    cursor: selectedIds.size > 0 ? 'pointer' : 'not-allowed',
+                    cursor: selectedCount > 0 && items.length > 0 ? 'pointer' : 'not-allowed',
                   }}
                 >
                   <Wand2 size={16} />
-                  <span>תקן נבחרים ב-AI ({selectedIds.size})</span>
+                  <span>{selectedIds.size > 0 ? `תקן נבחרים ב-AI (${selectedCount})` : selectedCount > 0 ? 'תקן לפי התמונה ב-AI' : 'תקן נבחרים ב-AI'}</span>
                 </button>
               </div>
             ) : (
@@ -11516,6 +11546,16 @@ export function AddMealDrawer({
               ? 'ה-AI יקבל את ההקשר וההיסטוריה המלאה של הארוחה, אך ישנה אך ורק את הפריטים/מרכיבים שסימנת — שאר המנות נשארות נעולות.'
               : 'תאר מה לשנות, להחליף, להסיר או לעדכן בגרמים — שאר המרכיבים והמשקלים יישארו כפי שהם.'}
           </div>
+          {focusPhotos.length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {focusPhotos.map((url, idx) => (
+                <ResilientImage key={`${url.slice(0, 24)}-${idx}`} src={url} alt={`תמונה שסומנה ${idx + 1}`} style={{ width: 44, height: 44, objectFit: 'cover', borderRadius: 10, flexShrink: 1, minWidth: 0 }} />
+              ))}
+              <span style={{ flex: '1 0 130px', fontSize: 12, color: 'var(--text-2)', lineHeight: 1.4 }}>
+                ה-AI יבדוק את הארוחה לפי {focusPhotos.length === 1 ? 'התמונה שסימנת' : 'התמונות שסימנת'}. אפשר לשלוח גם בלי טקסט.
+              </span>
+            </div>
+          )}
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
             {[
               'הסר פריט שזיהה בטעות',

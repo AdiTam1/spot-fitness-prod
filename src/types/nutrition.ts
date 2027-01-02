@@ -1002,6 +1002,8 @@ export interface AiContextParams {
    * The other images are the meal's original photos, sent as context. Lets the model tell new evidence from old.
    */
   correctionPhotoUrls?: string[];
+  /** AI correction only: photos already on the meal that the user ticked ("look at these"). */
+  focusPhotoUrls?: string[];
 }
 
 export interface SavedMealCoachQuestion {

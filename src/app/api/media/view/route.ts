@@ -41,7 +41,9 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const directRedirect = await resolveDirectR2MediaViewRedirectUrl(rawPath);
+  // raw=1: the bytes from this origin, for code that has to read the pixels (copying a photo to the device clipboard)
+  const wantsRaw = request.nextUrl.searchParams.get('raw') === '1';
+  const directRedirect = wantsRaw ? null : await resolveDirectR2MediaViewRedirectUrl(rawPath);
   if (directRedirect) {
     return NextResponse.redirect(directRedirect.url, {
       status: 307,
